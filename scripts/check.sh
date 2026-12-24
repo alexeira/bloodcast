@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 files_of_this_project_without_its_packages() {
-  ls *.blood | grep -v -e _tests -e package
+  find src -name '*.blood' ! -name '*_tests.blood'
 }
 
 blood pkg fetch

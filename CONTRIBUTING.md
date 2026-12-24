@@ -30,12 +30,12 @@ You need an Apple Silicon Mac with macOS 15 or later, Apple's command line tools
 Blood fetches it the first time.
 
 ```sh
-./check.sh                            # what CI runs
+scripts/check.sh                     # what CI runs
 blood build -o bloodcast && ./bloodcast
-./bundle.sh && open Bloodcast.app     # the real app, with its own permission
+scripts/bundle.sh && open Bloodcast.app   # the real app, with its own permission
 ```
 
-`bundle.sh` takes a signing identity as its argument, and signs ad hoc without one. Use `check.sh` rather than a bare
+`scripts/bundle.sh` takes a signing identity as its argument, and signs ad hoc without one. Use `check.sh` rather than a bare
 `blood check`, which also reports refusals that belong to the `objc` package.
 
 Run from a terminal, the app uses the terminal's screen recording permission. The bundle asks for its own, and asks
@@ -43,7 +43,7 @@ again after each build; the README explains why.
 
 ## Making a change
 
-- `README.md` lists what each file does. `motion.blood` holds the movement and has no system calls, so most changes to
+- `README.md` says where everything is. `src/motion.blood` holds the movement and has no system calls, so most changes to
   how the camera feels can be tested there.
 - A fix comes with a test that fails without it. Where the rule is "for any input", write a property test, and try it
   longer with `blood test --fuzz 20s -k "part of its name"`.

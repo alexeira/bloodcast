@@ -53,7 +53,7 @@ With [Blood](https://github.com/anomalyco/blood) installed:
 
 ```sh
 git clone https://github.com/alexeira/bloodcast && cd bloodcast
-./bundle.sh && open Bloodcast.app
+scripts/bundle.sh && open Bloodcast.app
 ```
 
 Without a signing certificate macOS ties the screen permission to one exact build. After building again, clear it and
@@ -104,20 +104,23 @@ more, the editor says when.
 Everything in this repository is Blood, with shaders in Metal's own language: it calls ScreenCaptureKit, AVFoundation
 and Metal directly. Windows and text come from Blood's `ui` package, which has Objective-C underneath.
 
-| File | What |
+| Where | What |
 |---|---|
-| `motion.blood` | zooms, camera and pointer springs; pure and property tested |
-| `capture.blood` | ScreenCaptureKit to the encoder without copies, and the pointer |
-| `shader.blood`, `gpu.blood` | the compositor, shared by preview and render |
-| `export.blood`, `job.blood` | the render pipeline and its background thread |
-| `living.blood` | the timeline, artery and zooms, and the drop |
-| `app.blood`, `view.blood`, `ink.blood`, `run.blood` | state, windows, widgets, loop |
-| `tour.blood` | drives the real interface from a script, without showing a window |
-| `update.blood`, `release.sh` | signed updates, and how they are made |
-| `install.sh`, `disk-image.sh` | the two ways to install it |
+| `src/motion.blood` | zooms, camera and pointer springs; pure and property tested |
+| `src/capture.blood` | ScreenCaptureKit to the encoder without copies, and the pointer |
+| `src/project.blood` | a recording and its edits, on disk |
+| `src/render/` | the compositor, shared by preview and render, and the export with its background thread |
+| `src/ui/` | state, windows, widgets and loop; the artery and the drop in `living.blood` |
+| `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
+| `src/mac.blood` | the macOS calls that several parts share |
+| `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
+| `install.sh`, `scripts/disk-image.sh` | the two ways to install it |
+
+Every file shares the namespace `bloodcast`: folders sort the code and mean nothing to the compiler. Tests sit beside
+what they test.
 
 ```sh
-./check.sh    # what CI runs
+scripts/check.sh    # what CI runs
 blood build -o bloodcast
 ./bloodcast tour "wait 1; click 246 749; wait 1; say; shot zoom.png" some.cast
 ```

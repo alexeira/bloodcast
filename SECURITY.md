@@ -14,7 +14,7 @@ commit. Only the latest version gets fixes.
 
 ## Updates
 
-`release.sh` describes each version in `update.json`, with the size and SHA-256 of the download, and signs it with a P-256
+`scripts/release.sh` describes each version in `update.json`, with the size and SHA-256 of the download, and signs it with a P-256
 key. The app holds the public half and checks, with Apple's Security framework, the signature, the size, the digest and
 the code signature of what arrived. Then it exchanges both versions in one step, so a failure leaves the old one whole.
 A version that is not newer is never installed.

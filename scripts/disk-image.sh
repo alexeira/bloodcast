@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
-app=${1:?usage: ./disk-image.sh APP OUT.dmg}
-out=${2:?usage: ./disk-image.sh APP OUT.dmg}
+app=${1:?usage: scripts/disk-image.sh APP OUT.dmg}
+out=${2:?usage: scripts/disk-image.sh APP OUT.dmg}
 volume_name_that_the_layout_remembers="Install Bloodcast"
 
 stage=$(mktemp -d)

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 repo=alexeira/bloodcast
 keys=${BLOODCAST_KEYS:-$HOME/Library/Application Support/bloodcast-release}
@@ -25,12 +25,12 @@ refuse_to_publish_half_done_work() {
 sign_the_app() {
   security unlock-keychain -p "$(cat "$keys/keychain-password")" "$keys/signing.keychain-db"
   identity=$(openssl x509 -in "$keys/app-cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
-  BLOODCAST_FEED=$feed BLOODCAST_BUILD=$build BLOODCAST_KEYCHAIN=$keys/signing.keychain-db ./bundle.sh "$identity"
+  BLOODCAST_FEED=$feed BLOODCAST_BUILD=$build BLOODCAST_KEYCHAIN=$keys/signing.keychain-db scripts/bundle.sh "$identity"
   codesign --verify --deep --strict Bloodcast.app
 }
 
 check_that_every_copy_of_the_key_is_the_same() {
-  published_key=$(sed -n 's/^const UPDATE_KEY: str = "\(.*\)"$/\1/p' update.blood)
+  published_key=$(sed -n 's/^const UPDATE_KEY: str = "\(.*\)"$/\1/p' src/update.blood)
   [ "$published_key" = "$(cat "$keys/update-key.pub.hex")" ] || stop "the app trusts another key than the one that signs"
   sed -n '/^public_key=/,/END PUBLIC KEY/p' install.sh | sed "s/^public_key='//; s/'$//" >"$out/key.pub"
   openssl dgst -sha256 -verify "$out/key.pub" -signature "$out/update.json.sig" "$out/update.json" >/dev/null ||
@@ -53,13 +53,13 @@ notes_of_this_version() {
 [ -f "$keys/update-key.pem" ] || stop "the keys are not in $keys"
 [ -n "$(notes_of_this_version)" ] || stop "write what is new in CHANGELOG.md, under \"## $version\""
 $publish && refuse_to_publish_half_done_work
-./check.sh >/dev/null || stop "check.sh does not pass"
+scripts/check.sh >/dev/null || stop "check.sh does not pass"
 
 rm -rf "$out"
 mkdir -p "$out"
 sign_the_app
 ditto -c -k --keepParent Bloodcast.app "$out/Bloodcast.zip"
-./disk-image.sh Bloodcast.app "$out/Bloodcast.dmg"
+scripts/disk-image.sh Bloodcast.app "$out/Bloodcast.dmg"
 describe_and_sign_the_release
 check_that_every_copy_of_the_key_is_the_same
 notes_of_this_version >"$out/notes.md"
