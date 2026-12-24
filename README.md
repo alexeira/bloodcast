@@ -95,6 +95,9 @@ Measured on an M3 with 16 GB: a 16 s window recording at 60 fps.
 The Mac's video encoder is the limit. `ffmpeg` with VideoToolbox takes 3.3 s and 11.3 s just to transcode the same
 frames, and more encoders at once are no faster on this chip. Composing costs the GPU 0.8 ms a frame at 1080p.
 
+It limits recording too. An M3 keeps up with a 4K screen at 60 fps, but loses about one frame in ten of a 5K one in
+constant motion. The editor tells you when a recording lost frames; a window or an area is lighter than the whole screen.
+
 ## How it is built
 
 Everything in this repository is Blood, with shaders in Metal's own language: it calls ScreenCaptureKit, AVFoundation

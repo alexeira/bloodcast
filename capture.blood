@@ -12,6 +12,9 @@ const MAX_POINTS: u64 = 864_000
 const MAX_CLICKS: u64 = 20_000
 const MAX_LOOKS: u64 = 20_000
 const MAX_SHAPES: u64 = 24
+const FRAME_NS: i64 = 16_666_667
+/// Percent of the moving frames. An M3 with a 120 Hz screen misses 3 to 4 in ordinary use.
+const LOSS_TOLD: u64 = 7
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SourceKind { Display, Window, Area }
@@ -29,9 +32,33 @@ pub struct Source {
     pub area: Spot = Spot {}
 }
 
+/// ScreenCaptureKit calls once per frame even when nothing moved, and goes silent when it has no surface
+/// left to draw on. That silence is the only trace of a frame the encoder was too late for.
+@derive(Copy) @repr(C)
+struct Pace { last_ns: i64 = 0, moving: u64 = 0 }
+
+/// Notes a call at `now` and returns the frames lost just before it. `moving` says whether it brought a picture.
+fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
+    // A quarter of a frame of slack: a 120 Hz screen alternates between 17 and 25 ms.
+    let beats = (now - p.last_ns + FRAME_NS / 4) / FRAME_NS
+    let lost = if p.moving != 0 && moving && beats > 1 { (beats - 1).to_u64() } else { 0 }
+    p.last_ns = now
+    p.moving = if moving { 1 } else { 0 }
+    lost
+}
+
+/// What to tell about a recording that lost frames, or nothing when it is too little to see.
+pub fn loss(frames: u64, dropped: u64, w: u64, h: u64) -> str {
+    let all = frames + dropped
+    if dropped < 10 || dropped * 100 < all * LOSS_TOLD { return "" }
+    if w * h > 3840 * 2160 { return "$dropped of $all frames were lost. try a window or an area." }
+    "this Mac could not keep up: $dropped of $all frames were lost."
+}
+
 /// Written by the frame queue.
 @derive(Copy) @repr(C)
 struct Film {
+    pace: Pace
     writer: u64
     input: u64
     first_ns: i64
@@ -116,13 +143,19 @@ pub struct CursorChange { pub t: f64, pub cursor: u64 }
 @c_fn("bloodcast_on_sample")
 pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
     provide { std.Unsafe, Mac } {
-        if kind != 0 || Mac.sample_image(sample) is .None { return }
+        if kind != 0 { return }
         let at: u64 = 0
         let _ = Mac.ivar_get(this, c"film", mut at)
         let cell = std.ffi.MutPtr.from_raw<Film>(at)
         let film = cell.read()
         if film.failed != 0 { return }
         let pts = Mac.sample_pts(sample)
+        let moving = Mac.sample_image(sample) is .Some(_)
+        film.dropped += film.pace.lost(pts.to_ns(), moving)
+        if !moving {
+            cell.write(film)
+            return
+        }
         if film.first_ns == 0 {
             Mac.writer_open(Obj { raw: film.writer }, pts)
             film.first_ns = pts.to_ns()
@@ -474,7 +507,7 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
 
     let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
-    film.write(Film { writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
+    film.write(Film { pace: Pace {}, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
     let output = Mac.new(output_class())
     let _ = Mac.ivar_set(output, c"film", film.raw())
     let frames_q = Mac.queue_new(c"bloodcast.frames", .None)
@@ -571,7 +604,7 @@ pub fn Recorder.stop(r: Recorder) -> Take needs { Mac, std.Unsafe, objc.BlockSys
         fail Fault { why: "the screen sent no frames" }
     }
     // A still screen sends nothing, so the last frame has to be held until the end.
-    let last = std.num.max<i64>(end, film.last_ns + 16_666_667)
+    let last = std.num.max<i64>(end, film.last_ns + FRAME_NS)
     Mac.input_finish(Obj { raw: film.input })
     Mac.writer_close(writer, CMTime.ns(last))
     finish(writer)?
