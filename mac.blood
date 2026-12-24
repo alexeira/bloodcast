@@ -1,0 +1,272 @@
+/// Apple framework calls, declared as Blood services. There is no Objective-C source in this app.
+namespace bloodcast
+
+/// A borrowed or retained Objective-C or CoreFoundation object. Ownership is managed by hand:
+/// whatever `retain`, `alloc`, `new` or a `Create`/`Copy` function returned is released once.
+@derive(Copy, Eq) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy, Eq) @repr(transparent) pub struct Class { priv raw: u64 }
+@derive(Copy, Eq) @repr(transparent) pub struct Sel { priv raw: u64 }
+
+@derive(Copy) @repr(C)
+pub struct CMTime { pub value: i64, pub timescale: i32, pub flags: u32, pub epoch: i64 }
+@derive(Copy) @repr(C)
+pub struct CMTimeRange { pub start: CMTime, pub duration: CMTime }
+
+pub const NONE: Obj = Obj { raw: 0 }
+
+pub fn CMTime.ns(t: i64) -> CMTime { CMTime { value: t, timescale: 1_000_000_000, flags: 1, epoch: 0 } }
+pub fn CMTime.seconds(t: f64) -> CMTime { CMTime.ns((t * 1_000_000_000.0).to_i64()) }
+pub fn CMTime.to_ns(t: CMTime) -> i64 {
+    if t.timescale <= 0 { return 0 }
+    let s = t.timescale.to_i64()
+    t.value / s * 1_000_000_000 + t.value % s * 1_000_000_000 / s
+}
+
+pub extern service Mac {
+    // Runtime
+    fn retain(o: Obj) -> Obj = "CFRetain"
+    fn release(o: Obj) = "CFRelease"
+    fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Obj) = "objc_autoreleasePoolPop"
+    fn dlsym(h: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn getpid() -> i32 = "getpid"
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn class_pair(sup: Class, name: std.ffi.CStr, extra: u64) -> Class = "objc_allocateClassPair"
+    fn class_register(c: Class) = "objc_registerClassPair"
+    fn class_ivar(c: Class, name: std.ffi.CStr, size: u64, align: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn ivar_set(o: Obj, name: std.ffi.CStr, v: u64) -> u64 = "object_setInstanceVariable"
+    fn ivar_get(o: Obj, name: std.ffi.CStr, mut v: u64) -> u64 = "object_getInstanceVariable"
+    @objc("alloc") fn alloc(c: Class) -> Obj
+    @objc("new") fn new(c: Class) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    fn class_named(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
+    @objc("objectForKey:") fn dict_get(d: Obj, k: Obj) -> Option<Obj>
+    fn window_info(options: u32, id: u32) -> Option<Obj> = "CGWindowListCopyWindowInfo"
+    fn rect_from(dict: Obj, mut r: objc.CgRect) -> bool = "CGRectMakeWithDictionaryRepresentation"
+
+    fn turn_loop(mode: Obj, secs: f64, one: bool) -> i32 = "CFRunLoopRunInMode"
+
+    // Dispatch
+    fn queue_new(label: std.ffi.CStr, attr: Option<Obj>) -> Obj = "dispatch_queue_create"
+    fn queue_sync(q: Obj, ctx: std.ffi.Ptr<u8>, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>) = "dispatch_sync_f"
+    fn sema_new(n: i64) -> Obj = "dispatch_semaphore_create"
+    fn sema_signal(s: Obj) -> i64 = "dispatch_semaphore_signal"
+    fn sema_wait(s: Obj, t: u64) -> i64 = "dispatch_semaphore_wait"
+    fn time_after(t: u64, ns: i64) -> u64 = "dispatch_time"
+    fn source_new(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, q: Obj) -> Obj = "dispatch_source_create"
+    fn source_timer(s: Obj, start: u64, every_ns: u64, leeway_ns: u64) = "dispatch_source_set_timer"
+    fn source_handler(s: Obj, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>) = "dispatch_source_set_event_handler_f"
+    fn source_context(s: Obj, ctx: u64) = "dispatch_set_context"
+    fn source_resume(s: Obj) = "dispatch_resume"
+    fn source_cancel(s: Obj) = "dispatch_source_cancel"
+
+    // Foundation
+    @objc_class("NSObject") fn NSObject() -> Class
+    @objc_class("NSString") fn NSString() -> Class
+    @objc_class("NSNumber") fn NSNumber() -> Class
+    @objc_class("NSMutableDictionary") fn NSMutableDictionary() -> Class
+    @objc_class("NSMutableArray") fn NSMutableArray() -> Class
+    @objc_class("NSURL") fn NSURL() -> Class
+    @objc("stringWithUTF8String:") fn string(c: Class, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<str>
+    @objc("localizedDescription") fn describe(o: Obj) -> Obj
+    @objc("numberWithLongLong:") fn int_number(c: Class, v: i64) -> Obj
+    @objc("numberWithDouble:") fn real_number(c: Class, v: f64) -> Obj
+    @objc("numberWithBool:") fn bool_number(c: Class, v: bool) -> Obj
+    @objc("dictionary") fn dict_new(c: Class) -> Obj
+    @objc("setObject:forKey:") fn dict_set(d: Obj, v: Obj, k: Obj)
+    @objc("array") fn array_new(c: Class) -> Obj
+    @objc("addObject:") fn array_add(a: Obj, v: Obj)
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+    @objc("firstObject") fn first(a: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url(c: Class, p: Obj) -> Obj
+
+    @objc_class("NSDate") fn NSDate() -> Class
+    @objc("date") fn date_now(c: Class) -> Obj
+    @objc_class("NSDateFormatter") fn NSDateFormatter() -> Class
+    @objc("setDateFormat:") fn set_format(f: Obj, s: Obj)
+    @objc("stringFromDate:") fn format_date(f: Obj, d: Obj) -> Obj
+    @objc_class("NSWorkspace") fn NSWorkspace() -> Class
+    @objc("sharedWorkspace") fn workspace(c: Class) -> Obj
+    @objc("activateFileViewerSelectingURLs:") fn reveal(w: Obj, urls: Obj)
+    @objc("openURL:") fn open_url(w: Obj, url: Obj) -> bool
+    @objc("URLWithString:") fn url(c: Class, s: Obj) -> Obj
+    @objc("accessibilityDisplayShouldReduceMotion") fn calm(w: Obj) -> bool
+
+    // Displays and the pointer
+    fn main_display() -> u32 = "CGMainDisplayID"
+    @objc_class("NSBundle") fn NSBundle() -> Class
+    @objc("mainBundle") fn bundle(c: Class) -> Obj
+    @objc("resourcePath") fn bundle_path(b: Obj) -> Obj
+    fn display_bounds(id: u32) -> objc.CgRect = "CGDisplayBounds"
+    fn display_mode(id: u32) -> Option<Obj> = "CGDisplayCopyDisplayMode"
+    fn mode_width(m: Obj) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn mode_height(m: Obj) -> u64 = "CGDisplayModeGetPixelHeight"
+    fn event_new(source: Option<Obj>) -> Option<Obj> = "CGEventCreate"
+    fn event_point(e: Obj) -> objc.CgPoint = "CGEventGetLocation"
+    fn event_count(state: i32, kind: u32) -> u32 = "CGEventSourceCounterForEventType"
+    fn screen_allowed() -> bool = "CGPreflightScreenCaptureAccess"
+    fn screen_request() -> bool = "CGRequestScreenCaptureAccess"
+
+    @objc_class("NSCursor") fn NSCursor() -> Class
+    @objc("currentSystemCursor") fn cursor_now(c: Class) -> Option<Obj>
+    @objc("image") fn cursor_image(c: Obj) -> Option<Obj>
+    @objc("hotSpot") fn cursor_hot(c: Obj) -> objc.CgPoint
+    @objc("size") fn image_size(i: Obj) -> objc.CgSize
+    @objc("representations") fn image_reps(i: Obj) -> Obj
+    @objc("pixelsHigh") fn rep_height(r: Obj) -> i64
+    @objc("CGImage") fn rep_image(r: Obj) -> Option<Obj>
+    @objc("arrowCursor") fn arrow(c: Class) -> Obj
+    @objc("pointingHandCursor") fn hand(c: Class) -> Obj
+    @objc("openHandCursor") fn open_hand(c: Class) -> Obj
+    @objc("closedHandCursor") fn closed_hand(c: Class) -> Obj
+    @objc("resizeLeftRightCursor") fn sides(c: Class) -> Obj
+    @objc("resizeUpDownCursor") fn tall(c: Class) -> Obj
+    @objc("crosshairCursor") fn cross(c: Class) -> Obj
+    @objc("frameResizeCursorFromPosition:inDirections:") fn corner(c: Class, position: u64, directions: u64) -> Obj
+    @objc("set") fn cursor_set(c: Obj)
+
+    // Our own windows and other apps
+    @objc_class("NSApplication") fn NSApplication() -> Class
+    @objc("sharedApplication") fn app(c: Class) -> Obj
+    @objc("delegate") fn delegate(w: Obj) -> Obj
+    fn class_of(o: Obj) -> Class = "object_getClass"
+    fn close_method(c: Class, s: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>, types: std.ffi.CStr) -> u64 = "class_replaceMethod"
+    @c_symbol("bloodcast_should_close") fn should_close_ptr() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>
+    fn tie(o: Obj, key: Sel, value: Option<Obj>, policy: u64) = "objc_setAssociatedObject"
+    fn tied(o: Obj, key: Sel) -> Option<Obj> = "objc_getAssociatedObject"
+    @objc("setLevel:") fn set_level(w: Obj, level: i64)
+    @objc("contentView") fn content(w: Obj) -> Obj
+    @objc("layer") fn layer(v: Obj) -> Obj
+    @objc("setCornerRadius:") fn round(l: Obj, r: f64)
+    @objc("setMasksToBounds:") fn clip(l: Obj, on: bool)
+    @objc("invalidateShadow") fn reshadow(w: Obj)
+    @objc_class("NSRunningApplication") fn NSRunningApplication() -> Class
+    @objc("runningApplicationWithProcessIdentifier:") fn running(c: Class, pid: i32) -> Option<Obj>
+    @objc("yieldActivationToApplication:") fn yield_to(app: Obj, other: Obj)
+    @objc("activateWithOptions:") fn activate(app: Obj, options: u64) -> bool
+    @objc("longLongValue") fn number(n: Obj) -> i64
+    fn display_list(max: u32, ids: std.ffi.MutPtr<u32>, mut count: u32) -> i32 = "CGGetActiveDisplayList"
+
+    fn png_new(url: Obj, kind: Obj, count: u64, options: Option<Obj>) -> Option<Obj> = "CGImageDestinationCreateWithURL"
+    fn png_add(d: Obj, image: Obj, props: Option<Obj>) = "CGImageDestinationAddImage"
+    fn png_finish(d: Obj) -> bool = "CGImageDestinationFinalize"
+
+    // ScreenCaptureKit
+    @objc_class("SCShareableContent") fn SCShareableContent() -> Class
+    @objc_class("SCContentFilter") fn SCContentFilter() -> Class
+    @objc_class("SCStreamConfiguration") fn SCStreamConfiguration() -> Class
+    @objc_class("SCStream") fn SCStream() -> Class
+    @objc("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
+    fn content_get(c: Class, no_desktop: bool, on_screen: bool, b: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc_block("once") fn content_block(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("once") fn done_block(f: (Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>) -> ()>
+    @objc("displays") fn displays(o: Obj) -> Obj
+    @objc("windows") fn windows(o: Obj) -> Obj
+    @objc("applications") fn applications(o: Obj) -> Obj
+    @objc("displayID") fn display_id(o: Obj) -> u32
+    @objc("windowID") fn window_id(o: Obj) -> u32
+    @objc("windowLayer") fn window_layer(o: Obj) -> i64
+    @objc("frame") fn frame(o: Obj) -> objc.CgRect
+    @objc("title") fn title(o: Obj) -> Option<Obj>
+    @objc("owningApplication") fn owner(o: Obj) -> Option<Obj>
+    @objc("applicationName") fn app_name(o: Obj) -> Obj
+    @objc("processID") fn process_id(o: Obj) -> i32
+    @objc("initWithDisplay:excludingApplications:exceptingWindows:") fn filter_display(f: Obj, d: Obj, apps: Obj, windows: Obj) -> Obj
+    @objc("initWithDesktopIndependentWindow:") fn filter_window(f: Obj, w: Obj) -> Obj
+    @objc("pointPixelScale") fn filter_scale(f: Obj) -> f32
+    @objc("setWidth:") fn cfg_width(c: Obj, v: u64)
+    @objc("setHeight:") fn cfg_height(c: Obj, v: u64)
+    @objc("setSourceRect:") fn cfg_crop(c: Obj, move r: objc.CgRect)
+    @objc("setShowsCursor:") fn cfg_cursor(c: Obj, v: bool)
+    @objc("setPixelFormat:") fn cfg_format(c: Obj, v: u32)
+    @objc("setQueueDepth:") fn cfg_depth(c: Obj, v: i64)
+    @objc("setColorMatrix:") fn cfg_matrix(c: Obj, v: Obj)
+    @objc("setColorSpaceName:") fn cfg_space(c: Obj, v: Obj)
+    @objc("setIgnoreShadowsSingleWindow:") fn cfg_no_shadow(c: Obj, v: bool)
+    @objc("setMinimumFrameInterval:") fn cfg_interval(c: Obj, move t: CMTime)
+    @objc("initWithFilter:configuration:delegate:") fn stream_init(s: Obj, f: Obj, c: Obj, d: Option<Obj>) -> Obj
+    @objc("addStreamOutput:type:sampleHandlerQueue:error:") fn stream_output(s: Obj, o: Obj, kind: i64, q: Obj, mut err: u64) -> bool
+    @objc("startCaptureWithCompletionHandler:") fn stream_start(s: Obj, b: objc.OnceBlock<fn(Option<Obj>) -> ()>)
+    @objc("stopCaptureWithCompletionHandler:") fn stream_stop(s: Obj, b: objc.OnceBlock<fn(Option<Obj>) -> ()>)
+    fn sample_image(s: Obj) -> Option<Obj> = "CMSampleBufferGetImageBuffer"
+    fn sample_pts(s: Obj) -> CMTime = "CMSampleBufferGetPresentationTimeStamp"
+    fn sample_method(c: Class, s: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj, Obj, i64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("bloodcast_on_sample") fn on_sample_ptr() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, i64) -> ()>
+    @c_symbol("bloodcast_on_pointer") fn on_pointer_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+    @c_symbol("bloodcast_nop") fn nop_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+
+    // Writing movies
+    @objc_class("AVAssetWriter") fn AVAssetWriter() -> Class
+    @objc_class("AVAssetWriterInput") fn AVAssetWriterInput() -> Class
+    @objc_class("AVAssetWriterInputPixelBufferAdaptor") fn AVAssetWriterInputPixelBufferAdaptor() -> Class
+    @objc("initWithURL:fileType:error:") fn writer_init(w: Obj, url: Obj, kind: Obj, mut err: u64) -> Option<Obj>
+    @objc("assetWriterInputWithMediaType:outputSettings:") fn input_new(c: Class, media: Obj, settings: Option<Obj>) -> Obj
+    @objc("setExpectsMediaDataInRealTime:") fn input_live(i: Obj, v: bool)
+    @objc("setShouldOptimizeForNetworkUse:") fn writer_fast_start(w: Obj, v: bool)
+    @objc("addInput:") fn writer_add(w: Obj, i: Obj)
+    @objc("startWriting") fn writer_start(w: Obj) -> bool
+    @objc("startSessionAtSourceTime:") fn writer_open(w: Obj, move t: CMTime)
+    @objc("endSessionAtSourceTime:") fn writer_close(w: Obj, move t: CMTime)
+    @objc("cancelWriting") fn writer_cancel(w: Obj)
+    @objc("finishWritingWithCompletionHandler:") fn writer_finish(w: Obj, b: objc.OnceBlock<fn() -> ()>)
+    @objc_block("once") fn finish_block(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    @objc("status") fn status(w: Obj) -> i64
+    @objc("error") fn error(w: Obj) -> Option<Obj>
+    @objc("isReadyForMoreMediaData") fn input_ready(i: Obj) -> bool
+    @objc("appendSampleBuffer:") fn input_append(i: Obj, s: Obj) -> bool
+    @objc("markAsFinished") fn input_finish(i: Obj)
+    @objc("assetWriterInputPixelBufferAdaptorWithAssetWriterInput:sourcePixelBufferAttributes:") fn adaptor_new(c: Class, i: Obj, attrs: Obj) -> Obj
+    @objc("pixelBufferPool") fn adaptor_pool(a: Obj) -> Option<Obj>
+    @objc("appendPixelBuffer:withPresentationTime:") fn adaptor_append(a: Obj, b: Obj, move t: CMTime) -> bool
+}
+
+/// The value of an exported framework constant, such as `AVVideoCodecKey`.
+pub fn constant(name: std.ffi.CStr) -> Obj needs { Mac, std.Unsafe } {
+    let at = Mac.dlsym(-2, name)
+    if at == 0 { return text("") }
+    Obj { raw: std.ffi.Ptr.from_raw<u64>(at).read() }
+}
+
+pub fn text(s: str) -> Obj needs { Mac } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => c"" }
+        Mac.string(Mac.NSString(), c)
+    }
+}
+
+pub fn int(v: u64) -> Obj needs { Mac } { Mac.int_number(Mac.NSNumber(), v.to_i64()) }
+pub fn real(v: f64) -> Obj needs { Mac } { Mac.real_number(Mac.NSNumber(), v) }
+pub fn yes(v: bool) -> Obj needs { Mac } { Mac.bool_number(Mac.NSNumber(), v) }
+pub fn string_of(o: Obj) -> str needs { Mac } { Mac.utf8(o) ?? "" }
+pub fn file_url(path: str) -> Obj needs { Mac } { Mac.file_url(Mac.NSURL(), text(path)) }
+
+/// A native call that failed, with a message a person can act on.
+@derive(Eq, Show)
+pub struct Fault { pub why: str }
+
+pub fn fault(doing: str, err: Option<Obj>) -> Fault needs { Mac } {
+    let detail = if err is .Some(e) && e.raw != 0 { string_of(Mac.describe(e)) } else { "no reason given" }
+    Fault { why: "$doing: $detail" }
+}
+
+/// Runs `body` in its own autorelease pool.
+@inline
+pub fn pooled<R>(body: () -> R from { body } fails E) -> R needs { Mac } fails E {
+    let p = Mac.pool_push()
+    defer Mac.pool_pop(p)
+    body()?
+}
+
+pub fn now_ns() -> i64 needs { Mac } { Mac.clock_ns(8).to_i64() }
+
+@c_fn("bloodcast_nop")
+pub fn nop(_ctx: std.ffi.Ptr<u8>) {}
+
+/// Waits for everything already queued on the serial queue `q`.
+pub fn drain(q: Obj, ctx: std.ffi.Ptr<u8>) needs { Mac } { Mac.queue_sync(q, ctx, Mac.nop_ptr()) }

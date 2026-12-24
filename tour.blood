@@ -1,0 +1,90 @@
+/// Drives the real interface from a script, in a window that is never shown.
+///
+/// `bloodcast tour "click 38 700; wait 1; shot edit.png"` sends pointer events through the same
+/// routing as a person's, so a check can press every button and look at the result.
+namespace bloodcast
+
+enum Step { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up { x: f32, y: f32 }, Key(i32), Wait(f64), Shot(str), Hotkey, Say, On(bool) }
+
+pub struct Tour {
+    priv steps: Vec<Step> = []
+    priv at: u64 = 0
+    priv until: f64 = 0.6
+    /// Whether steps go to the sheet that covers the desktop, instead of the controls.
+    pub sheet: bool = false
+}
+
+fn num(words: Vec<str>, i: u64) -> f32 fails { Fault } {
+    if i >= words.len() { fail Fault { why: "the tour is missing a number" } }
+    (std.num.parse_f64(words[i]) catch { std.Malformed { .. } => fail Fault { why: "${words[i]} is not a number" } }).to_f32()
+}
+
+pub fn Tour.new(script: str) -> Tour fails { Fault } {
+    let steps: Vec<Step> = []
+    for line in script.split(";") {
+        let words = [w.clone() for w in line.trim().split(" ") if w.len() > 0]
+        if words.len() == 0 { continue }
+        match words[0] {
+            "move" => steps.push(.Move { x: num(words, 1)?, y: num(words, 2)? })
+            "sheet" => steps.push(.On(true))
+            "bar" => steps.push(.On(false))
+            "click" => {
+                let (x, y) = (num(words, 1)?, num(words, 2)?)
+                steps.push(.Move { x, y })
+                steps.push(.Down { x, y })
+                steps.push(.Up { x, y })
+            }
+            "drag" => {
+                let (x, y, u, w) = (num(words, 1)?, num(words, 2)?, num(words, 3)?, num(words, 4)?)
+                steps.push(.Move { x, y })
+                steps.push(.Down { x, y })
+                for i in 1..13u64 {
+                    let k = i.to_f32() / 12.0
+                    steps.push(.Move { x: x + (u - x) * k, y: y + (w - y) * k })
+                }
+                steps.push(.Up { x: u, y: w })
+            }
+            "key" => steps.push(.Key(num(words, 1)?.to_i32()))
+            "wait" => steps.push(.Wait(num(words, 1)?.to_f64()))
+            "shot" => steps.push(.Shot(words[1].clone()))
+            "say" => steps.push(.Say)
+            "hotkey" => steps.push(.Hotkey)
+            _ => fail Fault { why: "a tour cannot ${words[0]}" }
+        }
+    }
+    Tour { steps }
+}
+
+fn post(w: ui.Window, kind: u32, x: f32, y: f32) needs { ui.WindowHost } {
+    let _ = w.post_event(kind, 0, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+}
+
+pub enum Next { More, Done, Hotkey, Shoot(str) }
+
+/// Takes the next step when its time has come.
+pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHost, std.sys.Stdio } {
+    if s.time < t.until { return .More }
+    if t.at >= t.steps.len() { return .Done }
+    match t.steps[t.at] {
+        .Move { x, y } => post(w, ui.engine.EV_MOVE, x, y)
+        .Down { x, y } => post(w, ui.engine.EV_DOWN, x, y)
+        .Up { x, y } => post(w, ui.engine.EV_UP, x, y)
+        .Key(code) => { let _ = w.post_event(ui.engine.EV_KEY, 0, code, 0) }
+        .On(sheet) => t.sheet = sheet
+        .Wait(secs) => t.until = s.time + secs
+        .Shot(path) => {
+            t.at += 1
+            return .Shoot(path.clone())
+        }
+        .Hotkey => {
+            t.at += 1
+            return .Hotkey
+        }
+        .Say => {
+            let zooms = std.text.join(["${tenth(z.start)}-${tenth(z.end)}@${tenth(z.scale)}${if z.manual { "!" } else { "" }}" for z in s.project.zooms], " ")
+            say("${s.screen} head=${tenth(s.head)} playing=${s.player.playing} keep=${tenth(s.project.from)}-${tenth(s.project.to)} zooms=[$zooms] picked=${s.zoom} panel=${s.panel} backdrop=${s.project.look.background} out=${s.job_out} ${s.job_state} pointer=${s.pointer} pick=${s.pick} target=${if s.target is .Some(g) { g.name.clone() } else { "-" }} locked=${s.locked} tray=${s.tray}")
+        }
+    }
+    t.at += 1
+    .More
+}

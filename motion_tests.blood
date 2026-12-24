@@ -1,0 +1,175 @@
+namespace bloodcast
+
+struct Track { duration: f64, samples: Vec<Sample>, clicks: Vec<Sample> }
+
+fn line_track(duration: f64, clicks: Vec<Sample>) -> Track {
+    let n = (duration * 120.0).to_u64()
+    let samples = [Sample { t: i.to_f64() / 120.0, x: 0.1 + 0.8 * i.to_f64() / n.to_f64(), y: 0.3 } for i in 0..n + 1]
+    Track { duration, samples, clicks: clicks.clone() }
+}
+
+test "a spring reaches its target and does not depend on the step size" {
+    let a = Spring { x: 0.0 }
+    let b = Spring { x: 0.0 }
+    for _ in 0..60 { a.step(1.0, 6.0, 1.0 / 60.0) }
+    for _ in 0..240 { b.step(1.0, 6.0, 1.0 / 240.0) }
+    assert std.f64.abs(a.x - b.x) < 0.000001
+    assert a.x > 0.98 && a.x < 1.0
+}
+
+test "clicks close together share one zoom and distant clicks get their own" {
+    let clicks: Vec<Sample> = [Sample { t: 2.0, x: 0.2, y: 0.2 }, Sample { t: 3.0, x: 0.3, y: 0.2 }, Sample { t: 9.0, x: 0.8, y: 0.8 }]
+    let z = auto_zooms(clicks, 12.0, 2.0)
+    assert z.len() == 2
+    assert z[0].start < 2.0 && z[0].end > 3.0
+    assert z[1].start > z[0].end && z[1].end <= 12.0
+}
+
+test "a click in the last instant, such as the one that stops recording, opens no zoom" {
+    assert auto_zooms([Sample { t: 4.9, x: 0.5, y: 0.5 }], 5.0, 2.0).len() == 0
+}
+
+test "the camera is zoomed onto the clicked point when the click happens" {
+    let track = line_track(6.0, [Sample { t: 3.0, x: 0.5, y: 0.3 }])
+    let poses = bake(track.duration, track.samples, track.clicks, auto_zooms(track.clicks, 6.0, 2.0), Feel {})
+    let p = pose_at(poses, 3.0)
+    assert p.zoom > 1.85
+    let left = view_start(p.focus_x, p.zoom)
+    assert left < 0.5 && left + 1.0 / p.zoom > 0.5
+    assert pose_at(poses, 0.5).zoom == 1.0
+    assert pose_at(poses, 6.0).zoom < 1.1
+}
+
+test "the smoothed cursor sits exactly on the click and keeps up with a steady move" {
+    let track = line_track(6.0, [Sample { t: 3.0, x: 0.5, y: 0.3 }])
+    let poses = bake(track.duration, track.samples, track.clicks, [], Feel {})
+    let p = pose_at(poses, 3.0)
+    assert std.f64.abs(p.x - 0.5) < 0.001 && std.f64.abs(p.y - 0.3) < 0.001
+    assert p.press < 0.8
+    let q = pose_at(poses, 4.5)
+    assert std.f64.abs(q.x - (0.1 + 0.8 * 4.5 / 6.0)) < 0.004
+}
+
+test "smoothing removes pointer jitter" {
+    let samples = [Sample { t: i.to_f64() / 120.0, x: 0.5 + (if i % 2 == 0 { 0.01 } else { -0.01 }), y: 0.5 } for i in 0..600]
+    let poses = bake(5.0, samples, [], [], Feel {})
+    let worst: f64 = 0.0
+    for i in 120..480 { worst = std.num.max<f64>(worst, std.f64.abs(poses[i].x - 0.5)) }
+    assert worst < 0.002
+}
+
+test "the view stays inside the frame and never jumps" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(6)
+    let at: f64 = 0.0
+    let clicks: Vec<Sample> = []
+    for _ in 0..n {
+        at += 0.2 + random.pick(300).to_f64() / 100.0
+        clicks.push(Sample { t: at, x: random.pick(101).to_f64() / 100.0, y: random.pick(101).to_f64() / 100.0 })
+    }
+    let duration = at + 2.0
+    let samples = [c for c in clicks]
+    let track = Track { duration, samples, clicks }
+    let poses = bake(track.duration, track.samples, track.clicks, auto_zooms(track.clicks, duration, 2.4), Feel {})
+    let last = poses[0]
+    for p in poses {
+        let l = view_start(p.focus_x, p.zoom)
+        let w = 1.0 / p.zoom
+        assert l >= -0.000001 && l + w <= 1.000001
+        let dl = std.f64.abs(l - view_start(last.focus_x, last.zoom))
+        assert dl < 0.03
+        assert std.f64.abs(p.zoom - last.zoom) < 0.06
+        last = p
+    }
+}
+
+test "a resting pointer leaves frames that can be skipped" {
+    let track = Track { duration: 4.0, samples: [Sample { t: 0.0, x: 0.4, y: 0.4 }], clicks: [Sample { t: 0.5, x: 0.4, y: 0.4 }] }
+    let poses = bake(track.duration, track.samples, track.clicks, [], Feel {})
+    assert Pose.still(pose_at(poses, 3.0), pose_at(poses, 3.1))
+    assert !Pose.still(pose_at(poses, 0.5), pose_at(poses, 0.55))
+}
+
+test "a manual zoom stays on its point however the pointer moves" {
+    let track = line_track(8.0, [])
+    let poses = bake(track.duration, track.samples, track.clicks, [Zoom { start: 1.0, end: 6.0, scale: 2.0, manual: true, x: 0.7, y: 0.6 }], Feel {})
+    for t in [2.5f64, 4.0, 5.9] {
+        let p = pose_at(poses, t)
+        assert std.f64.abs(view_start(p.focus_x, p.zoom) + 0.5 / p.zoom - 0.7) < 0.01
+        assert std.f64.abs(view_start(p.focus_y, p.zoom) + 0.5 / p.zoom - 0.6) < 0.01
+    }
+}
+
+test "a manual point near an edge keeps the view inside the frame" {
+    let track = line_track(6.0, [])
+    let poses = bake(track.duration, track.samples, track.clicks, [Zoom { start: 1.0, end: 5.0, scale: 2.0, manual: true, x: 1.0, y: 0.0 }], Feel {})
+    let p = pose_at(poses, 4.0)
+    assert std.f64.abs(view_start(p.focus_x, p.zoom) + 1.0 / p.zoom - 1.0) < 0.001
+    assert view_start(p.focus_y, p.zoom) == 0.0
+}
+
+test "zooms saved before manual ones existed still load, and follow the pointer" {
+    let z = std.json.decode<Zoom>("{\"start\":1.0,\"end\":2.0,\"scale\":2.0}")?
+    assert !z.manual && z.end == 2.0
+}
+
+/// A pointer that rests at each stop until its time, then glides to the next one over `glide` seconds.
+fn tour_track(stops: Vec<Sample>, glide: f64, duration: f64) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for i in 0..(duration * 120.0).to_u64() {
+        let t = i.to_f64() / 120.0
+        let at = stops[0]
+        for k in 1..stops.len() {
+            let u = clamp((t - stops[k].t) / glide, 0.0, 1.0)
+            let e = u * u * (3.0 - 2.0 * u)
+            at = Sample { t, x: mix(at.x, stops[k].x, e), y: mix(at.y, stops[k].y, e) }
+        }
+        out.push(Sample { t, x: at.x, y: at.y })
+    }
+    out
+}
+
+fn center(p: Pose) -> (f64, f64) { (view_start(p.focus_x, p.zoom) + 0.5 / p.zoom, view_start(p.focus_y, p.zoom) + 0.5 / p.zoom) }
+
+test "the camera answers a diagonal move on both axes at once, in a straight line" {
+    let samples = tour_track([Sample { t: 0.0, x: 0.35, y: 0.3 }, Sample { t: 3.0, x: 0.52, y: 0.7 }], 0.8, 7.0)
+    let poses = bake(7.0, samples, [Sample { t: 1.5, x: 0.35, y: 0.3 }], [Zoom { start: 0.8, end: 6.8, scale: 2.0 }], Feel {})
+    let (x0, y0) = center(pose_at(poses, 2.2))
+    let (x1, y1) = center(pose_at(poses, 5.5))
+    assert x1 - x0 > 0.05 && y1 - y0 > 0.2
+    for i in 264..660 {
+        let (x, y) = center(poses[i])
+        assert std.f64.abs((x - x0) / (x1 - x0) - (y - y0) / (y1 - y0)) < 0.05
+    }
+}
+
+test "the camera starts and stops a move gently" {
+    let samples = tour_track([Sample { t: 0.0, x: 0.3, y: 0.3 }, Sample { t: 3.0, x: 0.7, y: 0.6 }], 0.5, 7.0)
+    let poses = bake(7.0, samples, [Sample { t: 1.5, x: 0.3, y: 0.3 }], [Zoom { start: 0.8, end: 6.8, scale: 2.0 }], Feel {})
+    let worst: f64 = 0.0
+    for i in 265..700 {
+        let (a, _) = center(poses[i - 1])
+        let (b, _) = center(poses[i])
+        let (c, _) = center(poses[i + 1])
+        worst = std.num.max<f64>(worst, std.f64.abs(c - 2.0 * b + a) * BAKE_HZ * BAKE_HZ)
+    }
+    // Screen widths per second squared.
+    assert worst < 2.0
+}
+
+test "an opening zoom waits on its click instead of chasing the pointer that is still on its way" {
+    let samples = tour_track([Sample { t: 0.0, x: 0.9, y: 0.2 }, Sample { t: 2.2, x: 0.4, y: 0.7 }], 0.6, 6.0)
+    let clicks: Vec<Sample> = [Sample { t: 2.9, x: 0.4, y: 0.7 }]
+    let poses = bake(6.0, samples, clicks, auto_zooms(clicks, 6.0, 2.0), Feel {})
+    for i in 271..400 {
+        assert std.f64.abs(poses[i].focus_x - focus_for(0.4, 2.0)) < 0.02 && std.f64.abs(poses[i].focus_y - focus_for(0.7, 2.0)) < 0.02
+    }
+}
+
+test "the pointer stays in view while the camera follows it" {
+    let samples = tour_track([Sample { t: 0.0, x: 0.3, y: 0.3 }, Sample { t: 3.0, x: 0.7, y: 0.4 }, Sample { t: 4.5, x: 0.4, y: 0.75 }], 0.8, 8.0)
+    let poses = bake(8.0, samples, [Sample { t: 1.5, x: 0.3, y: 0.3 }], [Zoom { start: 0.8, end: 7.8, scale: 2.0 }], Feel {})
+    for i in 240..900 {
+        let (x, y) = center(poses[i])
+        assert std.f64.abs(poses[i].x - x) < 0.5 / poses[i].zoom && std.f64.abs(poses[i].y - y) < 0.5 / poses[i].zoom
+    }
+}

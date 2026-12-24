@@ -1,0 +1,213 @@
+namespace bloodcast
+
+fn editing(zooms: Vec<Zoom>) -> State needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+    let renderer = Renderer.new()?
+    let living = Living.new(renderer)?
+    let s = State { renderer: move renderer, living: move living, screen: .Edit }
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.project.zooms = zooms.clone()
+    s
+}
+
+fn apart(zooms: Vec<Zoom>) -> bool {
+    for i in 0..zooms.len() {
+        if zooms[i].end - zooms[i].start < MIN_ZOOM - 0.000001 || zooms[i].start < 0.0 || zooms[i].end > 20.0 { return false }
+        if i > 0 && zooms[i].start < zooms[i - 1].end { return false }
+    }
+    true
+}
+
+test "dragging zooms anywhere never overlaps them or leaves the recording" (seed: u64, mut random: std.Tape) {
+    let zooms: Vec<Zoom> = [Zoom { start: 2.0, end: 4.0, scale: 2.0 }, Zoom { start: 6.0, end: 9.0, scale: 2.0 }, Zoom { start: 12.0, end: 13.0, scale: 2.0 }]
+    for _ in 0..random.pick(12) {
+        let i = random.pick(3)
+        let grips: Vec<Grip> = [.Start(i), .End(i), .Body { zoom: i, at: 0.4 }]
+        drag_zoom(mut zooms, grips[random.pick(3)], random.pick(260).to_f64() / 10.0 - 3.0, 20.0)
+        assert apart(zooms)
+    }
+}
+
+test "a new zoom fits its gap, keeps the order and becomes the selected one" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([Zoom { start: 2.0, end: 4.0, scale: 2.0 }, Zoom { start: 5.0, end: 9.0, scale: 2.0 }])?
+        s.add_zoom(4.5)
+        assert s.project.zooms.len() == 3 && apart(s.project.zooms) && s.zoom == .Some(1)
+        s.add_zoom(19.9)
+        assert s.project.zooms.len() == 4 && apart(s.project.zooms) && s.zoom == .Some(3)
+        s.add_zoom(3.0)
+        assert s.project.zooms.len() == 4 && s.zoom == .Some(0)
+        s.cut_zoom()
+        assert s.project.zooms.len() == 3 && s.zoom == .None
+    }
+}
+
+test "the trims cannot cross" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([])?
+        s.grip = .From
+        s.pull(30.0)
+        assert s.project.from == 19.5
+        s.grip = .To
+        s.pull(0.0)
+        assert s.project.to == 20.0
+    }
+}
+
+test "a project survives being saved" {
+    let p = Project.blank()
+    p.take.clicks.push(Sample { t: 1.5, x: 0.25, y: 0.75 })
+    p.zooms.push(Zoom { start: 1.0, end: 3.0, scale: 2.5 })
+    p.look.shape = .Tall
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        p.save("/a.cast")?
+        let q = Project.load("/a.cast")?
+        assert q.take.clicks == p.take.clicks && q.zooms == p.zooms && q.look == p.look
+    }
+}
+
+test "every canvas has even sides and the wanted short one" {
+    let take = Project.blank().take
+    for shape in [Shape.Wide, Shape.Square, Shape.Tall, Shape.Source] {
+        let (w, h) = canvas(Look { shape }, take, 1080)
+        assert w % 2 == 0 && h % 2 == 0 && std.num.min<u64>(w, h) == 1080
+    }
+}
+
+fn desk() -> Vec<Seen> {
+    [
+        Seen { id: 1, pid: 10, name: "Front", spot: Spot { x: 100.0, y: 100.0, w: 400.0, h: 300.0 } }
+        Seen { id: 2, pid: 20, name: "Back", spot: Spot { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 } }
+    ]
+}
+
+test "pointing takes the frontmost window, and a kept one survives crossing others" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([])?
+        s.screen = .Home
+        s.pick = .Some(.Window)
+        s.screens = [Screenful { id: 1, spot: Spot { w: 1920.0, h: 1080.0 } }]
+        s.windows = desk()
+        s.point_at(150.0, 120.0)
+        assert (if s.target is .Some(t) { t.id } else { 0 }) == 1
+        s.point_at(900.0, 700.0)
+        assert (if s.target is .Some(t) { t.id } else { 0 }) == 2
+        s.locked = true
+        s.point_at(150.0, 120.0)
+        assert (if s.target is .Some(t) { t.id } else { 0 }) == 2
+        s.locked = false
+        s.point_at(1500.0, 1000.0)
+        assert s.target is .None
+    }
+}
+
+test "the drop stays on the visible part of a window that hangs off its display" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([])?
+        s.screens = [Screenful { id: 1, spot: Spot { w: 1000.0, h: 800.0 } }, Screenful { id: 2, spot: Spot { x: 1000.0, w: 1000.0, h: 800.0 } }]
+        let (x, y) = s.drop_home(Spot { x: -600.0, y: 0.0, w: 1000.0, h: 800.0 })
+        assert x == 200.0 && y > 0.0 && y < 800.0
+        assert s.display_of(Spot { x: 900.0, y: 0.0, w: 600.0, h: 400.0 }) == 1
+    }
+}
+
+fn grip_on(s: State, t: f64, y: f32) -> Grip { s.grip_at(s.vein_x(t), y) }
+
+test "the pointer says what a press would take" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([Zoom { start: 5.0, end: 10.0, scale: 2.0 }])?
+        assert grip_on(s, 5.02, LANE) == .Start(0) && grip_on(s, 9.98, LANE) == .End(0)
+        assert grip_on(s, 7.0, LANE) is .Body { .. }
+        assert grip_on(s, 15.0, LANE) == .None && grip_on(s, 7.0, 36.0) == .None
+        assert grip_on(s, 0.0, 36.0) == .From && grip_on(s, 20.0, 36.0) == .To && grip_on(s, 0.0, 6.0) == .Head
+        s.over = .Some(.Start(0))
+        assert s.shown(true, false) == .Sides
+        s.over = .Some(.Body { zoom: 0, at: 1.0 })
+        assert s.shown(true, false) == .Open
+        s.grip = .Body { zoom: 0, at: 1.0 }
+        assert s.shown(true, false) == .Closed
+        s.grip = .None
+        s.over = .None
+        assert s.shown(false, false) == .Arrow && s.shown(true, false) == .Point && s.shown(true, true) == .Sides
+    }
+}
+
+test "aiming by hand moves the frame with the pointer and keeps it on the recording" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = editing([Zoom { start: 5.0, end: 10.0, scale: 2.0 }])?
+        s.project.take.w = 1920
+        s.project.take.h = 1080
+        s.zoom = .Some(0)
+        s.panel = 1
+        assert s.aiming() is .None
+        s.set_manual(true)
+        assert s.aiming() == .Some(0)
+        s.hold = .Frame { dx: 0.0, dy: 0.0 }
+        s.aim(0, 0.6, 0.55)
+        let (x, y, w, h) = s.frame_of(0)
+        assert std.f64.abs(x + w / 2.0 - 0.6) < 0.02 && std.f64.abs(y + h / 2.0 - 0.55) < 0.02
+        s.aim(0, 5.0, -5.0)
+        let (left, top, wide, _) = s.picture().rest()
+        let (fx, fy, fw, _) = s.frame_of(0)
+        assert std.f64.abs(fx + fw - left - wide) < 0.0001 && std.f64.abs(fy - top) < 0.0001
+        s.hold = .Corner { far: 200.0, scale: 2.0 }
+        let (cx, cy, cw, ch) = s.frame_of(0)
+        let (sw, _) = s.stage_size()
+        s.aim(0, cx + cw / 2.0 + 100.0 / sw.to_f64(), cy + ch / 2.0)
+        assert s.project.zooms[0].scale == 4.0
+    }
+}
+
+fn drawing() -> State needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+    let s = editing([])?
+    s.screen = .Home
+    s.pick = .Some(.Area)
+    s.screens = [Screenful { id: 7, spot: Spot { w: 1000.0, h: 800.0 } }, Screenful { id: 9, spot: Spot { x: 1000.0, w: 1000.0, h: 800.0 } }]
+    s
+}
+
+test "an area is drawn from any corner, then moved and stretched without leaving its display" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = drawing()?
+        s.reach = s.reach_at(700.0, 600.0)
+        s.point_at(200.0, 100.0)
+        s.reach = .None
+        assert s.area == Spot { x: 200.0, y: 100.0, w: 500.0, h: 500.0 }
+        assert (if s.target is .Some(t) { t.id } else { 0 }) == 7
+        s.reach = s.reach_at(260.0, 160.0)
+        assert s.reach is .Move { .. }
+        s.point_at(5000.0, -50.0)
+        assert s.area == Spot { x: 500.0, y: 0.0, w: 500.0, h: 500.0 }
+        s.reach = s.reach_at(500.0, 250.0)
+        assert s.reach == .Side { across: -1, down: 0 }
+        s.point_at(2000.0, 250.0)
+        assert s.area == Spot { x: 904.0, y: 0.0, w: 96.0, h: 500.0 }
+    }
+}
+
+test "a stray click draws no area" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = drawing()?
+        s.reach = s.reach_at(300.0, 300.0)
+        s.point_at(310.0, 305.0)
+        assert s.target is .None
+    }
+}
+
+test "the drop waits outside an area too small for it" {
+    provide { std.Unsafe, Mac, Gpu } {
+        let s = drawing()?
+        let (_, below) = s.drop_home(Spot { x: 100.0, y: 100.0, w: 150.0, h: 100.0 })
+        assert below > 200.0
+        let (_, above) = s.drop_home(Spot { x: 100.0, y: 650.0, w: 150.0, h: 100.0 })
+        assert above < 650.0
+    }
+}
+
+test "an area lands on whole pixels, even sizes and inside its display" {
+    let (x, y, w, h) = whole_pixels(Spot { x: 10.3, y: 20.4, w: 301.3, h: 200.2 }, Spot { w: 1512.0, h: 982.0 }, 2.0)
+    assert x == 10.5 && y == 20.5 && w == 301.0 && h == 200.0
+    let (_, _, all, tall) = whole_pixels(Spot { x: 1412.0, y: 882.0, w: 500.0, h: 500.0 }, Spot { w: 1512.0, h: 982.0 }, 2.0)
+    assert all == 100.0 && tall == 100.0
+}

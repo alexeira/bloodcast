@@ -1,0 +1,144 @@
+/// Renders a project to a movie as fast as the Mac's video engines allow.
+///
+/// Several frames are always in flight: while the encoder works on one, the GPU composes the next
+/// and the decoder is ahead of both. A frame that would repeat the last one is not encoded again;
+/// the last one is simply shown for longer.
+namespace bloodcast
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Codec { Hevc, H264 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Render {
+    pub short: u64 = 1080
+    pub fps: u64 = 60
+    pub codec: Codec = .Hevc
+    pub skip: bool = true
+}
+
+/// Frames composed ahead of the encoder.
+const IN_FLIGHT: u64 = 6
+/// A repeated frame is written at least this often, in seconds, so players can seek.
+const LONGEST_HOLD: f64 = 0.5
+
+@derive(Copy, Show)
+pub struct Rendered { pub frames: u64 = 0, pub written: u64 = 0, pub gpu: f64 = 0.0 }
+
+@derive(Copy)
+struct Flight { drawing: Drawing, at: CMTime }
+
+fn render_settings(w: u64, h: u64, r: Render) -> Obj needs { Mac, std.Unsafe } {
+    let color = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(color, constant(c"AVVideoColorPrimaries_ITU_R_709_2"), constant(c"AVVideoColorPrimariesKey"))
+    Mac.dict_set(color, constant(c"AVVideoTransferFunction_ITU_R_709_2"), constant(c"AVVideoTransferFunctionKey"))
+    Mac.dict_set(color, constant(c"AVVideoYCbCrMatrix_ITU_R_709_2"), constant(c"AVVideoYCbCrMatrixKey"))
+    let rate = Mac.dict_new(Mac.NSMutableDictionary())
+    let bits = w * h * r.fps / 10
+    Mac.dict_set(rate, int(if r.codec is .H264 { bits * 3 / 2 } else { bits }), constant(c"AVVideoAverageBitRateKey"))
+    Mac.dict_set(rate, int(r.fps * 2), constant(c"AVVideoMaxKeyFrameIntervalKey"))
+    Mac.dict_set(rate, int(r.fps), constant(c"AVVideoExpectedSourceFrameRateKey"))
+    Mac.dict_set(rate, yes(false), constant(c"AVVideoAllowFrameReorderingKey"))
+    if r.codec is .Hevc { Mac.dict_set(rate, yes(true), constant(c"kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality")) }
+    let s = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(s, if r.codec is .H264 { constant(c"AVVideoCodecTypeH264") } else { constant(c"AVVideoCodecTypeHEVC") }, constant(c"AVVideoCodecKey"))
+    Mac.dict_set(s, int(w), constant(c"AVVideoWidthKey"))
+    Mac.dict_set(s, int(h), constant(c"AVVideoHeightKey"))
+    Mac.dict_set(s, color, constant(c"AVVideoColorPropertiesKey"))
+    Mac.dict_set(s, rate, constant(c"AVVideoCompressionPropertiesKey"))
+    s
+}
+
+fn tag_color(b: Obj) needs { Mac, Gpu, std.Unsafe } {
+    Gpu.attach(b, constant(c"kCVImageBufferColorPrimariesKey"), constant(c"kCVImageBufferColorPrimaries_ITU_R_709_2"), 1)
+    Gpu.attach(b, constant(c"kCVImageBufferTransferFunctionKey"), constant(c"kCVImageBufferTransferFunction_ITU_R_709_2"), 1)
+    Gpu.attach(b, constant(c"kCVImageBufferYCbCrMatrixKey"), constant(c"kCVImageBufferYCbCrMatrix_ITU_R_709_2"), 1)
+}
+
+/// Hands the oldest finished frame to the encoder, waiting for room if it must.
+fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj) -> f64 needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+    let took = f.drawing.done()
+    defer Mac.release(f.drawing.target)
+    while !Mac.input_ready(input) {
+        if Mac.status(writer) != 1 { fail fault("the encoder stopped", Mac.error(writer)) }
+        let _ = Mac.usleep(150)
+    }
+    if !Mac.adaptor_append(adaptor, f.drawing.target, f.at) { fail fault("the encoder refused a frame", Mac.error(writer)) }
+    took
+}
+
+/// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
+/// `tick` gets the share done and answers whether to carry on.
+pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) -> Rendered
+    needs { Mac, Gpu, Cinema, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let (w, h) = canvas(p.look, p.take, how.short)
+    let poses = p.poses()
+    let r = Renderer.new()?
+    r.load_cursors(p.take, dir)
+    let reader = Reader.open(dir, p.from, p.to)?
+    defer reader.close()
+
+    let err: u64 = 0
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url(out), constant(c"AVFileTypeMPEG4"), mut err) ?? fail fault("could not create the movie", .Some(Obj { raw: err }))
+    defer Mac.release(writer)
+    let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(render_settings(w, h, how)))
+    Mac.input_live(input, false)
+    let attrs = planar()
+    Mac.dict_set(attrs, int(w), constant(c"kCVPixelBufferWidthKey"))
+    Mac.dict_set(attrs, int(h), constant(c"kCVPixelBufferHeightKey"))
+    let adaptor = Mac.adaptor_new(Mac.AVAssetWriterInputPixelBufferAdaptor(), input, attrs)
+    Mac.writer_add(writer, input)
+    if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
+    Mac.writer_open(writer, CMTime.ns(0))
+    let buffers = Mac.adaptor_pool(adaptor) ?? fail Fault { why: "the encoder has no frame buffers" }
+
+    let step = 1.0 / how.fps.to_f64()
+    let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = Rendered { frames: count }
+    let flights: Vec<Flight> = Vec.with_capacity(IN_FLIGHT)
+    let head: u64 = 0
+    let last = Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    for i in 0..count {
+        let inner = Mac.pool_push()
+        defer Mac.pool_pop(inner)
+        let t = p.from + i.to_f64() * step
+        let (image, fresh) = reader.at(t)
+        let pose = pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        if how.skip && !fresh && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
+        let target: u64 = 0
+        if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail Fault { why: "no memory for another frame" } }
+        tag_color(Obj { raw: target })
+        let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
+        made.written += 1
+        if flights.len() < IN_FLIGHT {
+            flights.push(flight)
+        } else {
+            made.gpu += land(flights[head], writer, input, adaptor)?
+            flights[head] = flight
+            head = (head + 1) % IN_FLIGHT
+        }
+        if i % 8 == 0 && !tick(i.to_f64() / count.to_f64()) {
+            for f in flights {
+                let _ = f.drawing.done()
+                Mac.release(f.drawing.target)
+            }
+            Mac.writer_cancel(writer)
+            fail Fault { why: "cancelled" }
+        }
+    }
+    for i in 0..flights.len() { made.gpu += land(flights[(head + i) % flights.len()], writer, input, adaptor)? }
+    Mac.input_finish(input)
+    Mac.writer_close(writer, CMTime { value: count.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 })
+    finish(writer)?
+    let _ = tick(1.0)
+    made
+}

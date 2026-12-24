@@ -1,0 +1,90 @@
+/// Plays the recording for the preview. AVPlayer keeps the time; its frames go to the compositor.
+namespace bloodcast
+
+pub extern service Reel {
+    @objc_class("AVPlayerItem") fn AVPlayerItem() -> Class
+    @objc_class("AVPlayer") fn AVPlayer() -> Class
+    @objc_class("AVPlayerItemVideoOutput") fn AVPlayerItemVideoOutput() -> Class
+    @objc("playerItemWithURL:") fn item_new(c: Class, url: Obj) -> Obj
+    @objc("playerWithPlayerItem:") fn player_new(c: Class, item: Obj) -> Obj
+    @objc("initWithPixelBufferAttributes:") fn output_init(o: Obj, attrs: Obj) -> Obj
+    @objc("addOutput:") fn item_output(i: Obj, o: Obj)
+    @objc("play") fn play(p: Obj)
+    @objc("pause") fn pause(p: Obj)
+    @objc("currentTime") fn time(p: Obj) -> CMTime
+    @objc("setAutomaticallyWaitsToMinimizeStalling:") fn may_wait(p: Obj, v: bool)
+    @objc("setActionAtItemEnd:") fn at_end(p: Obj, action: i64)
+    @objc("seekToTime:toleranceBefore:toleranceAfter:completionHandler:") fn seek(p: Obj, move t: CMTime, move before: CMTime, move after: CMTime, b: objc.OnceBlock<fn(bool) -> ()>)
+    @objc_block("once") fn sought(f: (bool) -> ()) -> objc.OnceBlock<fn(bool) -> ()>
+    @objc("copyPixelBufferForItemTime:itemTimeForDisplay:") fn frame(o: Obj, move t: CMTime, shown: Option<Obj>) -> Option<Obj>
+}
+
+pub struct Player {
+    priv player: Obj = NONE
+    priv output: Obj = NONE
+    /// `1` while a seek is running. Written by its completion handler.
+    priv busy: std.ffi.MutPtr<u64> = std.ffi.MutPtr.null<u64>()
+    priv frame: Obj = NONE
+    priv wanted: Option<f64> = .None
+    priv at: f64 = 0.0
+    pub playing: bool = false
+}
+
+pub fn Player.open(dir: str) -> Player needs { Mac, Reel, std.Unsafe } {
+    let item = Reel.item_new(Reel.AVPlayerItem(), file_url("$dir/$MOVIE"))
+    let output = Reel.output_init(Mac.alloc(Reel.AVPlayerItemVideoOutput()), planar())
+    Reel.item_output(item, output)
+    let player = Mac.retain(Reel.player_new(Reel.AVPlayer(), item))
+    Reel.may_wait(player, false)
+    Reel.at_end(player, 1)
+    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)) }
+}
+
+pub fn Player.close(p: Player) needs { Mac, Reel } {
+    if p.player == NONE { return }
+    Reel.pause(p.player)
+    Mac.release(p.player)
+    Mac.release(p.output)
+    if p.frame != NONE { Mac.release(p.frame) }
+}
+
+pub fn Player.set_playing(mut p: Player, on: bool) needs { Reel } {
+    if on == p.playing || p.player == NONE { return }
+    p.playing = on
+    if on { Reel.play(p.player) } else {
+        Reel.pause(p.player)
+        p.at = Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0
+    }
+}
+
+/// Moves to `t`. While dragging, a new target waits for the running seek instead of cancelling it.
+pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(t) }
+
+pub fn Player.time(p: Player) -> f64 needs { Reel } {
+    if p.wanted is .Some(t) { return t }
+    if p.playing { Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0 } else { p.at }
+}
+
+/// The frame of the recording to show now, and whether it is new.
+pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Reel, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    if p.player == NONE { return (NONE, false) }
+    if p.wanted is .Some(t) && p.busy.read() == 0 {
+        p.wanted = .None
+        p.at = t
+        let busy = p.busy
+        busy.write(1)
+        let b = Reel.sought() { _ => busy.write(0) }
+        Reel.seek(p.player, CMTime.seconds(t), CMTime.ns(0), CMTime.ns(0), b)
+        objc.once_block_release(move b)
+    }
+    match Reel.frame(p.output, Reel.time(p.player), .None) {
+        .Some(f) => {
+            if p.frame != NONE { Mac.release(p.frame) }
+            p.frame = f
+            (f, true)
+        }
+        .None => (p.frame, false)
+    }
+}
+
+pub fn Player.settling(p: Player) -> bool needs { std.Unsafe } { p.player != NONE && (p.busy.read() != 0 || p.wanted is .Some(_) || p.frame == NONE) }

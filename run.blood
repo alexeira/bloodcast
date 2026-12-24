@@ -1,0 +1,332 @@
+/// The app's loop: one turn of the window, then the pictures that go into it.
+namespace bloodcast
+
+fn bind(mut w: ui.Window, slot: u32, image: Obj) needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if ui.ExternalSlot.new(slot) is .Some(s) { let _ = w.bind_external(s, .PixelBuffer, image.raw, true) }
+}
+
+fn px(points: f32, scale: f32) -> u64 { std.num.max<u64>(2, (points * scale).to_u64() / 2 * 2) }
+
+/// Draws whatever the main window's pictures need for this moment.
+fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.WindowHost, ui.MacUnsafeHost } fails { Fault } {
+    let scale = s.win.scale
+    if s.screen is .Edit {
+        let (image, fresh) = s.player.pump()
+        if s.player.playing {
+            s.head = s.player.time()
+            s.flow += s.dt
+            if s.head >= s.project.to {
+                s.play(false)
+                s.seek(s.project.to)
+            }
+        }
+        if !s.swatches {
+            for i in 0..6u64 {
+                let b = surface(px(80.0, scale), px(50.0, scale))?
+                let u = Uniforms { out_w: Gpu.buffer_width(b).to_f32(), out_h: Gpu.buffer_height(b).to_f32(), background: i.to_f32(), has_video: 0.0 }
+                let _ = s.renderer.draw(NONE, b, u, 99, false)?.done()
+                bind(mut w, S_SWATCH + i.to_u32(), b)
+            }
+            s.swatches = true
+        }
+        if image != NONE && (fresh || s.dirty || s.player.playing) {
+            let (sw, sh) = s.stage_size()
+            let target = s.stage.take(px(sw, scale), px(sh, scale))?
+            let step = if s.player.playing { 1.0 / 60.0 } else { 0.0 }
+            // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
+            let resting: Vec<Pose> = []
+            let (u, cursor) = s.project.frame(if s.aiming() is .Some(_) { resting } else { s.poses }, s.head, step, Gpu.buffer_width(target).to_f64(), Gpu.buffer_height(target).to_f64())
+            let _ = s.renderer.draw(image, target, u, cursor, false)?.done()
+            bind(mut w, S_STAGE, target)
+        }
+        let fill: f32 = if s.job is .Some(_) { if s.job_state is .Some(.Running { share, .. }) { share.to_f32() } else { 0.0 } } else { -1.0 }
+        let beat = if s.player.playing { 0.55 + 0.45 * std.f64.sin(s.flow * 7.4) } else { 0.5 }
+        let held = if s.grip is .None { s.over ?? .None } else { s.grip }
+        let ghost = s.ghost() ?? (0.0, 0.0)
+        let target = s.vein.take(px(s.win.w, scale), px(VEIN_H, scale))?
+        s.living.artery(s.renderer, target, Vein {
+            w: s.win.w, h: VEIN_H, scale, margin: MARGIN, time: if calm { 0.0 } else { s.time.to_f32() }
+            from: s.project.from.to_f32(), to: s.project.to.to_f32(), head: s.head.to_f32(), duration: s.project.take.duration.to_f32()
+            beat: beat.to_f32(), fill, flow: (s.flow + s.time * 0.12).to_f32(), hover: if s.hover is .Some(t) { t.to_f32() } else { -1.0 }
+            hot: match held { .Start(i) | .End(i) => i.to_f32(), .Body { zoom, .. } => zoom.to_f32(), _ => -1.0 }
+            edge: match held { .Start(_) => 1.0, .End(_) => 2.0, .From => 3.0, .To => 4.0, .Head => 5.0, _ => 0.0 }
+            ghost_from: ghost.0.to_f32(), ghost_to: ghost.1.to_f32()
+        }, s.project.zooms, s.project.take.clicks, s.zoom)?
+        bind(mut w, S_VEIN, target)
+    }
+    s.dirty = false
+}
+
+/// Moves the drop toward its target and draws it, for the sheet that shows it.
+fn State.paint_drop(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.WindowHost, ui.MacUnsafeHost } fails { Fault } {
+    let .Some(t) = s.target else { s.near = 0.0; return }
+    let (x, y) = s.drop_home(t.spot)
+    if calm { s.drop_x = Spring { x }; s.drop_y = Spring { x: y } } else {
+        s.drop_x.step(x, 13.0, s.dt)
+        s.drop_y.step(y, 13.0, s.dt)
+    }
+    s.near += ((if s.near_on { 1.0 } else { 0.0 }) - s.near) * (1.0 - std.f64.exp(-10.0 * s.dt)).to_f32()
+    // It leans the way it travels.
+    let lean_x = clamp(s.drop_x.v / 2600.0, -1.0, 1.0).to_f32()
+    let lean_y = clamp(s.drop_y.v / 2600.0, -1.0, 1.0).to_f32()
+    let fine = std.num.max<f32>(s.win.scale, 2.0)
+    let target = s.blob.take(px(DROP, fine), px(DROP, fine))?
+    s.living.blob(s.renderer, target, Drop { w: DROP, h: DROP, scale: fine, time: if calm { 2.0 } else { s.time.to_f32() }, px: lean_x, py: lean_y, near: 0.45 + 0.55 * s.near, bare: 1.0 })?
+    bind(mut w, S_BLOB, target)
+}
+
+/// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
+fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs } fails { Fault } {
+    let i = s.thumbs
+    s.thumbs += 1
+    let b = surface(px(THUMB_W, 2.0), px(THUMB_H, 2.0))?
+    let dir = s.casts[i].dir.clone()
+    try {
+        let p = Project.load(dir)?
+        let movie = Reader.open(dir, p.from, p.take.duration)?
+        defer movie.close()
+        let (image, _) = movie.at(p.from)
+        let u = uniforms(p.look, p.take, Gpu.buffer_width(b).to_f64(), Gpu.buffer_height(b).to_f64(), Pose {}, Pose {}, .None)
+        let _ = s.renderer.draw(image, b, u, 99, false)?.done()
+        bind(mut w, S_THUMB + i.to_u32(), b)
+    } catch {
+        // A folder that is not a whole recording keeps an empty tile.
+        _ => {}
+    }
+}
+
+/// Finishes one of our panels, which the toolkit leaves square: rounded, and above the sheet when `level` asks.
+fn dress(title: str, level: i64) -> bool needs { Mac } {
+    let w = window_named(title) ?? return false
+    Mac.set_level(w, level)
+    let l = Mac.layer(Mac.content(w))
+    Mac.round(l, BAR_ROUND.to_f64())
+    Mac.clip(l, true)
+    Mac.reshadow(w)
+    true
+}
+
+fn window_named(title: str) -> Option<Obj> needs { Mac } {
+    let list = Mac.windows(Mac.app(Mac.NSApplication()))
+    for i in 0..Mac.count(list) {
+        let w = Mac.at(list, i)
+        if Mac.title(w) is .Some(t) && string_of(t) == title { return .Some(w) }
+    }
+    .None
+}
+
+/// Answers for every window of the toolkit: closing is refused, and noted on the window for `closing` to find.
+@c_fn("bloodcast_should_close")
+pub fn should_close(_this: Obj, _cmd: Sel, win: Obj) -> bool {
+    provide { std.Unsafe, Mac } { Mac.tie(win, Mac.sel(c"bloodcastClosing"), .Some(win), 0) }
+    false
+}
+
+/// Whether the editor's close button was pressed since the last call.
+/// The toolkit reports a closed window and a quitting app as the same event, so the button is caught before it.
+fn closing() -> bool needs { Mac, std.Unsafe } {
+    let w = window_named("Bloodcast") ?? return false
+    let _ = Mac.close_method(Mac.class_of(Mac.delegate(w)), Mac.sel(c"windowShouldClose:"), Mac.should_close_ptr(), c"B@")
+    let key = Mac.sel(c"bloodcastClosing")
+    if Mac.tied(w, key) is .None { return false }
+    Mac.tie(w, key, .None, 0)
+    true
+}
+
+/// Shows the pointer image for what is under it. AppKit puts the arrow back on its own, so this repeats.
+fn show_pointer(shape: Shown) needs { Mac } {
+    let c = Mac.NSCursor()
+    Mac.cursor_set(match shape {
+        .Arrow => Mac.arrow(c)
+        .Point => Mac.hand(c)
+        .Open => Mac.open_hand(c)
+        .Closed => Mac.closed_hand(c)
+        .Sides => Mac.sides(c)
+        .Tall => Mac.tall(c)
+        .Cross => Mac.cross(c)
+        .Falling => Mac.corner(c, 12, 3)
+        .Rising => Mac.corner(c, 9, 3)
+    })
+}
+
+/// The small drop in the recording panel, which beats once a second.
+fn State.paint_hud(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, ui.MacUnsafeHost } fails { Fault } {
+    let target = s.blob.take(96, 96)?
+    let pulse = std.f64.exp(-4.0 * (s.time - std.f64.floor(s.time)))
+    s.living.blob(s.renderer, target, Drop { w: 48.0, h: 48.0, scale: 2.0, time: s.time.to_f32(), near: pulse.to_f32(), bare: 1.0 })?
+    bind(mut w, S_HUD, target)
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Mac, std.Unsafe } {
+    let busy = s.screen is .Counting | .Recording
+    sh.window_with(.Main, "Bloodcast", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit
+    } })
+    sh.on_change { info => .Size(info) }
+    sh.on_close(.Shut)
+    let main = Mac.display_bounds(Mac.main_display())
+    let tall = s.bar_height()
+    // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
+    if s.screen is .Home {
+        sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+            size: ui.app.Size { w: BAR_W, h: tall }
+            // A new height moves the window's foot, so the origin has to differ to be applied again.
+            origin: .Some(ui.app.Point { x: (main.size.width.to_f32() - BAR_W) / 2.0, y: 96.0 + tall / 4096.0 })
+            focus: .Activating
+        } })
+        sh.on_close(.Quit)
+    }
+    if s.pick is .Some(_) && s.screen is .Home {
+        for i in 0..s.screens.len() {
+            let d = s.screens[i].spot
+            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+                size: ui.app.Size { w: d.w.to_f32(), h: d.h.to_f32() }
+                origin: .Some(ui.app.Point { x: d.x.to_f32(), y: (main.size.height - d.y - d.h).to_f32() })
+            } })
+        }
+    }
+    if busy && (if s.target is .Some(t) { t.kind is .Area } else { false }) {
+        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: s.area.w.to_f32() + 2.0 * RING, h: s.area.h.to_f32() + 2.0 * RING }
+            origin: .Some(ui.app.Point { x: s.area.x.to_f32() - RING, y: (main.size.height - s.area.y - s.area.h).to_f32() - RING })
+            ignores_mouse: true
+        } })
+    }
+    if busy {
+        sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+            size: ui.app.Size { w: HUD_W, h: HUD_H }
+            origin: .Some(ui.app.Point { x: (main.size.width.to_f32() - HUD_W) / 2.0, y: 84.0 })
+        } })
+    }
+    if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(if s.breathing() { 40 } else { 500 }), .Tick) }
+}
+
+/// Whether the pointer is over a control, and whether that is one to drag.
+fn under_pointer(r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
+    for i in 0..r.live.len() {
+        let id = r.live[i].session.scene.hovered()
+        if id.is_none() { continue }
+        let .Some(node) = r.live[i].session.scene.slab.v.decl.find(id) else { return (true, false) }
+        for m in r.live[i].session.scene.slab.v.decl.marks { if m.node == node && m.draggable { return (true, true) } }
+        return (true, false)
+    }
+    (false, false)
+}
+
+/// Where the app keeps its fonts and pictures: beside the program in a checkout, or inside the bundle.
+fn asset_dir() -> str needs { std.sys.Fs, Mac } {
+    let bundle = string_of(Mac.bundle_path(Mac.bundle(Mac.NSBundle())))
+    for d in [bundle.clone(), "$bundle/assets"] {
+        if (std.sys.Fs.exists("$d/fonts/anton.ttf") ?? false) { return d.clone() }
+    }
+    "assets"
+}
+
+/// Runs the app until its window closes, or a scripted tour of it until the script ends.
+pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost, ui.MacUnsafeHost } fails { Fault } {
+    let s = State.new()?
+    if open is .Some(dir) {
+        try { s.edit(Project.load(dir)?, dir.clone()) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.notice = "that recording could not be opened" }
+        }
+    }
+    let tour = if script is .Some(t) { Tour.new(t)? } else { Tour {} }
+    let touring = script is .Some(_)
+    let r = if touring { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+    defer r.close()
+    let fonts = ui.app.FontSet.new()
+    let assets = asset_dir()
+    let dir = "$assets/fonts"
+    s.mark = read_png("$assets/mark.png")?
+    fonts.add(MONO, "$dir/openmono-kinky-400.ttf")
+    fonts.add(BOLD, "$dir/openmono-brand-700.ttf")
+    fonts.add(COND, "$dir/openmono-cond-500.ttf")
+    fonts.add(POSTER, "$dir/anton.ttf")
+    r.set_fonts(move fonts)
+    let start = now_ns()
+    s.touring = touring
+    let calm = Mac.calm(Mac.workspace(Mac.NSWorkspace()))
+    let hotkey = false
+    let broken = ""
+    let bar_dressed = false
+    let hud_dressed = false
+    let pointed = false
+    let painted = -1.0
+    let marked: Option<Win> = .None
+    while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { win, s, mut v => draw(win, s, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) {
+        let pool = Mac.pool_push()
+        defer Mac.pool_pop(pool)
+        let now = (now_ns() - start).to_f64() / 1_000_000_000.0
+        s.dt = clamp(now - s.time, 0.0, 0.1)
+        s.time = now
+        if s.recorder is .Some(rec) { s.elapsed = (now_ns() - rec.started_ns).to_f64() / 1_000_000_000.0 }
+        s.watch_job()
+        s.count_down()
+        if s.stale && s.time - s.touched > 0.4 { s.save() }
+        if s.pick is .Some(_) && s.time - s.seen_at > 0.4 { s.look_around() }
+        let busy = s.screen is .Counting | .Recording
+        let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = w.register_hotkey(1, 19, ui.Mods { cmd: true, shift: true }) } }
+        let at: Win = match s.screen {
+            .Counting | .Recording => .Hud
+            .Edit => .Main
+            .Home => if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
+        }
+        // A window that has just come up has none of our pictures yet.
+        if (at is .Main | .Bar) && marked != .Some(at) {
+            let mark = s.mark
+            let _ = r.with_window(at) { mut w => bind(mut w, S_MARK, mark) }
+            r.invalidate(at)
+        }
+        marked = .Some(at)
+        let what = at
+        // Several windows make the loop turn at the screen's rate, so what only breathes is held to its own.
+        let due = s.lively() || s.breathing() && s.time - painted >= 0.036
+        if due { painted = s.time }
+        let _ = r.with_window(at) { mut w =>
+            if !due { return }
+            try {
+                match what {
+                    .Hud => s.paint_hud(mut w)?
+                    .Main => s.paint(mut w, calm)?
+                    .Veil(_) => s.paint_drop(mut w, calm)?
+                    .Ring => {}
+                    .Bar => if s.tray && s.thumbs < s.thumb_count() { s.paint_thumb(mut w)? }
+                }
+            } catch { Fault { why } => { broken = why.clone() } }
+        }
+        if broken.len() > 0 { fail Fault { why: broken } }
+        if !touring {
+            bar_dressed = s.screen is .Home && (bar_dressed || dress("Bloodcast controls", 26))
+            hud_dressed = busy && (hud_dressed || dress("Recording", 26))
+            if closing() && s.screen is .Edit { s.leave() }
+        }
+        let (control, slider) = under_pointer(r)
+        s.pointer = s.shown(control, slider)
+        if !touring && (control || s.pointer != .Arrow || pointed) { show_pointer(s.pointer) }
+        pointed = s.pointer != .Arrow
+        if touring {
+            // Without a window nothing else turns the main run loop, which AVPlayer reports on.
+            let _ = Mac.turn_loop(constant(c"kCFRunLoopDefaultMode"), 0.004, false)
+            let next = Next.More
+            // The script names the sheet when it wants it; the rest of the time it is where the user is.
+            let on: Win = if tour.sheet && at is .Veil(_) { .Veil(0) } else if at is .Veil(_) { .Bar } else { at }
+            let _ = r.with_window(on) { mut w => next = tour.go(s, w) }
+            match next {
+                .More => {}
+                .Done => { if s.stale { s.save() }; return 0 }
+                .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
+                .Shoot(path) => if r.find_slot(on) is .Some(ix) {
+                    let leased = r.take_slot(ix)
+                    if move leased is .Some(lw) {
+                        let _ = lw.sh.present_offscreen(mut lw.session.scene, .Paint, false)
+                        if !lw.sh.screenshot(path) { std.sys.Stdio.eprintln("no picture for $path") }
+                        r.restore_slot(ix, move lw)
+                    }
+                }
+            }
+        }
+        if s.lively() || busy && due { r.invalidate(at) }
+    }
+    if s.stale { s.save() }
+    0
+}

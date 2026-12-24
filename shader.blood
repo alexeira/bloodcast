@@ -1,0 +1,231 @@
+/// The compositor, in Metal's shading language, compiled when the app starts.
+///
+/// `compose` returns one finished pixel. `to_nv12` writes it straight into the encoder's own planes
+/// and `to_bgra` into the preview, so the export cannot look different from the editor.
+namespace bloodcast
+
+pub const SHADER: str = r##"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Frame {
+    float out_w, out_h, src_w, src_h;
+    float card_x, card_y, card_w, card_h;
+    float was_x, was_y, was_w, was_h;
+    float cur_x, cur_y, cur_w, cur_h;
+    float cwas_x, cwas_y, cur_alpha, radius;
+    float shadow, splash_x, splash_y, splash;
+    float splash_size, background, seed, has_video;
+};
+
+constexpr sampler smooth(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler sprite(coord::normalized, address::clamp_to_zero, filter::linear, mip_filter::linear);
+
+static float hash(float2 p) {
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+static float noise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return mix(mix(hash(i), hash(i + float2(1, 0)), f.x), mix(hash(i + float2(0, 1)), hash(i + 1.0), f.x), f.y);
+}
+
+static float fbm(float2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) { s += a * noise(p); p = float2x2(1.6, 1.2, -1.2, 1.6) * p; a *= 0.5; }
+    return s;
+}
+
+static float rounded(float2 p, float2 center, float2 half_size, float r) {
+    float2 q = abs(p - center) - half_size + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Printed ink: a staggered grid of dots that grow with `tone`.
+static float halftone(float2 px, float pitch, float tone) {
+    float2x2 turn = float2x2(0.866, 0.5, -0.5, 0.866);
+    float2 g = turn * px / pitch;
+    float2 cell = fract(g) - 0.5;
+    float r = sqrt(clamp(tone, 0.0, 1.0)) * 0.72;
+    return smoothstep(r + 0.09, r - 0.09, length(cell));
+}
+
+constant float3 VOID  = float3(0.0392);
+constant float3 RED   = float3(0.8627, 0.1216, 0.2275);
+constant float3 DEEP  = float3(0.227, 0.024, 0.055);
+constant float3 BONE  = float3(0.929, 0.925, 0.906);
+
+static float3 backdrop(float2 px, float2 size, int kind) {
+    float unit = size.y / 1080.0;
+    if (size.y > size.x) { unit = size.x / 1080.0; }
+    float2 p = px / unit;
+    float2 uv = px / size;
+    float2 c = (px - 0.5 * size) / min(size.x, size.y);
+    float grain = hash(floor(p) + 7.0) - 0.5;
+    if (kind == 0) {
+        float glow = exp(-6.0 * length_squared(uv - float2(0.02, 0.12))) + 0.35 * exp(-9.0 * length_squared(uv - float2(0.95, 1.0)));
+        return VOID + RED * glow * 0.30 * (0.75 + 0.5 * fbm(c * 3.0)) + grain * 0.012;
+    }
+    if (kind == 1) {
+        float2 q = float2(fbm(c * 1.7 + 3.1), fbm(c * 1.7 + 9.7));
+        float h = fbm(c * 1.5 + 2.6 * q);
+        float e = 0.012;
+        float hx = fbm((c + float2(e, 0)) * 1.5 + 2.6 * q) - h, hy = fbm((c + float2(0, e)) * 1.5 + 2.6 * q) - h;
+        float3 n = normalize(float3(-hx * 26.0, -hy * 26.0, 1.0));
+        float lit = max(dot(n, normalize(float3(-0.5, -0.65, 0.6))), 0.0);
+        float gloss = pow(max(dot(n, normalize(float3(-0.35, -0.5, 1.0))), 0.0), 42.0);
+        return mix(DEEP * 0.55, RED * 0.92, smoothstep(0.15, 0.95, lit)) + float3(1.0, 0.78, 0.76) * gloss * 0.42 + grain * 0.015;
+    }
+    if (kind == 2) {
+        float tone = smoothstep(1.15, 0.0, length((uv - float2(0.12, 1.05)) * float2(0.9, 1.1))) * (0.72 + 0.5 * fbm(c * 2.4 + 5.0));
+        return mix(VOID, RED, halftone(p, 11.0, tone * 0.86));
+    }
+    if (kind == 3) {
+        float fibre = fbm(c * float2(40.0, 9.0)) - 0.5;
+        float speck = step(0.9985, hash(floor(p / 2.0) + 31.0));
+        return BONE + fibre * 0.030 + grain * 0.022 - speck * float3(0.10, 0.42, 0.38);
+    }
+    if (kind == 4) {
+        float k = clamp(0.5 + dot(c, float2(0.55, 0.62)), 0.0, 1.0);
+        return mix(RED * 1.02, DEEP, smoothstep(0.0, 1.0, k + 0.16 * (fbm(c * 2.0) - 0.5))) + grain * 0.016;
+    }
+    float stripe = smoothstep(0.34, 0.46, abs(fract((p.x + p.y) / 13.0) - 0.5) * 2.0 * 0.62);
+    float fade = 0.55 + 0.45 * smoothstep(0.9, 0.0, length(c));
+    return mix(VOID, float3(0.175), stripe * fade);
+}
+
+kernel void paint_backdrop(texture2d<float, access::write> out [[texture(0)]], constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    out.write(float4(saturate(backdrop(float2(id) + 0.5, float2(f.out_w, f.out_h), int(f.background))), 1.0), id);
+}
+
+static float3 to_rgb(float y, float2 c) {
+    float l = (y - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 u = (c - 128.0 / 255.0) * (255.0 / 224.0);
+    return float3(l + 1.5748 * u.y, l - 0.1873 * u.x - 0.4681 * u.y, l + 1.8556 * u.x);
+}
+
+// Catmull-Rom in nine bilinear reads: keeps text crisp when the camera moves in.
+static float sharp(texture2d<float> t, float2 uv, float2 size) {
+    float2 p = uv * size, mid = floor(p - 0.5) + 0.5, f = p - mid;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w = w1 + w2;
+    float2 a = (mid - 1.0) / size, b = (mid + w2 / w) / size, c = (mid + 2.0) / size;
+    float s = 0.0;
+    s += t.sample(smooth, float2(b.x, a.y)).r * w.x * w0.y;
+    s += t.sample(smooth, float2(a.x, b.y)).r * w0.x * w.y;
+    s += t.sample(smooth, b).r * w.x * w.y;
+    s += t.sample(smooth, float2(c.x, b.y)).r * w3.x * w.y;
+    s += t.sample(smooth, float2(b.x, c.y)).r * w.x * w3.y;
+    s += t.sample(smooth, a).r * w0.x * w0.y;
+    s += t.sample(smooth, float2(c.x, a.y)).r * w3.x * w0.y;
+    s += t.sample(smooth, float2(a.x, c.y)).r * w0.x * w3.y;
+    s += t.sample(smooth, c).r * w3.x * w3.y;
+    return s;
+}
+
+static float3 recording(texture2d<float> luma, texture2d<float> chroma, constant Frame &f, float2 px) {
+    float2 src = float2(f.src_w, f.src_h), size = float2(f.card_w, f.card_h);
+    float2 uv = (px - float2(f.card_x, f.card_y)) / size;
+    float2 old = (px - float2(f.was_x, f.was_y)) / float2(f.was_w, f.was_h);
+    float travel = length((uv - old) * size);
+    if (travel > 1.2) {
+        int n = min(int(travel * 0.5) + 2, 14);
+        float jitter = hash(px + f.seed) - 0.5;
+        float y = 0.0; float2 c = 0.0;
+        for (int i = 0; i < n; i++) {
+            float2 at = mix(uv, old, (float(i) + 0.5 + jitter) / float(n));
+            y += luma.sample(smooth, at).r;
+            c += chroma.sample(smooth, at).rg;
+        }
+        return to_rgb(y / float(n), c / float(n));
+    }
+    float scale = f.card_w / f.src_w;
+    float2 c = chroma.sample(smooth, uv).rg;
+    if (scale > 1.02) { return to_rgb(sharp(luma, uv, src), c); }
+    if (scale > 0.98) { return to_rgb(luma.sample(smooth, uv).r, c); }
+    // Each bilinear read averages two source pixels across, so this many cover one output pixel.
+    int n = min(int(ceil(0.5 / scale)) + 1, 5);
+    float y = 0.0;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+        y += luma.sample(smooth, uv + ((float2(i, j) + 0.5) / float(n) - 0.5) / size).r;
+    }
+    return to_rgb(y / float(n * n), c);
+}
+
+static float3 compose(float2 px, constant Frame &f, texture2d<float> luma, texture2d<float> chroma, texture2d<float> back, texture2d<float> cursor) {
+    float2 half_size = 0.5 * float2(f.card_w, f.card_h);
+    float2 center = float2(f.card_x, f.card_y) + half_size;
+    float edge = rounded(px, center, half_size, f.radius);
+    float cover = f.has_video * saturate(0.5 - edge);
+    float3 rgb = 0.0;
+    if (cover < 1.0) {
+        rgb = back.read(uint2(px)).rgb;
+        if (f.shadow > 0.0) {
+            float reach = min(f.out_w, f.out_h) * 0.055;
+            float far = rounded(px, center + float2(0, reach * 0.42), half_size, f.radius + reach * 0.2);
+            float near = rounded(px, center + float2(0, reach * 0.06), half_size, f.radius);
+            float k = 0.52 * exp(-max(far, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(near, 0.0) / (reach * 0.10));
+            rgb *= 1.0 - saturate(k * f.shadow);
+        }
+    }
+    if (cover > 0.0) { rgb = mix(rgb, recording(luma, chroma, f, px), cover); }
+
+    if (f.splash >= 0.0) {
+        float2 d = px - float2(f.splash_x, f.splash_y);
+        float t = saturate(f.splash / 0.55), out = 1.0 - pow(1.0 - t, 3.0), far = f.splash_size;
+        float r = length(d);
+        if (r < far * 1.5) {
+            float ring = smoothstep(far * 0.16 * (1.0 - t) + 0.8, 0.0, abs(r - far * (0.18 + 0.66 * out)));
+            float ink = ring * (1.0 - t);
+            float a = atan2(d.y, d.x) / 6.2832 * 7.0;
+            float drop_at = (floor(a) + 0.5) / 7.0 * 6.2832, spin = hash(float2(floor(a), 3.0));
+            float2 drop = float2(cos(drop_at), sin(drop_at)) * far * (0.25 + (0.62 + 0.4 * spin) * out);
+            ink = max(ink, smoothstep(0.8, -0.8, length(d - drop) - far * (0.075 + 0.05 * spin) * (1.0 - t * t)));
+            rgb = mix(rgb, RED, ink * 0.95);
+        }
+    }
+
+    if (f.cur_alpha > 0.0) {
+        float2 at = float2(f.cur_x, f.cur_y), size = float2(f.cur_w, f.cur_h), was = float2(f.cwas_x, f.cwas_y);
+        float2 lo = min(at, was) - 1.0, hi = max(at, was) + size + 1.0;
+        if (all(px > lo) && all(px < hi)) {
+            float lod = log2(float(cursor.get_width()) / size.x);
+            int n = clamp(int(length(at - was) * 0.4) + 1, 1, 10);
+            float4 ink = 0.0;
+            for (int i = 0; i < n; i++) {
+                float2 o = mix(at, was, (float(i) + 0.5) / float(n) - 0.5 / float(n));
+                ink += cursor.sample(sprite, (px - o) / size, level(max(lod - 0.35, 0.0)));
+            }
+            ink *= f.cur_alpha / float(n);
+            rgb = rgb * (1.0 - ink.a) + ink.rgb;
+        }
+    }
+    return saturate(rgb);
+}
+
+kernel void to_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                    texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
+                    constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    out.write(float4(compose(float2(id) + 0.5, f, luma, chroma, back, cursor), 1.0), id);
+}
+
+kernel void to_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                    texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out_y [[texture(4)]],
+                    texture2d<float, access::write> out_c [[texture(5)]],
+                    constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    float3 sum = 0.0;
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = id * 2 + uint2(i & 1, i >> 1);
+        float3 rgb = compose(float2(at) + 0.5, f, luma, chroma, back, cursor);
+        sum += rgb;
+        out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
+    }
+    sum *= 0.25;
+    float y = dot(sum, float3(0.2126, 0.7152, 0.0722));
+    out_c.write(float4((128.0 + 224.0 * float2((sum.b - y) / 1.8556, (sum.r - y) / 1.5748)) / 255.0, 0, 0), id);
+}
+"##

@@ -1,0 +1,104 @@
+![Bloodcast, a screen recorder that moves the camera for you](assets/banner.png)
+
+# Bloodcast
+
+A native screen recorder for macOS that moves the camera for you, written in [Blood](https://blood-lang.org).
+Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer.
+
+> [!WARNING]
+> **Early alpha.** Blood itself is pre-alpha and changes without notice, and so will this. It has only been
+> tried on a couple of Macs, with one display each. Keep the original of anything you cannot record twice.
+
+![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
+
+## What it does
+
+- **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
+- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
+- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
+- **Renders fast.** 1080p at 4.7 times real time on an M3.
+- **Stays on your Mac.** No account, no network, no telemetry.
+
+## Try it
+
+There are no downloads yet. With [Blood](https://github.com/anomalyco/blood) installed, on Apple Silicon and macOS 15 or later:
+
+```sh
+git clone https://github.com/alexeira/bloodcast && cd bloodcast
+./bundle.sh && open Bloodcast.app
+```
+
+macOS asks for the screen recording permission the first time. Allow it, then open the app again. The build has no
+Apple certificate, so macOS ties that permission to one exact build. After building again, clear it and allow it once more:
+
+```sh
+tccutil reset ScreenCapture dev.bloodcast.app
+```
+
+## Use it
+
+| Do | How |
+|---|---|
+| Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
+| Record | press the drop, or Return |
+| Stop | Shift Cmd 2 anywhere, or the timer |
+| Open an earlier recording | RECORDINGS on the bar |
+| Play, step a frame, step a second | Space, arrows, Shift arrows |
+| Add a zoom | click the empty lane under the artery, or Z at the playhead |
+| Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
+| Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
+| Trim | drag either end of the artery |
+| Render | Cmd E |
+
+Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
+
+![The editor, with a zoom aimed by hand](assets/editor.png)
+
+## How fast
+
+Measured on an M3 with 16 GB: a 16 s window recording at 60 fps.
+
+| Output | Time | Speed |
+|---|---|---|
+| 1080p H.265 | 3.4 s | 4.7× real time |
+| 1080p H.264 | 4.7 s | 3.4× |
+| 4K H.265 | 11.4 s | 1.4× |
+
+The Mac's video encoder is the limit. `ffmpeg` with VideoToolbox takes 3.3 s and 11.3 s just to transcode the same
+frames, and more encoders at once are no faster on this chip. Composing costs the GPU 0.8 ms a frame at 1080p.
+
+## How it is built
+
+Everything in this repository is Blood, with shaders in Metal's own language: it calls ScreenCaptureKit, AVFoundation
+and Metal directly. Windows and text come from Blood's `ui` package, which has Objective-C underneath.
+
+| File | What |
+|---|---|
+| `motion.blood` | zooms, camera and pointer springs; pure and property tested |
+| `capture.blood` | ScreenCaptureKit to the encoder without copies, and the pointer |
+| `shader.blood`, `gpu.blood` | the compositor, shared by preview and render |
+| `export.blood`, `job.blood` | the render pipeline and its background thread |
+| `living.blood` | the timeline, artery and zooms, and the drop |
+| `app.blood`, `view.blood`, `ink.blood`, `run.blood` | state, windows, widgets, loop |
+| `tour.blood` | drives the real interface from a script, without showing a window |
+
+```sh
+./check.sh    # what CI runs
+blood build -o bloodcast
+./bloodcast tour "wait 1; click 246 749; wait 1; say; shot zoom.png" some.cast
+```
+
+## Not there yet
+
+Sound, webcam, cuts in the middle, a signed download.
+
+## Contributing
+
+Bugs, ideas and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report anything that touches
+security or privacy [in private](SECURITY.md).
+
+## Licence
+
+[MIT](LICENSE). The fonts are Open Mono and Anton, both under the SIL Open Font License (`assets/fonts`).
+
+The look is a tribute to [blood-lang.org](https://blood-lang.org), whose site appears in the pictures. This project is not part of Blood.

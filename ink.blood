@@ -1,0 +1,150 @@
+/// The look of blood-lang.org as widgets: one red, a mono face, stamped labels, brushed underlines, hatched bars.
+namespace bloodcast
+
+pub const MONO: u8 = 16
+pub const BOLD: u8 = 17
+pub const COND: u8 = 18
+pub const POSTER: u8 = 19
+
+pub const VOID: u32 = 0x0a0a0a
+pub const PLATE: u32 = 0x151413
+pub const LINE: u32 = 0x2b2927
+pub const RED: u32 = 0xdc1f3a
+pub const WHITE: u32 = 0xf2f2f2
+pub const SOFT: u32 = 0xa2a2a2
+pub const DIM: u32 = 0x767676
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn face(f: u8, size: f32) -> ui.Font { ui.Font { face: f, explicit_face: true, size_pt: size } }
+
+/// Text width: every face here but the poster one has a single advance.
+pub fn text_w(s: str, f: u8, size: f32) -> f32 {
+    let n: f32 = 0.0
+    for _ in s.chars() { n += 1.0 }
+    n * size * (if f == COND { 0.525 } else { 0.6 })
+}
+
+pub fn ink<M>(mut v: ui.View<M>, f: u8, size: f32, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: face(f, size), color: .Some(rgb(color)), pad: ui.Insets.zero() })
+}
+
+pub fn say_in<M>(mut v: ui.View<M>, key: str, s: str, size: f32, color: u32) {
+    let st = ink(mut v, MONO, size, color)
+    v.text(key, s, st)
+}
+
+/// Repeatable jitter in `-1..1`.
+fn rough(seed: u64) -> f32 {
+    let h = (seed * 2654435761u64 + 40503u64) % 1000003u64 * 7919u64 % 2000u64
+    h.to_f32() / 1000.0 - 1.0
+}
+
+/// A block of ink pressed onto the page: straight sides, torn top and bottom.
+fn press(mut c: ui.canvas.Ctx, w: f32, h: f32, color: ui.Color, seed: u64, tear: f32 = 1.0) {
+    let n = std.num.clamp<u64>((w / 7.0).to_u64(), 3, 60)
+    let step = w / n.to_f32()
+    for i in 0..n {
+        let x0 = i.to_f32() * step
+        let bite = rough(seed + i * 3)
+        let top = tear * (if bite > 0.55 { 1.6 } else if bite < -0.7 { 0.0 } else { 0.8 })
+        let low = rough(seed + i * 5 + 1)
+        let foot = h - tear * (if low > 0.6 { 1.8 } else if low < -0.6 { 0.0 } else { 0.9 })
+        let a = ui.canvas.Pt.new(x0, top)
+        let b = ui.canvas.Pt.new(x0 + step, top)
+        let d = ui.canvas.Pt.new(x0 + step, foot)
+        let e = ui.canvas.Pt.new(x0, foot)
+        c.tri_solid(a, b, d, color, ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_BC)
+        c.tri_solid(a, d, e, color, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+    }
+}
+
+/// A stamped word, black on red.
+pub fn stamp<M>(mut v: ui.View<M>, key: str, word: str, size: f32) {
+    let w = text_w(word, BOLD, size) + size * 0.62
+    let h = size * 1.42
+    let st = ink(mut v, BOLD, size, VOID)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        v.canvas_static("ink", ui.Size { w, h }) { c => press(mut c, w, h, rgb(RED), word.len() * 31 + w.to_u64()) }
+        v.row("word", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { v => v.text("t", word, st) }
+    }
+}
+
+/// A stamped word that does something.
+pub fn stamp_button<M>(mut v: ui.View<M>, key: str, word: str, size: f32, on: bool, move msg: M) {
+    let hot = v.is_hovered(v.scope_id().child(key))
+    let w = text_w(word, BOLD, size) + size * 2.0
+    let h = size * 2.3
+    let color = if !on { rgb(0x4b1a26) } else if hot { rgb(0xf4475f) } else { rgb(RED) }
+    let st = ink(mut v, BOLD, size, VOID)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        if on { v.on_click(move msg) }
+        v.canvas_static("ink", ui.Size { w, h }) { c => press(mut c, w, h, color, word.len() * 17 + 5) }
+        v.row("word", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { v => v.text("t", word, st) }
+    }
+}
+
+/// Words that act: red when they matter, grey when they do not, white under the pointer.
+pub fn link<M>(mut v: ui.View<M>, key: str, word: str, size: f32, color: u32, move msg: M) {
+    let st = v.style(ui.Style {
+        font: face(MONO, size), color: .Some(rgb(color)), hover_color: .Some(rgb(WHITE)), pad: ui.Insets.xy(0.0, 4.0)
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+    })
+    v.button_box(key, word, .Hug, .Hug, st, move msg)
+}
+
+/// A tab with a brushed underline when it is the open one.
+pub fn tab<M>(mut v: ui.View<M>, key: str, word: str, open: bool, move msg: M) {
+    let size: f32 = 14.0
+    let w = text_w(word, COND, size) + 1.0
+    let hot = v.is_hovered(v.scope_id().child(key))
+    let st = ink(mut v, COND, size, if open || hot { WHITE } else { SOFT })
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, gap: 5.0 }) { v =>
+        v.on_click(move msg)
+        v.text("t", word, st)
+        v.canvas_static(if open { "brush" } else { "rule" }, ui.Size { w, h: 5.0 }) { c =>
+            if open {
+                let n = std.num.max<u64>(4, (w / 6.0).to_u64())
+                let step = w / n.to_f32()
+                for i in 0..n {
+                    let y = 2.0 + 0.55 * rough(i * 7 + w.to_u64())
+                    let x = i.to_f32() * step
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + step + 0.8, y + 0.25), ui.canvas.StrokeStyle { width: 2.6 + 0.5 * rough(i + 11), ink: rgb(RED) })
+                }
+            } else {
+                c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(w, 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x505050) })
+            }
+        }
+    }
+}
+
+/// The site's benchmark bar: red for what there is, hatching for what there could be.
+pub fn bar<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, share: f32, hot: bool) {
+    let full = w * ui.clamp01(share)
+    v.canvas_static(key, ui.Size { w, h }) { c =>
+        c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+        let n = ((w + h) / 5.0).to_u64() + 1
+        for i in 0..n {
+            let x = i.to_f32() * 5.0
+            if x - h < full { continue }
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x - h, h), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x3a3836) })
+        }
+        c.clear_clip()
+        if full > 1.0 { press(mut c, full, h, rgb(if hot { 0xf4475f } else { RED }), 77, 0.4) }
+    }
+}
+
+/// A labelled value dragged along a hatched bar.
+pub fn dial<M>(mut v: ui.View<M>, key: str, label: str, shown: str, w: f32, share: f32, send: f32 -> M) {
+    let id = v.scope_id().child(key)
+    let hot = v.hover_within(id)
+    v.col(key, ui.Box { w: .Fixed(w), gap: 7.0 }) { v =>
+        v.row("head", ui.Box { align: .Center }) { v =>
+            say_in(mut v, "label", label, 13.0, if hot { WHITE } else { SOFT })
+            v.space()
+            say_in(mut v, "value", shown, 13.0, if hot { WHITE } else { DIM })
+        }
+        v.col("track", ui.Box { w: .Fixed(w), h: .Fixed(18.0), justify: .Center }) { v => bar(mut v, "bar", w, 11.0, share, hot) }
+        v.on_drag { ev => if ev.kind is .Cancel { .None } else { .Some(send(ev.ratio_x())) } }
+    }
+}

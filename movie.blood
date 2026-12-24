@@ -1,0 +1,84 @@
+/// Reads decoded frames of a recording in order, from any starting point.
+namespace bloodcast
+
+pub extern service Cinema {
+    @objc_class("AVURLAsset") fn AVURLAsset() -> Class
+    @objc("URLAssetWithURL:options:") fn asset(c: Class, url: Obj, options: Option<Obj>) -> Obj
+    @objc("tracksWithMediaType:") fn tracks(a: Obj, kind: Obj) -> Obj
+    @objc_class("AVAssetReader") fn AVAssetReader() -> Class
+    @objc("initWithAsset:error:") fn reader_init(r: Obj, a: Obj, mut err: u64) -> Option<Obj>
+    @objc_class("AVAssetReaderTrackOutput") fn AVAssetReaderTrackOutput() -> Class
+    @objc("initWithTrack:outputSettings:") fn output_init(o: Obj, t: Obj, settings: Obj) -> Obj
+    @objc("setAlwaysCopiesSampleData:") fn output_copies(o: Obj, v: bool)
+    @objc("setTimeRange:") fn reader_range(r: Obj, move range: CMTimeRange)
+    @objc("addOutput:") fn reader_add(r: Obj, o: Obj)
+    @objc("startReading") fn reader_start(r: Obj) -> bool
+    @objc("cancelReading") fn reader_cancel(r: Obj)
+    @objc("copyNextSampleBuffer") fn next(o: Obj) -> Option<Obj>
+}
+
+@derive(Copy)
+struct Shot { sample: Obj, t: f64 }
+
+pub struct Reader {
+    priv reader: Obj
+    priv output: Obj
+    priv shown: Option<Shot> = .None
+    priv ahead: Option<Shot> = .None
+}
+
+/// What the decoder should produce: the encoder's own format, in memory the GPU can read.
+fn planar() -> Obj needs { Mac, std.Unsafe } {
+    let d = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(d, int(0x34323076), constant(c"kCVPixelBufferPixelFormatTypeKey"))
+    Mac.dict_set(d, yes(true), constant(c"kCVPixelBufferMetalCompatibilityKey"))
+    Mac.dict_set(d, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
+    d
+}
+
+/// Opens the movie in `dir` to be read from `from` up to `to` seconds.
+pub fn Reader.open(dir: str, from: f64, to: f64) -> Reader needs { Mac, Cinema, std.Unsafe } fails { Fault } {
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/$MOVIE"), .None)
+    let track = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeVideo"))) ?? fail Fault { why: "$dir has no recording" }
+    let err: u64 = 0
+    let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), asset, mut err) ?? fail fault("could not open the recording", .Some(Obj { raw: err }))
+    let output = Cinema.output_init(Mac.alloc(Cinema.AVAssetReaderTrackOutput()), track, planar())
+    Cinema.output_copies(output, false)
+    Cinema.reader_add(reader, output)
+    Cinema.reader_range(reader, CMTimeRange { start: CMTime.seconds(from), duration: CMTime.seconds(to - from) })
+    if !Cinema.reader_start(reader) { fail fault("could not read the recording", Mac.error(reader)) }
+    let r = Reader { reader, output }
+    r.ahead = r.pull()
+    r
+}
+
+fn Reader.pull(r: Reader) -> Option<Shot> needs { Mac, Cinema } {
+    while Cinema.next(r.output) is .Some(sample) {
+        if Mac.sample_image(sample) is .Some(_) {
+            return .Some(Shot { sample, t: Mac.sample_pts(sample).to_ns().to_f64() / 1_000_000_000.0 })
+        }
+        Mac.release(sample)
+    }
+    .None
+}
+
+/// The frame on screen at `t`, and whether it differs from the last one returned. Time only moves forward.
+pub fn Reader.at(mut r: Reader, t: f64) -> (Obj, bool) needs { Mac, Cinema } {
+    let fresh = false
+    while r.ahead is .Some(next) && (next.t <= t + 0.0005 || r.shown is .None) {
+        if r.shown is .Some(old) { Mac.release(old.sample) }
+        r.shown = .Some(next)
+        r.ahead = r.pull()
+        fresh = true
+    }
+    let image = if r.shown is .Some(s) { Mac.sample_image(s.sample) ?? NONE } else { NONE }
+    (image, fresh)
+}
+
+pub fn Reader.close(r: Reader) needs { Mac, Cinema } {
+    Cinema.reader_cancel(r.reader)
+    if r.shown is .Some(s) { Mac.release(s.sample) }
+    if r.ahead is .Some(s) { Mac.release(s.sample) }
+    Mac.release(r.output)
+    Mac.release(r.reader)
+}

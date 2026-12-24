@@ -1,0 +1,312 @@
+/// Turns raw pointer samples into camera and cursor motion.
+///
+/// Positions are fractions of the recorded frame (`0..1`). A camera is a focus point and a zoom:
+/// the focus keeps its on-screen place while the zoom changes, so the view never leaves the frame.
+namespace bloodcast
+
+/// Baked poses per second. Playback and export interpolate between them.
+pub const BAKE_HZ: f64 = 120.0
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sample { pub t: f64, pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Zoom {
+    pub start: f64
+    pub end: f64
+    pub scale: f64
+    /// Holds the view on `x`, `y` instead of following the pointer.
+    pub manual: bool = false
+    pub x: f64 = 0.5
+    pub y: f64 = 0.5
+}
+
+@derive(Copy, Eq, Show)
+pub struct Feel {
+    pub zoom_rate: f64 = 6.0
+    pub pan_rate: f64 = 6.5
+    pub cursor_rate: f64 = 24.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub focus_x: f64 = 0.5
+    pub focus_y: f64 = 0.5
+    pub zoom: f64 = 1.0
+    pub x: f64 = 0.5
+    pub y: f64 = 0.5
+    /// `1` at rest, lower while the button goes down.
+    pub press: f64 = 1.0
+    /// Seconds since the last click, or `-1` when the splash is over.
+    pub splash: f64 = -1.0
+    pub splash_x: f64 = 0.5
+    pub splash_y: f64 = 0.5
+}
+
+/// How much larger the padded canvas is than the resting recording, per axis. A tall recording on a wide
+/// canvas has spare width, so the camera only starts to pan sideways once the zoom has used it up.
+@derive(Copy, Eq, Show)
+pub struct Room { pub x: f64 = 1.0, pub y: f64 = 1.0 }
+
+/// A critically damped spring, advanced by its exact solution so the step size never changes the path.
+@derive(Copy, Eq, Show)
+pub struct Spring { pub x: f64, pub v: f64 = 0.0 }
+
+pub fn Spring.step(mut s: Spring, target: f64, rate: f64, dt: f64) {
+    let d = s.x - target
+    let decay = std.f64.exp(-rate * dt)
+    let k = (s.v + rate * d) * dt
+    s.v = (s.v - rate * k) * decay
+    s.x = target + (d + k) * decay
+}
+
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+pub fn mix(a: f64, b: f64, k: f64) -> f64 { a + (b - a) * k }
+
+/// `0..1` along the visible window's free travel, for a view of `1 / zoom` centered on `center`.
+pub fn focus_for(center: f64, zoom: f64) -> f64 {
+    if zoom <= 1.0001 { return clamp(center, 0.0, 1.0) }
+    clamp((center - 0.5 / zoom) / (1.0 - 1.0 / zoom), 0.0, 1.0)
+}
+
+/// The first visible coordinate of a view of `1 / zoom` anchored on `focus`.
+pub fn view_start(focus: f64, zoom: f64) -> f64 { focus - focus / zoom }
+
+/// The raw pointer at `t`, interpolated. `hint` is where the previous lookup ended.
+fn pointer_at(samples: Vec<Sample>, t: f64, mut hint: u64) -> (f64, f64) {
+    let n = samples.len()
+    if n == 0 { return (0.5, 0.5) }
+    while hint + 1 < n && samples[hint + 1].t <= t { hint += 1 }
+    while hint > 0 && samples[hint].t > t { hint -= 1 }
+    let a = samples[hint]
+    if hint + 1 >= n || t <= a.t { return (a.x, a.y) }
+    let b = samples[hint + 1]
+    let k = clamp((t - a.t) / (b.t - a.t), 0.0, 1.0)
+    (mix(a.x, b.x, k), mix(a.y, b.y, k))
+}
+
+/// How strongly the cursor is pinned to a click `d` seconds away.
+fn click_pin(d: f64) -> f64 {
+    let k = clamp(1.0 - std.f64.abs(d) / 0.14, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+fn press_depth(since: f64) -> f64 {
+    if since < -0.07 || since > 0.26 { return 1.0 }
+    let k = if since < 0.0 { 1.0 + since / 0.07 } else { 1.0 - since / 0.26 }
+    1.0 - 0.24 * k * k * (3.0 - 2.0 * k)
+}
+
+/// Zooms that open just before each burst of clicks and close once the pointer has been quiet.
+pub fn auto_zooms(clicks: Vec<Sample>, duration: f64, scale: f64) -> Vec<Zoom> {
+    let lead = 0.65
+    let hold = 1.5
+    let join = 1.6
+    let out: Vec<Zoom> = []
+    for c in clicks {
+        if c.t < 0.0 || c.t > duration - 0.35 { continue }
+        let start = clamp(c.t - lead, 0.0, duration)
+        let end = clamp(c.t + hold, 0.0, duration)
+        let last = out.len()
+        if last > 0 && start - out[last - 1].end < join {
+            out[last - 1].end = end
+        } else {
+            out.push(Zoom { start, end, scale })
+        }
+    }
+    out
+}
+
+pub fn zoom_at(zooms: Vec<Zoom>, t: f64) -> Option<u64> {
+    for i in 0..zooms.len() {
+        if t >= zooms[i].start && t < zooms[i].end { return .Some(i) }
+    }
+    .None
+}
+
+/// How far from the middle of the view the pointer may stray before the camera goes after it, in views.
+const SLACK: f64 = 0.16
+
+/// Moves the view center straight toward `x`, `y`, only as far as needed to have it within `SLACK`. Both axes share
+/// one round zone: with one each, a diagonal move starts on one axis first and the camera turns a corner.
+fn follow(center: (f64, f64), x: f64, y: f64, wide: f64, high: f64) -> (f64, f64) {
+    let dx = (x - center.0) * wide
+    let dy = (y - center.1) * high
+    let far = std.f64.sqrt(dx * dx + dy * dy)
+    if far <= SLACK { return center }
+    let k = 1.0 - SLACK / far
+    (clamp(center.0 + (x - center.0) * k, 0.5 / wide, 1.0 - 0.5 / wide), clamp(center.1 + (y - center.1) * k, 0.5 / high, 1.0 - 0.5 / high))
+}
+
+/// Smooths `path[from..to]` forward and then backward, so it eases in and out of every move without falling behind.
+fn soften(mut path: Vec<(f64, f64)>, from: u64, to: u64, rate: f64) {
+    if to <= from { return }
+    let dt = 1.0 / BAKE_HZ
+    let x = Spring { x: path[from].0 }
+    let y = Spring { x: path[from].1 }
+    for i in from..to {
+        x.step(path[i].0, rate, dt)
+        y.step(path[i].1, rate, dt)
+        path[i] = (x.x, y.x)
+    }
+    x = Spring { x: path[to - 1].0 }
+    y = Spring { x: path[to - 1].1 }
+    for k in 0..to - from {
+        let i = to - 1 - k
+        x.step(path[i].0, rate, dt)
+        y.step(path[i].1, rate, dt)
+        path[i] = (x.x, y.x)
+    }
+}
+
+/// One pose every `1 / BAKE_HZ` seconds from `0` to the end of the track.
+pub fn bake(duration: f64, samples: Vec<Sample>, clicks: Vec<Sample>, zooms: Vec<Zoom>, feel: Feel, room: Room = Room {}) -> Vec<Pose> {
+    let dt = 1.0 / BAKE_HZ
+    let count = std.f64.ceil(duration * BAKE_HZ).to_u64() + 1
+    let out: Vec<Pose> = Vec.with_capacity(count)
+    // The cursor spring trails its target by two time constants, so it aims that far ahead.
+    let ahead = 2.0 / feel.cursor_rate
+    let hint: u64 = 0
+    let (x0, y0) = pointer_at(samples, ahead, mut hint)
+    let sx = Spring { x: x0 }
+    let sy = Spring { x: y0 }
+    let depth = Spring { x: 0.0 }
+    let center: (f64, f64) = (0.5, 0.5)
+    let focus: (f64, f64) = (0.5, 0.5)
+    let path: Vec<(f64, f64)> = Vec.with_capacity(count)
+    let from: u64 = 0
+    let waits = -1.0
+    let open: Option<u64> = .None
+    let next: u64 = 0
+    let look: u64 = 0
+    for i in 0..count {
+        let t = i.to_f64() * dt
+        let (px, py) = pointer_at(samples, t + ahead, mut hint)
+        if i > 0 {
+            sx.step(px, feel.cursor_rate, dt)
+            sy.step(py, feel.cursor_rate, dt)
+        }
+        while next < clicks.len() && clicks[next].t + 0.5 * dt < t { next += 1 }
+        let pose = Pose { x: sx.x, y: sy.x }
+        if next < clicks.len() {
+            let c = clicks[next]
+            let pin = click_pin(c.t - t)
+            pose.x = mix(pose.x, c.x, pin)
+            pose.y = mix(pose.y, c.y, pin)
+            pose.press = press_depth(t - c.t)
+        }
+        if next > 0 {
+            let c = clicks[next - 1]
+            let since = t - c.t
+            let pin = click_pin(since)
+            pose.x = mix(pose.x, c.x, pin)
+            pose.y = mix(pose.y, c.y, pin)
+            pose.press = std.num.min<f64>(pose.press, press_depth(since))
+            if since < 0.7 {
+                pose.splash = since
+                pose.splash_x = c.x
+                pose.splash_y = c.y
+            }
+        }
+
+        let now = zoom_at(zooms, t)
+        let target = if now is .Some(z) { zooms[z].scale } else { 1.0 }
+        let wide = std.num.max<f64>(1.0, target / room.x)
+        let high = std.num.max<f64>(1.0, target / room.y)
+        if now is .Some(z) {
+            let (lx, ly) = pointer_at(samples, t, mut look)
+            let manual = zooms[z].manual
+            if manual || open is .None {
+                // Aim at the click that opened the zoom, not at where the pointer still is, and wait there for it.
+                let soon = !manual && next < clicks.len() && clicks[next].t - t < 1.0
+                waits = if soon { clicks[next].t } else { -1.0 }
+                let aim = if manual { (zooms[z].x, zooms[z].y) } else if soon { (clicks[next].x, clicks[next].y) } else { (lx, ly) }
+                center = (clamp(aim.0, 0.5 / wide, 1.0 - 0.5 / wide), clamp(aim.1, 0.5 / high, 1.0 - 0.5 / high))
+                if open is .None && depth.x < 0.02 {
+                    // Nothing of the last place shows any more, so the path starts anew instead of traveling.
+                    soften(mut path, from, i, feel.pan_rate)
+                    from = i
+                }
+            } else if t >= waits {
+                center = follow(center, lx, ly, wide, high)
+            }
+            focus = (focus_for(center.0, wide), focus_for(center.1, high))
+        }
+        path.push(focus)
+        open = now
+        // Springing the logarithm makes zooming in and out feel equally fast.
+        if i > 0 { depth.step(std.f64.ln(target), feel.zoom_rate, dt) }
+        pose.zoom = std.num.max<f64>(1.0, std.f64.exp(depth.x))
+        out.push(pose)
+    }
+    soften(mut path, from, count, feel.pan_rate)
+    for i in 0..count {
+        out[i].focus_x = clamp(path[i].0, 0.0, 1.0)
+        out[i].focus_y = clamp(path[i].1, 0.0, 1.0)
+    }
+    out
+}
+
+pub fn pose_at(poses: Vec<Pose>, t: f64) -> Pose {
+    let n = poses.len()
+    if n == 0 { return Pose {} }
+    let at = clamp(t * BAKE_HZ, 0.0, (n - 1).to_f64())
+    let i = at.to_u64()
+    let a = poses[i]
+    if i + 1 >= n { return a }
+    let b = poses[i + 1]
+    let k = at - i.to_f64()
+    let same = a.splash >= 0.0 && b.splash > a.splash
+    Pose {
+        focus_x: mix(a.focus_x, b.focus_x, k)
+        focus_y: mix(a.focus_y, b.focus_y, k)
+        zoom: mix(a.zoom, b.zoom, k)
+        x: mix(a.x, b.x, k)
+        y: mix(a.y, b.y, k)
+        press: mix(a.press, b.press, k)
+        splash: if same { mix(a.splash, b.splash, k) } else { a.splash }
+        splash_x: a.splash_x
+        splash_y: a.splash_y
+    }
+}
+
+/// Whether two frames of the same source image would look identical.
+pub fn Pose.still(a: Pose, b: Pose) -> bool {
+    let e = 0.00002
+    std.f64.abs(a.zoom - b.zoom) < e
+        && (a.zoom < 1.0 + e || std.f64.abs(a.focus_x - b.focus_x) < e && std.f64.abs(a.focus_y - b.focus_y) < e)
+        && std.f64.abs(a.x - b.x) < e && std.f64.abs(a.y - b.y) < e
+        && std.f64.abs(a.press - b.press) < 0.001
+        && a.splash < 0.0 && b.splash < 0.0
+}
+
+/// What the pointer holds on the artery.
+@derive(Copy, Eq, Show)
+pub enum Grip { None, Head, From, To, Body { zoom: u64, at: f64 }, Start(u64), End(u64) }
+
+/// The shortest zoom, long enough to arrive and be seen.
+pub const MIN_ZOOM: f64 = 0.6
+
+/// Moves the zoom or the edge that `grip` holds to `t`, stopping at its neighbors and at `0..long`.
+pub fn drag_zoom(mut zooms: Vec<Zoom>, grip: Grip, t: f64, long: f64) {
+    let i = match grip {
+        .Start(i) | .End(i) => i
+        .Body { zoom, .. } => zoom
+        _ => return
+    }
+    if i >= zooms.len() { return }
+    let z = zooms[i]
+    let low = if i > 0 { zooms[i - 1].end } else { 0.0 }
+    let high = if i + 1 < zooms.len() { zooms[i + 1].start } else { long }
+    match grip {
+        // The neighbor has the last word: at the shortest length, rounding could push past it.
+        .Start(_) => zooms[i].start = std.num.max<f64>(std.num.min<f64>(t, z.end - MIN_ZOOM), low)
+        .End(_) => zooms[i].end = std.num.min<f64>(std.num.max<f64>(t, z.start + MIN_ZOOM), high)
+        .Body { at, .. } => {
+            let start = clamp(t - at, low, std.num.max<f64>(low, high - (z.end - z.start)))
+            zooms[i].start = start
+            zooms[i].end = std.num.min<f64>(start + (z.end - z.start), std.num.max<f64>(high, start))
+        }
+        _ => {}
+    }
+}

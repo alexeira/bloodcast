@@ -1,0 +1,481 @@
+/// What each window shows for a state.
+namespace bloodcast
+
+fn picture<M>(mut v: ui.View<M>, key: str, slot: u32, w: f32, h: f32) {
+    if ui.ExternalSlot.new(slot) is .Some(s) { v.image(key, ui.Size { w, h }, ui.ImageId.external(s)) }
+}
+
+/// `m:ss.t`
+pub fn clock(t: f64) -> str {
+    let tenths = (clamp(t, 0.0, 359999.0) * 10.0).to_u64()
+    let s = tenths / 10 % 60
+    "${tenths / 600}:${if s < 10 { "0" } else { "" }}$s.${tenths % 10}"
+}
+
+/// `x` with one decimal.
+pub fn tenth(x: f64) -> str {
+    let n = std.f64.round(x * 10.0).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+fn cut(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { out.push("…"); return out }
+        out.push_scalar(c)
+        i += 1
+    }
+    out
+}
+
+fn logo<M>(mut v: ui.View<M>, size: f32) {
+    let st = v.style(ui.Style { font: face(POSTER, size), color: .Some(rgb(RED)), pad: ui.Insets.zero(), text_trim: .Cap })
+    v.row("logo", ui.Box { w: .Hug, h: .Hug, gap: size * 0.34, align: .Center }) { v =>
+        picture(mut v, "mark", S_MARK, size * 1.35, size * 1.35)
+        v.text("name", "BLOODCAST", st)
+    }
+}
+
+/// Runs `body` in a box of `w` by `h` placed at `x`, `y` of the stack around it.
+@inline
+fn put<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<M>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { v => body(mut v) }
+}
+
+fn fill<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    if w < 0.5 || h < 0.5 { return }
+    let st = v.style(ui.Style { bg: .Some(color) })
+    put(mut v, key, x, y, w, h) { v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) }
+}
+
+/// Darkens everything in a `w` by `h` area except the hole.
+fn around<M>(mut v: ui.View<M>, w: f32, h: f32, hole: ui.Rect, color: ui.Color) {
+    let l = std.f32.clamp(hole.x, 0.0, w)
+    let t = std.f32.clamp(hole.y, 0.0, h)
+    let r = std.f32.clamp(hole.x + hole.w, 0.0, w)
+    let b = std.f32.clamp(hole.y + hole.h, 0.0, h)
+    fill(mut v, "above", 0.0, 0.0, w, t, color)
+    fill(mut v, "before", 0.0, t, l, b - t, color)
+    fill(mut v, "after", r, t, w - r, b - t, color)
+    fill(mut v, "below", 0.0, b, w, h - b, color)
+}
+
+pub const BAR_W: f32 = 456.0
+const BAR_H: f32 = 58.0
+const THUMB_W: f32 = 132.0
+const THUMB_H: f32 = 74.0
+const ROW_H: f32 = 122.0
+
+pub fn State.bar_height(s: State) -> f32 {
+    let rows = ((s.thumb_count() + 2) / 3).to_f32()
+    let more = if !s.allowed { 84.0 } else if s.tray { if rows == 0.0 { 46.0 } else { 18.0 + rows * ROW_H } } else if s.notice.len() > 0 { 34.0 } else { 0.0 }
+    BAR_H + more
+}
+
+/// `2026-12-24 16.50.12 Safari` as its app and its day and time.
+fn cast_words(name: str) -> (str, str) {
+    if name.len() < 21 || !name.is_ascii() { return (name.clone(), "") }
+    ("${name[20..]}", "${name[5..10]} ${name[11..13]}:${name[14..16]}")
+}
+
+fn draw_tray(s: State, mut v: ui.View<Msg>) {
+    if s.casts.len() == 0 {
+        v.row("empty", ui.Box { h: .Fixed(46.0), align: .Center }) { v => say_in(mut v, "none", "nothing recorded yet.", 13.0, DIM) }
+        return
+    }
+    v.spacer("top", .Fill, .Fixed(18.0))
+    for row in 0..(s.thumb_count() + 2) / 3 {
+        v.row_at("r", row, ui.Box { h: .Fixed(ROW_H), gap: 11.0 }) { v =>
+            for i in row * 3..std.num.min<u64>(row * 3 + 3, s.thumb_count()) {
+                let hot = v.is_hovered(v.id_at("t", i))
+                let edge = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: if hot { 2.0 } else { 1.0 }, border: .Some(rgb(if hot { RED } else { LINE })) })
+                let (name, day) = cast_words(s.casts[i].name)
+                v.col_at("t", i, ui.Box { w: .Fixed(THUMB_W), gap: 4.0 }) { v =>
+                    v.on_click(.Open(i))
+                    v.stack("p", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H) }) { v =>
+                        if i < s.thumbs { picture(mut v, "i", S_THUMB + i.to_u32(), THUMB_W, THUMB_H) }
+                        v.rect("e", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H), style: if i < s.thumbs { v.style(ui.Style { border_w: if hot { 2.0 } else { 1.0 }, border: .Some(rgb(if hot { RED } else { LINE })) }) } else { edge } })
+                    }
+                    say_in(mut v, "n", cut(name, 18), 11.0, if hot { WHITE } else { SOFT })
+                    say_in(mut v, "d", if hot { "open" } else { day.clone() }, 11.0, if hot { RED } else { DIM })
+                }
+            }
+        }
+    }
+}
+
+/// The controls the app opens with: choose what to record, or go back to a recording.
+fn draw_bar(s: State, mut v: ui.View<Msg>) {
+    let plate = v.style(ui.Style { bg: .Some(rgb(VOID)), radius: BAR_ROUND, border_w: 1.0, border: .Some(rgb(0x3a3532)), clip_children: true, pad: ui.Insets.xy(19.0, 0.0) })
+    v.col("bar", ui.Box { h: .Fill, style: plate }) { v =>
+        if !s.allowed {
+            v.col("ask", ui.Box { h: .Fixed(84.0), justify: .End, gap: 6.0 }) { v =>
+                say_in(mut v, "why", "macOS has not let bloodcast see the screen.", 13.0, WHITE)
+                v.row("how", ui.Box { align: .Center, gap: 10.0 }) { v =>
+                    say_in(mut v, "how", "allow it, then open the app again.", 13.0, DIM)
+                    link(mut v, "go", "System Settings ↗", 13.0, RED, .Allow)
+                }
+            }
+        } else if s.tray { draw_tray(s, mut v) } else if s.notice.len() > 0 {
+            v.row("notice", ui.Box { h: .Fixed(34.0), align: .End }) { v => say_in(mut v, "n", cut(s.notice, 52), 13.0, 0xff4057) }
+        }
+        v.row("row", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 22.0 }) { v =>
+            picture(mut v, "mark", S_MARK, 30.0, 30.0)
+            tab(mut v, "screen", "SCREEN", s.pick == .Some(.Display), .Choose(.Display))
+            tab(mut v, "window", "WINDOW", s.pick == .Some(.Window), .Choose(.Window))
+            tab(mut v, "area", "AREA", s.pick == .Some(.Area), .Choose(.Area))
+            v.space()
+            tab(mut v, "casts", "RECORDINGS", s.tray, .Tray)
+            link(mut v, "quit", "✕", 14.0, DIM, .Quit)
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Record)
+}
+
+fn mid<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, words: str, size: f32, color: u32) {
+    let w: f32 = 520.0
+    v.row(key, ui.Box { w: .Fixed(x + w / 2.0), h: .Fixed(y + size * 1.6), justify: .Center, pad: ui.Insets { left: x - w / 2.0, top: y, right: 0.0, bottom: 0.0 } }) { v => say_in(mut v, "t", words, size, color) }
+}
+
+/// The sheet over display `n`: everything steps back but the source under the pointer, and the drop waits on it.
+fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
+    if n >= s.screens.len() { return }
+    let d = s.screens[n].spot
+    let (w, h) = (d.w.to_f32(), d.h.to_f32())
+    v.stack("veil", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        let dark = ui.Color.from_rgb(0x000000, 0.52)
+        if s.target is .Some(t) {
+            let hole = ui.Rect.new((t.spot.x - d.x).to_f32(), (t.spot.y - d.y).to_f32(), t.spot.w.to_f32(), t.spot.h.to_f32())
+            around(mut v, w, h, hole, dark)
+            let free = t.kind is .Area
+            let edge = v.style(ui.Style { bg: .Some(if free { ui.Color.clear() } else { ui.Color.from_rgb(0x2a050c, 0.80) }), border_w: if s.locked { 3.0 } else { 1.5 }, border: .Some(rgb(RED)) })
+            // The part on this display only: a box that starts off screen would be pushed back in.
+            let (l, t0) = (std.f32.max(hole.x, 0.0), std.f32.max(hole.y, 0.0))
+            let (r, b) = (std.f32.min(hole.x + hole.w, w), std.f32.min(hole.y + hole.h, h))
+            if r > l && b > t0 {
+                put(mut v, "tint", l, t0, r - l, b - t0) { v => v.rect("r", ui.Box { w: .Fixed(r - l), h: .Fixed(b - t0), style: edge }) }
+                if free { put(mut v, "corners", l, t0, r - l, b - t0) { v => corners(mut v, "c", r - l, b - t0, 22.0, 5.0, WHITE) } }
+            }
+            let (x, y) = ((s.drop_x.x - d.x).to_f32(), (s.drop_y.x - d.y).to_f32())
+            if s.display_of(t.spot) != n {} else if !(s.reach is .None) {
+                let words = "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}"
+                let (cx, cy) = (hole.x + hole.w / 2.0, hole.y + hole.h / 2.0)
+                fill(mut v, "plate", cx - 58.0, cy - 15.0, 116.0, 30.0, rgb(VOID))
+                mid(mut v, "size", cx, cy - 11.0, words, 14.0, WHITE)
+            } else {
+                // Whatever is under the words may be busy, so they bring their own ground.
+                fill(mut v, "plate", x - 168.0, y + 68.0, 336.0, 80.0, ui.Color.from_rgb(VOID, 0.86))
+                put(mut v, "drop", std.f32.max(x - DROP / 2.0, 0.0), std.f32.max(y - DROP / 2.0, 0.0), DROP, DROP) { v => picture(mut v, "p", S_BLOB, DROP, DROP) }
+                mid(mut v, "name", x, y + 74.0, cut(t.name, 40), 17.0, WHITE)
+                mid(mut v, "size", x, y + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
+                mid(mut v, "how", x, y + 122.0, if s.near_on { "press to record. shift cmd 2 stops it." } else if s.locked || !(t.kind is .Window) { "press the drop to record" } else { "click the window to keep it" }, 13.0, if s.near_on { WHITE } else { 0xf4475f })
+            }
+        } else {
+            fill(mut v, "all", 0.0, 0.0, w, h, dark)
+            if s.pick == .Some(.Area) { mid(mut v, "ask", w / 2.0, h / 2.0 - 12.0, "drag over the part to record", 17.0, WHITE) }
+        }
+    }
+    v.on_input { move e =>
+        let (x, y) = (e.x.to_f64() + d.x, e.y.to_f64() + d.y)
+        match e.kind {
+            .Down { .. } => .Send(.Veil { touch: .Down, x, y })
+            .Move => .Send(.Veil { touch: .Move, x, y })
+            .Leave => .Send(.Veil { touch: .Leave, x, y })
+            .Up { .. } | .Cancel => .Send(.Veil { touch: .Up, x, y })
+            _ => .Pass
+        }
+    }
+}
+
+/// Corner marks just inside a `w` by `h` box.
+fn corners<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, arm: f32, thick: f32, color: u32) {
+    v.canvas_static(key, ui.Size { w, h }) { c =>
+        let st = ui.canvas.StrokeStyle { width: thick, ink: rgb(color) }
+        let k = thick / 2.0
+        let at: [(f32, f32, f32, f32); 4] = [(k, k, 1.0, 1.0), (w - k, k, -1.0, 1.0), (k, h - k, 1.0, -1.0), (w - k, h - k, -1.0, -1.0)]
+        for (x, y, dx, dy) in at {
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx * arm, y), st)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy * arm), st)
+        }
+    }
+}
+
+/// Room around a recorded area for its marks, which must not cover it.
+const RING: f32 = 8.0
+
+fn draw_ring(s: State, mut v: ui.View<Msg>) {
+    corners(mut v, "marks", s.area.w.to_f32() + 2.0 * RING, s.area.h.to_f32() + 2.0 * RING, 26.0, 3.0, RED)
+}
+
+/// The frame that aims a zoom by hand, over the resting picture.
+fn draw_aim(s: State, i: u64, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let (fx, fy, fw, fh) = s.frame_of(i)
+    let r = ui.Rect.new(fx.to_f32() * w, fy.to_f32() * h, fw.to_f32() * w, fh.to_f32() * h)
+    around(mut v, w, h, r, ui.Color.from_rgb(0x000000, 0.58))
+    let held = !(s.hold is .None)
+    let hot = held || (if s.over_frame is .Some(g) { !(g is .None) } else { false })
+    v.canvas("frame", ui.Size { w, h }) { mut c, _ =>
+        let thin = ui.canvas.StrokeStyle { width: if hot { 2.0 } else { 1.2 }, ink: rgb(RED) }
+        let bold = ui.canvas.StrokeStyle { width: if hot { 4.5 } else { 3.5 }, ink: rgb(WHITE) }
+        let (l, t, e, b) = (r.x + 1.0, r.y + 1.0, r.x + r.w - 1.0, r.y + r.h - 1.0)
+        let arm = std.f32.min(18.0, r.w / 4.0)
+        let corners: [(f32, f32, f32, f32); 4] = [(l, t, 1.0, 1.0), (e, t, -1.0, 1.0), (l, b, 1.0, -1.0), (e, b, -1.0, -1.0)]
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(e, t), thin)
+        c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(e, b), thin)
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(l, b), thin)
+        c.line(ui.canvas.Pt.new(e, t), ui.canvas.Pt.new(e, b), thin)
+        for (x, y, dx, dy) in corners {
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx * arm, y), bold)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy * arm), bold)
+        }
+        let (mx, my) = ((l + e) / 2.0, (t + b) / 2.0)
+        c.line(ui.canvas.Pt.new(mx - 7.0, my), ui.canvas.Pt.new(mx + 7.0, my), thin)
+        c.line(ui.canvas.Pt.new(mx, my - 7.0), ui.canvas.Pt.new(mx, my + 7.0), thin)
+    }
+}
+
+fn choice<T: std.Eq>(mut v: ui.View<Msg>, key: str, word: str, value: T, now: T, move msg: Msg) {
+    tab(mut v, key, word, value == now, move msg)
+}
+
+fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let cell = (w - 20.0) / 3.0
+    let tall = cell * 0.62
+    for row in 0..2u64 {
+        v.row_at("r", row, ui.Box { gap: 10.0 }) { v =>
+            for col in 0..3u64 {
+                let i = row * 3 + col
+                let on = s.project.look.background == i
+                let hot = v.is_hovered(v.id_at("b", i))
+                v.col_at("b", i, ui.Box { w: .Fixed(cell), gap: 6.0 }) { v =>
+                    v.on_click(.Backdrop(i))
+                    let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on { RED } else if hot { 0x767676 } else { LINE })) })
+                    v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
+                        picture(mut v, "p", S_SWATCH + i.to_u32(), cell, tall)
+                        v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
+                    }
+                    say_in(mut v, "n", BACKDROPS[i], 12.0, if on || hot { WHITE } else { DIM })
+                }
+            }
+        }
+    }
+    v.spacer("x", .Fill, .Fixed(2.0))
+    let l = s.project.look
+    dial(mut v, "pad", "margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32()) { x => .Turn { knob: .Padding, share: x } }
+    dial(mut v, "rad", "corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32()) { x => .Turn { knob: .Radius, share: x } }
+    dial(mut v, "sha", "shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32()) { x => .Turn { knob: .Shadow, share: x } }
+    v.spacer("y", .Fill, .Fixed(2.0))
+    v.row("shape", ui.Box { gap: 18.0 }) { v =>
+        choice(mut v, "wide", "16:9", l.shape, Shape.Wide, .Canvas(.Wide))
+        choice(mut v, "square", "1:1", l.shape, Shape.Square, .Canvas(.Square))
+        choice(mut v, "tall", "9:16", l.shape, Shape.Tall, .Canvas(.Tall))
+        choice(mut v, "same", "ORIGINAL", l.shape, Shape.Source, .Canvas(.Source))
+    }
+}
+
+fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let l = s.project.look
+    if s.zoom is .Some(i) && i < s.project.zooms.len() {
+        let z = s.project.zooms[i]
+        v.row("which", ui.Box { align: .Center, gap: 10.0 }) { v =>
+            stamp(mut v, "n", "ZOOM ${i + 1}", 13.0)
+            say_in(mut v, "t", "${clock(z.start)} to ${clock(z.end)}", 13.0, DIM)
+        }
+        dial(mut v, "depth", "zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32()) { x => .Turn { knob: .Depth, share: x } }
+        v.row("aim", ui.Box { gap: 18.0, align: .Center }) { v =>
+            say_in(mut v, "l", "camera", 13.0, SOFT)
+            v.space()
+            tab(mut v, "follow", "FOLLOW", !z.manual, .Manual(false))
+            tab(mut v, "manual", "MANUAL", z.manual, .Manual(true))
+        }
+        say_in(mut v, "hint", if z.manual { "drag the frame on the picture." } else { "it goes after the pointer." }, 12.0, DIM)
+        link(mut v, "cut", "remove this zoom", 13.0, RED, .CutZoom)
+    } else {
+        say_in(mut v, "none", "click a zoom to edit it, or", 13.0, DIM)
+        say_in(mut v, "none2", "its empty lane to add one.", 13.0, DIM)
+        link(mut v, "add", "add a zoom here", 13.0, RED, .AddZoom)
+    }
+    let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+    dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32()) { x => .Turn { knob: .Cursor, share: x } }
+    dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32()) { x => .Turn { knob: .Blur, share: x } }
+    v.row("splash", ui.Box { gap: 18.0, align: .Center }) { v =>
+        say_in(mut v, "l", "splash on click", 13.0, SOFT)
+        v.space()
+        tab(mut v, "on", "ON", l.splash, .Splash)
+        tab(mut v, "off", "OFF", !l.splash, .Splash)
+    }
+}
+
+fn draw_render_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let r = s.render
+    say_in(mut v, "a", "size", 13.0, DIM)
+    v.row("short", ui.Box { gap: 18.0 }) { v =>
+        choice(mut v, "1080", "1080P", r.short, 1080u64, .Short(1080))
+        choice(mut v, "1440", "1440P", r.short, 1440u64, .Short(1440))
+        choice(mut v, "2160", "4K", r.short, 2160u64, .Short(2160))
+    }
+    say_in(mut v, "b", "frames a second", 13.0, DIM)
+    v.row("fps", ui.Box { gap: 18.0 }) { v =>
+        choice(mut v, "60", "60", r.fps, 60u64, .Fps(60))
+        choice(mut v, "30", "30", r.fps, 30u64, .Fps(30))
+    }
+    say_in(mut v, "c", "format", 13.0, DIM)
+    v.row("codec", ui.Box { gap: 18.0 }) { v =>
+        choice(mut v, "hevc", "H.265 FASTEST", r.codec, Codec.Hevc, .Kind(.Hevc))
+        choice(mut v, "h264", "H.264", r.codec, Codec.H264, .Kind(.H264))
+    }
+    v.spacer("x", .Fill, .Fixed(4.0))
+    if s.job is .Some(_) {
+        let (share, seconds) = if s.job_state is .Some(.Running { share, seconds }) { (share, seconds) } else { (0.0f64, 0.0f64) }
+        bar(mut v, "bar", w, 13.0, share.to_f32(), false)
+        v.row("run", ui.Box { align: .Center }) { v =>
+            say_in(mut v, "p", "${(share * 100.0).to_u64()}%", 14.0, WHITE)
+            v.space()
+            if seconds > 0.3 { say_in(mut v, "x", "${tenth(share * s.job_length / seconds)}× real time", 13.0, DIM) }
+        }
+        link(mut v, "stop", "cancel", 13.0, RED, .Cancel)
+        return
+    }
+    stamp_button(mut v, "go", "RENDER", 15.0, true, .Render)
+    match s.job_state {
+        .Some(.Done { seconds, .. }) => {
+            v.row("done", ui.Box { align: .Center, gap: 9.0 }) { v =>
+                stamp(mut v, "s", "${tenth(s.job_length / seconds)}×", 13.0)
+                say_in(mut v, "t", "real time. took ${tenth(seconds)} s.", 13.0, WHITE)
+            }
+            link(mut v, "show", "show in Finder ↗", 13.0, RED, .Reveal)
+        }
+        .Some(.Failed(why)) => if why != "cancelled" { say_in(mut v, "bad", why, 13.0, 0xff4057) }
+        _ => {}
+    }
+}
+
+/// Words in the middle of a stretch of the zooms' lane.
+fn lane_word(mut v: ui.View<Msg>, key: str, i: u64, a: f32, b: f32, words: str, color: u32) {
+    v.row_at(key, i, ui.Box { w: .Fixed(b), h: .Fixed(LANE + 10.0), justify: .Center, pad: ui.Insets { left: a, top: LANE - 9.0, right: 0.0, bottom: 0.0 } }) { v =>
+        let st = ink(mut v, BOLD, 12.0, color)
+        v.text("t", words, st)
+    }
+}
+
+fn draw_edit(s: State, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)) })
+    v.col("edit", ui.Box { h: .Fill, style: ground }) { v =>
+        v.row("top", ui.Box { h: .Fixed(TOP), align: .Center, gap: 16.0, pad: ui.Insets { left: 88.0, top: 0.0, right: 22.0, bottom: 20.0 } }) { v =>
+            v.row("back", ui.Box { w: .Hug, align: .Center }) { v =>
+                v.on_click(.Home)
+                logo(mut v, 19.0)
+            }
+            say_in(mut v, "name", cut(s.project.take.name, 40), 13.0, DIM)
+            v.space()
+            if s.notice.len() > 0 { say_in(mut v, "notice", s.notice, 13.0, 0xff4057) }
+        }
+        v.row("mid", ui.Box { h: .Fill }) { v =>
+            let (w, h) = s.stage_size()
+            v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                let aiming = s.aiming()
+                v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+                    picture(mut v, "p", S_STAGE, w, h)
+                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) }
+                }
+                if aiming is .Some(_) {
+                    v.on_input { move e =>
+                        let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
+                        match e.kind {
+                            .Down { .. } => .Send(.Aim { touch: .Down, x, y })
+                            .Move => .Send(.Aim { touch: .Move, x, y })
+                            .Up { .. } | .Cancel => .Send(.Aim { touch: .Up, x, y })
+                            .Leave => .Send(.Aim { touch: .Leave, x, y })
+                            _ => .Pass
+                        }
+                    }
+                } else { v.on_click(.Play) }
+            }
+            let inner = SIDE - 44.0
+            v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 16.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 30.0, bottom: 10.0 } }) { v =>
+                v.row("tabs", ui.Box { gap: 20.0 }) { v =>
+                    tab(mut v, "a", "BACKDROP", s.panel == 0, .Panel(0))
+                    tab(mut v, "b", "CAMERA", s.panel == 1, .Panel(1))
+                    tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2))
+                }
+                v.spacer("gap", .Fill, .Fixed(2.0))
+                match s.panel {
+                    0 => draw_backdrop_panel(s, mut v, inner)
+                    1 => draw_camera_panel(s, mut v, inner)
+                    _ => draw_render_panel(s, mut v, inner)
+                }
+            }
+        }
+        v.row("run", ui.Box { h: .Fixed(FOOT - VEIN_H - 12.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(MARGIN, 0.0) }) { v =>
+            link(mut v, "play", if s.player.playing { "pause" } else { "play" }, 14.0, RED, .Play)
+            say_in(mut v, "at", clock(s.head), 14.0, WHITE)
+            say_in(mut v, "of", "/ ${clock(s.project.take.duration)}", 14.0, DIM)
+            v.space()
+            let n = s.project.zooms.len()
+            say_in(mut v, "sum", "${n} ${if n == 1 { "zoom" } else { "zooms" }} · keeps ${tenth(s.project.to - s.project.from)} s", 13.0, DIM)
+        }
+        v.stack("artery", ui.Box { h: .Fixed(VEIN_H) }) { v =>
+            picture(mut v, "vein", S_VEIN, s.win.w, VEIN_H)
+            for i in 0..s.project.zooms.len() {
+                let z = s.project.zooms[i]
+                let a = s.vein_x(z.start)
+                let b = s.vein_x(z.end)
+                if b - a < 58.0 { continue }
+                let words = if b - a > 128.0 { if z.manual { "${tenth(z.scale)}× manual" } else { "${tenth(z.scale)}× follow" } } else { "${tenth(z.scale)}×" }
+                lane_word(mut v, "z", i, a, b, words, 0xfff1ee)
+            }
+            if s.ghost() is .Some((from, to)) { lane_word(mut v, "ghost", 0, s.vein_x(from), s.vein_x(to), "+ zoom", 0xf4475f) }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(.Vein { touch: .Down, x: e.x, y: e.y })
+                .Move => .Send(.Vein { touch: .Move, x: e.x, y: e.y })
+                .Up { .. } | .Cancel => .Send(.Vein { touch: .Up, x: e.x, y: e.y })
+                .Leave => .Send(.Vein { touch: .Leave, x: e.x, y: e.y })
+                _ => .Pass
+            }
+        }
+        v.spacer("end", .Fill, .Fixed(12.0))
+    }
+    v.key(.Space, ui.Mods {}, .Play)
+    v.key(.Left, ui.Mods {}, .Nudge(-1.0 / 60.0))
+    v.key(.Right, ui.Mods {}, .Nudge(1.0 / 60.0))
+    v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
+    v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
+    v.key(.Backspace, ui.Mods {}, .CutZoom)
+    v.key(.Char { ch: 'z' }, ui.Mods {}, .AddZoom)
+    v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Render)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Home)
+}
+
+const HUD_W: f32 = 232.0
+const HUD_H: f32 = 60.0
+const BAR_ROUND: f32 = 14.0
+
+fn draw_hud(s: State, mut v: ui.View<Msg>) {
+    let plate = v.style(ui.Style { bg: .Some(rgb(VOID)), radius: 14.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true, pad: ui.Insets { left: 6.0, top: 0.0, right: 18.0, bottom: 0.0 } })
+    v.row("hud", ui.Box { h: .Fill, align: .Center, gap: 8.0, style: plate }) { v =>
+        picture(mut v, "drop", S_HUD, 48.0, 48.0)
+        if s.screen is .Counting {
+            say_in(mut v, "n", "${s.count}", 20.0, WHITE)
+        } else {
+            say_in(mut v, "t", clock(s.elapsed), 16.0, WHITE)
+        }
+        v.space()
+        link(mut v, "stop", if s.screen is .Counting { "cancel" } else { "stop" }, 14.0, RED, .Stop)
+    }
+}
+
+pub fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
+    match win {
+        .Hud => draw_hud(s, mut v)
+        .Main => if s.screen is .Edit { draw_edit(s, mut v) }
+        .Bar => draw_bar(s, mut v)
+        .Veil(n) => draw_veil(s, n, mut v)
+        .Ring => draw_ring(s, mut v)
+    }
+    v.key(.Hotkey { id: 1 }, ui.Mods {}, .Toggle)
+}

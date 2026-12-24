@@ -1,0 +1,597 @@
+/// Records a display or a window to a movie, and the pointer beside it.
+///
+/// ScreenCaptureKit hands frames to a serial queue, where they go straight to the hardware encoder
+/// without a copy. The pointer is polled on its own queue, so it needs no Input Monitoring permission.
+/// Both clocks are the host clock, which is what lines them up.
+namespace bloodcast
+
+pub const MOVIE: str = "screen.mp4"
+const POINTER_HZ: u64 = 120
+/// Two hours of pointer movement. Untouched pages of the buffer cost nothing.
+const MAX_POINTS: u64 = 864_000
+const MAX_CLICKS: u64 = 20_000
+const MAX_LOOKS: u64 = 20_000
+const MAX_SHAPES: u64 = 24
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SourceKind { Display, Window, Area }
+
+@derive(Eq, Show)
+pub struct Source {
+    pub kind: SourceKind
+    /// The window, or the display. An area names the display it is on.
+    pub id: u32
+    pub name: str
+    pub detail: str
+    pub w: u64
+    pub h: u64
+    /// Where an area is, in points from the top left of the main display.
+    pub area: Spot = Spot {}
+}
+
+/// Written by the frame queue.
+@derive(Copy) @repr(C)
+struct Film {
+    writer: u64
+    input: u64
+    first_ns: i64
+    last_ns: i64
+    frames: u64
+    dropped: u64
+    failed: u64
+}
+
+/// Written by the pointer queue.
+@derive(Copy) @repr(C)
+struct Trail {
+    points: u64
+    count: u64
+    clicks: u64
+    click_count: u64
+    seen: u64
+    ticks: u64
+    looks: u64
+    look_count: u64
+    shapes: u64
+    shape_count: u64
+    window: u64
+    x: f64
+    y: f64
+    left: f64
+    top: f64
+    w: f64
+    h: f64
+}
+
+@derive(Copy) @repr(C)
+struct Mark { t: i64, x: f64, y: f64 }
+
+/// A pointer image seen while recording: its picture, and its size and hot spot in points.
+@derive(Copy) @repr(C)
+struct Picture { image: u64, w: f64, h: f64, hot_x: f64, hot_y: f64 }
+
+@derive(Copy) @repr(C)
+struct Swap { t: i64, shape: u64 }
+
+pub struct Recorder {
+    priv stream: Obj
+    priv output: Obj
+    priv timer: Obj
+    priv frames_q: Obj
+    priv pointer_q: Obj
+    priv film: std.ffi.MutPtr<Film>
+    priv trail: std.ffi.MutPtr<Trail>
+    pub dir: str
+    pub name: str
+    pub w: u64
+    pub h: u64
+    pub scale: f64
+    pub started_ns: i64
+}
+
+/// Everything a recording leaves behind apart from its movie.
+@derive(std.Json)
+pub struct Take {
+    pub name: str
+    pub w: u64
+    pub h: u64
+    /// Pixels per point of the recorded screen.
+    pub scale: f64
+    pub duration: f64
+    pub frames: u64
+    pub dropped: u64
+    pub samples: Vec<Sample>
+    pub clicks: Vec<Sample>
+    pub cursors: Vec<Cursor>
+    pub looks: Vec<CursorChange>
+}
+
+/// A pointer image, saved as `cursor-N.png`. Sizes are in points.
+@derive(Copy, std.Json)
+pub struct Cursor { pub w: f64, pub h: f64, pub hot_x: f64, pub hot_y: f64 }
+
+@derive(Copy, std.Json)
+pub struct CursorChange { pub t: f64, pub cursor: u64 }
+
+@c_fn("bloodcast_on_sample")
+pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
+    provide { std.Unsafe, Mac } {
+        if kind != 0 || Mac.sample_image(sample) is .None { return }
+        let at: u64 = 0
+        let _ = Mac.ivar_get(this, c"film", mut at)
+        let cell = std.ffi.MutPtr.from_raw<Film>(at)
+        let film = cell.read()
+        if film.failed != 0 { return }
+        let pts = Mac.sample_pts(sample)
+        if film.first_ns == 0 {
+            Mac.writer_open(Obj { raw: film.writer }, pts)
+            film.first_ns = pts.to_ns()
+        }
+        let input = Obj { raw: film.input }
+        if !Mac.input_ready(input) {
+            film.dropped += 1
+        } else if Mac.input_append(input, sample) {
+            film.frames += 1
+            film.last_ns = pts.to_ns()
+        } else {
+            film.failed = 1
+        }
+        cell.write(film)
+    }
+}
+
+/// The current bounds of window `id`, which may move or resize while it is recorded.
+fn window_bounds(id: u32) -> Option<objc.CgRect> needs { Mac, std.Unsafe } {
+    let list = Mac.window_info(8, id) ?? return .None
+    defer Mac.release(list)
+    let info = Mac.first(list) ?? return .None
+    let bounds = Mac.dict_get(info, constant(c"kCGWindowBounds")) ?? return .None
+    let r = objc.CgRect.zero()
+    if Mac.rect_from(bounds, mut r) { .Some(r) } else { .None }
+}
+
+/// A window as it lies on the desktop, in points from the top left of the main display.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub fn Spot.holds(s: Spot, x: f64, y: f64) -> bool { x >= s.x && y >= s.y && x < s.x + s.w && y < s.y + s.h }
+
+fn spot(r: objc.CgRect) -> Spot { Spot { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height } }
+
+@derive(Eq)
+pub struct Seen { pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
+
+fn info_number(info: Obj, key: std.ffi.CStr) -> i64 needs { Mac, std.Unsafe } {
+    if Mac.dict_get(info, constant(key)) is .Some(n) { Mac.number(n) } else { -1 }
+}
+
+/// The app windows on the desktop, frontmost first, without our own.
+pub fn windows_now() -> Vec<Seen> needs { Mac, std.Unsafe } {
+    let out: Vec<Seen> = []
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let list = Mac.window_info(17, 0) ?? return out
+    defer Mac.release(list)
+    let me = Mac.getpid().to_i64()
+    for i in 0..Mac.count(list) {
+        let info = Mac.at(list, i)
+        let pid = info_number(info, c"kCGWindowOwnerPID")
+        if info_number(info, c"kCGWindowLayer") != 0 || pid == me { continue }
+        let bounds = Mac.dict_get(info, constant(c"kCGWindowBounds")) ?? continue
+        let r = objc.CgRect.zero()
+        if !Mac.rect_from(bounds, mut r) || r.size.width < 160.0 || r.size.height < 120.0 { continue }
+        let name = if Mac.dict_get(info, constant(c"kCGWindowOwnerName")) is .Some(n) { string_of(n) } else { "" }
+        if name.is_empty() { continue }
+        out.push(Seen { id: info_number(info, c"kCGWindowNumber").to_u32(), pid: pid.to_i32(), name, spot: spot(r) })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct Screenful { pub id: u32, pub spot: Spot }
+
+/// The displays in use, the main one first.
+pub fn screens() -> Vec<Screenful> needs { Mac, std.Unsafe } {
+    let ids = std.ffi.MutPtr.from_raw<u32>(Mac.calloc(16, 4))
+    defer Mac.free(ids.raw())
+    let count: u32 = 0
+    let _ = Mac.display_list(16, ids, mut count)
+    [Screenful { id: ids.read_at(i), spot: spot(Mac.display_bounds(ids.read_at(i))) } for i in 0..count.to_u64()]
+}
+
+/// The sharpest picture the system has of the current pointer, added to `shapes` when it is new.
+fn note_shape(mut trail: Trail, t: i64) needs { Mac, std.Unsafe } {
+    let c = Mac.cursor_now(Mac.NSCursor()) ?? return
+    let image = Mac.cursor_image(c) ?? return
+    let hot = Mac.cursor_hot(c)
+    let size = Mac.image_size(image)
+    let shapes = std.ffi.MutPtr.from_raw<Picture>(trail.shapes)
+    let found = trail.shape_count
+    for i in 0..trail.shape_count {
+        let s = shapes.read_at(i)
+        if s.w == size.width && s.h == size.height && s.hot_x == hot.x && s.hot_y == hot.y { found = i }
+    }
+    if found == trail.shape_count {
+        if found == MAX_SHAPES { return }
+        let reps = Mac.image_reps(image)
+        let best = NONE
+        let tall: i64 = 0
+        for i in 0..Mac.count(reps) {
+            let rep = Mac.at(reps, i)
+            if Mac.rep_height(rep) > tall {
+                tall = Mac.rep_height(rep)
+                best = rep
+            }
+        }
+        if best == NONE { return }
+        let picture = Mac.rep_image(best) ?? return
+        shapes.write_at(found, Picture { image: Mac.retain(picture).raw, w: size.width, h: size.height, hot_x: hot.x, hot_y: hot.y })
+        trail.shape_count += 1
+    }
+    let looks = std.ffi.MutPtr.from_raw<Swap>(trail.looks)
+    if trail.look_count == MAX_LOOKS || trail.look_count > 0 && looks.read_at(trail.look_count - 1).shape == found { return }
+    looks.write_at(trail.look_count, Swap { t, shape: found })
+    trail.look_count += 1
+}
+
+@c_fn("bloodcast_on_pointer")
+pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac } {
+        let cell = std.ffi.MutPtr.from_raw<Trail>(ctx.raw())
+        let trail = cell.read()
+        let e = Mac.event_new(.None) ?? return
+        let p = Mac.event_point(e)
+        Mac.release(e)
+        let t = now_ns()
+        if trail.window != 0 && trail.ticks % 6 == 0 {
+            pooled() {
+                if window_bounds(trail.window.to_u32()) is .Some(r) {
+                    trail.left = r.origin.x
+                    trail.top = r.origin.y
+                    trail.w = r.size.width
+                    trail.h = r.size.height
+                }
+            }
+        }
+        if trail.ticks % 10 == 0 { pooled() { note_shape(mut trail, t) } }
+        trail.ticks += 1
+        let x = (p.x - trail.left) / trail.w
+        let y = (p.y - trail.top) / trail.h
+        if x != trail.x || y != trail.y || trail.count == 0 {
+            let points = std.ffi.MutPtr.from_raw<Mark>(trail.points)
+            if trail.count + 2 < MAX_POINTS {
+                // A pause is stored as its two ends, or playback would drift through it.
+                if trail.count > 0 && t - points.read_at(trail.count - 1).t > 20_000_000 {
+                    points.write_at(trail.count, Mark { t: t - 8_000_000, x: trail.x, y: trail.y })
+                    trail.count += 1
+                }
+                points.write_at(trail.count, Mark { t, x, y })
+                trail.count += 1
+            }
+            trail.x = x
+            trail.y = y
+        }
+        // The system's own press counter catches clicks shorter than one poll.
+        let presses = (Mac.event_count(0, 1) + Mac.event_count(0, 3)).to_u64()
+        if presses != trail.seen {
+            if trail.click_count < MAX_CLICKS && x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 {
+                std.ffi.MutPtr.from_raw<Mark>(trail.clicks).write_at(trail.click_count, Mark { t, x, y })
+                trail.click_count += 1
+            }
+            trail.seen = presses
+        }
+        cell.write(trail)
+    }
+}
+
+/// Asks ScreenCaptureKit what can be recorded. The caller releases the result.
+fn shareable() -> Obj needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(2, 8))
+    defer Mac.free(cell.raw())
+    let done = Mac.sema_new(0)
+    let block = Mac.content_block() { content, err =>
+        if content is .Some(c) { cell.write(Mac.retain(c).raw) }
+        if err is .Some(e) { cell.write_at(1, Mac.retain(e).raw) }
+        let _ = Mac.sema_signal(done)
+    }
+    defer objc.once_block_release(move block)
+    Mac.content_get(Mac.SCShareableContent(), true, true, block)
+    let _ = Mac.sema_wait(done, std.u64.MAX)
+    if cell.read() == 0 { fail fault("could not list the screen", .Some(Obj { raw: cell.read_at(1) })) }
+    Obj { raw: cell.read() }
+}
+
+fn display_pixels(id: u32, fallback: objc.CgRect) -> (u64, u64) needs { Mac } {
+    match Mac.display_mode(id) {
+        .Some(m) => {
+            let size = (Mac.mode_width(m), Mac.mode_height(m))
+            Mac.release(m)
+            size
+        }
+        .None => (fallback.size.width.to_u64(), fallback.size.height.to_u64())
+    }
+}
+
+/// The displays and ordinary app windows that can be recorded, displays first.
+pub fn sources() -> Vec<Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let out: Vec<Source> = []
+    let content = shareable()?
+    defer Mac.release(content)
+    let list = Mac.displays(content)
+    for i in 0..Mac.count(list) {
+        let d = Mac.at(list, i)
+        let id = Mac.display_id(d)
+        let (w, h) = display_pixels(id, Mac.frame(d))
+        let name = if Mac.count(list) == 1 { "Entire screen" } else { "Display ${i + 1}" }
+        out.push(Source { kind: .Display, id, name, detail: "${w}×${h}", w, h })
+    }
+    let me = Mac.getpid()
+    let windows = Mac.windows(content)
+    for i in 0..Mac.count(windows) {
+        let w = Mac.at(windows, i)
+        let app = Mac.owner(w) ?? continue
+        let r = Mac.frame(w)
+        if Mac.window_layer(w) != 0 || Mac.process_id(app) == me || r.size.width < 160.0 || r.size.height < 120.0 { continue }
+        let title = if Mac.title(w) is .Some(t) { string_of(t) } else { "" }
+        let owner = string_of(Mac.app_name(app))
+        if owner.is_empty() { continue }
+        out.push(Source {
+            kind: .Window, id: Mac.window_id(w), name: owner
+            detail: if title.is_empty() { "${r.size.width.to_u64()}×${r.size.height.to_u64()}" } else { title }
+            w: r.size.width.to_u64(), h: r.size.height.to_u64()
+        })
+    }
+    out
+}
+
+fn even(x: f64) -> u64 { x.to_u64() / 2 * 2 }
+
+/// H.265 settings for a source kept only to be edited: many bits, and a key frame every half second
+/// so that seeking and parallel export have somewhere to start.
+fn film_settings(w: u64, h: u64) -> Obj needs { Mac, std.Unsafe } {
+    let color = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(color, constant(c"AVVideoColorPrimaries_ITU_R_709_2"), constant(c"AVVideoColorPrimariesKey"))
+    Mac.dict_set(color, constant(c"AVVideoTransferFunction_ITU_R_709_2"), constant(c"AVVideoTransferFunctionKey"))
+    Mac.dict_set(color, constant(c"AVVideoYCbCrMatrix_ITU_R_709_2"), constant(c"AVVideoYCbCrMatrixKey"))
+    let rate = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(rate, int(std.num.max<u64>(w * h * 12, 12_000_000)), constant(c"AVVideoAverageBitRateKey"))
+    Mac.dict_set(rate, int(30), constant(c"AVVideoMaxKeyFrameIntervalKey"))
+    Mac.dict_set(rate, yes(false), constant(c"AVVideoAllowFrameReorderingKey"))
+    Mac.dict_set(rate, int(60), constant(c"AVVideoExpectedSourceFrameRateKey"))
+    let s = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(s, constant(c"AVVideoCodecTypeHEVC"), constant(c"AVVideoCodecKey"))
+    Mac.dict_set(s, int(w), constant(c"AVVideoWidthKey"))
+    Mac.dict_set(s, int(h), constant(c"AVVideoHeightKey"))
+    Mac.dict_set(s, color, constant(c"AVVideoColorPropertiesKey"))
+    Mac.dict_set(s, rate, constant(c"AVVideoCompressionPropertiesKey"))
+    s
+}
+
+fn output_class() -> Class needs { Mac } {
+    if Mac.class_named(c"BloodcastOutput") is .Some(c) { return c }
+    let c = Mac.class_pair(Mac.NSObject(), c"BloodcastOutput", 0)
+    let _ = Mac.class_ivar(c, c"film", 8, 3, c"^v")
+    let _ = Mac.sample_method(c, Mac.sel(c"stream:didOutputSampleBuffer:ofType:"), Mac.on_sample_ptr(), c"v@:@@q")
+    Mac.class_register(c)
+    c
+}
+
+/// Waits for a stream call's completion handler and turns its error into a `Fault`.
+fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
+    defer Mac.free(cell.raw())
+    let done = Mac.sema_new(0)
+    let block = Mac.done_block() { err =>
+        if err is .Some(e) { cell.write(Mac.retain(e).raw) }
+        let _ = Mac.sema_signal(done)
+    }
+    defer objc.once_block_release(move block)
+    if start { Mac.stream_start(stream, block) } else { Mac.stream_stop(stream, block) }
+    let _ = Mac.sema_wait(done, Mac.time_after(0, 10_000_000_000))
+    if cell.read() != 0 { fail fault(doing, .Some(Obj { raw: cell.read() })) }
+}
+
+/// The part of display `on` that `area` covers, moved to whole pixels and even sizes so that no pixel is resampled.
+pub fn whole_pixels(area: Spot, on: Spot, scale: f64) -> (f64, f64, f64, f64) {
+    let left = clamp(std.f64.round((area.x - on.x) * scale), 0.0, on.w * scale)
+    let top = clamp(std.f64.round((area.y - on.y) * scale), 0.0, on.h * scale)
+    let w = even(clamp(std.f64.round(area.w * scale), 0.0, on.w * scale - left)).to_f64()
+    let h = even(clamp(std.f64.round(area.h * scale), 0.0, on.h * scale - top)).to_f64()
+    (on.x + left / scale, on.y + top / scale, w / scale, h / scale)
+}
+
+/// Starts recording `source` into the existing folder `dir`.
+pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let content = shareable()?
+    defer Mac.release(content)
+
+    let filter = NONE
+    let bounds = objc.CgRect.zero()
+    let size: (u64, u64) = (0, 0)
+    let crop: Option<objc.CgRect> = .None
+    match source.kind {
+        .Display | .Area => {
+            // Our own windows never appear in the movie, including ones opened later.
+            let mine = Mac.array_new(Mac.NSMutableArray())
+            let apps = Mac.applications(content)
+            for i in 0..Mac.count(apps) {
+                if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(mine, Mac.at(apps, i)) }
+            }
+            let list = Mac.displays(content)
+            for i in 0..Mac.count(list) {
+                let d = Mac.at(list, i)
+                if Mac.display_id(d) != source.id { continue }
+                filter = Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, mine, Mac.array_new(Mac.NSMutableArray()))
+                bounds = Mac.display_bounds(source.id)
+                size = display_pixels(source.id, bounds)
+                if source.kind is .Area {
+                    let scale = size.0.to_f64() / bounds.size.width
+                    let on = spot(bounds)
+                    let (x, y, w, h) = whole_pixels(source.area, on, scale)
+                    size = ((w * scale).to_u64(), (h * scale).to_u64())
+                    bounds = objc.CgRect.new(x, y, w, h)
+                    crop = .Some(objc.CgRect.new(x - on.x, y - on.y, w, h))
+                }
+            }
+        }
+        .Window => {
+            let list = Mac.windows(content)
+            for i in 0..Mac.count(list) {
+                let win = Mac.at(list, i)
+                if Mac.window_id(win) != source.id { continue }
+                filter = Mac.filter_window(Mac.alloc(Mac.SCContentFilter()), win)
+                bounds = Mac.frame(win)
+                let scale = Mac.filter_scale(filter).to_f64()
+                size = (even(bounds.size.width * scale), even(bounds.size.height * scale))
+            }
+        }
+    }
+    let (w, h) = size
+    if filter == NONE || w < 16 || h < 16 { fail Fault { why: "${source.name} is no longer on screen" } }
+    defer Mac.release(filter)
+
+    let cfg = Mac.new(Mac.SCStreamConfiguration())
+    defer Mac.release(cfg)
+    Mac.cfg_width(cfg, w)
+    Mac.cfg_height(cfg, h)
+    if crop is .Some(r) { Mac.cfg_crop(cfg, r) }
+    Mac.cfg_cursor(cfg, false)
+    Mac.cfg_format(cfg, 0x34323076)
+    Mac.cfg_depth(cfg, 8)
+    Mac.cfg_matrix(cfg, constant(c"kCGDisplayStreamYCbCrMatrix_ITU_R_709_2"))
+    Mac.cfg_space(cfg, constant(c"kCGColorSpaceSRGB"))
+    Mac.cfg_no_shadow(cfg, true)
+    Mac.cfg_interval(cfg, CMTime { value: 1, timescale: 60, flags: 1, epoch: 0 })
+
+    let err: u64 = 0
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/$MOVIE"), constant(c"AVFileTypeMPEG4"), mut err) ?? NONE
+    if writer == NONE { fail fault("could not create the movie", .Some(Obj { raw: err })) }
+    let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(film_settings(w, h)))
+    Mac.input_live(input, true)
+    Mac.writer_add(writer, input)
+    if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
+
+    let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
+    film.write(Film { writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
+    let output = Mac.new(output_class())
+    let _ = Mac.ivar_set(output, c"film", film.raw())
+    let frames_q = Mac.queue_new(c"bloodcast.frames", .None)
+    let stream = Mac.stream_init(Mac.alloc(Mac.SCStream()), filter, cfg, .None)
+    if !Mac.stream_output(stream, output, 0, frames_q, mut err) { fail fault("could not read the screen", .Some(Obj { raw: err })) }
+
+    let trail = std.ffi.MutPtr.from_raw<Trail>(Mac.calloc(1, std.mem.size_of<Trail>()))
+    trail.write(Trail {
+        points: Mac.calloc(MAX_POINTS, std.mem.size_of<Mark>()), count: 0
+        clicks: Mac.calloc(MAX_CLICKS, std.mem.size_of<Mark>()), click_count: 0
+        looks: Mac.calloc(MAX_LOOKS, std.mem.size_of<Swap>()), look_count: 0
+        shapes: Mac.calloc(MAX_SHAPES, std.mem.size_of<Picture>()), shape_count: 0
+        seen: (Mac.event_count(0, 1) + Mac.event_count(0, 3)).to_u64(), ticks: 0
+        window: if source.kind is .Window { source.id.to_u64() } else { 0 }
+        x: 0.0, y: 0.0, left: bounds.origin.x, top: bounds.origin.y, w: bounds.size.width, h: bounds.size.height
+    })
+    let pointer_q = Mac.queue_new(c"bloodcast.pointer", .None)
+    let timer = Mac.source_new(std.ffi.Ptr.from_raw<u8>(Mac.dlsym(-2, c"_dispatch_source_type_timer")), 0, 0, pointer_q)
+    Mac.source_context(timer, trail.raw())
+    Mac.source_handler(timer, Mac.on_pointer_ptr())
+    Mac.source_timer(timer, Mac.time_after(0, 0), 1_000_000_000 / POINTER_HZ, 500_000)
+
+    stream_call("could not start recording", stream, true)?
+    Mac.source_resume(timer)
+    Recorder {
+        stream, output, timer, frames_q, pointer_q, film, trail, dir: dir.clone(), name: source.name.clone(), w, h
+        scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
+    }
+}
+
+fn marks(at: u64, count: u64, zero: i64, duration: f64) -> Vec<Sample> needs { std.Unsafe } {
+    let from = std.ffi.MutPtr.from_raw<Mark>(at)
+    let out: Vec<Sample> = Vec.with_capacity(count)
+    for i in 0..count {
+        let m = from.read_at(i)
+        let t = (m.t - zero).to_f64() / 1_000_000_000.0
+        if t <= duration { out.push(Sample { t, x: m.x, y: m.y }) }
+    }
+    out
+}
+
+/// Writes the pointer images into `dir` and lists them with their first appearances.
+fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<Cursor>, Vec<CursorChange>) needs { Mac, std.Unsafe } {
+    let shapes = std.ffi.MutPtr.from_raw<Picture>(trail.shapes)
+    let cursors: Vec<Cursor> = []
+    for i in 0..trail.shape_count {
+        let s = shapes.read_at(i)
+        let image = Obj { raw: s.image }
+        if Mac.png_new(file_url("$dir/cursor-$i.png"), text("public.png"), 1, .None) is .Some(d) {
+            Mac.png_add(d, image, .None)
+            let _ = Mac.png_finish(d)
+            Mac.release(d)
+        }
+        Mac.release(image)
+        cursors.push(Cursor { w: s.w, h: s.h, hot_x: s.hot_x, hot_y: s.hot_y })
+    }
+    let looks = std.ffi.MutPtr.from_raw<Swap>(trail.looks)
+    let changes: Vec<CursorChange> = []
+    for i in 0..trail.look_count {
+        let l = looks.read_at(i)
+        changes.push(CursorChange { t: (l.t - zero).to_f64() / 1_000_000_000.0, cursor: l.shape })
+    }
+    (cursors, changes)
+}
+
+/// Stops recording and finishes the movie.
+pub fn Recorder.stop(r: Recorder) -> Take needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let end = now_ns()
+    Mac.source_cancel(r.timer)
+    drain(r.pointer_q, std.ffi.Ptr.from_raw<u8>(r.trail.raw()))
+    let stopped = try stream_call("could not stop recording", r.stream, false)
+    drain(r.frames_q, std.ffi.Ptr.from_raw<u8>(r.film.raw()))
+    let film = r.film.read()
+    let trail = r.trail.read()
+    defer {
+        Mac.free(trail.points)
+        Mac.free(trail.clicks)
+        Mac.free(trail.looks)
+        Mac.free(trail.shapes)
+        Mac.free(r.trail.raw())
+        Mac.free(r.film.raw())
+        Mac.release(r.stream)
+        Mac.release(r.output)
+        Mac.release(Obj { raw: film.input })
+        Mac.release(Obj { raw: film.writer })
+    }
+    let writer = Obj { raw: film.writer }
+    if film.failed != 0 { fail fault("the encoder stopped", Mac.error(writer)) }
+    if film.frames == 0 {
+        Mac.writer_cancel(writer)
+        stopped?
+        fail Fault { why: "the screen sent no frames" }
+    }
+    // A still screen sends nothing, so the last frame has to be held until the end.
+    let last = std.num.max<i64>(end, film.last_ns + 16_666_667)
+    Mac.input_finish(Obj { raw: film.input })
+    Mac.writer_close(writer, CMTime.ns(last))
+    finish(writer)?
+    let duration = (last - film.first_ns).to_f64() / 1_000_000_000.0
+    let (cursors, looks) = save_cursors(trail, r.dir, film.first_ns)
+    Take {
+        name: r.name.clone(), w: r.w, h: r.h, scale: r.scale, duration
+        frames: film.frames, dropped: film.dropped
+        samples: marks(trail.points, trail.count, film.first_ns, duration)
+        clicks: marks(trail.clicks, trail.click_count, film.first_ns, duration)
+        cursors, looks
+    }
+}
+
+/// Completes `writer`, waiting for its file to be whole.
+pub fn finish(writer: Obj) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+    let done = Mac.sema_new(0)
+    let block = Mac.finish_block() { let _ = Mac.sema_signal(done) }
+    defer objc.once_block_release(move block)
+    Mac.writer_finish(writer, block)
+    let _ = Mac.sema_wait(done, std.u64.MAX)
+    if Mac.status(writer) != 2 { fail fault("could not finish the movie", Mac.error(writer)) }
+}
