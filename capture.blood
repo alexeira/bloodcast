@@ -13,8 +13,8 @@ const MAX_CLICKS: u64 = 20_000
 const MAX_LOOKS: u64 = 20_000
 const MAX_SHAPES: u64 = 24
 const FRAME_NS: i64 = 16_666_667
-/// Percent of the moving frames. An M3 with a 120 Hz screen misses 3 to 4 in ordinary use.
-const LOSS_TOLD: u64 = 7
+/// Seconds the picture has to stop for before anyone notices.
+const STOP_SEEN: f64 = 0.1
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SourceKind { Display, Window, Area }
@@ -35,7 +35,15 @@ pub struct Source {
 /// ScreenCaptureKit calls once per frame even when nothing moved, and goes silent when it has no surface
 /// left to draw on. That silence is the only trace of a frame the encoder was too late for.
 @derive(Copy) @repr(C)
-struct Pace { last_ns: i64 = 0, moving: u64 = 0 }
+struct Pace {
+    last_ns: i64 = 0
+    moving: u64 = 0
+    /// Until when the movie shows what the screen does.
+    true_ns: i64 = 0
+    /// The longest time it did not.
+    stop_at: i64 = 0
+    stop_ns: i64 = 0
+}
 
 /// Notes a call at `now` and returns the frames lost just before it. `moving` says whether it brought a picture.
 fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
@@ -47,12 +55,25 @@ fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
     lost
 }
 
-/// What to tell about a recording that lost frames, or nothing when it is too little to see.
-pub fn loss(frames: u64, dropped: u64, w: u64, h: u64) -> str {
-    let all = frames + dropped
-    if dropped < 10 || dropped * 100 < all * LOSS_TOLD { return "" }
-    if w * h > 3840 * 2160 { return "$dropped of $all frames were lost. try a window or an area." }
-    "this Mac could not keep up: $dropped of $all frames were lost."
+/// Notes a picture that reached the movie.
+fn Pace.show(mut p: Pace, now: i64) {
+    if p.true_ns != 0 && now - p.true_ns > p.stop_ns {
+        p.stop_at = p.true_ns
+        p.stop_ns = now - p.true_ns
+    }
+    p.true_ns = now
+}
+
+/// Notes that the screen has not changed, so what the movie shows is still right.
+fn Pace.rest(mut p: Pace, now: i64) { p.true_ns = now }
+
+/// The longest time the picture stopped while the screen moved, in seconds of the recording.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f64 = 0.0, pub lasts: f64 = 0.0 }
+
+/// What to tell about a recording, or nothing when nobody would see it.
+pub fn stutter(s: Stop) -> str {
+    if s.lasts < STOP_SEEN { "" } else { "a short stutter at ${clock(s.at)}." }
 }
 
 /// Written by the frame queue.
@@ -153,6 +174,7 @@ pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
         let moving = Mac.sample_image(sample) is .Some(_)
         film.dropped += film.pace.lost(pts.to_ns(), moving)
         if !moving {
+            film.pace.rest(pts.to_ns())
             cell.write(film)
             return
         }
@@ -166,6 +188,7 @@ pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
         } else if Mac.input_append(input, sample) {
             film.frames += 1
             film.last_ns = pts.to_ns()
+            film.pace.show(film.last_ns)
         } else {
             film.failed = 1
         }
@@ -574,7 +597,7 @@ fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<Cursor>, Vec<CursorCh
 }
 
 /// Stops recording and finishes the movie.
-pub fn Recorder.stop(r: Recorder) -> Take needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn Recorder.stop(r: Recorder) -> (Take, Stop) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let end = now_ns()
@@ -610,13 +633,14 @@ pub fn Recorder.stop(r: Recorder) -> Take needs { Mac, std.Unsafe, objc.BlockSys
     finish(writer)?
     let duration = (last - film.first_ns).to_f64() / 1_000_000_000.0
     let (cursors, looks) = save_cursors(trail, r.dir, film.first_ns)
-    Take {
+    let stop = Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
+    (Take {
         name: r.name.clone(), w: r.w, h: r.h, scale: r.scale, duration
         frames: film.frames, dropped: film.dropped
         samples: marks(trail.points, trail.count, film.first_ns, duration)
         clicks: marks(trail.clicks, trail.click_count, film.first_ns, duration)
         cursors, looks
-    }
+    }, stop)
 }
 
 /// Completes `writer`, waiting for its file to be whole.

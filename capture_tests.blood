@@ -22,10 +22,38 @@ test "a still screen loses nothing, however long it says nothing" {
     assert filmed([(0.0, true), (2000.0, false), (2016.7, true)]) == 0
 }
 
-test "only a loss worth seeing is told, with its size" {
-    assert loss(600, 0, 5120, 2880) == ""
-    assert loss(576, 24, 1920, 1080) == ""
-    assert loss(20, 5, 1920, 1080) == ""
-    assert loss(519, 81, 1920, 1080) == "this Mac could not keep up: 81 of 600 frames were lost."
-    assert loss(519, 81, 5120, 2880) == "81 of 600 frames were lost. try a window or an area."
+/// Films calls of `(ms, moving, written)` and returns the longest stop: when it began and how long it was, in ms.
+fn stopped(calls: Vec<(f64, bool, bool)>) -> (f64, f64) {
+    let pace = Pace {}
+    for (ms, moving, written) in calls {
+        let now = (ms * 1_000_000.0).to_i64() + 5_000_000_000
+        if !moving { pace.rest(now) } else if written { pace.show(now) }
+    }
+    if pace.stop_ns == 0 { return (0.0, 0.0) }
+    ((pace.stop_at - 5_000_000_000).to_f64() / 1_000_000.0, pace.stop_ns.to_f64() / 1_000_000.0)
+}
+
+test "the longest stop of a moving picture is kept, with the moment it began" {
+    assert stopped([(0.0, true, true), (20.0, true, true), (320.0, true, true), (340.0, true, true), (500.0, true, true)]) == (20.0, 300.0)
+}
+
+test "frames the encoder refused stop the picture as much as silence does" {
+    assert stopped([(0.0, true, true), (20.0, true, false), (40.0, true, false), (200.0, true, true)]) == (0.0, 200.0)
+}
+
+test "a still screen is not a stop, however long it lasts" {
+    assert stopped([(0.0, true, true), (20.0, false, false), (3000.0, false, false), (3020.0, true, true)]) == (3000.0, 20.0)
+}
+
+test "only a stop that can be seen is told, with its place on the timeline" {
+    assert stutter(Stop {}) == ""
+    assert stutter(Stop { at: 3.0, lasts: 0.05 }) == ""
+    assert stutter(Stop { at: 12.34, lasts: 0.4 }) == "a short stutter at 0:12.3."
+}
+
+test "many single losses spread over a recording are not told" {
+    let calls: Vec<(f64, bool, bool)> = []
+    for i in 0..300 { calls.push((i.to_f64() * 16.667, true, i % 14 != 7)) }
+    let (_, ms) = stopped(calls)
+    assert ms < 40.0 && stutter(Stop { at: 1.0, lasts: ms / 1000.0 }) == ""
 }

@@ -96,7 +96,8 @@ The Mac's video encoder is the limit. `ffmpeg` with VideoToolbox takes 3.3 s and
 frames, and more encoders at once are no faster on this chip. Composing costs the GPU 0.8 ms a frame at 1080p.
 
 It limits recording too. An M3 keeps up with a 4K screen at 60 fps, but loses about one frame in ten of a 5K one in
-constant motion. The editor tells you when a recording lost frames; a window or an area is lighter than the whole screen.
+constant motion. A window or an area is lighter than the whole screen. If the picture stops for a tenth of a second or
+more, the editor says when.
 
 ## How it is built
 

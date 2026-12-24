@@ -16,8 +16,8 @@ report. The `cast.json` of a recording holds your pointer and clicks, and no pic
 For anything larger than a fix, open an issue first, so nobody builds what will not be merged. These are what the
 project weighs a change against:
 
-- **Recording keeps up, and says when it could not.** Nothing runs on the frame queue that can wait. What the Mac
-  still loses is counted, and the editor tells it.
+- **Recording keeps up, and says when it could not.** Nothing runs on the frame queue that can wait. If the
+  picture still stops long enough to be seen, the editor says when.
 - **Rendering stays at the speed of the video encoder.** A change to `export.blood`, `gpu.blood` or `shader.blood`
   comes with its time before and after.
 - **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that Blood does not ship.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1-alpha
+
+- Speaks up about a recording only when the picture visibly stopped, and says when. Single lost frames, which nobody
+  sees, no longer raise a warning.
+- Builds from source on a Mac that never had Blood's packages.
+
 ## 0.1.0-alpha
 
 The first public version.
