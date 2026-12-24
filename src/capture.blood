@@ -36,6 +36,8 @@ pub struct Source {
 /// left to draw on. That silence is the only trace of a frame the encoder was too late for.
 @derive(Copy) @repr(C)
 struct Pace {
+    /// Not zero for a window: there ScreenCaptureKit is often silent just because nothing changed, so silence tells nothing.
+    mute: u64 = 0
     last_ns: i64 = 0
     moving: u64 = 0
     /// Until when the movie shows what the screen does.
@@ -49,7 +51,7 @@ struct Pace {
 fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
     // A quarter of a frame of slack: a 120 Hz screen alternates between 17 and 25 ms.
     let beats = (now - p.last_ns + FRAME_NS / 4) / FRAME_NS
-    let lost = if p.moving != 0 && moving && beats > 1 { (beats - 1).to_u64() } else { 0 }
+    let lost = if p.mute == 0 && p.moving != 0 && moving && beats > 1 { (beats - 1).to_u64() } else { 0 }
     p.last_ns = now
     p.moving = if moving { 1 } else { 0 }
     lost
@@ -57,7 +59,7 @@ fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
 
 /// Notes a picture that reached the movie.
 fn Pace.show(mut p: Pace, now: i64) {
-    if p.true_ns != 0 && now - p.true_ns > p.stop_ns {
+    if p.mute == 0 && p.true_ns != 0 && now - p.true_ns > p.stop_ns {
         p.stop_at = p.true_ns
         p.stop_ns = now - p.true_ns
     }
@@ -530,7 +532,7 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
 
     let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
-    film.write(Film { pace: Pace {}, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
+    film.write(Film { pace: Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
     let output = Mac.new(output_class())
     let _ = Mac.ivar_set(output, c"film", film.raw())
     let frames_q = Mac.queue_new(c"bloodcast.frames", .None)
@@ -633,7 +635,9 @@ pub fn Recorder.stop(r: Recorder) -> (Take, Stop) needs { Mac, std.Unsafe, objc.
     finish(writer)?
     let duration = (last - film.first_ns).to_f64() / 1_000_000_000.0
     let (cursors, looks) = save_cursors(trail, r.dir, film.first_ns)
-    let stop = Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
+    let stop = if film.pace.stop_ns == 0 { Stop {} } else {
+        Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
+    }
     (Take {
         name: r.name.clone(), w: r.w, h: r.h, scale: r.scale, duration
         frames: film.frames, dropped: film.dropped
