@@ -8,7 +8,16 @@ commit. Only the latest version gets fixes.
 
 - It records only between the countdown and the stop, and only what you pointed at.
 - Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`. They are not encrypted.
-- It never opens a network connection, and it does not read the keyboard: only its own shortcuts.
+- It does not read the keyboard: only its own shortcuts.
+- The app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
+  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none.
+
+## Updates
+
+`release.sh` describes each version in `update.json`, with the size and SHA-256 of the download, and signs it with a P-256
+key. The app holds the public half and checks, with Apple's Security framework, the signature, the size, the digest and
+the code signature of what arrived. Then it exchanges both versions in one step, so a failure leaves the old one whole.
+A version that is not newer is never installed.
 
 ## Known limits
 

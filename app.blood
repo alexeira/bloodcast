@@ -69,6 +69,8 @@ pub enum Msg {
     Render
     Cancel
     Reveal
+    Update
+    News
     Tick
 }
 
@@ -179,13 +181,14 @@ pub struct State {
     /// The app's icon, small, for the bar and the editor.
     pub mark: Obj = NONE
     pub touring: bool = false
+    pub update: Updates = Updates {}
 }
 
 /// The source under the pointer, and where it is.
 @derive(Eq)
 pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
 
-pub bundle Native = { std.Unsafe, Mac, Gpu, Cinema, Plasma, Reel, Work, objc.BlockSys, objc.DarwinBlockRuntime }
+pub bundle Native = { std.Unsafe, Mac, Gpu, Cinema, Plasma, Reel, Work, Vault, objc.BlockSys, objc.DarwinBlockRuntime }
 
 fn home_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Movies/Bloodcast") }
 
@@ -199,10 +202,10 @@ fn casts() -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
     [Cast { name: "${n[0..n.len() - 5]}", dir: std.path.join(root, n) } for n in names]
 }
 
-pub fn State.new() -> State needs { Mac, Gpu, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn State.new() -> State needs { Mac, Vault, Gpu, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
     let renderer = Renderer.new()?
     let living = Living.new(renderer)?
-    let s = State { renderer: move renderer, living: move living, casts: casts() }
+    let s = State { renderer: move renderer, living: move living, casts: casts(), update: Updates.new() }
     s.allowed = Mac.screen_allowed()
     s.screens = screens()
     s
@@ -710,7 +713,7 @@ pub fn State.turn(mut s: State, k: Knob, share: f64) {
 }
 
 pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { Mac, Gpu, Cinema, Reel, Work, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
+    needs { Mac, Gpu, Cinema, Reel, Work, Vault, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
     match msg {
         .Tick => {}
         .Size(info) => { s.win = info; s.dirty = true }
@@ -857,6 +860,10 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.job = .Some(Job.start(s.project, s.dir, "$out.part", s.render))
         }
         .Cancel => if s.job is .Some(j) { j.cancel() }
+        .Update => s.update.accept()
+        .News => if s.update.release is .Some(r) {
+            let _ = Mac.open_url(Mac.workspace(Mac.NSWorkspace()), Mac.url(Mac.NSURL(), text("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")))
+        }
         .Reveal => if s.job_out.len() > 0 {
             let list = Mac.array_new(Mac.NSMutableArray())
             Mac.array_add(list, file_url(s.job_out))
@@ -914,3 +921,6 @@ fn State.flowing(s: State) -> bool {
 }
 
 pub fn State.thumb_count(s: State) -> u64 { std.num.min<u64>(s.casts.len(), TRAY) }
+
+/// Whether an installed update can start now: nothing is being chosen, recorded, edited or rendered.
+pub fn State.free_to_restart(s: State) -> bool { s.update.phase is .Installed && s.screen is .Home && s.pick is .None && s.job is .None }

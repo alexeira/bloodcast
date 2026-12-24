@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+
+repo=alexeira/bloodcast
+keys=${BLOODCAST_KEYS:-$HOME/Library/Application Support/bloodcast-release}
+feed=${BLOODCAST_FEED:-https://github.com/$repo/releases/latest/download}
+version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
+build=${BLOODCAST_BUILD:-$(date +%Y%m%d.%H%M)}
+out=dist/$version
+publish=false
+[ "${1:-}" = --publish ] && publish=true
+
+stop() {
+  echo "release: $*" >&2
+  exit 1
+}
+
+refuse_to_publish_half_done_work() {
+  [ -z "$(git status --porcelain)" ] || stop "there are changes without a commit"
+  [ "$(git branch --show-current)" = main ] || stop "releases come from main"
+  gh release view "v$version" -R "$repo" >/dev/null 2>&1 && stop "v$version is already published" || true
+}
+
+sign_the_app() {
+  security unlock-keychain -p "$(cat "$keys/keychain-password")" "$keys/signing.keychain-db"
+  identity=$(openssl x509 -in "$keys/app-cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+  BLOODCAST_FEED=$feed BLOODCAST_BUILD=$build BLOODCAST_KEYCHAIN=$keys/signing.keychain-db ./bundle.sh "$identity"
+  codesign --verify --deep --strict Bloodcast.app
+}
+
+describe_and_sign_the_release() {
+  printf '{"version":"%s","build":%s,"sha256":"%s","size":%s,"macos":%s}' \
+    "$version" "$(echo "$build" | tr -d .)" "$(shasum -a 256 "$out/Bloodcast.zip" | cut -d' ' -f1)" \
+    "$(stat -f %z "$out/Bloodcast.zip")" "$(plutil -extract LSMinimumSystemVersion raw Bloodcast.app/Contents/Info.plist | cut -d. -f1)" \
+    >"$out/update.json"
+  openssl dgst -sha256 -sign "$keys/update-key.pem" -out "$out/update.json.sig" "$out/update.json"
+  published_key=$(sed -n 's/^const UPDATE_KEY: str = "\(.*\)"$/\1/p' update.blood)
+  [ "$published_key" = "$(cat "$keys/update-key.pub.hex")" ] || stop "the app trusts another key than the one that signs"
+}
+
+notes_of_this_version() {
+  awk -v heading="## $version" '$0 == heading { inside = 1; next } /^## / { inside = 0 } inside' CHANGELOG.md
+}
+
+[ -f "$keys/update-key.pem" ] || stop "the keys are not in $keys"
+[ -n "$(notes_of_this_version)" ] || stop "write what is new in CHANGELOG.md, under \"## $version\""
+$publish && refuse_to_publish_half_done_work
+./check.sh >/dev/null || stop "check.sh does not pass"
+
+rm -rf "$out"
+mkdir -p "$out"
+sign_the_app
+ditto -c -k --keepParent Bloodcast.app "$out/Bloodcast.zip"
+describe_and_sign_the_release
+notes_of_this_version >"$out/notes.md"
+
+if ! $publish; then
+  echo "rehearsed in $out. Nothing was published; add --publish for that"
+  exit 0
+fi
+
+git tag -a "v$version" -m "Bloodcast $version"
+git push origin main "v$version"
+gh release create "v$version" -R "$repo" --title "Bloodcast $version" --notes-file "$out/notes.md" --latest \
+  "$out/Bloodcast.zip" "$out/update.json" "$out/update.json.sig"
+echo "published: https://github.com/$repo/releases/tag/v$version"

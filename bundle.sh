@@ -1,11 +1,17 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+
 app=Bloodcast.app
 ad_hoc=-
 signing_identity=${1:-$ad_hoc}
-build_that_refreshes_the_icon_cache=$(date +%Y%m%d.%H%M)
+signing_keychain=${BLOODCAST_KEYCHAIN:-}
+update_feed_only_in_official_builds=${BLOODCAST_FEED:-}
+version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
+build_that_refreshes_the_icon_cache=${BLOODCAST_BUILD:-$(date +%Y%m%d.%H%M)}
 any_apple_silicon=generic
+oldest_macos=15
+
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 BLOOD_CPU=$any_apple_silicon blood build -o "$app/Contents/MacOS/Bloodcast"
@@ -19,24 +25,29 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Bloodcast.icns"
 
-cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleName</key><string>Bloodcast</string>
-<key>CFBundleIdentifier</key><string>dev.bloodcast.app</string>
-<key>CFBundleExecutable</key><string>Bloodcast</string>
-<key>CFBundleIconFile</key><string>Bloodcast</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>$build_that_refreshes_the_icon_cache</string>
-<key>LSMinimumSystemVersion</key><string>15.0</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>NSScreenCaptureUsageDescription</key><string>Bloodcast records the screen or window you choose. Recordings stay on this Mac.</string>
-</dict></plist>
-PLIST
+plist=$app/Contents/Info.plist
+set_plist() {
+  /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$plist" >/dev/null
+}
+set_plist CFBundleName string Bloodcast
+set_plist CFBundleIdentifier string dev.bloodcast.app
+set_plist CFBundleExecutable string Bloodcast
+set_plist CFBundleIconFile string Bloodcast
+set_plist CFBundlePackageType string APPL
+set_plist CFBundleShortVersionString string "${version%%-*}"
+set_plist CFBundleVersion string "$build_that_refreshes_the_icon_cache"
+set_plist LSMinimumSystemVersion string "$oldest_macos.0"
+set_plist NSHighResolutionCapable bool true
+set_plist NSScreenCaptureUsageDescription string "Bloodcast records the screen or window you choose. Recordings stay on this Mac."
+if [ -n "$update_feed_only_in_official_builds" ]; then
+  set_plist BloodcastFeed string "$update_feed_only_in_official_builds"
+fi
 
-codesign --force --sign "$signing_identity" "$app"
+if [ -n "$signing_keychain" ]; then
+  codesign --force --sign "$signing_identity" --keychain "$signing_keychain" "$app"
+else
+  codesign --force --sign "$signing_identity" "$app"
+fi
 echo "built $app"
 if [ "$signing_identity" = "$ad_hoc" ]; then
   echo "signed ad hoc: macOS will ask for the screen recording permission again"

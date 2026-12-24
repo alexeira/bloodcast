@@ -20,7 +20,7 @@ project weighs a change against:
 - **Rendering stays at the speed of the video encoder.** A change to `export.blood`, `gpu.blood` or `shader.blood`
   comes with its time before and after.
 - **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that Blood does not ship.
-- **It stays on the Mac.** No account, no network, no telemetry.
+- **It stays on the Mac.** No account and no telemetry. The look for updates is the only connection there will be.
 
 ## Setting up
 

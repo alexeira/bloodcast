@@ -17,19 +17,41 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 - **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
-- **Stays on your Mac.** No account, no network, no telemetry.
+- **Stays on your Mac.** No account and no telemetry. The app you download asks GitHub once a day whether there is a
+  newer version, and you can [turn that off](#updates). The one you build never connects to anything.
 
 ## Try it
 
-There are no downloads yet. With [Blood](https://github.com/anomalyco/blood) installed, on Apple Silicon and macOS 15 or later:
+Download `Bloodcast.zip` from the [latest release](https://github.com/alexeira/bloodcast/releases/latest), open it and move
+Bloodcast to Applications. It needs Apple Silicon and macOS 15 or later. The alpha is not notarized by Apple, so macOS
+blocks it until you say it is fine:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Bloodcast.app
+```
+
+macOS asks for the screen recording permission the first time. Allow it, then open the app again.
+
+### Updates
+
+When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
+the app before anything is replaced. To stop looking for them:
+
+```sh
+defaults write dev.bloodcast.app SkipUpdateCheck -bool true
+```
+
+### Build it yourself
+
+With [Blood](https://github.com/anomalyco/blood) installed:
 
 ```sh
 git clone https://github.com/alexeira/bloodcast && cd bloodcast
 ./bundle.sh && open Bloodcast.app
 ```
 
-macOS asks for the screen recording permission the first time. Allow it, then open the app again. The build has no
-Apple certificate, so macOS ties that permission to one exact build. After building again, clear it and allow it once more:
+Without a signing certificate macOS ties the screen permission to one exact build. After building again, clear it and
+allow it once more:
 
 ```sh
 tccutil reset ScreenCapture dev.bloodcast.app
@@ -81,6 +103,7 @@ and Metal directly. Windows and text come from Blood's `ui` package, which has O
 | `living.blood` | the timeline, artery and zooms, and the drop |
 | `app.blood`, `view.blood`, `ink.blood`, `run.blood` | state, windows, widgets, loop |
 | `tour.blood` | drives the real interface from a script, without showing a window |
+| `update.blood`, `release.sh` | signed updates, and how they are made |
 
 ```sh
 ./check.sh    # what CI runs
@@ -90,7 +113,7 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Sound, webcam, cuts in the middle, a signed download.
+Sound, webcam, cuts in the middle, an app notarized by Apple.
 
 ## Contributing
 

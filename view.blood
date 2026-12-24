@@ -63,14 +63,17 @@ fn around<M>(mut v: ui.View<M>, w: f32, h: f32, hole: ui.Rect, color: ui.Color) 
 
 pub const BAR_W: f32 = 456.0
 const BAR_H: f32 = 58.0
+const UPDATE_H: f32 = 40.0
 const THUMB_W: f32 = 132.0
 const THUMB_H: f32 = 74.0
 const ROW_H: f32 = 122.0
 
+fn State.tells_of_update(s: State) -> bool { !s.tray && !(s.update.phase is .Quiet) }
+
 pub fn State.bar_height(s: State) -> f32 {
     let rows = ((s.thumb_count() + 2) / 3).to_f32()
     let more = if !s.allowed { 84.0 } else if s.tray { if rows == 0.0 { 46.0 } else { 18.0 + rows * ROW_H } } else if s.notice.len() > 0 { 34.0 } else { 0.0 }
-    BAR_H + more
+    BAR_H + more + (if s.tells_of_update() { UPDATE_H } else { 0.0 })
 }
 
 /// `2026-12-24 16.50.12 Safari` as its app and its day and time.
@@ -105,10 +108,33 @@ fn draw_tray(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_update(u: Updates, mut v: ui.View<Msg>) {
+    let version = if u.release is .Some(r) { r.version.clone() } else { "" }
+    v.row("update", ui.Box { h: .Fixed(UPDATE_H), align: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { v =>
+        match u.phase {
+            .Found => {
+                say_in(mut v, "what", "${cut(version, 16)} is out", 13.0, WHITE)
+                link(mut v, "news", "what is new ↗", 13.0, DIM, .News)
+                v.space()
+                link(mut v, "go", "update", 13.0, RED, .Update)
+            }
+            .Installing => say_in(mut v, "what", "updating to ${cut(version, 16)}. it will open again.", 13.0, SOFT)
+            .Installed => say_in(mut v, "what", "updated. opening again.", 13.0, SOFT)
+            .Failed(why) => {
+                say_in(mut v, "what", cut(why, 40), 13.0, 0xff4057)
+                v.space()
+                link(mut v, "go", "try again", 13.0, RED, .Update)
+            }
+            .Quiet => {}
+        }
+    }
+}
+
 /// The controls the app opens with: choose what to record, or go back to a recording.
 fn draw_bar(s: State, mut v: ui.View<Msg>) {
     let plate = v.style(ui.Style { bg: .Some(rgb(VOID)), radius: BAR_ROUND, border_w: 1.0, border: .Some(rgb(0x3a3532)), clip_children: true, pad: ui.Insets.xy(19.0, 0.0) })
     v.col("bar", ui.Box { h: .Fill, style: plate }) { v =>
+        if s.tells_of_update() { draw_update(s.update, mut v) }
         if !s.allowed {
             v.col("ask", ui.Box { h: .Fixed(84.0), justify: .End, gap: 6.0 }) { v =>
                 say_in(mut v, "why", "macOS has not let bloodcast see the screen.", 13.0, WHITE)
