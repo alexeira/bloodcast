@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 
 app=${1:?usage: ./disk-image.sh APP OUT.dmg}
 out=${2:?usage: ./disk-image.sh APP OUT.dmg}
-volume_name_that_the_layout_remembers=Bloodcast
+volume_name_that_the_layout_remembers="Install Bloodcast"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
