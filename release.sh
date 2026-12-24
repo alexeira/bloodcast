@@ -29,14 +29,21 @@ sign_the_app() {
   codesign --verify --deep --strict Bloodcast.app
 }
 
+check_that_every_copy_of_the_key_is_the_same() {
+  published_key=$(sed -n 's/^const UPDATE_KEY: str = "\(.*\)"$/\1/p' update.blood)
+  [ "$published_key" = "$(cat "$keys/update-key.pub.hex")" ] || stop "the app trusts another key than the one that signs"
+  sed -n '/^public_key=/,/END PUBLIC KEY/p' install.sh | sed "s/^public_key='//; s/'$//" >"$out/key.pub"
+  openssl dgst -sha256 -verify "$out/key.pub" -signature "$out/update.json.sig" "$out/update.json" >/dev/null ||
+    stop "install.sh trusts another key than the one that signs"
+  rm "$out/key.pub"
+}
+
 describe_and_sign_the_release() {
   printf '{"version":"%s","build":%s,"sha256":"%s","size":%s,"macos":%s}' \
     "$version" "$(echo "$build" | tr -d .)" "$(shasum -a 256 "$out/Bloodcast.zip" | cut -d' ' -f1)" \
     "$(stat -f %z "$out/Bloodcast.zip")" "$(plutil -extract LSMinimumSystemVersion raw Bloodcast.app/Contents/Info.plist | cut -d. -f1)" \
     >"$out/update.json"
   openssl dgst -sha256 -sign "$keys/update-key.pem" -out "$out/update.json.sig" "$out/update.json"
-  published_key=$(sed -n 's/^const UPDATE_KEY: str = "\(.*\)"$/\1/p' update.blood)
-  [ "$published_key" = "$(cat "$keys/update-key.pub.hex")" ] || stop "the app trusts another key than the one that signs"
 }
 
 notes_of_this_version() {
@@ -52,7 +59,9 @@ rm -rf "$out"
 mkdir -p "$out"
 sign_the_app
 ditto -c -k --keepParent Bloodcast.app "$out/Bloodcast.zip"
+./disk-image.sh Bloodcast.app "$out/Bloodcast.dmg"
 describe_and_sign_the_release
+check_that_every_copy_of_the_key_is_the_same
 notes_of_this_version >"$out/notes.md"
 
 if ! $publish; then
@@ -63,5 +72,5 @@ fi
 git tag -a "v$version" -m "Bloodcast $version"
 git push origin main "v$version"
 gh release create "v$version" -R "$repo" --title "Bloodcast $version" --notes-file "$out/notes.md" --latest \
-  "$out/Bloodcast.zip" "$out/update.json" "$out/update.json.sig"
+  "$out/Bloodcast.dmg" "$out/Bloodcast.zip" "$out/update.json" "$out/update.json.sig"
 echo "published: https://github.com/$repo/releases/tag/v$version"

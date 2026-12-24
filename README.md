@@ -22,13 +22,19 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 
 ## Try it
 
-Download `Bloodcast.zip` from the [latest release](https://github.com/alexeira/bloodcast/releases/latest), open it and move
-Bloodcast to Applications. It needs Apple Silicon and macOS 15 or later. The alpha is not notarized by Apple, so macOS
-blocks it until you say it is fine:
+It needs Apple Silicon and macOS 15 or later. In a terminal:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/Bloodcast.app
+curl -fsSL https://raw.githubusercontent.com/alexeira/bloodcast/main/install.sh | sh
 ```
+
+![A drop falls in the terminal and spells the name](assets/install.webp)
+
+It checks the signature of the release and moves the app to Applications. [Read it first](install.sh) if you like.
+
+Or download [Bloodcast.dmg](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast.dmg) and drag the app to
+Applications. The alpha is not notarized by Apple, so macOS blocks it the first time you open it this way: allow it in
+System Settings → Privacy & Security → Open Anyway.
 
 macOS asks for the screen recording permission the first time. Allow it, then open the app again.
 
@@ -104,6 +110,7 @@ and Metal directly. Windows and text come from Blood's `ui` package, which has O
 | `app.blood`, `view.blood`, `ink.blood`, `run.blood` | state, windows, widgets, loop |
 | `tour.blood` | drives the real interface from a script, without showing a window |
 | `update.blood`, `release.sh` | signed updates, and how they are made |
+| `install.sh`, `disk-image.sh` | the two ways to install it |
 
 ```sh
 ./check.sh    # what CI runs

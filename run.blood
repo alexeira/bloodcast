@@ -75,6 +75,20 @@ fn State.paint_drop(mut s: State, mut w: ui.Window, calm: bool) needs { Native, 
     bind(mut w, S_BLOB, target)
 }
 
+/// Draws the drop while it falls, and its splash once it lands.
+fn State.paint_welcome(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, ui.MacUnsafeHost } fails { Fault } {
+    let .Some(t) = s.welcomed_for() else { return }
+    if t < LANDS {
+        let target = s.blob.take(px(DROP, 2.0), px(DROP, 2.0))?
+        s.living.blob(s.renderer, target, Drop { w: DROP, h: DROP, scale: 2.0, time: s.time.to_f32(), py: (t / LANDS).to_f32(), near: 0.3, bare: 1.0 })?
+        bind(mut w, S_BLOB, target)
+        return
+    }
+    let target = s.stage.take(px(WELCOME_W, 2.0), px(SPLASH_H, 2.0))?
+    s.living.splash(s.renderer, target, Fall { w: WELCOME_W, h: SPLASH_H, scale: 2.0, t: (t - LANDS).to_f32(), bar_w: BAR_W, bar_h: s.bar_height(), middle: SPLASH_H * 0.72 })?
+    bind(mut w, S_SPLASH, target)
+}
+
 /// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
 fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs } fails { Fault } {
     let i = s.thumbs
@@ -167,12 +181,19 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Mac, std.Unsafe } {
     let main = Mac.display_bounds(Mac.main_display())
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
+    if s.welcomed_for() is .Some(_) && s.screen is .Home {
+        sh.window_with(.Welcome, "Bloodcast welcome", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: WELCOME_W, h: main.size.height.to_f32() }
+            origin: .Some(ui.app.Point { x: (main.size.width.to_f32() - WELCOME_W) / 2.0, y: 0.0 })
+            ignores_mouse: true
+        } })
+    }
     if s.screen is .Home {
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: BAR_W, h: tall }
             // A new height moves the window's foot, so the origin has to differ to be applied again.
             origin: .Some(ui.app.Point { x: (main.size.width.to_f32() - BAR_W) / 2.0, y: 96.0 + tall / 4096.0 })
-            focus: .Activating
+            focus: .Activating, visible: s.bar_shows()
         } })
         sh.on_close(.Quit)
     }
@@ -251,6 +272,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let bar_dressed = false
     let hud_dressed = false
     let pointed = false
+    if !touring && first_launch() && !calm { s.welcome = .Some(DESKTOP_SETTLES) }
     let painted = -1.0
     let marked: Option<Win> = .None
     while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { win, s, mut v => draw(win, s, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) {
@@ -271,7 +293,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let at: Win = match s.screen {
             .Counting | .Recording => .Hud
             .Edit => .Main
-            .Home => if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
+            .Home => if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
         }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar) && marked != .Some(at) {
@@ -292,13 +314,14 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
+                    .Welcome => s.paint_welcome(mut w)?
                     .Bar => if s.tray && s.thumbs < s.thumb_count() { s.paint_thumb(mut w)? }
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }
         if broken.len() > 0 { fail Fault { why: broken } }
         if !touring {
-            bar_dressed = s.screen is .Home && (bar_dressed || dress("Bloodcast controls", 26))
+            bar_dressed = s.bar_shows() && (bar_dressed || dress("Bloodcast controls", 26))
             hud_dressed = busy && (hud_dressed || dress("Recording", 26))
             if closing() && s.screen is .Edit { s.leave() }
         }
@@ -315,6 +338,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             let _ = r.with_window(on) { mut w => next = tour.go(s, w) }
             match next {
                 .More => {}
+                .Welcome => s.welcome = .Some(s.time)
                 .Done => { if s.stale { s.save() }; return 0 }
                 .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
                 .Shoot(path) => if r.find_slot(on) is .Some(ix) {

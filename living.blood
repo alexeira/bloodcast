@@ -14,6 +14,7 @@ struct Vein {
 };
 struct Swell { float start, end, scale, lit; };
 struct Drop { float w, h, scale, time, px, py, near, press, bare; };
+struct Fall { float w, h, scale, t, bar_w, bar_h, middle, unused; };
 
 constant float3 VOID = float3(0.0392);
 constant float3 RED  = float3(0.8627, 0.1216, 0.2275);
@@ -266,6 +267,61 @@ kernel void draw_drop(texture2d<float, access::write> out [[texture(0)]], consta
     c = mix(VOID, c, edge) + (grain - 0.5) * 0.022;
     out.write(float4(saturate(c), 1.0), id);
 }
+
+static float splash(constant Fall &f, float3 p) {
+    float t = f.t, k = 1.0 - exp(-t * 5.6), swing = exp(-t * 5.0) * sin(t * 24.0);
+    float3 half_size = float3(mix(0.42, f.bar_w * 0.005, k) * (1.0 + 0.05 * swing), mix(0.36, f.bar_h * 0.005, k) * (1.0 - 0.22 * swing), mix(0.34, 0.12, k));
+    float round_by = min(mix(0.34, 0.14, k), min(half_size.y, half_size.z) * 0.98);
+    float3 q = p;
+    q.y += sin(p.x * 5.0 + t * 18.0) * 0.045 * exp(-t * 6.0);
+    q = abs(q) - half_size + round_by;
+    float s = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - round_by;
+    float cling = 0.03 + 0.24 * exp(-t * 6.0);
+    for (int i = 0; i < 13; i++) {
+        float n = float(i), a = hash(float2(n, 3.0)), b = hash(float2(n, 11.0));
+        float side = (n - 6.0) / 6.0;
+        float2 v = float2(side * 2.7 + (a - 0.5) * 0.9, 4.7 + 2.6 * b - abs(side) * 1.5);
+        float3 at = float3(v.x * t, -(v.y * t - 7.6 * t * t) - 0.10, (a - 0.5) * 0.4);
+        float r = (0.055 + 0.075 * b) * (1.0 - smoothstep(0.50, 0.86, t));
+        float strand = (0.075 - 0.02 * a) * (1.0 - smoothstep(0.10, 0.30 + 0.12 * b, t));
+        if (strand > 0.004) {
+            float3 root = float3(v.x * t * 0.62, 0.0, at.z * 0.5), along = at - root;
+            float u = clamp(dot(p - root, along) / dot(along, along), 0.0, 1.0);
+            s = fuse(s, length(p - root - along * u) - strand * mix(1.5, 0.55, u), cling);
+        }
+        if (r > 0.004) { s = fuse(s, length(p - at) - r, cling * 0.6); }
+    }
+    return s * 0.8;
+}
+
+kernel void draw_fall(texture2d<float, access::write> out [[texture(0)]], constant Fall &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    float2 px = (float2(id) + 0.5) / f.scale;
+    float3 ro = float3((px - float2(f.w * 0.5, f.middle)) / 100.0, 1.4), rd = float3(0, 0, -1);
+    float depth = 0.0, closest = 9.0;
+    bool hit = false;
+    for (int i = 0; i < 44; i++) {
+        float s = splash(f, ro + rd * depth);
+        closest = min(closest, s);
+        if (s < 0.003) { hit = true; break; }
+        depth += s;
+        if (depth > 2.4) { break; }
+    }
+    float alpha = hit ? 1.0 : saturate(1.0 - (closest - 0.003) * 100.0 * f.scale);
+    float3 c = RED * 0.35;
+    if (hit) {
+        float3 p = ro + rd * depth;
+        float2 e = float2(0.005, 0);
+        float3 n = normalize(float3(splash(f, p + e.xyy) - splash(f, p - e.xyy), splash(f, p + e.yxy) - splash(f, p - e.yxy), splash(f, p + e.yyx) - splash(f, p - e.yyx)));
+        float3 key = normalize(float3(-0.55, -0.70, 0.62));
+        float lit = max(dot(n, key), 0.0), wrap = max((dot(n, key) + 0.35) / 1.35, 0.0);
+        float gloss = pow(max(dot(n, normalize(key + float3(0, 0, 1))), 0.0), 88.0);
+        float dry = smoothstep(0.60, 0.88, f.t);
+        c = mix(RED * 0.12, RED * 1.02, wrap * wrap * 0.55 + lit * 0.45) + float3(1.0, 0.86, 0.84) * gloss * 0.95;
+        c *= 1.0 - 0.55 * step(lit * 1.5 + 0.16, hash(float2(id) + fract(f.t) * 57.0)) * (1.0 - gloss) * (1.0 - dry);
+        c = mix(c, VOID, dry);
+    }
+    out.write(float4(saturate(c) * alpha, alpha), id);
+}
 "##
 
 @derive(Copy) @repr(C)
@@ -291,6 +347,13 @@ pub struct Drop {
     pub bare: f32 = 0.0
 }
 
+/// The splash `t` seconds after the drop lands. It settles into a panel of `bar_w` by `bar_h` around `middle`.
+@derive(Copy) @repr(C)
+pub struct Fall {
+    pub w: f32 = 1.0, pub h: f32 = 1.0, pub scale: f32 = 1.0, pub t: f32 = 0.0
+    pub bar_w: f32 = 1.0, pub bar_h: f32 = 1.0, pub middle: f32 = 0.0, pub unused: f32 = 0.0
+}
+
 /// The most zooms and clicks one artery shows; Metal takes at most 4 KB of inline data.
 const MAX_SWELLS: u64 = 64
 const MAX_DRIPS: u64 = 512
@@ -298,6 +361,7 @@ const MAX_DRIPS: u64 = 512
 pub extern service Plasma {
     @objc("setBytes:length:atIndex:") fn use_vein(e: Obj, v: Vein, len: u64, i: u64)
     @objc("setBytes:length:atIndex:") fn use_drop(e: Obj, v: Drop, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_fall(e: Obj, v: Fall, len: u64, i: u64)
     @objc("setBytes:length:atIndex:") fn use_raw(e: Obj, p: std.ffi.Ptr<u8>, len: u64, i: u64)
 }
 
@@ -326,6 +390,7 @@ pub fn Pane.take(mut p: Pane, w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsaf
 pub struct Living {
     priv vein: Obj
     priv drop: Obj
+    priv fall: Obj
     priv swells: std.ffi.MutPtr<Swell>
     priv drips: std.ffi.MutPtr<f32>
 }
@@ -335,7 +400,7 @@ pub fn Living.new(r: Renderer) -> Living needs { Mac, Gpu, std.Unsafe } fails { 
     let library = Gpu.library(r.device, text(LIVING), .None, mut err) ?? fail fault("the interface shader does not compile", .Some(Obj { raw: err }))
     defer Mac.release(library)
     Living {
-        vein: pipeline(r.device, library, "draw_vein")?, drop: pipeline(r.device, library, "draw_drop")?
+        vein: pipeline(r.device, library, "draw_vein")?, drop: pipeline(r.device, library, "draw_drop")?, fall: pipeline(r.device, library, "draw_fall")?
         swells: std.ffi.MutPtr.from_raw<Swell>(Mac.calloc(MAX_SWELLS, 16)), drips: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(MAX_DRIPS, 4))
     }
 }
@@ -374,4 +439,8 @@ pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: Vein, zooms: Vec<Zo
 
 pub fn Living.blob(l: Living, r: Renderer, target: Obj, d: Drop) needs { Mac, Gpu, Plasma, std.Unsafe } fails { Fault } {
     Living.paint(r, target, l.drop) { e => Plasma.use_drop(e, d, std.mem.size_of<Drop>(), 0) }?
+}
+
+pub fn Living.splash(l: Living, r: Renderer, target: Obj, f: Fall) needs { Mac, Gpu, Plasma, std.Unsafe } fails { Fault } {
+    Living.paint(r, target, l.fall) { e => Plasma.use_fall(e, f, std.mem.size_of<Fall>(), 0) }?
 }
