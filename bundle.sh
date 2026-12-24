@@ -14,6 +14,7 @@ oldest_macos=15
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+blood pkg fetch
 BLOOD_CPU=$any_apple_silicon blood build -o "$app/Contents/MacOS/Bloodcast"
 cp -R assets/fonts assets/mark.png "$app/Contents/Resources/"
 
