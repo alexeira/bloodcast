@@ -31,7 +31,7 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
             // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
             let resting: Vec<Pose> = []
             let (u, cursor) = s.project.frame(if s.aiming() is .Some(_) { resting } else { s.poses }, s.head, step, wide.to_f64(), high.to_f64())
-            let camera: Option<CameraInset> = if s.aiming() is .Some(_) { .None } else { s.project.inset(s.camera_path, s.head, wide.to_f64(), high.to_f64()) }
+            let camera = s.picture_now(wide.to_f64(), high.to_f64())
             s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, camera)?
         }
         let fill: f32 = if s.job is .Some(_) { if s.job_state is .Some(.Running { share, .. }) { share.to_f32() } else { 0.0 } } else { -1.0 }
@@ -73,7 +73,7 @@ fn State.paint_welcome(mut s: State, mut w: ui.Window) needs { Native, ui.Window
         s.painter.drop(mut w, S_BLOB, px(DROP, 2.0), px(DROP, 2.0), Drop { w: DROP, h: DROP, scale: 2.0, time: s.time.to_f32(), py: (t / LANDS).to_f32(), near: 0.3, bare: 1.0 })?
         return
     }
-    s.painter.splash(mut w, S_SPLASH, px(WELCOME_W, 2.0), px(SPLASH_H, 2.0), Fall { w: WELCOME_W, h: SPLASH_H, scale: 2.0, t: (t - LANDS).to_f32(), bar_w: BAR_W, bar_h: s.bar_height(), middle: SPLASH_H * 0.72 })?
+    s.painter.splash(mut w, S_SPLASH, px(WELCOME_W, 2.0), px(SPLASH_H, 2.0), Fall { w: WELCOME_W, h: SPLASH_H, scale: 2.0, t: (t - LANDS).to_f32(), bar_w: s.bar_width(), bar_h: s.bar_height(), middle: SPLASH_H * 0.72 })?
 }
 
 /// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
@@ -140,6 +140,9 @@ fn State.pretend(mut s: State, fake: Fake) {
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
         .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Air" }, Device { id: "usb", name: "Studio USB" }] }
+        .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
+        .Pictured => { s.bubble.why = ""; s.bubble.pictured = true }
+        .Refused => { s.bubble.why = "allow the camera in System Settings, under Privacy & Security" }
     }
 }
 
@@ -161,9 +164,10 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
     }
     if s.screen is .Home {
-        let left = (main.w.to_f32() - BAR_W) / 2.0
+        let wide = s.bar_width()
+        let left = (main.w.to_f32() - wide) / 2.0
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
-            size: ui.app.Size { w: BAR_W, h: tall }
+            size: ui.app.Size { w: wide, h: tall }
             // A new height moves the window's foot, so the origin has to differ to be applied again.
             origin: .Some(ui.app.Point { x: left, y: BAR_FOOT + tall / 4096.0 })
             focus: .Activating, visible: s.bar_shows()
@@ -180,7 +184,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             let high = s.menu_height()
             sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
                 size: ui.app.Size { w: MENU_W, h: high }
-                origin: .Some(ui.app.Point { x: left + GEAR_RIGHT - MENU_W, y: BAR_FOOT + tall + 2.0 + high / 4096.0 })
+                origin: .Some(ui.app.Point { x: left + s.gear_right() - MENU_W, y: BAR_FOOT + tall + 2.0 + high / 4096.0 })
             } })
         }
     }
@@ -206,8 +210,16 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             origin: .Some(ui.app.Point { x: (main.w.to_f32() - HUD_W) / 2.0, y: BAR_FOOT })
         } })
     }
-    // An open microphone moves its line; nothing else on a resting bar does.
-    let beat: i64 = if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
+    if s.bubble_shows() && s.bubble.placed {
+        let side = BUBBLE.to_f32()
+        sh.window_with(.Bubble, "Bloodcast camera", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+            size: ui.app.Size { w: side, h: side }
+            origin: .Some(ui.app.Point { x: s.bubble.x.x.to_f32(), y: (main.h - s.bubble.y.x - BUBBLE).to_f32() })
+            focus: .NoKey
+        } })
+    }
+    // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
+    let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
@@ -254,6 +266,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let start = now_ns()
     s.touring = touring
     s.list_mics()
+    s.list_cameras()
     let calm = reduce_motion()
     s.calm = calm
     if touring { s.settings_file = "" }
@@ -296,6 +309,13 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.free_to_restart() { r.request_quit() }
         s.count_down()
         s.listen()
+        s.turn_bubble()
+        if !touring && !(s.menu is .Shut) {
+            let front = true
+            let _ = r.with_window(.Bar) { w => front = w.panel_has_key_focus() }
+            s.menu_follows_app(front)
+            if s.menu is .Shut { r.invalidate(.Bar) }
+        } else { s.app_in_front = false }
         if (s.level - heard).abs() > 0.04 {
             heard = s.level
             r.invalidate(.Bar)
@@ -327,7 +347,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if !due { return }
             try {
                 match what {
-                    .Hud | .Strip | .Menu => {}
+                    .Hud | .Strip | .Menu | .Bubble => {}
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
@@ -344,12 +364,20 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             strip_bound = shows
             r.invalidate(.Strip)
         }
+        if s.bubble.eye is .Some(_) && s.time - s.bubble.painted_at >= 0.032 {
+            s.bubble.painted_at = s.time
+            let _ = r.with_window(.Bubble) { mut w =>
+                try { s.paint_bubble(mut w)? } catch { Fault { why } => { broken = why.clone() } }
+            }
+            r.invalidate(.Bubble)
+        }
         if broken.len() > 0 { fail Fault { why: broken } }
         if !touring {
-            bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", 26, BAR_ROUND.to_f64()))
-            hud_dressed = busy && (hud_dressed || dress_panel("Recording", 26, BAR_ROUND.to_f64()))
-            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", 26, BAR_ROUND.to_f64()))
-            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", 26, BAR_ROUND.to_f64()))
+            bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            if s.bubble_shows() { s.dress_bubble() }
             if close_pressed("Bloodcast") && s.screen is .Edit { s.leave() }
         }
         let (control, slider) = under_pointer(mut r)

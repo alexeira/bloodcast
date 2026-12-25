@@ -1,0 +1,216 @@
+namespace bloodcast
+
+const PROJECT_DIR: str = "/a.cast"
+
+/// An editor on ten seconds with a camera, the pointer resting where the picture wants to be.
+fn on_camera_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(PROJECT_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: PROJECT_DIR.clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 10.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.9, y: 0.88 }]
+    s.project.to = 10.0
+    s.project.tracks = [Track { kind: .Camera, file: CAMERA_FILE }]
+    s.poses = s.project.poses()
+    s.camera_path = s.project.filmed_path(s.poses)
+    s
+}
+
+fn view_size(s: State) -> (f64, f64) {
+    let (w, h) = s.stage_size()
+    (w.to_f64(), h.to_f64())
+}
+
+/// Touches the preview at a point of it.
+fn touch_at(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Fs } {
+    let (w, h) = view_size(s)
+    s.touch_picture(touch, x / w, y / h)
+}
+
+fn shown_middle(s: State) -> (f64, f64) {
+    let (w, h) = view_size(s)
+    if s.picture_now(w, h) is .Some(i) { picture_middle(i.frame) } else { (-1.0, -1.0) }
+}
+
+fn press_picture(mut s: State) needs { Native, std.sys.Fs } {
+    let (x, y) = shown_middle(s)
+    touch_at(mut s, .Down, x, y)
+    touch_at(mut s, .Up, x, y)
+}
+
+fn send(mut s: State, move msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(move msg, mut cmds)
+}
+
+fn inside(f: CameraFrame, w: f64, h: f64) -> bool { f.x > 0.0 && f.y > 0.0 && f.x + f.size < w && f.y + f.size < h }
+
+test "the picture is held inside every canvas and taken to its corners, side middles and centre" {
+    for (w, h) in [(890.0f64, 500.0f64), (500.0, 500.0), (281.0, 500.0), (460.0, 500.0)] {
+        for size in [0.12f64, 0.27, 0.6] {
+            let camera = Camera { size }
+            let (far, upright, level) = place_picture(camera, w, h, w + 300.0, h + 300.0, 8.0)
+            assert far.x == 1.0 && far.y == 1.0 && upright is .Some(_) && level is .Some(_) && inside(far.home(w, h), w, h)
+            let (near, _, _) = place_picture(camera, w, h, -40.0, -40.0, 8.0)
+            assert near.x == 0.0 && near.y == 0.0 && inside(near.home(w, h), w, h)
+            let (middle, upright, level) = place_picture(camera, w, h, w / 2.0 + 6.0, h / 2.0 - 6.0, 8.0)
+            assert middle.x == 0.5 && middle.y == 0.5 && upright == .Some(0.5) && level == .Some(0.5)
+            let (left, top) = picture_middle(near.home(w, h))
+            let (side, _, level) = place_picture(camera, w, h, left + 3.0, h / 2.0, 8.0)
+            assert side.x == 0.0 && side.y == 0.5 && level == .Some(0.5) && top > 0.0
+        }
+    }
+    let (free, upright, level) = place_picture(Camera {}, 890.0, 500.0, 300.0, 180.0, 8.0)
+    assert upright is .None && level is .None
+    let (x, y) = picture_middle(free.home(890.0, 500.0))
+    assert std.f64.abs(x - 300.0) < 0.001 && std.f64.abs(y - 180.0) < 0.001
+}
+
+test "wherever it is dragged, the picture rests inside the canvas" (seed: u64, mut random: std.Tape) {
+    let w = 200.0 + random.pick(900).to_f64()
+    let h = 200.0 + random.pick(900).to_f64()
+    let camera = Camera { size: 0.12 + random.pick(48).to_f64() / 100.0 }
+    let (placed, _, _) = place_picture(camera, w, h, random.pick(3000).to_f64() - 1000.0, random.pick(3000).to_f64() - 1000.0, 8.0)
+    assert placed.x >= 0.0 && placed.x <= 1.0 && placed.y >= 0.0 && placed.y <= 1.0 && inside(placed.home(w, h), w, h)
+}
+
+test "dragging shows the picture at rest, whole, where it is then set" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            let (w, h) = view_size(s)
+            let home = s.project.look.camera.home(w, h)
+            // The pointer is under its place, so this moment has it elsewhere.
+            let (x, y) = shown_middle(s)
+            assert std.f64.abs(x - picture_middle(home).0) > 50.0
+            touch_at(mut s, .Down, x, y)
+            assert shown_middle(s) == (x, y) && s.shown(true, false) == .Closed
+            touch_at(mut s, .Move, x + 101.0, y - 191.0)
+            let .Some(during) = s.picture_now(w, h) else { fail Fault { why: "nothing to see" } }
+            assert during.frame == s.project.look.camera.home(w, h) && during.frame.opacity == 1.0
+            let (cx, cy) = picture_middle(during.frame)
+            assert std.f64.abs(cx - (x + 101.0)) < 0.01 && std.f64.abs(cy - (y - 191.0)) < 0.01
+            touch_at(mut s, .Up, x + 101.0, y - 191.0)
+            assert s.project.look.camera.home(w, h) == during.frame && !s.framing.dragging
+            assert Project.load(PROJECT_DIR)?.look.camera == s.project.look.camera
+        }
+    }
+}
+
+test "a press on the picture that does not travel moves nothing" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            let (x, y) = shown_middle(s)
+            touch_at(mut s, .Down, x, y)
+            touch_at(mut s, .Move, x + 2.0, y)
+            touch_at(mut s, .Up, x + 2.0, y)
+            assert s.project.look.camera == Camera {} && s.framing.held && shown_middle(s) == (x, y)
+            assert s.shown(true, false) == .Open
+        }
+    }
+}
+
+test "the arrows are the picture's until something else is touched" {
+    provide { std.Unsafe, bloodcast.mac.Services, std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            let (w, h) = view_size(s)
+            press_picture(mut s)
+            assert s.framing.held
+            let was = picture_middle(s.project.look.camera.home(w, h))
+            send(mut s, .Arrow { dx: -1, dy: 0, big: false })
+            send(mut s, .Arrow { dx: 0, dy: -1, big: true })
+            let now = picture_middle(s.project.look.camera.home(w, h))
+            assert std.f64.abs(was.0 - now.0 - h * ARROW_STEP) < 0.01 && std.f64.abs(was.1 - now.1 - h * ARROW_STEP * 10.0) < 0.01
+            assert shown_middle(s) == now && s.head == 0.0
+            send(mut s, .Vein { touch: .Move, x: 200.0, y: 40.0 })
+            assert s.framing.held
+            for other in [Msg.Play, .ReleasePicture, .Panel(0), .Vein { touch: .Down, x: 200.0, y: 40.0 }] {
+                press_picture(mut s)
+                assert s.framing.held
+                send(mut s, other)
+                assert !s.framing.held && !s.framing.at_home
+            }
+            press_picture(mut s)
+            touch_at(mut s, .Down, 5.0, 5.0)
+            assert !s.framing.held
+            let kept = s.project.look.camera
+            s.arrow_picture(1, 0, true)
+            assert s.project.look.camera == kept
+        }
+    }
+}
+
+test "a camera look can be kept as the default and gone back to" {
+    provide { std.Unsafe, bloodcast.mac.Services, std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            s.settings_file = "/h/settings.json"
+            send(mut s, .Turn { knob: .CameraSize, share: 1.0 })
+            send(mut s, .Near(.Stay))
+            send(mut s, .Mirror(false))
+            assert s.project.look.camera != s.settings.camera_look
+            send(mut s, .KeepCamera)
+            let kept = s.project.look.camera
+            assert Settings.load("/h/settings.json").camera_look == kept && kept.size == 0.6 && kept.near == .Stay && !kept.mirror
+            send(mut s, .Shown(false))
+            send(mut s, .Turn { knob: .CameraRound, share: 0.0 })
+            assert s.project.look.camera != s.settings.camera_look
+            send(mut s, .MyCamera)
+            assert s.project.look.camera == kept && Project.load(PROJECT_DIR)?.look.camera == kept
+        }
+    }
+}
+
+test "every camera dial covers its range and changes the video at once" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            let (w, h) = view_size(s)
+            s.project.look.camera.near = .Stay
+            s.turn(.CameraSize, 0.0)
+            assert s.project.look.camera.size == 0.12
+            assert (if s.picture_now(w, h) is .Some(i) { std.f64.abs(i.frame.size - 0.12 * h) < 0.01 } else { false })
+            s.turn(.CameraRound, 0.0)
+            assert (if s.picture_now(w, h) is .Some(i) { i.frame.radius == 0.0 } else { false })
+            s.turn(.CameraInZoom, 0.0)
+            assert s.project.look.camera.in_zoom == 0.4
+            s.turn(.CameraShadow, 0.25)
+            assert (if s.picture_now(w, h) is .Some(i) { i.shadow == 0.25 } else { false })
+            assert s.share(.CameraSize) == 0.0 && s.share(.CameraInZoom) == 0.0 && s.stale
+        }
+    }
+}
+
+test "without a camera track there is no panel and nothing to take hold of" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            assert s.has_camera() && s.picture_there()
+            s.project.look.camera.on = false
+            assert s.has_camera() && !s.picture_there()
+            s.project.look.camera.on = true
+            s.project.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+            s.camera_path = s.project.filmed_path(s.poses)
+            assert !s.has_camera() && !s.picture_there() && shown_middle(s) == (-1.0, -1.0)
+        }
+    }
+}
+
+test "the picture is not there to steal the pointer while a zoom is aimed" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = on_camera_cast()?
+            let (x, y) = shown_middle(s)
+            s.project.zooms = [Zoom { start: 0.0, end: 5.0, scale: 2.0, manual: true }]
+            s.zoom = .Some(0)
+            s.panel = 1
+            assert s.aiming() == .Some(0) && shown_middle(s) == (-1.0, -1.0)
+            touch_at(mut s, .Down, x, y)
+            assert s.framing.hand is .None && !s.framing.held
+        }
+    }
+}

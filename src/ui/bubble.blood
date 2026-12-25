@@ -1,0 +1,330 @@
+/// The floating picture of oneself on the desktop: where it rests, how the hand moves it, and the camera it holds.
+/// Its place is that of its top left corner, measured as displays are: from the top left of the main one, down.
+namespace bloodcast
+
+/// Its side, and the room it keeps from the sides of a display and from under the menu bar, in points.
+const BUBBLE: f64 = 168.0
+const BUBBLE_EDGE: f64 = 24.0
+const BUBBLE_HEAD: f64 = 48.0
+const BUBBLE_RATE: f64 = 12.0
+/// Seconds of the hand's travel added to where it lets go, to find the corner it was thrown at.
+const THROW: f64 = 0.15
+/// The hand's speed is that of its last moments.
+const HAND_MEMORY: f64 = 0.1
+/// The sheet is at 25. Our plates are above the picture, and the picture above all else.
+const UNDER_SHEET: i64 = 24
+const BUBBLE_LEVEL: i64 = 26
+const PLATE_LEVEL: i64 = 27
+/// How far the drop and its words reach around the drop's middle.
+const DROP_WORDS: f64 = 168.0
+const DROP_FOOT: f64 = 150.0
+/// How long the camera may give no picture before it is asked again whether it may.
+const PATIENCE: f64 = 2.0
+const CAMERA_GONE: str = "the camera is gone"
+const S_BUBBLE: u32 = 7
+
+/// Where the pointer holds the picture, from its top left, and where that was when it took hold.
+@derive(Copy)
+pub struct BubbleHand { pub dx: f64, pub dy: f64, pub from_x: f64, pub from_y: f64 }
+
+@derive(Copy)
+pub struct BubbleMoment { pub t: f64, pub x: f64, pub y: f64 }
+
+pub struct Bubble {
+    /// The camera, while it is looked through, and the `id` it was last asked for.
+    pub eye: Option<Eye> = .None
+    pub asked: Option<str> = .None
+    pub asked_at: f64 = 0.0
+    pub pictured: bool = false
+    /// Why there is no picture, when there is a reason.
+    pub why: str = ""
+    pub painted_at: f64 = 0.0
+    pub screen: u64 = 0
+    pub x: Spring = Spring { x: 0.0 }
+    pub y: Spring = Spring { x: 0.0 }
+    pub placed: bool = false
+    pub hand: Option<BubbleHand> = .None
+    pub trail: Vec<BubbleMoment> = []
+    pub over: bool = false
+    /// The level and corner radius its window was last given.
+    pub dressed: Option<(i64, u64)> = .None
+}
+
+/// Where the picture rests in a corner of the display `d`.
+pub fn bubble_corner(d: Spot, right: bool, foot: bool) -> (f64, f64) {
+    (if right { d.x + d.w - BUBBLE - BUBBLE_EDGE } else { d.x + BUBBLE_EDGE },
+        if foot { d.y + d.h - BUBBLE - BUBBLE_EDGE } else { d.y + BUBBLE_HEAD })
+}
+
+pub fn State.bubble_shows(s: State) -> bool {
+    s.settings.camera_on && s.cameras.len() > 0 && s.screens.len() > 0
+        && (s.bar_shows() || s.screen is .Counting || s.screen is .Recording)
+}
+
+fn State.bubble_screen(s: State) -> Spot { s.screens[std.num.min<u64>(s.bubble.screen, s.screens.len() - 1)].spot }
+
+/// The corner of its display that is nearest to where new recordings have the camera.
+pub fn State.bubble_home(s: State) -> (f64, f64) {
+    bubble_corner(s.bubble_screen(), s.settings.camera_look.x >= 0.5, s.settings.camera_look.y >= 0.5)
+}
+
+/// Takes hold of the picture with the pointer at `px`, `py` on the desktop, in flight or at rest.
+pub fn State.grab_bubble(mut s: State, px: f64, py: f64) {
+    s.bubble.hand = .Some(BubbleHand { dx: px - s.bubble.x.x, dy: py - s.bubble.y.x, from_x: s.bubble.x.x, from_y: s.bubble.y.x })
+    s.bubble.x.v = 0.0
+    s.bubble.y.v = 0.0
+    s.bubble.trail = [BubbleMoment { t: s.time, x: s.bubble.x.x, y: s.bubble.y.x }]
+}
+
+pub fn State.drag_bubble(mut s: State, px: f64, py: f64) {
+    let .Some(h) = s.bubble.hand else { return }
+    s.bubble.x = Spring { x: px - h.dx }
+    s.bubble.y = Spring { x: py - h.dy }
+    let trail = [m for m in s.bubble.trail if s.time - m.t <= HAND_MEMORY]
+    trail.push(BubbleMoment { t: s.time, x: s.bubble.x.x, y: s.bubble.y.x })
+    s.bubble.trail = trail
+}
+
+/// The speed the hand had in its last moments, in points a second.
+fn State.hand_speed(s: State) -> (f64, f64) {
+    if s.bubble.trail.len() < 2 { return (0.0, 0.0) }
+    let a = s.bubble.trail[0]
+    let b = s.bubble.trail[s.bubble.trail.len() - 1]
+    let span = b.t - a.t
+    if span < 0.005 { (0.0, 0.0) } else { ((b.x - a.x) / span, (b.y - a.y) / span) }
+}
+
+/// The speed a spring `off` its target can start with and still not pass it.
+fn without_overshoot(v: f64, off: f64) -> f64 {
+    let most = BUBBLE_RATE * std.f64.abs(off)
+    if v * off < 0.0 { clamp(v, -most, most) } else { v }
+}
+
+/// Lets go: the picture flies to the corner it was thrown at, on the display it is on.
+pub fn State.drop_bubble(mut s: State) needs { std.sys.Fs } {
+    if s.bubble.hand is .None { return }
+    s.bubble.hand = .None
+    let (vx, vy) = s.hand_speed()
+    s.bubble.screen = s.display_of(Spot { x: s.bubble.x.x, y: s.bubble.y.x, w: BUBBLE, h: BUBBLE })
+    let d = s.bubble_screen()
+    s.settings.camera_look.x = if s.bubble.x.x + BUBBLE / 2.0 + vx * THROW >= d.x + d.w / 2.0 { 1.0 } else { 0.0 }
+    s.settings.camera_look.y = if s.bubble.y.x + BUBBLE / 2.0 + vy * THROW >= d.y + d.h / 2.0 { 1.0 } else { 0.0 }
+    s.keep()
+    let (tx, ty) = s.bubble_home()
+    s.bubble.x.v = without_overshoot(vx, s.bubble.x.x - tx)
+    s.bubble.y.v = without_overshoot(vy, s.bubble.y.x - ty)
+}
+
+pub fn State.bubble_moving(s: State) -> bool {
+    if !s.bubble_shows() || !s.bubble.placed { return false }
+    if s.bubble.hand is .Some(_) { return true }
+    let (tx, ty) = s.bubble_home()
+    std.f64.abs(s.bubble.x.x - tx) + std.f64.abs(s.bubble.y.x - ty) > 0.0 || std.f64.abs(s.bubble.x.v) + std.f64.abs(s.bubble.y.v) > 0.0
+}
+
+/// One step of the flight to its corner. It never leaves its display.
+pub fn State.fly_bubble(mut s: State) {
+    if s.bubble.hand is .Some(_) { return }
+    let (tx, ty) = s.bubble_home()
+    let x = s.bubble.x
+    let y = s.bubble.y
+    x.step(tx, BUBBLE_RATE, s.dt)
+    y.step(ty, BUBBLE_RATE, s.dt)
+    if s.calm || std.f64.abs(x.x - tx) + std.f64.abs(y.x - ty) < 0.3 && std.f64.abs(x.v) + std.f64.abs(y.v) < 4.0 {
+        x = Spring { x: tx }
+        y = Spring { x: ty }
+    }
+    let d = s.bubble_screen()
+    let inside_x = clamp(x.x, d.x, d.x + d.w - BUBBLE)
+    let inside_y = clamp(y.x, d.y, d.y + d.h - BUBBLE)
+    s.bubble.x = if inside_x == x.x { x } else { Spring { x: inside_x } }
+    s.bubble.y = if inside_y == y.x { y } else { Spring { x: inside_y } }
+}
+
+/// Under the sheet while it would lie on the drop or its words, above everything else otherwise.
+pub fn State.bubble_level(s: State) -> i64 {
+    if !(s.screen is .Home) || s.pick is .None || s.target is .None { return BUBBLE_LEVEL }
+    let (x, y, dx, dy) = (s.bubble.x.x, s.bubble.y.x, s.drop_x.x, s.drop_y.x)
+    let meets = x < dx + DROP_WORDS && x + BUBBLE > dx - DROP_WORDS && y < dy + DROP_FOOT && y + BUBBLE > dy - DROP.to_f64() / 2.0
+    if meets { UNDER_SHEET } else { BUBBLE_LEVEL }
+}
+
+/// Lets go of the camera. It stops unless it is recording.
+fn State.release_eye(mut s: State) needs { Native } {
+    let old: Option<Eye> = .None
+    std.mem.swap(mut old, mut s.bubble.eye)
+    if old is .Some(e) { e.close() }
+    s.bubble.pictured = false
+}
+
+fn State.close_eye(mut s: State) needs { Native } {
+    s.release_eye()
+    s.bubble.asked = .None
+    s.bubble.why = ""
+}
+
+/// Opens the camera, or, when it is open and silent, asks again whether it may be.
+fn State.look_through(mut s: State, camera: str) needs { Native } {
+    s.bubble.asked_at = s.time
+    try {
+        let eye = Eye.open(camera)?
+        s.bubble.why = ""
+        if s.bubble.eye is .None { s.bubble.eye = .Some(move eye) } else { eye.close() }
+    } catch { Fault { why } => {
+        s.release_eye()
+        s.bubble.why = why.clone()
+    } }
+}
+
+fn State.watch_eye(mut s: State) needs { Native } {
+    let camera = s.settings.camera_among(s.cameras)
+    if s.bubble.asked != .Some(camera.clone()) {
+        s.close_eye()
+        s.bubble.asked = .Some(camera.clone())
+        s.look_through(camera)
+    } else if !s.bubble.pictured && s.time - s.bubble.asked_at >= PATIENCE && !(s.screen is .Recording && s.bubble.eye is .None) {
+        // Not while recording without it: another camera would show as if it were the one recorded.
+        s.look_through(camera)
+    }
+}
+
+/// Puts the camera's newest picture in the window.
+fn State.paint_bubble(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost } fails { Fault } {
+    let .Some(eye) = s.bubble.eye else { return }
+    let side = px(BUBBLE.to_f32(), 2.0)
+    let look = s.settings.camera_look
+    if s.painter.eye(mut w, S_BUBBLE, eye, side, look.mirror, look.round)? { s.bubble.pictured = true } else if s.bubble.pictured {
+        // It gave pictures and gives none: it was unplugged.
+        s.release_eye()
+        s.bubble.why = CAMERA_GONE.clone()
+        s.bubble.asked_at = s.time
+    }
+}
+
+/// One turn of the picture: it comes with the camera, follows the hand or flies, and goes with the bar.
+fn State.turn_bubble(mut s: State) needs { Native } {
+    if !s.bubble_shows() {
+        s.close_eye()
+        s.bubble.placed = false
+        s.bubble.hand = .None
+        s.bubble.over = false
+        s.bubble.dressed = .None
+        return
+    }
+    if !s.bubble.placed {
+        if !s.touring { s.screens = screens() }
+        if s.screens.len() == 0 { return }
+        s.bubble.screen = 0
+        let (x, y) = s.bubble_home()
+        s.bubble.x = Spring { x }
+        s.bubble.y = Spring { x: y }
+        s.bubble.placed = true
+    }
+    if s.bubble.hand is .Some(_) && !s.touring && pointer_now() is .Some((px, py)) { s.drag_bubble(px, py) }
+    s.fly_bubble()
+    // Opening a camera takes a moment, so the window is up and says so first.
+    if !s.touring && s.bubble.dressed is .Some(_) { s.watch_eye() }
+}
+
+fn State.dress_bubble(mut s: State) needs { Native } {
+    let radius = s.settings.camera_look.round * BUBBLE / 2.0
+    let want = (s.bubble_level(), std.f64.round(radius).to_u64())
+    if s.bubble.dressed != .Some(want) && dress_panel("Bloodcast camera", want.0, radius) { s.bubble.dressed = .Some(want) }
+}
+
+/// The pointer touched the picture at `x`, `y` of its window.
+fn State.touch_bubble(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Fs } {
+    // The window goes with the picture, so a hand is followed on the desktop, which a tour has none of.
+    let pointer: Option<(f64, f64)> = if s.touring { .None } else { pointer_now() }
+    match touch {
+        .Down => {
+            s.bubble.over = true
+            s.grab_bubble(s.bubble.x.x + x, s.bubble.y.x + y)
+        }
+        .Move => {
+            s.bubble.over = true
+            if s.bubble.hand is .Some(h) {
+                let (px, py) = pointer ?? (h.from_x + x, h.from_y + y)
+                s.drag_bubble(px, py)
+            }
+        }
+        .Up => s.drop_bubble()
+        .Leave => {
+            s.drop_bubble()
+            s.bubble.over = false
+        }
+    }
+}
+
+/// `words` in lines of at most `n` characters, broken between words.
+fn wrapped(words: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let long: u64 = 0
+    for word in words.split(" ") {
+        let chars: u64 = 0
+        for _ in word.chars() { chars += 1 }
+        if long > 0 && long + 1 + chars > n {
+            out.push(line.clone())
+            line = ""
+            long = 0
+        }
+        if long > 0 { line.push(" "); long += 1 }
+        line.push(word)
+        long += chars
+    }
+    if long > 0 { out.push(line) }
+    out
+}
+
+/// The invented person a tour shows where the camera's picture goes.
+fn invented<M>(mut v: ui.View<M>, side: f32) {
+    v.canvas_static("invented", ui.Size { w: side, h: side }) { c =>
+        c.line(ui.canvas.Pt.new(0.36 * side, 0.82 * side), ui.canvas.Pt.new(0.64 * side, 0.82 * side),
+            ui.canvas.StrokeStyle { width: 0.26 * side, ink: rgb(0x22262b), caps: ui.CAP_ROUND })
+        disc(mut c, side, 0.40, 0.21, 0x2a211d)
+        disc(mut c, side, 0.46, 0.17, 0xcc9c7c)
+    }
+}
+
+/// A filled circle centred across a square of `side`, its height and width as shares of it.
+fn disc(mut c: ui.canvas.Ctx, side: f32, y: f32, r: f32, color: u32) {
+    c.arc(ui.canvas.Pt.new(side / 2.0, y * side), r * side / 2.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: r * side, ink: rgb(color) })
+}
+
+fn draw_bubble(s: State, mut v: ui.View<Msg>) {
+    let side = BUBBLE.to_f32()
+    let radius = s.settings.camera_look.round.to_f32() * side / 2.0
+    v.stack("bubble", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { v =>
+        // The invented person of a tour stands before a lighter wall.
+        let wall = if s.touring && s.bubble.pictured && s.bubble.why.is_empty() { 0x46525c } else { 0x2a3036 }
+        let ground = v.style(ui.Style { bg: .Some(rgb(wall)), radius })
+        v.rect("ground", ui.Box { w: .Fixed(side), h: .Fixed(side), style: ground })
+        // After a child that stays and before those that change: otherwise a press loses its release, or is not heard.
+        v.on_input { move e =>
+            let (x, y) = (e.x.to_f64(), e.y.to_f64())
+            match e.kind {
+                .Down { .. } => .Send(.Bubble { touch: .Down, x, y })
+                .Move => .Send(.Bubble { touch: .Move, x, y })
+                .Up { .. } | .Cancel => .Send(.Bubble { touch: .Up, x, y })
+                .Leave => .Send(.Bubble { touch: .Leave, x, y })
+                _ => .Pass
+            }
+        }
+        if s.bubble.why.len() > 0 || !s.bubble.pictured {
+            let words = if s.bubble.why.len() > 0 { s.bubble.why.clone() } else { "starting the camera" }
+            v.col("words", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, gap: 3.0 }) { v =>
+                let lines = wrapped(words, 18)
+                for i in 0..lines.len() {
+                    v.row_at("line", i, ui.Box { h: .Hug, w: .Hug }) { v => say_in(mut v, "t", lines[i], 12.0, WHITE) }
+                }
+            }
+        } else if s.touring {
+            invented(mut v, side)
+        } else {
+            picture(mut v, "picture", S_BUBBLE, side, side)
+        }
+        let ring = v.style(ui.Style { radius, border_w: 3.0, border: .Some(rgb(RED)) })
+        v.rect("ring", ui.Box { w: .Fixed(side), h: .Fixed(side), style: ring })
+    }
+}

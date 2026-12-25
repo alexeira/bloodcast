@@ -1,6 +1,10 @@
 /// What each window shows for a state.
 namespace bloodcast
 
+/// The words on the tabs of the screen's zooms and of the webcam. Both are a camera to someone.
+const ZOOM_TAB: str = "ZOOM"
+const CAMERA_TAB: str = "CAMERA"
+
 fn picture<M>(mut v: ui.View<M>, key: str, slot: u32, w: f32, h: f32) {
     if ui.ExternalSlot.new(slot) is .Some(s) { v.image(key, ui.Size { w, h }, ui.ImageId.external(s)) }
 }
@@ -326,7 +330,20 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 let aiming = s.aiming()
                 v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
                     picture(mut v, "p", S_STAGE, w, h)
-                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) }
+                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() {
+                        // Before the overlays: declared after them, a press that brings one up never gets its release.
+                        v.on_input { move e =>
+                            let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
+                            match e.kind {
+                                .Down { .. } => .Send(.Picture { touch: .Down, x, y })
+                                .Move => .Send(.Picture { touch: .Move, x, y })
+                                .Up { .. } => .Send(.Picture { touch: .Up, x, y })
+                                .Leave | .Cancel => .Send(.Picture { touch: .Leave, x, y })
+                                _ => .Pass
+                            }
+                        }
+                        draw_framing(s, mut v, w, h)
+                    }
                 }
                 if aiming is .Some(_) {
                     v.on_input { move e =>
@@ -345,13 +362,15 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 16.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 30.0, bottom: 10.0 } }) { v =>
                 v.row("tabs", ui.Box { gap: 20.0 }) { v =>
                     tab(mut v, "a", "BACKDROP", s.panel == 0, .Panel(0))
-                    tab(mut v, "b", "CAMERA", s.panel == 1, .Panel(1))
+                    tab(mut v, "b", ZOOM_TAB, s.panel == 1, .Panel(1))
+                    if s.has_camera() { tab(mut v, "d", CAMERA_TAB, s.panel == 3, .Panel(3)) }
                     tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2))
                 }
                 v.spacer("gap", .Fill, .Fixed(2.0))
                 match s.panel {
                     0 => draw_backdrop_panel(s, mut v, inner)
                     1 => draw_camera_panel(s, mut v, inner)
+                    3 => draw_webcam_panel(s, mut v, inner)
                     _ => draw_render_panel(s, mut v, inner)
                 }
             }
@@ -388,10 +407,21 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
         v.spacer("end", .Fill, .Fixed(12.0))
     }
     v.key(.Space, ui.Mods {}, .Play)
-    v.key(.Left, ui.Mods {}, .Nudge(-1.0 / 60.0))
-    v.key(.Right, ui.Mods {}, .Nudge(1.0 / 60.0))
-    v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
-    v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
+    if s.framing.held {
+        for big in [false, true] {
+            let mods = ui.Mods { shift: big }
+            v.key(.Left, mods, .Arrow { dx: -1, dy: 0, big })
+            v.key(.Right, mods, .Arrow { dx: 1, dy: 0, big })
+            v.key(.Up, mods, .Arrow { dx: 0, dy: -1, big })
+            v.key(.Down, mods, .Arrow { dx: 0, dy: 1, big })
+        }
+        v.key(.Escape, ui.Mods {}, .ReleasePicture)
+    } else {
+        v.key(.Left, ui.Mods {}, .Nudge(-1.0 / 60.0))
+        v.key(.Right, ui.Mods {}, .Nudge(1.0 / 60.0))
+        v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
+        v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
+    }
     v.key(.Backspace, ui.Mods {}, .CutZoom)
     v.key(.Char { ch: 'z' }, ui.Mods {}, .AddZoom)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Render)
@@ -408,6 +438,7 @@ pub fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
         .Veil(n) => { draw_veil(s, n, mut v); choosing_keys(s, mut v) }
         .Ring => draw_ring(s, mut v)
         .Welcome => draw_welcome(s, mut v)
+        .Bubble => draw_bubble(s, mut v)
     }
     v.key(.Hotkey { id: 1 }, ui.Mods {}, .Toggle)
 }

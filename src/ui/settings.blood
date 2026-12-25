@@ -10,6 +10,11 @@ pub struct Settings {
     pub mic: str = ""
     pub mic_on: bool = false
     pub sound_on: bool = false
+    /// The `id` of the camera. Empty means the one the system uses.
+    pub camera: str = ""
+    pub camera_on: bool = false
+    /// How the camera looks in a new recording: the user's default. The floating picture wears it.
+    pub camera_look: Camera = Camera {}
 }
 
 /// The settings kept at `path`. A missing or broken file gives the defaults.
@@ -32,8 +37,18 @@ fn Settings.mic_among(s: Settings, mics: Vec<Device>) -> str {
     if (mics.find_index { m => m.id == s.mic }) is .Some(_) { s.mic.clone() } else { "" }
 }
 
-pub fn Settings.inputs(s: Settings, mics: Vec<Device>) -> Inputs {
-    Inputs { sound: s.sound_on, mic: if s.mic_on { .Some(s.mic_among(mics)) } else { .None } }
+/// The camera to use among `cameras`: the chosen one while it is there, else the system's.
+fn Settings.camera_among(s: Settings, cameras: Vec<Device>) -> str {
+    if (cameras.find_index { c => c.id == s.camera }) is .Some(_) { s.camera.clone() } else { "" }
+}
+
+/// A system without cameras is asked for none, whatever was chosen before.
+pub fn Settings.inputs(s: Settings, mics: Vec<Device>, cameras: Vec<Device> = []) -> Inputs {
+    Inputs {
+        sound: s.sound_on
+        mic: if s.mic_on { .Some(s.mic_among(mics)) } else { .None }
+        camera: if s.camera_on && cameras.len() > 0 { .Some(s.camera_among(cameras)) } else { .None }
+    }
 }
 
 fn Settings.next_countdown(s: Settings) -> u64 {
@@ -114,7 +129,14 @@ fn State.toggle_menu(mut s: State) needs { Native } {
     s.target = .None
     s.tray = false
     s.list_mics()
+    s.list_cameras()
     s.menu = .Rows
+}
+
+/// Closes the settings when the app stops being in front: a click outside it, or another app coming forward.
+fn State.menu_follows_app(mut s: State, in_front: bool) {
+    if s.app_in_front && !in_front { s.menu = .Shut }
+    s.app_in_front = in_front
 }
 
 /// The microphones plugged in now. A tour names invented ones instead.
@@ -142,6 +164,27 @@ fn State.pick_mic(mut s: State, i: u64) needs { Native, std.sys.Fs } {
     s.notice = ""
     s.settings.mic_on = i > 0
     if i > 0 { s.settings.mic = if i <= s.mics.len() { s.mics[i - 1].id.clone() } else { "" } }
+    s.menu = .Rows
+    s.keep()
+}
+
+/// The cameras there are now. A tour names invented ones instead.
+fn State.list_cameras(mut s: State) needs { Native } {
+    if !s.touring { s.cameras = cameras() }
+}
+
+fn State.toggle_camera(mut s: State) needs { std.sys.Fs } {
+    s.menu = .Shut
+    s.settings.camera_on = !s.settings.camera_on
+    s.notice = ""
+    s.keep()
+}
+
+/// Row `i` of the cameras: none first, then each one.
+fn State.pick_camera(mut s: State, i: u64) needs { std.sys.Fs } {
+    s.notice = ""
+    s.settings.camera_on = i > 0
+    if i > 0 && i <= s.cameras.len() { s.settings.camera = s.cameras[i - 1].id.clone() }
     s.menu = .Rows
     s.keep()
 }

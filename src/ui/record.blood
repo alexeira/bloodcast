@@ -22,7 +22,7 @@ fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         s.check_folder()
         let dir = fresh_cast(s.settings.root(library_dir()), "${stamp_now()} ${source.name.replace("/", "-")}")
         std.sys.Fs.make_dir_all(dir)?
-        let inputs = s.settings.inputs(microphones())
+        let inputs = s.settings.inputs(microphones(), cameras())
         s.recorder = .Some(Recorder.start(source, dir, inputs)?)
         s.asked = inputs
         s.taking = dir
@@ -63,9 +63,8 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.sure = .None
     try {
         let (take, stop, tracks) = r.stop()?
-        let p = Project.new(move take)
         let absent = unrecorded(s.asked.missing(tracks))
-        p.tracks = tracks
+        let p = s.recorded(move take, move tracks)
         p.save(s.taking)?
         s.list_casts()
         s.edit(move p, s.taking.clone())
@@ -74,6 +73,14 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         Fault { why } => { s.notice = why.clone() }
         std.sys.IoError { path, .. } => { s.notice = "could not write to $path" }
     }
+}
+
+/// The project of a recording just made, with the camera looking as the user keeps it.
+fn State.recorded(s: State, move take: Take, move tracks: Vec<Track>) -> Project {
+    let p = Project.new(move take)
+    p.tracks = tracks
+    p.look.camera = s.settings.camera_look
+    p
 }
 
 fn State.hold_or_go_on(mut s: State) needs { Native } {

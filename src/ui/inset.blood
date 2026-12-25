@@ -1,0 +1,251 @@
+/// The camera picture in the editor: moving it on the preview, and the panel that sets how it looks.
+namespace bloodcast
+
+/// How near a corner, a side's middle or the centre the picture is taken there, in points of the preview.
+const SNAP: f64 = 8.0
+/// The hand has to travel this far before a press on the picture is a drag.
+const SLOP: f64 = 3.0
+/// An arrow moves the picture by this share of the canvas's short side, and with shift by ten times that.
+const ARROW_STEP: f64 = 0.005
+
+/// From the pointer to the picture's middle, and where the pointer took hold, in points of the preview.
+@derive(Copy)
+pub struct PictureHand { pub dx: f64, pub dy: f64, pub from_x: f64, pub from_y: f64 }
+
+pub struct Framing {
+    /// The pointer on the preview, as fractions of the canvas.
+    pub pointer: Option<(f64, f64)> = .None
+    pub hand: Option<PictureHand> = .None
+    pub dragging: bool = false
+    /// The picture was the last thing touched, so the arrows move it.
+    pub held: bool = false
+    /// Shown where it rests and not where the moment puts it, while the arrows place it.
+    pub at_home: bool = false
+    /// The lines it snapped to, as fractions of the canvas: one upright, one level.
+    pub upright: Option<f64> = .None
+    pub level: Option<f64> = .None
+    /// The press fell beside the picture, so its release plays or pauses.
+    pub beside: bool = false
+}
+
+/// Whether the open recording has a camera to set up.
+pub fn State.has_camera(s: State) -> bool { (s.project.tracks.find_index { t => t.kind is .Camera }) is .Some(_) }
+
+/// Whether the video shows the camera at all.
+pub fn State.picture_there(s: State) -> bool { s.project.filmed() is .Some(_) && s.project.look.camera.on }
+
+/// What of the camera the preview shows on a `w` by `h` canvas: whole and at rest while it is being placed,
+/// nothing under the frame that aims a zoom.
+pub fn State.picture_now(s: State, w: f64, h: f64) -> Option<CameraInset> {
+    if s.aiming() is .Some(_) { return .None }
+    if !s.framing.dragging && !s.framing.at_home { return s.project.inset(s.camera_path, s.head, w, h) }
+    if !s.picture_there() { return .None }
+    let c = s.project.look.camera
+    .Some(CameraInset { frame: c.home(w, h), mirror: c.mirror, shadow: c.shadow })
+}
+
+pub fn picture_middle(f: CameraFrame) -> (f64, f64) { (f.x + f.size / 2.0, f.y + f.size / 2.0) }
+
+/// The share of the canvas for one axis of a picture held at `at` of `long` points, and the line it snapped to.
+/// `lines` are where it rests at the near side, in the middle and at the far side.
+fn snapped(at: f64, lines: [f64; 3], long: f64, reach: f64) -> (f64, Option<f64>) {
+    let shares: [f64; 3] = [0.0, 0.5, 1.0]
+    let best: Option<u64> = .None
+    let near = reach
+    for i in 0..3u64 {
+        let off = std.f64.abs(at - lines[i])
+        if off <= near {
+            near = off
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { (shares[i], .Some(lines[i] / long)) } else { (at / long, .None) }
+}
+
+/// `camera` with its middle wanted at `cx`, `cy` of a `w` by `h` canvas: held inside it, and taken to a corner,
+/// a side's middle or the centre within `reach`. Also the lines it snapped to.
+pub fn place_picture(camera: Camera, w: f64, h: f64, cx: f64, cy: f64, reach: f64) -> (Camera, Option<f64>, Option<f64>) {
+    let c = camera
+    c.x = clamp(cx / w, 0.0, 1.0)
+    c.y = clamp(cy / h, 0.0, 1.0)
+    let (hx, hy) = picture_middle(c.home(w, h))
+    let near = camera
+    near.x = 0.0
+    near.y = 0.0
+    let far = camera
+    far.x = 1.0
+    far.y = 1.0
+    let (left, top) = picture_middle(near.home(w, h))
+    let (right, foot) = picture_middle(far.home(w, h))
+    let (x, upright) = snapped(hx, [left, w / 2.0, right], w, reach)
+    let (y, level) = snapped(hy, [top, h / 2.0, foot], h, reach)
+    c.x = x
+    c.y = y
+    (c, upright, level)
+}
+
+fn State.preview_points(s: State) -> (f64, f64) {
+    let (w, h) = s.stage_size()
+    (w.to_f64(), h.to_f64())
+}
+
+/// The middle of the picture showing, when the point `px`, `py` of the preview is on it.
+fn State.picture_at(s: State, px: f64, py: f64) -> Option<(f64, f64)> {
+    if !s.picture_there() { return .None }
+    let (w, h) = s.preview_points()
+    let .Some(i) = s.picture_now(w, h) else { return .None }
+    let f = i.frame
+    let (cx, cy) = picture_middle(f)
+    if camera_covers(cx, cy, f.size, f.radius * 2.0 / f.size, px, py, 0.0) { .Some((cx, cy)) } else { .None }
+}
+
+/// Whether the pointer rests on the picture.
+pub fn State.on_picture(s: State) -> bool {
+    let .Some((x, y)) = s.framing.pointer else { return false }
+    let (w, h) = s.preview_points()
+    s.picture_at(x * w, y * h) is .Some(_)
+}
+
+/// Bakes the camera's course again after a change to how it looks. The screen's motion is untouched.
+fn State.recamera(mut s: State) {
+    s.camera_path = s.project.filmed_path(s.poses)
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+}
+
+/// Gives the arrows back to the playhead.
+pub fn State.release_picture(mut s: State) {
+    if s.framing.at_home { s.dirty = true }
+    s.framing.held = false
+    s.framing.at_home = false
+}
+
+fn State.let_go_picture(mut s: State) needs { std.sys.Fs } {
+    s.framing.hand = .None
+    if !s.framing.dragging { return }
+    s.framing.dragging = false
+    s.framing.upright = .None
+    s.framing.level = .None
+    s.recamera()
+    s.save()
+}
+
+/// The pointer touched the preview at `x`, `y`, fractions of the canvas, while it shows the camera.
+pub fn State.touch_picture(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Fs } {
+    let (w, h) = s.preview_points()
+    let (px, py) = (x * w, y * h)
+    s.framing.pointer = if touch is .Leave { .None } else { .Some((x, y)) }
+    match touch {
+        .Down => {
+            if s.picture_at(px, py) is .Some((cx, cy)) {
+                s.framing.hand = .Some(PictureHand { dx: cx - px, dy: cy - py, from_x: px, from_y: py })
+                s.framing.held = true
+                s.framing.beside = false
+            } else {
+                s.release_picture()
+                s.framing.beside = true
+            }
+        }
+        .Move => if s.framing.hand is .Some(g) {
+            if !s.framing.dragging && std.f64.hypot(px - g.from_x, py - g.from_y) > SLOP {
+                s.framing.dragging = true
+                s.framing.at_home = false
+            }
+            if s.framing.dragging {
+                let (camera, upright, level) = place_picture(s.project.look.camera, w, h, px + g.dx, py + g.dy, SNAP)
+                s.project.look.camera = camera
+                s.framing.upright = upright
+                s.framing.level = level
+                s.dirty = true
+            }
+        }
+        .Up => {
+            if s.framing.beside {
+                s.framing.beside = false
+                s.toggle_play()
+            } else { s.let_go_picture() }
+        }
+        .Leave => {
+            s.framing.beside = false
+            s.let_go_picture()
+        }
+    }
+}
+
+/// Moves the held picture one step, or ten with `big`.
+pub fn State.arrow_picture(mut s: State, dx: i32, dy: i32, big: bool) {
+    if !s.framing.held || !s.picture_there() { return }
+    let (w, h) = s.preview_points()
+    let step = std.num.min<f64>(w, h) * ARROW_STEP * (if big { 10.0 } else { 1.0 })
+    let (cx, cy) = picture_middle(s.project.look.camera.home(w, h))
+    let (camera, _, _) = place_picture(s.project.look.camera, w, h, cx + dx.to_i64().to_f64() * step, cy + dy.to_i64().to_f64() * step, 0.0)
+    s.project.look.camera = camera
+    s.framing.at_home = true
+    s.recamera()
+}
+
+/// Whether this is a touch of something else than the camera picture, which takes the arrows from it.
+fn Msg.turns_away(m: Msg) -> bool {
+    match m {
+        .Tick | .Size(_) | .Picture { .. } | .Arrow { .. } => false
+        .Vein { touch, .. } => touch is .Down
+        .Aim { touch, .. } => touch is .Down
+        _ => true
+    }
+}
+
+/// Keeps how this video's camera looks for the recordings to come.
+fn State.keep_camera(mut s: State) needs { std.sys.Fs } {
+    s.settings.camera_look = s.project.look.camera
+    s.keep()
+}
+
+fn State.my_camera(mut s: State) needs { std.sys.Fs } {
+    s.project.look.camera = s.settings.camera_look
+    s.recamera()
+    s.save()
+}
+
+/// The guides of a snap and the outline of a held picture, over a preview of `w` by `h` points.
+fn draw_framing(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if s.framing.upright is .Some(x) { fill(mut v, "upright", clamp(x * w.to_f64() - 0.5, 0.0, w.to_f64() - 1.0).to_f32(), 0.0, 1.0, h, rgb(RED)) }
+    if s.framing.level is .Some(y) { fill(mut v, "level", 0.0, clamp(y * h.to_f64() - 0.5, 0.0, h.to_f64() - 1.0).to_f32(), w, 1.0, rgb(RED)) }
+    if !s.framing.held { return }
+    let .Some(i) = s.picture_now(w.to_f64(), h.to_f64()) else { return }
+    let side = i.frame.size.to_f32() + 6.0
+    let st = v.style(ui.Style { radius: std.f32.min(i.frame.radius.to_f32() + 3.0, side / 2.0), border_w: 1.0, border: .Some(rgb(WHITE)) })
+    let (x, y) = (std.f32.max(i.frame.x.to_f32() - 3.0, 0.0), std.f32.max(i.frame.y.to_f32() - 3.0, 0.0))
+    put(mut v, "held", x, y, side, side) { v => v.rect("r", ui.Box { w: .Fixed(side), h: .Fixed(side), style: st }) }
+}
+
+fn percent(x: f64) -> str { "${std.f64.round(x * 100.0).to_u64()}%" }
+
+fn on_off(mut v: ui.View<Msg>, key: str, label: str, on: bool, yes: str, no: str, move send_yes: Msg, move send_no: Msg) {
+    v.row(key, ui.Box { gap: 18.0, align: .Center }) { v =>
+        say_in(mut v, "l", label, 13.0, SOFT)
+        v.space()
+        tab(mut v, "on", yes, on, move send_yes)
+        tab(mut v, "off", no, !on, move send_no)
+    }
+}
+
+fn draw_webcam_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let c = s.project.look.camera
+    v.col("webcam", ui.Box { gap: 8.0 }) { v =>
+        on_off(mut v, "shown", "in the video", c.on, "SHOW", "HIDE", .Shown(true), .Shown(false))
+        dial(mut v, "size", "size", percent(c.size), w, s.share(.CameraSize).to_f32()) { x => .Turn { knob: .CameraSize, share: x } }
+        dial(mut v, "round", "roundness", percent(c.round), w, s.share(.CameraRound).to_f32()) { x => .Turn { knob: .CameraRound, share: x } }
+        dial(mut v, "shade", "shadow", percent(c.shadow), w, s.share(.CameraShadow).to_f32()) { x => .Turn { knob: .CameraShadow, share: x } }
+        on_off(mut v, "mirror", "mirror", c.mirror, "ON", "OFF", .Mirror(true), .Mirror(false))
+        dial(mut v, "zoomed", "size in zooms", percent(c.in_zoom), w, s.share(.CameraInZoom).to_f32()) { x => .Turn { knob: .CameraInZoom, share: x } }
+        say_in(mut v, "near", "near the pointer", 13.0, SOFT)
+        v.row("how", ui.Box { gap: 18.0 }) { v =>
+            choice(mut v, "aside", "MOVES ASIDE", c.near, NearPointer.Aside, .Near(.Aside))
+            choice(mut v, "fade", "FADES", c.near, NearPointer.Fade, .Near(.Fade))
+            choice(mut v, "stay", "STAYS", c.near, NearPointer.Stay, .Near(.Stay))
+        }
+        link(mut v, "keep", "keep as my default", 13.0, RED, .KeepCamera)
+        if c != s.settings.camera_look { link(mut v, "mine", "back to my default", 13.0, DIM, .MyCamera) }
+    }
+}

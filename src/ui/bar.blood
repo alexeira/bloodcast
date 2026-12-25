@@ -1,13 +1,13 @@
 /// The floating controls: the bar, the window pictures and the settings above it, and the recording bar.
 namespace bloodcast
 
-/// The 44 point buttons between the two separators. A camera button makes it four.
-const BAR_BUTTONS: f32 = 3.0
-pub const BAR_W: f32 = 446.0 + BAR_BUTTONS * 44.0
+/// The bar without a camera button, which a system without cameras does not show.
+const BAR_W: f32 = 578.0
 const BAR_H: f32 = 60.0
 const BAR_ROUND: f32 = 14.0
-/// The right edge of the settings button, from the left edge of the bar. It is the last of the buttons.
-const GEAR_RIGHT: f32 = 312.6 + BAR_BUTTONS * 44.0
+/// The right edge of the settings button, from the left edge of that bar. It is the last of the buttons.
+const GEAR_RIGHT: f32 = 444.6
+const CAMERA_BUTTON: f32 = 44.0
 /// Where the bar and the recording bar rest, from the foot of the main display.
 const BAR_FOOT: f32 = 96.0
 const UPDATE_H: f32 = 40.0
@@ -37,6 +37,12 @@ pub fn State.bar_height(s: State) -> f32 {
     BAR_H + more + (if s.tells_of_update() { UPDATE_H } else { 0.0 })
 }
 
+fn State.camera_room(s: State) -> f32 { if s.cameras.len() > 0 { CAMERA_BUTTON } else { 0.0 } }
+
+pub fn State.bar_width(s: State) -> f32 { BAR_W + s.camera_room() }
+
+fn State.gear_right(s: State) -> f32 { GEAR_RIGHT + s.camera_room() }
+
 fn State.strip_width(s: State) -> f32 {
     let n = s.strip_count().to_f32()
     30.0 + n * THUMB_W + std.f32.max(n - 1.0, 0.0) * THUMB_GAP
@@ -45,7 +51,8 @@ fn State.strip_width(s: State) -> f32 {
 fn State.menu_height(s: State) -> f32 {
     let rows = match s.menu {
         .Mics => 1 + std.num.max<u64>(s.mics.len(), 1)
-        _ => 3
+        .Cameras => 1 + s.cameras.len()
+        _ => if s.cameras.len() > 0 { 4 } else { 3 }
     }
     14.0 + rows.to_f32() * MENU_ROW
 }
@@ -159,6 +166,7 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
             gap(mut v, "g6", 18.0)
             rule(mut v, "r2")
             gap(mut v, "g7", 18.0)
+            if s.cameras.len() > 0 { input_button(mut v, "camera", .Camera, s.settings.camera_on, 1.0, .Camera) }
             input_button(mut v, "mic", .Mic, s.settings.mic_on, if s.ear is .Some(_) || s.touring { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic)
             input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound)
             icon_button(mut v, "settings", .Gear, !(s.menu is .Shut), .Settings)
@@ -254,7 +262,7 @@ fn menu_row(mut v: ui.View<Msg>, i: u64, label: str, value: str, dot: bool, move
     }
 }
 
-/// The settings: where to save, how long to wait, and which microphone.
+/// The settings: where to save, how long to wait, and which microphone and camera.
 fn draw_menu(s: State, mut v: ui.View<Msg>) {
     let plate = plate_style(mut v, ui.Insets.all(7.0))
     v.col("menu", ui.Box { h: .Fill, style: plate }) { v =>
@@ -266,10 +274,18 @@ fn draw_menu(s: State, mut v: ui.View<Msg>) {
                 let now = s.settings.mic_on && (s.mics[i].id == mic || mic.is_empty() && i == 0)
                 menu_row(mut v, i + 1, cut(s.mics[i].name, 26), "", now, .PickMic(i + 1))
             }
+        } else if s.menu is .Cameras {
+            menu_row(mut v, 0, "none", "", !s.settings.camera_on, .PickCamera(0))
+            let camera = s.settings.camera_among(s.cameras)
+            for i in 0..s.cameras.len() {
+                let now = s.settings.camera_on && (s.cameras[i].id == camera || camera.is_empty() && i == 0)
+                menu_row(mut v, i + 1, cut(s.cameras[i].name, 26), "", now, .PickCamera(i + 1))
+            }
         } else {
             menu_row(mut v, 0, "Save to", folder_words(if s.settings.folder.is_empty() || s.folder_lost { "Movies/Bloodcast" } else { s.settings.folder }, 20), false, .Folder)
             menu_row(mut v, 1, "Countdown", "${s.settings.countdown} s", false, .Countdown)
             menu_row(mut v, 2, "Microphone", s.mic_words(), false, .Mics)
+            if s.cameras.len() > 0 { menu_row(mut v, 3, "Camera", s.camera_words(), false, .Cameras) }
         }
     }
     choosing_keys(s, mut v)
@@ -280,6 +296,15 @@ fn State.mic_words(s: State) -> str {
     let mic = s.settings.mic_among(s.mics)
     for i in 0..s.mics.len() {
         if s.mics[i].id == mic || mic.is_empty() && i == 0 { return cut(s.mics[i].name, 15) }
+    }
+    "system default"
+}
+
+fn State.camera_words(s: State) -> str {
+    if !s.settings.camera_on { return "none" }
+    let camera = s.settings.camera_among(s.cameras)
+    for i in 0..s.cameras.len() {
+        if s.cameras[i].id == camera || camera.is_empty() && i == 0 { return cut(s.cameras[i].name, 15) }
     }
     "system default"
 }
