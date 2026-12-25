@@ -3,31 +3,16 @@
 /// Several frames are always in flight: while the encoder works on one, the GPU composes the next
 /// and the decoder is ahead of both. A frame that would repeat the last one is not encoded again;
 /// the last one is simply shown for longer.
-namespace bloodcast
-
-@derive(Copy, Eq, Show, std.Json)
-pub enum Codec { Hevc, H264 }
-
-@derive(Copy, Eq, Show, std.Json)
-pub struct Render {
-    pub short: u64 = 1080
-    pub fps: u64 = 60
-    pub codec: Codec = .Hevc
-    pub skip: bool = true
-}
+namespace bloodcast.mac
 
 /// Frames composed ahead of the encoder.
 const IN_FLIGHT: u64 = 6
 /// A repeated frame is written at least this often, in seconds, so players can seek.
 const LONGEST_HOLD: f64 = 0.5
-
-@derive(Copy, Show)
-pub struct Rendered { pub frames: u64 = 0, pub written: u64 = 0, pub gpu: f64 = 0.0 }
-
 @derive(Copy)
 struct Flight { drawing: Drawing, at: CMTime }
 
-fn render_settings(w: u64, h: u64, r: Render) -> Obj needs { Mac, std.Unsafe } {
+fn render_settings(w: u64, h: u64, r: bloodcast.Render) -> Obj needs { Mac, std.Unsafe } {
     let color = Mac.dict_new(Mac.NSMutableDictionary())
     Mac.dict_set(color, constant(c"AVVideoColorPrimaries_ITU_R_709_2"), constant(c"AVVideoColorPrimariesKey"))
     Mac.dict_set(color, constant(c"AVVideoTransferFunction_ITU_R_709_2"), constant(c"AVVideoTransferFunctionKey"))
@@ -55,7 +40,7 @@ fn tag_color(b: Obj) needs { Mac, Gpu, std.Unsafe } {
 }
 
 /// Hands the oldest finished frame to the encoder, waiting for room if it must.
-fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj) -> f64 needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj) -> f64 needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let took = f.drawing.done()
     defer Mac.release(f.drawing.target)
     while !Mac.input_ready(input) {
@@ -68,11 +53,11 @@ fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj) -> f64 needs { Mac, Gp
 
 /// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
 /// `tick` gets the share done and answers whether to carry on.
-pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) -> Rendered
-    needs { Mac, Gpu, Cinema, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
+    needs { Mac, Gpu, Cinema, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
-    let (w, h) = canvas(p.look, p.take, how.short)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short)
     let poses = p.poses()
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
@@ -91,15 +76,15 @@ pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) ->
     Mac.writer_add(writer, input)
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
     Mac.writer_open(writer, CMTime.ns(0))
-    let buffers = Mac.adaptor_pool(adaptor) ?? fail Fault { why: "the encoder has no frame buffers" }
+    let buffers = Mac.adaptor_pool(adaptor) ?? fail bloodcast.Fault { why: "the encoder has no frame buffers" }
 
     let step = 1.0 / how.fps.to_f64()
     let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
     let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
-    let made = Rendered { frames: count }
+    let made = bloodcast.Rendered { frames: count }
     let flights: Vec<Flight> = Vec.with_capacity(IN_FLIGHT)
     let head: u64 = 0
-    let last = Pose {}
+    let last = bloodcast.Pose {}
     let last_cursor: u64 = 0
     let last_at: u64 = 0
     for i in 0..count {
@@ -107,7 +92,7 @@ pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) ->
         defer Mac.pool_pop(inner)
         let t = p.from + i.to_f64() * step
         let (image, fresh) = reader.at(t)
-        let pose = pose_at(poses, t)
+        let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
         if how.skip && !fresh && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
         last = pose
@@ -115,7 +100,7 @@ pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) ->
         last_at = i
         let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
         let target: u64 = 0
-        if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail Fault { why: "no memory for another frame" } }
+        if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail bloodcast.Fault { why: "no memory for another frame" } }
         tag_color(Obj { raw: target })
         let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
         made.written += 1
@@ -132,7 +117,7 @@ pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) ->
                 Mac.release(f.drawing.target)
             }
             Mac.writer_cancel(writer)
-            fail Fault { why: "cancelled" }
+            fail bloodcast.Fault { why: "cancelled" }
         }
     }
     for i in 0..flights.len() { made.gpu += land(flights[(head + i) % flights.len()], writer, input, adaptor)? }
@@ -141,4 +126,18 @@ pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) ->
     finish(writer)?
     let _ = tick(1.0)
     made
+}
+
+/// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
+pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64
+    needs { Mac, Gpu, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let r = Renderer.new()?
+    r.load_cursors(p.take, dir)
+    let movie = Reader.open(dir, t, p.take.duration)?
+    let (image, _) = movie.at(t)
+    let (u, cursor) = p.frame(p.poses(), t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let target = surface(w, h)?
+    let took = r.draw(image, target, u, cursor, false)?.done()
+    save_png(target, out)?
+    took
 }

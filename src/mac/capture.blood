@@ -3,85 +3,19 @@
 /// ScreenCaptureKit hands frames to a serial queue, where they go straight to the hardware encoder
 /// without a copy. The pointer is polled on its own queue, so it needs no Input Monitoring permission.
 /// Both clocks are the host clock, which is what lines them up.
-namespace bloodcast
+namespace bloodcast.mac
 
-pub const MOVIE: str = "screen.mp4"
 const POINTER_HZ: u64 = 120
 /// Two hours of pointer movement. Untouched pages of the buffer cost nothing.
 const MAX_POINTS: u64 = 864_000
 const MAX_CLICKS: u64 = 20_000
 const MAX_LOOKS: u64 = 20_000
 const MAX_SHAPES: u64 = 24
-const FRAME_NS: i64 = 16_666_667
-/// Seconds the picture has to stop for before anyone notices.
-const STOP_SEEN: f64 = 0.1
-
-@derive(Copy, Eq, Show, std.Json)
-pub enum SourceKind { Display, Window, Area }
-
-@derive(Eq, Show)
-pub struct Source {
-    pub kind: SourceKind
-    /// The window, or the display. An area names the display it is on.
-    pub id: u32
-    pub name: str
-    pub detail: str
-    pub w: u64
-    pub h: u64
-    /// Where an area is, in points from the top left of the main display.
-    pub area: Spot = Spot {}
-}
-
-/// ScreenCaptureKit calls once per frame even when nothing moved, and goes silent when it has no surface
-/// left to draw on. That silence is the only trace of a frame the encoder was too late for.
-@derive(Copy) @repr(C)
-struct Pace {
-    /// Not zero for a window: there ScreenCaptureKit is often silent just because nothing changed, so silence tells nothing.
-    mute: u64 = 0
-    last_ns: i64 = 0
-    moving: u64 = 0
-    /// Until when the movie shows what the screen does.
-    true_ns: i64 = 0
-    /// The longest time it did not.
-    stop_at: i64 = 0
-    stop_ns: i64 = 0
-}
-
-/// Notes a call at `now` and returns the frames lost just before it. `moving` says whether it brought a picture.
-fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
-    // A quarter of a frame of slack: a 120 Hz screen alternates between 17 and 25 ms.
-    let beats = (now - p.last_ns + FRAME_NS / 4) / FRAME_NS
-    let lost = if p.mute == 0 && p.moving != 0 && moving && beats > 1 { (beats - 1).to_u64() } else { 0 }
-    p.last_ns = now
-    p.moving = if moving { 1 } else { 0 }
-    lost
-}
-
-/// Notes a picture that reached the movie.
-fn Pace.show(mut p: Pace, now: i64) {
-    if p.mute == 0 && p.true_ns != 0 && now - p.true_ns > p.stop_ns {
-        p.stop_at = p.true_ns
-        p.stop_ns = now - p.true_ns
-    }
-    p.true_ns = now
-}
-
-/// Notes that the screen has not changed, so what the movie shows is still right.
-fn Pace.rest(mut p: Pace, now: i64) { p.true_ns = now }
-
-/// The longest time the picture stopped while the screen moved, in seconds of the recording.
-@derive(Copy, Eq, Show)
-pub struct Stop { pub at: f64 = 0.0, pub lasts: f64 = 0.0 }
-
-/// What to tell about a recording, or nothing when nobody would see it.
-pub fn stutter(s: Stop) -> str {
-    if s.lasts < STOP_SEEN { "" } else { "a short stutter at ${clock(s.at)}." }
-}
 
 /// Written by the frame queue.
 @derive(Copy) @repr(C)
 struct Film {
-    pace: Pace
+    pace: bloodcast.Pace
     writer: u64
     input: u64
     first_ns: i64
@@ -139,30 +73,7 @@ pub struct Recorder {
     pub started_ns: i64
 }
 
-/// Everything a recording leaves behind apart from its movie.
-@derive(std.Json)
-pub struct Take {
-    pub name: str
-    pub w: u64
-    pub h: u64
-    /// Pixels per point of the recorded screen.
-    pub scale: f64
-    pub duration: f64
-    pub frames: u64
-    pub dropped: u64
-    pub samples: Vec<Sample>
-    pub clicks: Vec<Sample>
-    pub cursors: Vec<Cursor>
-    pub looks: Vec<CursorChange>
-}
-
-/// A pointer image, saved as `cursor-N.png`. Sizes are in points.
-@derive(Copy, std.Json)
-pub struct Cursor { pub w: f64, pub h: f64, pub hot_x: f64, pub hot_y: f64 }
-
-@derive(Copy, std.Json)
-pub struct CursorChange { pub t: f64, pub cursor: u64 }
-
+@target(os: "macos")
 @c_fn("bloodcast_on_sample")
 pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
     provide { std.Unsafe, Mac } {
@@ -208,24 +119,15 @@ fn window_bounds(id: u32) -> Option<objc.CgRect> needs { Mac, std.Unsafe } {
     if Mac.rect_from(bounds, mut r) { .Some(r) } else { .None }
 }
 
-/// A window as it lies on the desktop, in points from the top left of the main display.
-@derive(Copy, Eq, Show)
-pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
-
-pub fn Spot.holds(s: Spot, x: f64, y: f64) -> bool { x >= s.x && y >= s.y && x < s.x + s.w && y < s.y + s.h }
-
-fn spot(r: objc.CgRect) -> Spot { Spot { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height } }
-
-@derive(Eq)
-pub struct Seen { pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
+fn spot(r: objc.CgRect) -> bloodcast.Spot { bloodcast.Spot { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height } }
 
 fn info_number(info: Obj, key: std.ffi.CStr) -> i64 needs { Mac, std.Unsafe } {
     if Mac.dict_get(info, constant(key)) is .Some(n) { Mac.number(n) } else { -1 }
 }
 
 /// The app windows on the desktop, frontmost first, without our own.
-pub fn windows_now() -> Vec<Seen> needs { Mac, std.Unsafe } {
-    let out: Vec<Seen> = []
+pub fn windows_now() -> Vec<bloodcast.Seen> needs { Mac, std.Unsafe } {
+    let out: Vec<bloodcast.Seen> = []
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let list = Mac.window_info(17, 0) ?? return out
@@ -240,21 +142,18 @@ pub fn windows_now() -> Vec<Seen> needs { Mac, std.Unsafe } {
         if !Mac.rect_from(bounds, mut r) || r.size.width < 160.0 || r.size.height < 120.0 { continue }
         let name = if Mac.dict_get(info, constant(c"kCGWindowOwnerName")) is .Some(n) { string_of(n) } else { "" }
         if name.is_empty() { continue }
-        out.push(Seen { id: info_number(info, c"kCGWindowNumber").to_u32(), pid: pid.to_i32(), name, spot: spot(r) })
+        out.push(bloodcast.Seen { id: info_number(info, c"kCGWindowNumber").to_u32(), pid: pid.to_i32(), name, spot: spot(r) })
     }
     out
 }
 
-@derive(Copy, Eq)
-pub struct Screenful { pub id: u32, pub spot: Spot }
-
 /// The displays in use, the main one first.
-pub fn screens() -> Vec<Screenful> needs { Mac, std.Unsafe } {
+pub fn screens() -> Vec<bloodcast.Screenful> needs { Mac, std.Unsafe } {
     let ids = std.ffi.MutPtr.from_raw<u32>(Mac.calloc(16, 4))
     defer Mac.free(ids.raw())
     let count: u32 = 0
     let _ = Mac.display_list(16, ids, mut count)
-    [Screenful { id: ids.read_at(i), spot: spot(Mac.display_bounds(ids.read_at(i))) } for i in 0..count.to_u64()]
+    [bloodcast.Screenful { id: ids.read_at(i), spot: spot(Mac.display_bounds(ids.read_at(i))) } for i in 0..count.to_u64()]
 }
 
 /// The sharpest picture the system has of the current pointer, added to `shapes` when it is new.
@@ -292,6 +191,7 @@ fn note_shape(mut trail: Trail, t: i64) needs { Mac, std.Unsafe } {
     trail.look_count += 1
 }
 
+@target(os: "macos")
 @c_fn("bloodcast_on_pointer")
 pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
     provide { std.Unsafe, Mac } {
@@ -343,7 +243,7 @@ pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
 }
 
 /// Asks ScreenCaptureKit what can be recorded. The caller releases the result.
-fn shareable() -> Obj needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+fn shareable() -> Obj needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(2, 8))
     defer Mac.free(cell.raw())
     let done = Mac.sema_new(0)
@@ -371,8 +271,8 @@ fn display_pixels(id: u32, fallback: objc.CgRect) -> (u64, u64) needs { Mac } {
 }
 
 /// The displays and ordinary app windows that can be recorded, displays first.
-pub fn sources() -> Vec<Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
-    let out: Vec<Source> = []
+pub fn sources() -> Vec<bloodcast.Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let out: Vec<bloodcast.Source> = []
     let content = shareable()?
     defer Mac.release(content)
     let list = Mac.displays(content)
@@ -381,7 +281,7 @@ pub fn sources() -> Vec<Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.Blo
         let id = Mac.display_id(d)
         let (w, h) = display_pixels(id, Mac.frame(d))
         let name = if Mac.count(list) == 1 { "Entire screen" } else { "Display ${i + 1}" }
-        out.push(Source { kind: .Display, id, name, detail: "${w}×${h}", w, h })
+        out.push(bloodcast.Source { kind: .Display, id, name, detail: "${w}×${h}", w, h })
     }
     let me = Mac.getpid()
     let windows = Mac.windows(content)
@@ -393,7 +293,7 @@ pub fn sources() -> Vec<Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.Blo
         let title = if Mac.title(w) is .Some(t) { string_of(t) } else { "" }
         let owner = string_of(Mac.app_name(app))
         if owner.is_empty() { continue }
-        out.push(Source {
+        out.push(bloodcast.Source {
             kind: .Window, id: Mac.window_id(w), name: owner
             detail: if title.is_empty() { "${r.size.width.to_u64()}×${r.size.height.to_u64()}" } else { title }
             w: r.size.width.to_u64(), h: r.size.height.to_u64()
@@ -401,8 +301,6 @@ pub fn sources() -> Vec<Source> needs { Mac, std.Unsafe, objc.BlockSys, objc.Blo
     }
     out
 }
-
-fn even(x: f64) -> u64 { x.to_u64() / 2 * 2 }
 
 /// H.265 settings for a source kept only to be edited: many bits, and a key frame every half second
 /// so that seeking and parallel export have somewhere to start.
@@ -435,7 +333,7 @@ fn output_class() -> Class needs { Mac } {
 }
 
 /// Waits for a stream call's completion handler and turns its error into a `Fault`.
-fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
     defer Mac.free(cell.raw())
     let done = Mac.sema_new(0)
@@ -449,17 +347,8 @@ fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, ob
     if cell.read() != 0 { fail fault(doing, .Some(Obj { raw: cell.read() })) }
 }
 
-/// The part of display `on` that `area` covers, moved to whole pixels and even sizes so that no pixel is resampled.
-pub fn whole_pixels(area: Spot, on: Spot, scale: f64) -> (f64, f64, f64, f64) {
-    let left = clamp(std.f64.round((area.x - on.x) * scale), 0.0, on.w * scale)
-    let top = clamp(std.f64.round((area.y - on.y) * scale), 0.0, on.h * scale)
-    let w = even(clamp(std.f64.round(area.w * scale), 0.0, on.w * scale - left)).to_f64()
-    let h = even(clamp(std.f64.round(area.h * scale), 0.0, on.h * scale - top)).to_f64()
-    (on.x + left / scale, on.y + top / scale, w / scale, h / scale)
-}
-
 /// Starts recording `source` into the existing folder `dir`.
-pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn Recorder.start(source: bloodcast.Source, dir: str, _inputs: bloodcast.Inputs) -> Recorder needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let content = shareable()?
@@ -487,7 +376,7 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
                 if source.kind is .Area {
                     let scale = size.0.to_f64() / bounds.size.width
                     let on = spot(bounds)
-                    let (x, y, w, h) = whole_pixels(source.area, on, scale)
+                    let (x, y, w, h) = bloodcast.whole_pixels(source.area, on, scale)
                     size = ((w * scale).to_u64(), (h * scale).to_u64())
                     bounds = objc.CgRect.new(x, y, w, h)
                     crop = .Some(objc.CgRect.new(x - on.x, y - on.y, w, h))
@@ -502,12 +391,12 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
                 filter = Mac.filter_window(Mac.alloc(Mac.SCContentFilter()), win)
                 bounds = Mac.frame(win)
                 let scale = Mac.filter_scale(filter).to_f64()
-                size = (even(bounds.size.width * scale), even(bounds.size.height * scale))
+                size = (bloodcast.even(bounds.size.width * scale), bloodcast.even(bounds.size.height * scale))
             }
         }
     }
     let (w, h) = size
-    if filter == NONE || w < 16 || h < 16 { fail Fault { why: "${source.name} is no longer on screen" } }
+    if filter == NONE || w < 16 || h < 16 { fail bloodcast.Fault { why: "${source.name} is no longer on screen" } }
     defer Mac.release(filter)
 
     let cfg = Mac.new(Mac.SCStreamConfiguration())
@@ -524,7 +413,7 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
     Mac.cfg_interval(cfg, CMTime { value: 1, timescale: 60, flags: 1, epoch: 0 })
 
     let err: u64 = 0
-    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/$MOVIE"), constant(c"AVFileTypeMPEG4"), mut err) ?? NONE
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/${bloodcast.MOVIE}"), constant(c"AVFileTypeMPEG4"), mut err) ?? NONE
     if writer == NONE { fail fault("could not create the movie", .Some(Obj { raw: err })) }
     let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(film_settings(w, h)))
     Mac.input_live(input, true)
@@ -532,7 +421,7 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
 
     let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
-    film.write(Film { pace: Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
+    film.write(Film { pace: bloodcast.Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
     let output = Mac.new(output_class())
     let _ = Mac.ivar_set(output, c"film", film.raw())
     let frames_q = Mac.queue_new(c"bloodcast.frames", .None)
@@ -563,21 +452,21 @@ pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Mac, std.Uns
     }
 }
 
-fn marks(at: u64, count: u64, zero: i64, duration: f64) -> Vec<Sample> needs { std.Unsafe } {
+fn marks(at: u64, count: u64, zero: i64, duration: f64) -> Vec<bloodcast.Sample> needs { std.Unsafe } {
     let from = std.ffi.MutPtr.from_raw<Mark>(at)
-    let out: Vec<Sample> = Vec.with_capacity(count)
+    let out: Vec<bloodcast.Sample> = Vec.with_capacity(count)
     for i in 0..count {
         let m = from.read_at(i)
         let t = (m.t - zero).to_f64() / 1_000_000_000.0
-        if t <= duration { out.push(Sample { t, x: m.x, y: m.y }) }
+        if t <= duration { out.push(bloodcast.Sample { t, x: m.x, y: m.y }) }
     }
     out
 }
 
 /// Writes the pointer images into `dir` and lists them with their first appearances.
-fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<Cursor>, Vec<CursorChange>) needs { Mac, std.Unsafe } {
+fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<bloodcast.Cursor>, Vec<bloodcast.CursorChange>) needs { Mac, std.Unsafe } {
     let shapes = std.ffi.MutPtr.from_raw<Picture>(trail.shapes)
-    let cursors: Vec<Cursor> = []
+    let cursors: Vec<bloodcast.Cursor> = []
     for i in 0..trail.shape_count {
         let s = shapes.read_at(i)
         let image = Obj { raw: s.image }
@@ -587,19 +476,19 @@ fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<Cursor>, Vec<CursorCh
             Mac.release(d)
         }
         Mac.release(image)
-        cursors.push(Cursor { w: s.w, h: s.h, hot_x: s.hot_x, hot_y: s.hot_y })
+        cursors.push(bloodcast.Cursor { w: s.w, h: s.h, hot_x: s.hot_x, hot_y: s.hot_y })
     }
     let looks = std.ffi.MutPtr.from_raw<Swap>(trail.looks)
-    let changes: Vec<CursorChange> = []
+    let changes: Vec<bloodcast.CursorChange> = []
     for i in 0..trail.look_count {
         let l = looks.read_at(i)
-        changes.push(CursorChange { t: (l.t - zero).to_f64() / 1_000_000_000.0, cursor: l.shape })
+        changes.push(bloodcast.CursorChange { t: (l.t - zero).to_f64() / 1_000_000_000.0, cursor: l.shape })
     }
     (cursors, changes)
 }
 
 /// Stops recording and finishes the movie.
-pub fn Recorder.stop(r: Recorder) -> (Take, Stop) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let end = now_ns()
@@ -626,29 +515,29 @@ pub fn Recorder.stop(r: Recorder) -> (Take, Stop) needs { Mac, std.Unsafe, objc.
     if film.frames == 0 {
         Mac.writer_cancel(writer)
         stopped?
-        fail Fault { why: "the screen sent no frames" }
+        fail bloodcast.Fault { why: "the screen sent no frames" }
     }
     // A still screen sends nothing, so the last frame has to be held until the end.
-    let last = std.num.max<i64>(end, film.last_ns + FRAME_NS)
+    let last = std.num.max<i64>(end, film.last_ns + bloodcast.FRAME_NS)
     Mac.input_finish(Obj { raw: film.input })
     Mac.writer_close(writer, CMTime.ns(last))
     finish(writer)?
     let duration = (last - film.first_ns).to_f64() / 1_000_000_000.0
     let (cursors, looks) = save_cursors(trail, r.dir, film.first_ns)
-    let stop = if film.pace.stop_ns == 0 { Stop {} } else {
-        Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
+    let stop = if film.pace.stop_ns == 0 { bloodcast.Stop {} } else {
+        bloodcast.Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
     }
-    (Take {
+    (bloodcast.Take {
         name: r.name.clone(), w: r.w, h: r.h, scale: r.scale, duration
         frames: film.frames, dropped: film.dropped
         samples: marks(trail.points, trail.count, film.first_ns, duration)
         clicks: marks(trail.clicks, trail.click_count, film.first_ns, duration)
         cursors, looks
-    }, stop)
+    }, stop, [])
 }
 
 /// Completes `writer`, waiting for its file to be whole.
-pub fn finish(writer: Obj) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
+pub fn finish(writer: Obj) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let done = Mac.sema_new(0)
     let block = Mac.finish_block() { let _ = Mac.sema_signal(done) }
     defer objc.once_block_release(move block)

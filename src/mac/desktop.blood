@@ -1,0 +1,130 @@
+/// The Mac around the app: permissions, its own windows and other apps, the pointer, and where things live.
+namespace bloodcast.mac
+
+pub bundle Services = { Mac, Gpu, Cinema, Plasma, Reel, Work, Vault, objc.BlockSys, objc.DarwinBlockRuntime, ui.MacUnsafeHost }
+
+pub fn library_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Movies/Bloodcast") }
+
+/// Where the app keeps its fonts and pictures: beside the program in a checkout, or inside the bundle.
+pub fn asset_dir() -> str needs { std.sys.Fs, Mac } {
+    let bundle = string_of(Mac.bundle_path(Mac.bundle(Mac.NSBundle())))
+    for d in [bundle.clone(), "$bundle/assets"] {
+        if (std.sys.Fs.exists("$d/fonts/anton.ttf") ?? false) { return d.clone() }
+    }
+    "assets"
+}
+
+pub fn screen_allowed() -> bool needs { Mac } { Mac.screen_allowed() }
+
+/// Asks for the screen recording permission, and opens its settings when macOS will not ask again.
+pub fn ask_for_screen() needs { Mac } {
+    if !Mac.screen_request() {
+        open_link("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    }
+}
+
+pub fn open_link(url: str) needs { Mac } {
+    let _ = Mac.open_url(Mac.workspace(Mac.NSWorkspace()), Mac.url(Mac.NSURL(), text(url)))
+}
+
+pub fn reveal_file(path: str) needs { Mac } {
+    let list = Mac.array_new(Mac.NSMutableArray())
+    Mac.array_add(list, file_url(path))
+    Mac.reveal(Mac.workspace(Mac.NSWorkspace()), list)
+}
+
+pub fn reduce_motion() -> bool needs { Mac } { Mac.calm(Mac.workspace(Mac.NSWorkspace())) }
+
+/// The pointer, in points from the top left of the main display.
+pub fn pointer_now() -> Option<(f64, f64)> needs { Mac } {
+    let e = Mac.event_new(.None) ?? return .None
+    let p = Mac.event_point(e)
+    Mac.release(e)
+    .Some((p.x, p.y))
+}
+
+pub fn main_display() -> bloodcast.Screenful needs { Mac } {
+    let id = Mac.main_display()
+    bloodcast.Screenful { id, spot: spot(Mac.display_bounds(id)) }
+}
+
+/// Hands the keyboard to the app that is about to be recorded.
+pub fn bring_forward(pid: i32) needs { Mac } {
+    let other = Mac.running(Mac.NSRunningApplication(), pid) ?? return
+    Mac.yield_to(Mac.app(Mac.NSApplication()), other)
+    let _ = Mac.activate(other, 1)
+}
+
+pub fn stamp_now() -> str needs { Mac } {
+    let f = Mac.new(Mac.NSDateFormatter())
+    defer Mac.release(f)
+    Mac.set_format(f, text("yyyy-MM-dd HH.mm.ss"))
+    string_of(Mac.format_date(f, Mac.date_now(Mac.NSDate())))
+}
+
+pub fn sleep_secs(secs: u64) needs { Mac } { let _ = Mac.usleep((secs * 1_000_000).to_u32()) }
+
+/// Shift Cmd 2.
+pub fn register_stop_hotkey(mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    w.register_hotkey(1, 19, ui.Mods { cmd: true, shift: true })
+}
+
+/// Turns the main run loop for `secs`.
+pub fn turn_run_loop(secs: f64) needs { Mac, std.Unsafe } {
+    let _ = Mac.turn_loop(constant(c"kCFRunLoopDefaultMode"), secs, false)
+}
+
+/// Finishes one of our panels, which the toolkit leaves square: rounded, and above the sheet when `level` asks.
+pub fn dress_panel(title: str, level: i64, radius: f64) -> bool needs { Mac } {
+    let w = window_named(title) ?? return false
+    Mac.set_level(w, level)
+    let l = Mac.layer(Mac.content(w))
+    Mac.round(l, radius)
+    Mac.clip(l, true)
+    Mac.reshadow(w)
+    true
+}
+
+fn window_named(title: str) -> Option<Obj> needs { Mac } {
+    let list = Mac.windows(Mac.app(Mac.NSApplication()))
+    for i in 0..Mac.count(list) {
+        let w = Mac.at(list, i)
+        if Mac.title(w) is .Some(t) && string_of(t) == title { return .Some(w) }
+    }
+    .None
+}
+
+/// Answers for every window of the toolkit: closing is refused, and noted on the window for `close_pressed` to find.
+@target(os: "macos")
+@c_fn("bloodcast_should_close")
+pub fn should_close(_this: Obj, _cmd: Sel, win: Obj) -> bool {
+    provide { std.Unsafe, Mac } { Mac.tie(win, Mac.sel(c"bloodcastClosing"), .Some(win), 0) }
+    false
+}
+
+/// Whether the close button of the window `title` was pressed since the last call.
+/// The toolkit reports a closed window and a quitting app as the same event, so the button is caught before it.
+pub fn close_pressed(title: str) -> bool needs { Mac, std.Unsafe } {
+    let w = window_named(title) ?? return false
+    let _ = Mac.close_method(Mac.class_of(Mac.delegate(w)), Mac.sel(c"windowShouldClose:"), Mac.should_close_ptr(), c"B@")
+    let key = Mac.sel(c"bloodcastClosing")
+    if Mac.tied(w, key) is .None { return false }
+    Mac.tie(w, key, .None, 0)
+    true
+}
+
+/// Shows the pointer image for what is under it. AppKit puts the arrow back on its own, so this repeats.
+pub fn show_pointer(shape: bloodcast.Shown) needs { Mac } {
+    let c = Mac.NSCursor()
+    Mac.cursor_set(match shape {
+        .Arrow => Mac.arrow(c)
+        .Point => Mac.hand(c)
+        .Open => Mac.open_hand(c)
+        .Closed => Mac.closed_hand(c)
+        .Sides => Mac.sides(c)
+        .Tall => Mac.tall(c)
+        .Cross => Mac.cross(c)
+        .Falling => Mac.corner(c, 12, 3)
+        .Rising => Mac.corner(c, 9, 3)
+    })
+}

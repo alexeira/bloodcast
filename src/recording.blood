@@ -1,0 +1,128 @@
+/// What a recording is made of, and what can be recorded.
+namespace bloodcast
+
+pub const MOVIE: str = "screen.mp4"
+const FRAME_NS: i64 = 16_666_667
+/// Seconds the picture has to stop for before anyone notices.
+const STOP_SEEN: f64 = 0.1
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SourceKind { Display, Window, Area }
+
+@derive(Eq, Show)
+pub struct Source {
+    pub kind: SourceKind
+    /// The window, or the display. An area names the display it is on.
+    pub id: u32
+    pub name: str
+    pub detail: str
+    pub w: u64
+    pub h: u64
+    /// Where an area is, in points from the top left of the main display.
+    pub area: Spot = Spot {}
+}
+
+/// What to record beside the screen.
+@derive(Eq, Show, std.Json)
+pub struct Inputs {
+    /// The sound the system plays.
+    pub sound: bool = false
+    /// The `id` of a microphone. Empty means the one the system uses.
+    pub mic: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Device { pub id: str, pub name: str }
+
+/// ScreenCaptureKit calls once per frame even when nothing moved, and goes silent when it has no surface
+/// left to draw on. That silence is the only trace of a frame the encoder was too late for.
+@derive(Copy) @repr(C)
+struct Pace {
+    /// Not zero for a window: there ScreenCaptureKit is often silent just because nothing changed, so silence tells nothing.
+    mute: u64 = 0
+    last_ns: i64 = 0
+    moving: u64 = 0
+    /// Until when the movie shows what the screen does.
+    true_ns: i64 = 0
+    /// The longest time it did not.
+    stop_at: i64 = 0
+    stop_ns: i64 = 0
+}
+
+/// Notes a call at `now` and returns the frames lost just before it. `moving` says whether it brought a picture.
+fn Pace.lost(mut p: Pace, now: i64, moving: bool) -> u64 {
+    // A quarter of a frame of slack: a 120 Hz screen alternates between 17 and 25 ms.
+    let beats = (now - p.last_ns + FRAME_NS / 4) / FRAME_NS
+    let lost = if p.mute == 0 && p.moving != 0 && moving && beats > 1 { (beats - 1).to_u64() } else { 0 }
+    p.last_ns = now
+    p.moving = if moving { 1 } else { 0 }
+    lost
+}
+
+/// Notes a picture that reached the movie.
+fn Pace.show(mut p: Pace, now: i64) {
+    if p.mute == 0 && p.true_ns != 0 && now - p.true_ns > p.stop_ns {
+        p.stop_at = p.true_ns
+        p.stop_ns = now - p.true_ns
+    }
+    p.true_ns = now
+}
+
+/// Notes that the screen has not changed, so what the movie shows is still right.
+fn Pace.rest(mut p: Pace, now: i64) { p.true_ns = now }
+
+/// The longest time the picture stopped while the screen moved, in seconds of the recording.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f64 = 0.0, pub lasts: f64 = 0.0 }
+
+/// What to tell about a recording, or nothing when nobody would see it.
+pub fn stutter(s: Stop) -> str {
+    if s.lasts < STOP_SEEN { "" } else { "a short stutter at ${clock(s.at)}." }
+}
+
+/// Everything a recording leaves behind apart from its movie.
+@derive(std.Json)
+pub struct Take {
+    pub name: str
+    pub w: u64
+    pub h: u64
+    /// Pixels per point of the recorded screen.
+    pub scale: f64
+    pub duration: f64
+    pub frames: u64
+    pub dropped: u64
+    pub samples: Vec<Sample>
+    pub clicks: Vec<Sample>
+    pub cursors: Vec<Cursor>
+    pub looks: Vec<CursorChange>
+}
+
+/// A pointer image, saved as `cursor-N.png`. Sizes are in points.
+@derive(Copy, std.Json)
+pub struct Cursor { pub w: f64, pub h: f64, pub hot_x: f64, pub hot_y: f64 }
+
+@derive(Copy, std.Json)
+pub struct CursorChange { pub t: f64, pub cursor: u64 }
+
+/// A window as it lies on the desktop, in points from the top left of the main display.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub fn Spot.holds(s: Spot, x: f64, y: f64) -> bool { x >= s.x && y >= s.y && x < s.x + s.w && y < s.y + s.h }
+
+@derive(Eq)
+pub struct Seen { pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
+
+@derive(Copy, Eq)
+pub struct Screenful { pub id: u32, pub spot: Spot }
+
+fn even(x: f64) -> u64 { x.to_u64() / 2 * 2 }
+
+/// The part of display `on` that `area` covers, moved to whole pixels and even sizes so that no pixel is resampled.
+pub fn whole_pixels(area: Spot, on: Spot, scale: f64) -> (f64, f64, f64, f64) {
+    let left = clamp(std.f64.round((area.x - on.x) * scale), 0.0, on.w * scale)
+    let top = clamp(std.f64.round((area.y - on.y) * scale), 0.0, on.h * scale)
+    let w = even(clamp(std.f64.round(area.w * scale), 0.0, on.w * scale - left)).to_f64()
+    let h = even(clamp(std.f64.round(area.h * scale), 0.0, on.h * scale - top)).to_f64()
+    (on.x + left / scale, on.y + top / scale, w / scale, h / scale)
+}

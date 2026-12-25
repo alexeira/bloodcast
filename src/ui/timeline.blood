@@ -1,0 +1,118 @@
+/// The artery under the pointer: the playhead, the trims and the zooms.
+namespace bloodcast
+
+fn State.vein_time(s: State, x: f32) -> f64 {
+    let share = clamp(((x - MARGIN) / (s.win.w - 2.0 * MARGIN)).to_f64(), 0.0, 1.0)
+    share * s.project.take.duration
+}
+
+fn State.vein_x(s: State, t: f64) -> f32 { MARGIN + (t / s.project.take.duration).to_f32() * (s.win.w - 2.0 * MARGIN) }
+
+/// What the pointer would take hold of at `x`, `y`.
+pub fn State.grip_at(s: State, x: f32, y: f32) -> Grip {
+    let p = s.project
+    if y < LANE_TOP {
+        if y < PIN_H && s.near_x(s.head, x, 9.0) { return .Head }
+        if s.near_x(p.from, x, 8.0) { return .From }
+        if s.near_x(p.to, x, 8.0) { return .To }
+        return .None
+    }
+    let t = s.vein_time(x)
+    let .Some(i) = zoom_at(p.zooms, t) else { return .None }
+    let a = s.vein_x(p.zooms[i].start)
+    let b = s.vein_x(p.zooms[i].end)
+    // Short zooms keep a middle to be moved by.
+    let reach = std.num.min<f32>(14.0, (b - a) / 3.0)
+    if x - a < reach { return .Start(i) }
+    if b - x < reach { return .End(i) }
+    .Body { zoom: i, at: t - p.zooms[i].start }
+}
+
+/// Where a click on the empty lane would open a zoom.
+pub fn State.ghost(s: State) -> Option<(f64, f64)> {
+    if !(s.over == .Some(.None)) || !s.in_lane || !(s.grip is .None) || s.job is .Some(_) { return .None }
+    let .Some(t) = s.hover else { return .None }
+    let (_, start, end) = s.gap_at(t)?
+    .Some((start, end))
+}
+
+/// Room for a two second zoom around `t`: its place in the list, its start and its end.
+fn State.gap_at(s: State, t: f64) -> Option<(u64, f64, f64)> {
+    let at: u64 = 0
+    while at < s.project.zooms.len() && s.project.zooms[at].start < t { at += 1 }
+    let high = if at < s.project.zooms.len() { s.project.zooms[at].start } else { s.project.take.duration }
+    let low = if at > 0 { s.project.zooms[at - 1].end } else { 0.0 }
+    if high - low < MIN_ZOOM { return .None }
+    let start = clamp(t - 1.0, low, std.num.max<f64>(low, high - 2.0))
+    .Some((at, start, std.num.min<f64>(start + 2.0, high)))
+}
+
+fn State.near_x(s: State, t: f64, x: f32, slack: f32) -> bool { std.f32.abs(s.vein_x(t) - x) <= slack }
+
+/// Moves whatever `s.grip` holds to `t`. Zooms never overlap each other.
+pub fn State.pull(mut s: State, t: f64) {
+    let long = s.project.take.duration
+    match s.grip {
+        .None => {}
+        .Head => s.seek(clamp(t, 0.0, long))
+        .From => { s.project.from = clamp(t, 0.0, s.project.to - 0.5); s.seek(s.project.from) }
+        .To => { s.project.to = clamp(t, s.project.from + 0.5, long); s.seek(s.project.to) }
+        g => {
+            drag_zoom(mut s.project.zooms, g, t, long)
+            s.rebake()
+        }
+    }
+}
+
+/// Opens a two second zoom at `t` where there is room for one.
+pub fn State.add_zoom(mut s: State, t: f64) {
+    if zoom_at(s.project.zooms, t) is .Some(i) { s.zoom = .Some(i); return }
+    let .Some((at, start, end)) = s.gap_at(t) else { return }
+    let _ = try s.project.zooms.insert(at, Zoom { start, end, scale: 2.0 })
+    s.zoom = .Some(at)
+    s.panel = 1
+    s.rebake()
+}
+
+pub fn State.cut_zoom(mut s: State) {
+    let .Some(i) = s.zoom else { return }
+    if i < s.project.zooms.len() { let _ = try s.project.zooms.remove(i) }
+    s.zoom = .None
+    s.rebake()
+}
+
+/// The pointer touched the artery and its lane at `x`, `y`.
+fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Fs } {
+    let t = s.vein_time(x)
+    match touch {
+        .Down => {
+            if s.job is .Some(_) { return }
+            s.was_playing = s.player.playing()
+            s.play(false)
+            s.grip = s.grip_at(x, y)
+            match s.grip {
+                .Start(i) | .End(i) => { s.zoom = .Some(i); s.panel = 1 }
+                .Body { zoom, .. } => {
+                    s.zoom = .Some(zoom)
+                    s.panel = 1
+                    if zoom_at(s.project.zooms, s.head) != .Some(zoom) { s.seek(t) }
+                }
+                .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.seek(t) } else { s.add_zoom(t); s.seek(t) }
+                _ => {}
+            }
+        }
+        .Move => {
+            s.hover = .Some(t)
+            s.over = .Some(s.grip_at(x, y))
+            s.in_lane = y >= LANE_TOP
+            s.pull(t)
+        }
+        .Up => {
+            if s.grip is .Head && s.was_playing { s.play(true) }
+            s.grip = .None
+            s.save()
+        }
+        .Leave => { s.hover = .None; s.over = .None }
+    }
+    s.dirty = true
+}

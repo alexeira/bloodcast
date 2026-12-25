@@ -1,0 +1,165 @@
+/// What the app is doing: its windows, its messages and everything it remembers between two turns of the loop.
+namespace bloodcast
+
+@derive(Copy, Eq, Show)
+pub enum Win {
+    /// The editor.
+    Main
+    /// The timer while recording.
+    Hud
+    /// The floating controls the app opens with.
+    Bar
+    /// The sheet over display `n` on which a source is pointed at.
+    Veil(u64)
+    /// The marks around an area while it is recorded.
+    Ring
+    /// The first launch: a drop that falls on the desktop and becomes the bar.
+    Welcome
+}
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Home, Counting, Recording, Edit }
+
+@derive(Copy, Eq, Show)
+pub enum Knob { Padding, Radius, Shadow, Cursor, Blur, Depth }
+
+@derive(Copy, Eq, Show)
+pub enum Touch { Down, Move, Up, Leave }
+
+/// What the pointer holds on the picture while a zoom is aimed by hand.
+@derive(Copy, Eq, Show)
+pub enum Hold { None, Frame { dx: f64, dy: f64 }, Corner { far: f64, scale: f64 } }
+
+/// The pointer images the app uses.
+@derive(Copy, Eq, Show)
+pub enum Shown { Arrow, Point, Open, Closed, Sides, Tall, Rising, Falling, Cross }
+
+/// What the pointer holds of the area being drawn on the desktop. A side is `-1` for left or top, `1` for right or foot.
+@derive(Copy, Eq, Show)
+pub enum Reach { None, Draw { x: f64, y: f64 }, Move { dx: f64, dy: f64 }, Side { across: i32, down: i32 } }
+
+@derive(Copy)
+pub enum Msg {
+    Choose(SourceKind)
+    Tray
+    Back
+    Veil { touch: Touch, x: f64, y: f64 }
+    Allow
+    Record
+    Stop
+    Toggle
+    Open(u64)
+    Home
+    Shut
+    Quit
+    Size(ui.WindowInfo)
+    Play
+    Nudge(f64)
+    Vein { touch: Touch, x: f32, y: f32 }
+    Aim { touch: Touch, x: f64, y: f64 }
+    Manual(bool)
+    Panel(u64)
+    Turn { knob: Knob, share: f32 }
+    Backdrop(u64)
+    Canvas(Shape)
+    Splash
+    AddZoom
+    CutZoom
+    Short(u64)
+    Fps(u64)
+    Kind(Codec)
+    Render
+    Cancel
+    Reveal
+    Update
+    News
+    Tick
+}
+
+pub struct Cast { pub name: str, pub dir: str }
+
+pub struct State {
+    pub screen: Screen = .Home
+    pub allowed: bool = true
+    /// What is being pointed at, while choosing.
+    pub pick: Option<SourceKind> = .None
+    pub screens: Vec<Screenful> = []
+    pub windows: Vec<Seen> = []
+    pub seen_at: f64 = -1.0
+    pub target: Option<Target> = .None
+    /// A click keeps the target, so the pointer can cross other windows on its way to the drop.
+    pub locked: bool = false
+    pub drop_x: Spring = Spring { x: 0.0 }
+    pub drop_y: Spring = Spring { x: 0.0 }
+    /// The last area drawn, kept for the next recording.
+    pub area: Spot = Spot {}
+    pub reach: Reach = .None
+    pub over_area: Reach = .None
+    pub tray: bool = false
+    pub thumbs: u64 = 0
+    pub casts: Vec<Cast> = []
+    pub notice: str = ""
+    /// Something worth knowing about the open recording that is not a failure.
+    pub remark: str = ""
+    pub win: ui.WindowInfo = ui.WindowInfo { w: 1240.0, h: 800.0, scale: 2.0, focused: true }
+    /// How far the drop has gathered under the pointer, `0..1`.
+    pub near: f32 = 0.0
+    pub near_on: bool = false
+    pub count: u64 = 3
+    /// When the countdown shows its next number.
+    pub beat_at: f64 = 0.0
+    pub time: f64 = 0.0
+    /// Seconds since the last turn of the loop.
+    pub dt: f64 = 0.0
+    pub elapsed: f64 = 0.0
+    pub inputs: Inputs = Inputs {}
+    pub recorder: Option<Recorder> = .None
+    pub dir: str = ""
+    pub project: Project = Project.blank()
+    pub poses: Vec<Pose> = []
+    pub player: Player = Player {}
+    pub head: f64 = 0.0
+    pub flow: f64 = 0.0
+    pub dirty: bool = true
+    /// An edit made at `touched` is not on disk yet.
+    pub stale: bool = false
+    pub touched: f64 = 0.0
+    pub zoom: Option<u64> = .None
+    pub hover: Option<f64> = .None
+    pub grip: Grip = .None
+    /// What the pointer would take on the timeline, while it is over it.
+    pub over: Option<Grip> = .None
+    pub in_lane: bool = false
+    pub hold: Hold = .None
+    pub over_frame: Option<Hold> = .None
+    pub aim_x: f64 = 0.5
+    pub aim_y: f64 = 0.5
+    /// The pointer image showing.
+    pub pointer: Shown = .Arrow
+    pub was_playing: bool = false
+    pub panel: u64 = 0
+    pub render: Render = Render {}
+    pub job: Option<Job> = .None
+    pub job_state: Option<JobState> = .None
+    pub job_out: str = ""
+    pub job_length: f64 = 0.0
+    pub painter: Painter
+    pub swatches: bool = false
+    pub touring: bool = false
+    pub update: Updates = Updates {}
+    /// When the welcome began, on the app's clock.
+    pub welcome: Option<f64> = .None
+}
+
+/// The source under the pointer, and where it is.
+@derive(Eq)
+pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
+
+pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, casts: casts(), update: Updates.new() }
+    s.allowed = screen_allowed()
+    s.screens = screens()
+    s
+}
+

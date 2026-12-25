@@ -1,0 +1,56 @@
+/// What each message changes: every one is handed to the part of the state that owns it.
+namespace bloodcast
+
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { Native, std.sys.Env, std.sys.Fs } {
+    match msg {
+        .Tick => {}
+        .Size(info) => { s.win = info; s.dirty = true }
+        .Choose(kind) => {
+            s.choose(kind)
+            if !s.allowed { cmds.send(.Allow) }
+        }
+        .Tray => s.toggle_tray()
+        .Back => if s.pick is .Some(_) { s.pick = .None; s.target = .None } else { s.tray = false }
+        .Veil { touch, x, y } => s.veil(touch, x, y, mut cmds)
+        .Allow => s.allow_screen()
+        .Toggle => s.toggle_recording(mut cmds)
+        .Record => s.count_in()
+        .Stop => s.stop()
+        .Open(i) => s.open(i)
+        .Home => s.leave()
+        // The app was asked to quit. Closing the editor's window is not this: `close_pressed` sees to that.
+        .Shut => match s.screen {
+            .Edit => cmds.send(.Quit)
+            // Quitting never throws a recording away: it stops, and its editor opens.
+            .Counting | .Recording => cmds.send(.Stop)
+            .Home => {}
+        }
+        .Quit => {
+            if s.job is .Some(j) { j.cancel() }
+            cmds.quit()
+        }
+        .Play => s.toggle_play()
+        .Nudge(by) => s.nudge(by)
+        .Vein { touch, x, y } => s.touch_vein(touch, x, y)
+        .Aim { touch, x, y } => s.touch_frame(touch, x, y)
+        .Manual(on) => { s.set_manual(on); s.over_frame = .None; s.dirty = true; s.save() }
+        .Panel(i) => { s.panel = i; s.dirty = true }
+        .Turn { knob, share } => s.turn(knob, share.to_f64())
+        .Backdrop(i) => { s.project.look.background = i; s.dirty = true; s.save() }
+        .Canvas(shape) => { s.project.look.shape = shape; s.rebake(); s.save() }
+        .Splash => { s.project.look.splash = !s.project.look.splash; s.dirty = true; s.save() }
+        .AddZoom => { s.add_zoom(s.head); s.save() }
+        .CutZoom => { s.cut_zoom(); s.save() }
+        .Short(n) => s.render.short = n
+        .Fps(n) => s.render.fps = n
+        .Kind(c) => s.render.codec = c
+        .Render => s.start_render()
+        .Cancel => if s.job is .Some(j) { j.cancel() }
+        .Update => s.update.accept()
+        .News => if s.update.release() is .Some(r) {
+            open_link("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")
+        }
+        .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
+    }
+}

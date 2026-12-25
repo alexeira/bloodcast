@@ -1,0 +1,69 @@
+/// Recording: the countdown, the start and the stop.
+namespace bloodcast
+
+const BEAT: f64 = 0.65
+
+fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.notice = ""
+    try {
+        let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
+        let source = Source { kind: t.kind, id: t.id, name: t.name.clone(), detail: "", w: t.spot.w.to_u64(), h: t.spot.h.to_u64(), area: t.spot }
+        let dir = std.path.join(library_dir(), "${stamp_now()} ${source.name.replace("/", "-")}.cast")
+        std.sys.Fs.make_dir_all(dir)?
+        s.recorder = .Some(Recorder.start(source, dir, s.inputs)?)
+        s.dir = dir
+        s.screen = .Recording
+        s.elapsed = 0.0
+        s.pick = .None
+    } catch {
+        Fault { why } => { s.notice = why.clone(); s.screen = .Home; s.pick = .None }
+        std.sys.IoError { path, .. } => { s.notice = "could not write to $path"; s.screen = .Home; s.pick = .None }
+    }
+}
+
+/// Counts down, then records. The app keeps this time itself: a timer would belong to the sheet, which is gone by now.
+fn State.count_down(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if !(s.screen is .Counting) || s.time < s.beat_at { return }
+    s.beat_at = s.time + BEAT
+    s.count -= 1
+    if s.count == 0 { s.begin() }
+}
+
+fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    let old: Option<Recorder> = .None
+    std.mem.swap(mut old, mut s.recorder)
+    let .Some(r) = old else { return }
+    s.screen = .Home
+    try {
+        let (take, stop, tracks) = r.stop()?
+        let p = Project.new(move take)
+        p.tracks = tracks
+        p.save(s.dir)?
+        s.list_casts()
+        s.edit(move p, s.dir.clone())
+        s.remark = stutter(stop)
+    } catch {
+        Fault { why } => { s.notice = why.clone() }
+        std.sys.IoError { path, .. } => { s.notice = "could not write to $path" }
+    }
+}
+
+/// The shortcut: stops a recording, records what is pointed at, or starts pointing.
+fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen is .Recording { s.end() } else if s.screen is .Home { if s.pick is .Some(_) && s.target is .Some(_) { cmds.send(.Record) } else { cmds.send(.Choose(.Display)) } }
+}
+
+/// Starts the countdown for what is pointed at.
+fn State.count_in(mut s: State) needs { Native } {
+    if !(s.screen is .Home) || s.pick is .None { return }
+    let .Some(t) = s.target else { return }
+    if t.kind is .Window { bring_forward(t.pid) }
+    s.count = 3
+    s.screen = .Counting
+    s.beat_at = s.time + BEAT
+}
+
+/// Cancels a countdown, or ends a recording.
+fn State.stop(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen is .Counting { s.screen = .Home; s.pick = .None } else { s.end() }
+}

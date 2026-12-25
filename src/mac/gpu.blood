@@ -1,23 +1,12 @@
 /// Draws one frame of the edit: backdrop, recording, splash and pointer.
-namespace bloodcast
+namespace bloodcast.mac
 
 @derive(Copy) @repr(C)
 pub struct GridSize { pub w: u64, pub h: u64, pub d: u64 }
 @derive(Copy) @repr(C)
 pub struct Region { pub x: u64, pub y: u64, pub z: u64, pub w: u64, pub h: u64, pub d: u64 }
 
-/// Mirrors `Frame` in the shader.
-@derive(Copy) @repr(C)
-pub struct Uniforms {
-    out_w: f32 = 0.0, out_h: f32 = 0.0, src_w: f32 = 1.0, src_h: f32 = 1.0
-    card_x: f32 = 0.0, card_y: f32 = 0.0, card_w: f32 = 1.0, card_h: f32 = 1.0
-    was_x: f32 = 0.0, was_y: f32 = 0.0, was_w: f32 = 1.0, was_h: f32 = 1.0
-    cur_x: f32 = 0.0, cur_y: f32 = 0.0, cur_w: f32 = 0.0, cur_h: f32 = 0.0
-    cwas_x: f32 = 0.0, cwas_y: f32 = 0.0, cur_alpha: f32 = 0.0, radius: f32 = 0.0
-    shadow: f32 = 0.0, splash_x: f32 = 0.0, splash_y: f32 = 0.0, splash: f32 = -1.0
-    splash_size: f32 = 0.0, background: f32 = 0.0, seed: f32 = 0.0, has_video: f32 = 1.0
-}
-
+@target(os: "macos")
 pub extern service Gpu {
     fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
     @objc("newCommandQueue") fn queue(d: Obj) -> Obj
@@ -30,7 +19,7 @@ pub extern service Gpu {
     @objc("generateMipmapsForTexture:") fn mipmaps(b: Obj, t: Obj)
     @objc("setComputePipelineState:") fn use_pipeline(e: Obj, p: Obj)
     @objc("setTexture:atIndex:") fn use_texture(e: Obj, t: Option<Obj>, i: u64)
-    @objc("setBytes:length:atIndex:") fn use_uniforms(e: Obj, u: Uniforms, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_uniforms(e: Obj, u: bloodcast.Uniforms, len: u64, i: u64)
     @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move grid: GridSize, move group: GridSize)
     @objc("endEncoding") fn end(e: Obj)
     @objc("commit") fn commit(c: Obj)
@@ -73,23 +62,6 @@ const RGBA8: u64 = 70
 const BGRA8: u64 = 80
 const RGBA16F: u64 = 115
 
-@derive(Copy, Eq, Show, std.Json)
-pub enum Shape { Wide, Square, Tall, Source }
-
-/// How the finished video looks. Sizes are fractions of the canvas's short side.
-@derive(Copy, Eq, Show, std.Json)
-pub struct Look {
-    pub background: u64 = 0
-    pub shape: Shape = .Wide
-    pub padding: f64 = 0.07
-    pub radius: f64 = 0.016
-    pub shadow: f64 = 0.8
-    pub cursor: f64 = 1.7
-    pub blur: f64 = 1.0
-    pub splash: bool = true
-}
-
-/// A finished frame that the GPU may still be drawing, with everything it reads.
 @derive(Copy)
 pub struct Drawing {
     pub commands: Obj
@@ -116,13 +88,13 @@ pub struct Renderer {
     priv sprites: Vec<Sprite> = []
 }
 
-pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { Fault } {
-    let device = Gpu.device() ?? fail Fault { why: "this Mac has no Metal device" }
+pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let device = Gpu.device() ?? fail bloodcast.Fault { why: "this Mac has no Metal device" }
     let err: u64 = 0
     let library = Gpu.library(device, text(SHADER), .None, mut err) ?? fail fault("the shader does not compile", .Some(Obj { raw: err }))
     defer Mac.release(library)
     let cache: u64 = 0
-    if Gpu.cache_new(.None, .None, device, .None, mut cache) != 0 { fail Fault { why: "no texture cache" } }
+    if Gpu.cache_new(.None, .None, device, .None, mut cache) != 0 { fail bloodcast.Fault { why: "no texture cache" } }
     let r = Renderer {
         device, queue: Gpu.queue(device), cache: Obj { raw: cache }
         bgra: pipeline(device, library, "to_bgra")?, nv12: pipeline(device, library, "to_nv12")?, paint: pipeline(device, library, "paint_backdrop")?
@@ -131,15 +103,15 @@ pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { Fault }
     r
 }
 
-fn pipeline(device: Obj, library: Obj, name: str) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault } {
-    let f = Gpu.function(library, text(name)) ?? fail Fault { why: "the shader has no $name" }
+fn pipeline(device: Obj, library: Obj, name: str) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let f = Gpu.function(library, text(name)) ?? fail bloodcast.Fault { why: "the shader has no $name" }
     defer Mac.release(f)
     let err: u64 = 0
     Gpu.pipeline(device, f, mut err) ?? fail fault("could not build $name", .Some(Obj { raw: err }))
 }
 
 /// Loads the pointer images of `take` from its folder.
-pub fn Renderer.load_cursors(mut r: Renderer, take: Take, dir: str) needs { Mac, Gpu, std.Unsafe } {
+pub fn Renderer.load_cursors(mut r: Renderer, take: bloodcast.Take, dir: str) needs { Mac, Gpu, std.Unsafe } {
     for s in r.sprites { Mac.release(s.texture) }
     r.sprites.clear()
     for i in 0..take.cursors.len() {
@@ -175,17 +147,17 @@ fn Renderer.load_png(r: Renderer, path: str) -> Option<Obj> needs { Mac, Gpu, st
 }
 
 /// A pixel buffer the GPU, the encoder and the window server can all read without copying.
-pub fn surface(w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+pub fn surface(w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let attrs = Mac.dict_new(Mac.NSMutableDictionary())
     Mac.dict_set(attrs, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
     Mac.dict_set(attrs, yes(true), constant(c"kCVPixelBufferMetalCompatibilityKey"))
     let out: u64 = 0
-    if Gpu.buffer_new(.None, w, h, 0x42475241, attrs, mut out) != 0 { fail Fault { why: "no memory for a ${w}×${h} frame" } }
+    if Gpu.buffer_new(.None, w, h, 0x42475241, attrs, mut out) != 0 { fail bloodcast.Fault { why: "no memory for a ${w}×${h} frame" } }
     Obj { raw: out }
 }
 
 /// Plane `plane` of `image` as a texture. The caller releases the wrapper once the GPU is done.
-fn Renderer.wrap(r: Renderer, image: Obj, format: u64, plane: u64, half: u64, writes: bool) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+fn Renderer.wrap(r: Renderer, image: Obj, format: u64, plane: u64, half: u64, writes: bool) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let attrs: Option<Obj> = if writes {
         let d = Mac.dict_new(Mac.NSMutableDictionary())
         Mac.dict_set(d, int(3), constant(c"kCVMetalTextureUsage"))
@@ -193,98 +165,20 @@ fn Renderer.wrap(r: Renderer, image: Obj, format: u64, plane: u64, half: u64, wr
     } else { .None }
     let out: u64 = 0
     if Gpu.cache_wrap(.None, r.cache, image, attrs, format, Gpu.buffer_width(image) / half, Gpu.buffer_height(image) / half, plane, mut out) != 0 {
-        fail Fault { why: "the GPU cannot read this frame" }
+        fail bloodcast.Fault { why: "the GPU cannot read this frame" }
     }
     Obj { raw: out }
 }
 
-/// One axis of the zoomed recording, which grows around `focus` from where it rests in the middle of `room`.
-/// `rest` is its length at zoom 1. An axis with room to spare must not wait until it is full: the other one
-/// would move first, and the camera would turn a corner.
-fn slide(start: f64, room: f64, rest: f64, zoom: f64, focus: f64) -> f64 {
-    start + (room - rest) / 2.0 - rest * (zoom - 1.0) * focus
-}
-
-/// The recording at rest and the padded canvas it moves in.
-@derive(Copy)
-pub struct Stage { w: f64, h: f64, x: f64, y: f64, room_w: f64, room_h: f64, rest_w: f64, rest_h: f64 }
-
-pub fn Stage.new(look: Look, w: f64, h: f64, src_w: f64, src_h: f64) -> Stage {
-    let pad = look.padding * std.num.min<f64>(w, h)
-    let room_w = w - 2.0 * pad
-    let room_h = h - 2.0 * pad
-    let k = std.num.min<f64>(room_w / src_w, room_h / src_h)
-    Stage { w, h, x: pad, y: pad, room_w, room_h, rest_w: src_w * k, rest_h: src_h * k }
-}
-
-pub fn Stage.room(s: Stage) -> Room { Room { x: s.room_w / s.rest_w, y: s.room_h / s.rest_h } }
-
-fn Stage.card(s: Stage, p: Pose) -> (f64, f64, f64, f64) {
-    (slide(s.x, s.room_w, s.rest_w, p.zoom, p.focus_x), slide(s.y, s.room_h, s.rest_h, p.zoom, p.focus_y), s.rest_w * p.zoom, s.rest_h * p.zoom)
-}
-
-/// The part of the recording that a zoom centered on `x`, `y` shows: left, top, width and height, as fractions of it.
-pub fn Stage.seen(s: Stage, zoom: f64, x: f64, y: f64) -> (f64, f64, f64, f64) {
-    let room = s.room()
-    let wide = std.num.max<f64>(1.0, zoom / room.x)
-    let high = std.num.max<f64>(1.0, zoom / room.y)
-    let focus_x = focus_for(clamp(x, 0.5 / wide, 1.0 - 0.5 / wide), zoom)
-    let focus_y = focus_for(clamp(y, 0.5 / high, 1.0 - 0.5 / high), zoom)
-    let (cx, cy, cw, ch) = s.card(Pose { zoom, focus_x, focus_y })
-    let left = clamp(-cx / cw, 0.0, 1.0)
-    let top = clamp(-cy / ch, 0.0, 1.0)
-    (left, top, clamp((s.w - cx) / cw, 0.0, 1.0) - left, clamp((s.h - cy) / ch, 0.0, 1.0) - top)
-}
-
-/// The recording at zoom 1: left, top, width and height, as fractions of the canvas.
-pub fn Stage.rest(s: Stage) -> (f64, f64, f64, f64) {
-    let (x, y, w, h) = s.card(Pose {})
-    (x / s.w, y / s.h, w / s.w, h / s.h)
-}
-
-pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cursor: Option<Cursor>) -> Uniforms {
-    let stage = Stage.new(look, w, h, take.w.to_f64(), take.h.to_f64())
-    let (x, y, cw, ch) = stage.card(now)
-    let (ox, oy, ow, oh) = stage.card(was)
-    let short = std.num.min<f64>(w, h)
-    let u = Uniforms {
-        out_w: w.to_f32(), out_h: h.to_f32(), src_w: take.w.to_f32(), src_h: take.h.to_f32()
-        card_x: x.to_f32(), card_y: y.to_f32(), card_w: cw.to_f32(), card_h: ch.to_f32()
-        was_x: mix(x, ox, look.blur).to_f32(), was_y: mix(y, oy, look.blur).to_f32()
-        was_w: mix(cw, ow, look.blur).to_f32(), was_h: mix(ch, oh, look.blur).to_f32()
-        radius: (look.radius * short * now.zoom).to_f32(), shadow: look.shadow.to_f32(), background: look.background.to_f32()
-    }
-    // Points to output pixels at rest, then most of the way along with the zoom.
-    let point = take.scale * stage.rest_w / take.w.to_f64() * look.cursor * (1.0 + (now.zoom - 1.0) * 0.75)
-    if cursor is .Some(c) {
-        let size = point * now.press
-        let inside = now.x > -0.02 && now.x < 1.02 && now.y > -0.02 && now.y < 1.02
-        u.cur_x = (x + now.x * cw - c.hot_x * size).to_f32()
-        u.cur_y = (y + now.y * ch - c.hot_y * size).to_f32()
-        u.cwas_x = mix(x + now.x * cw, ox + was.x * ow, look.blur).to_f32() - (c.hot_x * size).to_f32()
-        u.cwas_y = mix(y + now.y * ch, oy + was.y * oh, look.blur).to_f32() - (c.hot_y * size).to_f32()
-        u.cur_w = (c.w * size).to_f32()
-        u.cur_h = (c.h * size).to_f32()
-        u.cur_alpha = if inside { 1.0 } else { 0.0 }
-    }
-    if look.splash && now.splash >= 0.0 {
-        u.splash = now.splash.to_f32()
-        u.splash_x = (x + now.splash_x * cw).to_f32()
-        u.splash_y = (y + now.splash_y * ch).to_f32()
-        u.splash_size = (point * 24.0).to_f32()
-    }
-    u
-}
-
-fn run(e: Obj, p: Obj, u: Uniforms, w: u64, h: u64) needs { Gpu } {
+fn run(e: Obj, p: Obj, u: bloodcast.Uniforms, w: u64, h: u64) needs { Gpu } {
     Gpu.use_pipeline(e, p)
-    Gpu.use_uniforms(e, u, std.mem.size_of<Uniforms>(), 0)
+    Gpu.use_uniforms(e, u, std.mem.size_of<bloodcast.Uniforms>(), 0)
     Gpu.dispatch(e, GridSize { w, h, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
 }
 
 /// Starts drawing `u` into `target`: a BGRA surface, or the encoder's own planes when `planar`.
 /// `video` is a frame of the recording, or `NONE` for the backdrop alone.
-pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: Uniforms, cursor: u64, planar: bool) -> Drawing needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool) -> Drawing needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let w = Gpu.buffer_width(target)
     let h = Gpu.buffer_height(target)
     let commands = Mac.retain(Gpu.commands(r.queue))
@@ -340,10 +234,10 @@ pub fn Drawing.done(d: Drawing) -> f64 needs { Mac, Gpu } {
 }
 
 /// Reads a PNG into a surface the window can show.
-pub fn read_png(path: str) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault } {
-    let source = Gpu.image_source(file_url(path), .None) ?? fail Fault { why: "cannot read $path" }
+pub fn read_png(path: str) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let source = Gpu.image_source(file_url(path), .None) ?? fail bloodcast.Fault { why: "cannot read $path" }
     defer Mac.release(source)
-    let image = Gpu.image_at(source, 0, .None) ?? fail Fault { why: "cannot read $path" }
+    let image = Gpu.image_at(source, 0, .None) ?? fail bloodcast.Fault { why: "cannot read $path" }
     defer Mac.release(image)
     let (w, h) = (Gpu.image_width(image), Gpu.image_height(image))
     let b = surface(w, h)?
@@ -351,24 +245,24 @@ pub fn read_png(path: str) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault }
     defer { let _ = Gpu.unlock(b, 0) }
     let space = Gpu.rgb_space()
     defer Mac.release(space)
-    let ctx = Gpu.bitmap(Gpu.base(b), w, h, 8, Gpu.row_bytes(b), space, 8194) ?? fail Fault { why: "cannot draw $path" }
+    let ctx = Gpu.bitmap(Gpu.base(b), w, h, 8, Gpu.row_bytes(b), space, 8194) ?? fail bloodcast.Fault { why: "cannot draw $path" }
     defer Mac.release(ctx)
     Gpu.draw_image(ctx, objc.CgRect.new(0.0, 0.0, w.to_f64(), h.to_f64()), image)
     b
 }
 
 /// Writes a BGRA surface as a PNG.
-pub fn save_png(b: Obj, path: str) needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+pub fn save_png(b: Obj, path: str) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let _ = Gpu.lock(b, 1)
     defer { let _ = Gpu.unlock(b, 1) }
     let space = Gpu.rgb_space()
     defer Mac.release(space)
-    let ctx = Gpu.bitmap(Gpu.base(b), Gpu.buffer_width(b), Gpu.buffer_height(b), 8, Gpu.row_bytes(b), space, 8198) ?? fail Fault { why: "cannot read the frame" }
+    let ctx = Gpu.bitmap(Gpu.base(b), Gpu.buffer_width(b), Gpu.buffer_height(b), 8, Gpu.row_bytes(b), space, 8198) ?? fail bloodcast.Fault { why: "cannot read the frame" }
     defer Mac.release(ctx)
-    let image = Gpu.snapshot(ctx) ?? fail Fault { why: "cannot read the frame" }
+    let image = Gpu.snapshot(ctx) ?? fail bloodcast.Fault { why: "cannot read the frame" }
     defer Mac.release(image)
-    let d = Mac.png_new(file_url(path), text("public.png"), 1, .None) ?? fail Fault { why: "cannot write $path" }
+    let d = Mac.png_new(file_url(path), text("public.png"), 1, .None) ?? fail bloodcast.Fault { why: "cannot write $path" }
     defer Mac.release(d)
     Mac.png_add(d, image, .None)
-    if !Mac.png_finish(d) { fail Fault { why: "cannot write $path" } }
+    if !Mac.png_finish(d) { fail bloodcast.Fault { why: "cannot write $path" } }
 }

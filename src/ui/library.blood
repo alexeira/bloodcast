@@ -1,0 +1,39 @@
+/// The recordings on disk, and the tray that shows them.
+namespace bloodcast
+
+/// How many recordings the tray shows.
+const TRAY: u64 = 6
+
+/// The recordings on disk, newest first.
+fn casts() -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
+    let root = library_dir()
+    let names: Vec<str> = []
+    let list = std.sys.Fs.list(root) ?? []
+    for e in list { if e.name.ends_with(".cast") { names.push(e.name.clone()) } }
+    names.sort_by { a, b => b.cmp(a) }
+    [Cast { name: "${n[0..n.len() - 5]}", dir: std.path.join(root, n) } for n in names]
+}
+
+fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.casts = casts()
+    s.thumbs = 0
+}
+
+pub fn State.thumb_count(s: State) -> u64 { std.num.min<u64>(s.casts.len(), TRAY) }
+
+
+fn State.toggle_tray(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.pick = .None
+    s.notice = ""
+    s.tray = !s.tray
+    if s.tray { s.list_casts() }
+}
+
+/// Opens recording `i` of the tray in the editor.
+fn State.open(mut s: State, i: u64) needs { Native, std.sys.Fs } {
+    if i >= s.casts.len() { return }
+    let dir = s.casts[i].dir.clone()
+    try { s.edit(Project.load(dir)?, dir.clone()) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.notice = "that recording could not be opened" }
+    }
+}
