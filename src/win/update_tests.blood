@@ -1,0 +1,274 @@
+namespace bloodcast.win
+
+// A key made for these tests alone, and a description signed with it. Its private half was thrown away.
+const TEST_KEY: str = "04f178891e687e700b1f46b16fbc14444a4ff5bf54466e8f544cc716a5582a5622bff871fca23d8a35873bba83bbfc8e190486d34ac7d7557b201e9c0ac2dd2ad3"
+const TEST_MESSAGE: str = r##"{"version":"0.2.0","build":202701011200,"sha256":"ab","size":3,"macos":15}"##
+const TEST_SIGNATURE: str = "3046022100a5d933ee00adda508fbe4589b300b1eec01acc938b026bbbfb4ccce427482a8d022100ff973f96d1991af4358e7405e4d13fd470b5d1ed4069f8bb0609235b59a09a39"
+
+priv fn bytes_of(s: str) -> Vec<u8> { [s.byte(i) for i in 0..s.len()] }
+
+test "a description is trusted only with the signature of its own words by our key" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Kernel, Crypt } {
+                let message = bytes_of(TEST_MESSAGE)
+                let signature = from_hex(TEST_SIGNATURE)
+                assert signed(TEST_KEY, message.view_of(), signature.view_of())
+                assert !signed(bloodcast.UPDATE_KEY, message.view_of(), signature.view_of())
+                assert !signed(TEST_KEY, bytes_of(TEST_MESSAGE.replace("0.2.0", "6.6.6")).view_of(), signature.view_of())
+                assert !signed(TEST_KEY, message.view_of(), [])
+                assert !signed("", message.view_of(), signature.view_of())
+                // One bit of a number, not of the DER around it.
+                let bent = from_hex(TEST_SIGNATURE)
+                bent[20] = bent[20] ^ 1
+                assert !signed(TEST_KEY, message.view_of(), bent.view_of())
+                let flipped = bytes_of(TEST_MESSAGE)
+                flipped[30] = flipped[30] ^ 1
+                assert !signed(TEST_KEY, flipped.view_of(), signature.view_of())
+            }
+        }
+    }
+}
+
+test "the digest is the one everyone else computes" {
+    if std.os.target() is .Windows {
+        provide { Crypt } {
+            assert to_hex(sha256(bytes_of("abc").view_of())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        }
+    }
+}
+
+test "a redirect from https to http is refused" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Kernel, Web } {
+                let session = open_session()
+                assert session != 0
+                assert redirect_policy(session) == 1
+                let _ = Web.close_web(session)
+            }
+        }
+    }
+}
+
+priv fn write(path: str, text: str) needs { Services, std.Unsafe } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let file = Kernel.create_file(name, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    assert file != std.u64.MAX
+    let written: u32 = 0
+    let _ = Kernel.write_file(file, std.bytes.of_str(text).view_of(), text.len().to_u32(), mut written, 0)
+    let _ = Kernel.close(file)
+}
+
+priv fn read(path: str) -> str needs { Services, std.Unsafe } {
+    let bytes = small_file(path, 1000) ?? return ""
+    std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+/// A folder of the test's own, empty.
+priv fn scratch(name: str) -> str needs { Services, std.Unsafe } {
+    let at = "${environment("TEMP").replace("\\", "/")}/bloodcast-$name-${Kernel.current_process_id()}"
+    remove_tree(at)
+    folder(at)
+    at
+}
+
+priv fn folder(path: str) needs { Services, std.Unsafe } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    assert Kernel.create_directory(name, 0) != 0
+}
+
+priv fn junction(at: str, to: str) needs { Services, std.Unsafe } {
+    let shell = "${environment("SystemRoot")}\\System32\\cmd.exe"
+    let line = "cmd.exe /c mklink /J \"${at.replace("/", "\\")}\" \"${to.replace("/", "\\")}\""
+    let process = start_process(shell, line, environment("TEMP"), 0x0800_0000)
+    assert process != 0 && Kernel.wait(process, 10_000) == 0
+    let _ = Kernel.close(process)
+    assert exists(at)
+}
+
+priv fn installation(dir: str, build: u64) needs { Services, std.Unsafe } {
+    write("$dir/Bloodcast.exe", "old")
+    folder("$dir/assets")
+    write("$dir/assets/mark.png", "old")
+    folder("$dir/.update-$build")
+    folder("$dir/.update-$build/Bloodcast")
+    write("$dir/.update-$build/Bloodcast/Bloodcast.exe", "new")
+    folder("$dir/.update-$build/Bloodcast/assets")
+    write("$dir/.update-$build/Bloodcast/assets/mark.png", "new")
+    folder("$dir/.old-$build")
+}
+
+test "only what installs leave is cleaned, and no link is followed" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("clean")
+                defer remove_tree(dir)
+                let outside = scratch("outside")
+                defer remove_tree(outside)
+                write("$outside/precious.txt", "mine")
+                for name in [".old-1", ".update-2", ".old-x", "old-3", ".update-", "assets"] {
+                    folder("$dir/$name")
+                    write("$dir/$name/a.txt", "a")
+                }
+                write("$dir/.old-4", "a file, not a folder")
+                write("$dir/notes.txt", "mine")
+                junction("$dir/.old-5", outside)
+                junction("$dir/.old-1/way-out", outside)
+                assert !clean(dir)
+                assert !exists("$dir/.old-1") && !exists("$dir/.update-2")
+                for name in [".old-x/a.txt", "old-3/a.txt", ".update-/a.txt", "assets/a.txt", ".old-4", "notes.txt", ".old-5/precious.txt"] {
+                    assert exists("$dir/$name")
+                }
+                assert read("$outside/precious.txt") == "mine"
+                assert !exists("$dir/.update.lock")
+            }
+        }
+    }
+}
+
+test "while another copy holds the folder nothing is cleaned or repaired" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("lock")
+                defer remove_tree(dir)
+                folder("$dir/.old-1")
+                let held = take_lock(dir)
+                assert held != 0 && take_lock(dir) == 0
+                assert clean(dir) && !repair_install(dir) && exists("$dir/.old-1")
+                let _ = Kernel.close(held)
+                assert !clean(dir) && !exists("$dir/.old-1")
+            }
+        }
+    }
+}
+
+test "an install cut short between two renames is put back as the app starts" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("repair")
+                defer remove_tree(dir)
+                installation(dir, 7)
+                // The new assets are in place and the old program has moved out: nothing has its name.
+                assert on_disk(dir, .Rename("assets/mark.png", ".old-7/assets/mark.png"))
+                assert on_disk(dir, .Rename(".update-7/Bloodcast/assets/mark.png", "assets/mark.png"))
+                assert on_disk(dir, .Rename("Bloodcast.exe", ".old-7/Bloodcast.exe"))
+                assert repair_install(dir)
+                assert read("$dir/Bloodcast.exe") == "old" && read("$dir/assets/mark.png") == "old"
+                assert read("$dir/.update-7/Bloodcast/assets/mark.png") == "new"
+                assert !clean(dir)
+                assert !exists("$dir/.old-7") && !exists("$dir/.update-7")
+            }
+        }
+    }
+}
+
+test "an exchange on disk goes file by file past a folder held open, and a file held fast undoes it" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("exchange")
+                defer remove_tree(dir)
+                installation(dir, 8)
+                folder("$dir/assets/shaders")
+                write("$dir/assets/shaders/a-1.cso", "old")
+                write("$dir/assets/mine.png", "mine")
+                let entries: Vec<str> = ["Bloodcast.exe", "assets/mark.png"]
+                let shaders: Vec<str> = []
+                assert files_in(dir, "assets/shaders", mut shaders)
+                let dropped = bloodcast.dropped_shaders(shaders, entries)
+                assert dropped == ["assets/shaders/a-1.cso"]
+                // Read as the running app reads its fonts: the file can be renamed and its folder cannot.
+                let read_and_renamed: u32 = 1 | 4
+                let font = wide("$dir/assets/mine.png")
+                defer Kernel.free(font)
+                let font_held = Kernel.create_file(font, 0x8000_0000, read_and_renamed, 0, 3, 0x80, 0)
+                assert font_held != std.u64.MAX && !rename_patiently("$dir/assets", "$dir/assets.x")
+                let program = wide("$dir/.update-8/Bloodcast/Bloodcast.exe")
+                defer Kernel.free(program)
+                // Read by others but not renamed: the last step fails, after the others have changed places.
+                let held = Kernel.create_file(program, 0x8000_0000, 1, 0, 3, 0x80, 0)
+                assert held != std.u64.MAX
+                assert bloodcast.exchange(entries.clone(), dropped.clone(), ".old-8", ".update-8/Bloodcast", { step => on_disk(dir, step) }) == .Undone
+                assert read("$dir/Bloodcast.exe") == "old" && read("$dir/assets/mark.png") == "old" && read("$dir/assets/shaders/a-1.cso") == "old"
+                let _ = Kernel.close(held)
+                assert bloodcast.exchange(entries, dropped, ".old-8", ".update-8/Bloodcast", { step => on_disk(dir, step) }) == .Done
+                assert read("$dir/Bloodcast.exe") == "new" && read("$dir/assets/mark.png") == "new" && read("$dir/assets/mine.png") == "mine"
+                assert !exists("$dir/assets/shaders/a-1.cso") && read("$dir/.old-8/assets/shaders/a-1.cso") == "old"
+                assert read("$dir/.old-8/Bloodcast.exe") == "old"
+                let _ = Kernel.close(font_held)
+            }
+        }
+    }
+}
+
+test "an unpacked release with a link, a junction or something beside it is refused" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("staged")
+                defer remove_tree(dir)
+                let outside = scratch("elsewhere")
+                defer remove_tree(outside)
+                write("$outside/a.dll", "theirs")
+                installation(dir, 9)
+                let staging = "$dir/.update-9"
+                let fresh = "$staging/Bloodcast"
+                write("$fresh/vcruntime140.dll", "new")
+                write("$fresh/RELEASE.json", r##"{"build":9}"##)
+                let taken = try { staged_files(staging, 9)? } catch { bloodcast.Fault { .. } => [] }
+                assert taken.len() == 4 && taken.contains("assets/mark.png") && taken.contains("Bloodcast.exe")
+                assert (try staged_files(staging, 10)).is_err()
+                write("$staging/beside.txt", "x")
+                assert (try staged_files(staging, 9)).is_err()
+                remove_tree("$staging/beside.txt")
+                junction("$fresh/assets/way-out", outside)
+                assert (try staged_files(staging, 9)).is_err()
+                remove_tree("$fresh/assets/way-out")
+                assert (try staged_files(staging, 9)).is_ok()
+                assert read("$outside/a.dll") == "theirs"
+            }
+        }
+    }
+}
+
+test "a copy without RELEASE.json or a feed, or told to skip, never goes looking" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("quiet")
+                defer remove_tree(dir)
+                let none = Updates.of(dir, "")
+                none.turn(1000.0)
+                assert none.visit is .None && none.phase is .Quiet
+                write("$dir/RELEASE.json", r##"{"build":1,"commit":"a"}"##)
+                let unfed = Updates.of(dir, "")
+                assert unfed.build == 1
+                unfed.turn(1000.0)
+                assert unfed.visit is .None
+                write("$dir/RELEASE.json", r##"{"build":1,"feed":"http://127.0.0.1:9"}"##)
+                assert Updates.of(dir, "").feed == "http://127.0.0.1:9" && windows_build() >= 10_000
+                // Nothing listens there, as when offline: the look ends and says nothing.
+                let offline = Updates.of(dir, "")
+                offline.turn(1000.0)
+                assert offline.visit is .Some(_)
+                for _ in 0..1200u64 {
+                    if offline.visit is .None { break }
+                    Kernel.sleep(50)
+                    offline.turn(1000.0)
+                }
+                assert offline.visit is .None && offline.phase is .Quiet && offline.release is .None
+                folder("$dir/Bloodcast")
+                write("$dir/Bloodcast/skip-update-check", "")
+                let skipped = Updates.of(dir, dir)
+                skipped.turn(1000.0)
+                assert skipped.visit is .None
+            }
+        }
+    }
+}

@@ -30,3 +30,167 @@ pub fn build_number(s: str) -> u64 {
 
 @derive(Eq, Show)
 pub enum UpdatePhase { Quiet, Found, Installing, Installed, Failed(str) }
+
+/// What is signed and published as `update-windows.json`.
+@derive(Eq, Show, std.Json)
+pub struct WindowsRelease {
+    pub system: str
+    pub version: str
+    pub build: u64
+    pub sha256: str
+    pub size: u64
+    /// The lowest build of Windows it runs on.
+    pub windows: u64
+}
+
+pub fn WindowsRelease.suits(r: WindowsRelease, build: u64, windows: u64) -> bool { r.build > build && r.windows <= windows }
+
+/// The description in `words`, when it is one of a release for Windows.
+pub fn windows_release(words: str) -> Option<WindowsRelease> {
+    let r = try { std.json.decode<WindowsRelease>(words)? } catch { _ => return .None }
+    if r.system == "windows" { .Some(r) } else { .None }
+}
+
+/// What `RELEASE.json` says of the copy of the app for Windows that it stands beside.
+@derive(Eq, Show, std.Json)
+pub struct LocalRelease {
+    pub build: u64
+    pub commit: str = ""
+    pub feed: str = ""
+}
+
+pub fn local_release(words: str) -> Option<LocalRelease> {
+    try { .Some(std.json.decode<LocalRelease>(words)?) } catch { _ => .None }
+}
+
+@derive(Eq, Show)
+pub struct Link { pub secure: bool, pub host: str, pub port: u64, pub path: str }
+
+/// The parts of an `http` or `https` address without a user name.
+pub fn parse_link(url: str) -> Option<Link> {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let rest = "${url[(if secure { 8 } else { 7 })..url.len()]}"
+    let slash = rest.find("/") ?? rest.len()
+    let authority = "${rest[0..slash]}"
+    if authority.contains("@") { return .None }
+    let colon = authority.find(":") ?? authority.len()
+    if colon == 0 { return .None }
+    let port: u64 = if secure { 443 } else { 80 }
+    if colon < authority.len() { port = std.num.parse_u64("${authority[colon + 1..authority.len()]}") ?? return .None }
+    if port == 0 || port > 65535 { return .None }
+    let path = if slash == rest.len() { "/" } else { "${rest[slash..rest.len()]}" }
+    .Some(Link { secure, host: "${authority[0..colon]}", port, path })
+}
+
+/// The two numbers of an ECDSA P-256 signature in DER, 32 bytes each, as BCrypt takes them. Anything but the
+/// one way of writing them is refused.
+pub fn raw_signature(der: [u8]) -> Option<Vec<u8>> {
+    if der.len() < 8 || der.len() > 72 || der[0] != 0x30 || der[1].to_u64() != der.len() - 2 { return .None }
+    let out: Vec<u8> = []
+    let at: u64 = 2
+    for _ in 0..2u64 {
+        if at + 2 > der.len() || der[at] != 0x02 { return .None }
+        let length = der[at + 1].to_u64()
+        at += 2
+        if length == 0 || length > 33 || at + length > der.len() { return .None }
+        let first = der[at]
+        if first >= 0x80 || first == 0 && (length == 1 || der[at + 1] < 0x80) { return .None }
+        let skip: u64 = if first == 0 { 1 } else { 0 }
+        if length - skip > 32 { return .None }
+        for _ in length - skip..32 { out.push(0) }
+        for i in skip..length { out.push(der[at + i]) }
+        at += length
+    }
+    if at != der.len() { return .None }
+    .Some(out)
+}
+
+const PROGRAM: str = "Bloodcast.exe"
+
+/// What an install asks of the program's folder. Paths are relative to it, and renaming does not replace.
+@derive(Eq, Show)
+pub enum FolderStep { Has(str), Rename(str, str) }
+
+/// `Torn` is an exchange that failed and could not be undone whole, which `repair` takes up again.
+@derive(Eq, Show)
+pub enum Exchanged { Done, Undone, Torn }
+
+priv struct Swapped { name: str, had: bool, placed: bool }
+
+/// Whether `path` can only name something inside the folder it is taken from.
+pub fn plain_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// The compiled shaders of the installed version, among `installed`, that the new one does not bring. Their names
+/// change with their contents and nobody else's files have them, so they leave with the old version.
+pub fn dropped_shaders(installed: Vec<str>, brought: Vec<str>) -> Vec<str> {
+    let out = [path.clone() for path in installed if path.starts_with("assets/shaders/") && path.ends_with(".cso") && !brought.contains(path)]
+    out.retain { path => path.split("/").len() == 3 }
+    out
+}
+
+/// Puts each file of `entries` of the folder `fresh` in the place of the one of that path, which goes to `old`,
+/// as do those in `dropped`. File by file, because a folder with a file held open cannot be renamed. The program
+/// goes last, so that it is missing for the shortest time.
+pub fn exchange(entries: Vec<str>, dropped: Vec<str>, old: str, fresh: str, folder: FolderStep -> bool) -> Exchanged {
+    for path in entries { if !plain_path(path) { return .Undone } }
+    for path in dropped { if !plain_path(path) { return .Undone } }
+    let order = [name.clone() for name in dropped]
+    for name in entries { if name != PROGRAM { order.push(name.clone()) } }
+    if entries.contains(PROGRAM) { order.push(PROGRAM.clone()) }
+    let done: Vec<Swapped> = []
+    for i in 0..order.len() {
+        let name = order[i].clone()
+        let comes = i >= dropped.len()
+        let had = folder(.Has(name.clone()))
+        let moved_out = had && folder(.Rename(name.clone(), "$old/$name"))
+        if moved_out || !had {
+            if !comes || folder(.Rename("$fresh/$name", name.clone())) {
+                done.push(Swapped { name: name.clone(), had, placed: comes })
+                continue
+            }
+        }
+        let whole = !moved_out || folder(.Rename("$old/$name", name.clone()))
+        for j in 0..done.len() {
+            let s = done[done.len() - 1 - j]
+            if s.placed && !folder(.Rename(s.name.clone(), "$fresh/${s.name}")) { whole = false }
+            if s.had && !folder(.Rename("$old/${s.name}", s.name.clone())) { whole = false }
+        }
+        return if whole { .Undone } else { .Torn }
+    }
+    .Done
+}
+
+/// Puts right what an exchange cut short left, given the names in `old`. While the new program still waits in
+/// `fresh` the exchange was left half done, and all of it goes back. After that only what is missing does.
+/// Says whether the folder is whole, so that `old` and `fresh` can go.
+pub fn repair(names: Vec<str>, old: str, fresh: str, folder: FolderStep -> bool) -> bool {
+    let half_done = folder(.Has("$fresh/$PROGRAM"))
+    if !half_done && folder(.Has(PROGRAM)) { return true }
+    // The program first: without it nothing runs.
+    let order: Vec<str> = if names.contains(PROGRAM) { [PROGRAM.clone()] } else { [] }
+    for name in names { if name != PROGRAM { order.push(name.clone()) } }
+    let whole = true
+    for name in order {
+        if folder(.Has(name.clone())) {
+            if !half_done { continue }
+            if !folder(.Rename(name.clone(), "$fresh/$name")) {
+                whole = false
+                continue
+            }
+        }
+        if !folder(.Rename("$old/$name", name.clone())) { whole = false }
+    }
+    whole
+}
+
+/// The build in the name of a folder that an install leaves, `.old-BUILD` or `.update-BUILD`, and in no other name.
+pub fn leftover_build(name: str, prefix: str) -> Option<str> {
+    if !name.starts_with(prefix) || name.len() == prefix.len() { return .None }
+    for i in prefix.len()..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return .None } }
+    .Some("${name[prefix.len()..name.len()]}")
+}
