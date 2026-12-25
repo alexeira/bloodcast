@@ -15,6 +15,7 @@ test "of a camera's formats the one best recorded is asked for, in the cheapest 
     assert choose_offer([offer(1280, 720, 30.0, mjpg), offer(1280, 720, 30.0, yuy2), offer(1280, 720, 30.0, nv12)]) == .Some(2)
     assert choose_offer([offer(1280, 720, 60.0, nv12), offer(1280, 720, 30.0, nv12)]) == .Some(1)
     assert choose_offer([offer(3840, 2160, 30.0, nv12), offer(1920, 1080, 30.0, mjpg)]) == .Some(1)
+    assert choose_offer([offer(1920, 1080, 30.0, 0x3436_3248), offer(1920, 1080, 30.0, mjpg)]) == .Some(1)
     assert choose_offer([]) is .None
 }
 
@@ -35,6 +36,13 @@ test "a refused camera is said in the words of Windows" {
     assert camera_refusal(0xC00D_3EA3) == "another app is using the camera"
     assert camera_refusal(0xC00D_3EA2) == "the camera is gone"
     assert camera_refusal(0x8000_4005) == "could not open the camera (0x80004005)"
+}
+
+test "colours a camera does not name are JPEG's own for MJPG, and go by the height otherwise" {
+    assert assumed_colours(0, 0, true, 1080) == (2, 1)
+    assert assumed_colours(0, 0, false, 1080) == (1, 2)
+    assert assumed_colours(0, 0, false, 480) == (2, 2)
+    assert assumed_colours(1, 2, true, 1080) == (1, 2)
 }
 
 test "a picture is timed by the device unless its clock is another one" {
@@ -221,6 +229,69 @@ test "the live picture is the camera's, cut square, mirrored on request and clea
                 r.close()
                 close_gpu(gpu)
                 Kernel.free(pixels)
+            }
+        }
+    }
+}
+
+test "a camera that sends nothing is waited for once, and not by those who join it" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let first = Eye.look_through(.Silent)?
+                let began = now_ns()
+                let second = Eye.look_through(.Silent)?
+                assert now_ns() - began < 1_000_000_000
+                let seen = Sight {}
+                assert !second.gone() && !second.newest(mut seen)
+                first.close()
+                second.close()
+            }
+        }
+    }
+}
+
+/// The red, green and blue of the NV12 picture in `s` at `x`, `y`.
+fn colour_at(s: Sight, x: u64, y: u64) -> [f64; 3] needs { std.Unsafe } {
+    let (kr, kb) = bloodcast.camera_weights(matrix_name(s.matrix), s.h)
+    let full = s.range == 1
+    let luma = peek8(s.pixels + y * s.w + x).to_f64()
+    let chroma = s.pixels + s.w * s.h + y / 2 * s.w + x / 2 * 2
+    let l = if full { luma / 255.0 } else { (luma - 16.0) / 219.0 }
+    let span = if full { 255.0 } else { 224.0 }
+    let u = (peek8(chroma).to_f64() - 128.0) / span
+    let v = (peek8(chroma + 1).to_f64() - 128.0) / span
+    let r = l + 2.0 * (1.0 - kr) * v
+    let b = l + 2.0 * (1.0 - kb) * u
+    [255.0 * r, 255.0 * (l - kr * r - kb * b) / (1.0 - kr - kb), 255.0 * b]
+}
+
+/// The path a device takes, from its formats to the picture, fed from movie files of a second each, red on
+/// the left half: `BLOODCAST_CAMERA_FILES` names the folder with them.
+test "pictures in the formats cameras offer come out in their own colours" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("BLOODCAST_CAMERA_FILES") is .Some(dir) {
+                    let wrong: u64 = 0
+                    for (name, w, h) in [("nv12.avi", 640u64, 360u64), ("yuy2.avi", 640, 360), ("mjpg.avi", 640, 360), ("bgr.avi", 640, 360), ("tall.avi", 360, 640), ("mjpg1080.avi", 1920, 1080)] {
+                        try {
+                            let eye = Eye.look_through(.File { path: "$dir/$name" })?
+                            let seen = Sight {}
+                            assert eye.newest(mut seen)
+                            let got = colour_at(seen, seen.w / 4, seen.h / 4)
+                            dbg("$name: ${seen.w}×${seen.h} matrix ${seen.matrix} range ${seen.range} rgb ${got[0]} ${got[1]} ${got[2]}")
+                            if seen.w != w || seen.h != h { wrong += 1 }
+                            for i in 0..3u64 { if std.f64.abs(got[i] - RED_PATCH[i].to_f64()) > 8.0 { wrong += 1 } }
+                            eye.close()
+                            Kernel.free(seen.pixels)
+                        } catch { bloodcast.Fault { why } => {
+                            dbg("$name: $why")
+                            wrong += 1
+                        } }
+                    }
+                    assert wrong == 0
+                }
             }
         }
     }
