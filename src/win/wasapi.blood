@@ -5,7 +5,6 @@ namespace bloodcast.win
 
 @target(os: "windows")
 pub shareable extern service Wasapi {
-    fn activate_async(path: u64, iid: u64, parameters: u64, handler: u64, mut operation: u64) -> i32 = "ActivateAudioInterfaceAsync";
     fn clear_variant(at: u64) -> i32 = "PropVariantClear";
 }
 
@@ -19,9 +18,6 @@ const CAPTURE_CLIENT: str = "C8ADBD64-E71E-48A0-A4DE-185C395CD317"
 const RENDER_CLIENT: str = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
 const STREAM_CLOCK: str = "CD63314F-3FBA-4A1B-812C-EF96358728E7"
 const FRIENDLY_NAME: str = "A45C254E-DF1C-4EFD-8020-67D146A850E0"
-const UNKNOWN: str = "00000000-0000-0000-C000-000000000046"
-const AGILE: str = "94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"
-const ACTIVATION_HANDLER: str = "41D949AB-9862-444A-80F6-C261334DA5EB"
 
 const EVERY_CONTEXT: u64 = 23
 const LOOPBACK: u64 = 0x0002_0000
@@ -32,8 +28,6 @@ const BAD_TIMESTAMP: u64 = 0x4
 
 /// Where a capture stream takes its sound from.
 pub enum Feed {
-    /// Everything the computer plays, except what the process `pid` and its children play; or with `only`, nothing but that.
-    Programs { pid: u32, only: bool }
     /// A device by its id, or the system's own when it is empty. `of_played` hears what a playing device plays.
     Endpoint { id: str, of_played: bool }
 }
@@ -91,6 +85,17 @@ fn id_text(device: u64) -> str needs { Dx, Com, Kernel, std.Unsafe } {
     let id = utf8_of(at)
     Dx.task_free(at)
     id
+}
+
+/// The id of the device that plays the system's sound now, or nothing when there is none.
+pub fn playing_device() -> str needs { Dx, Com, Kernel, std.Unsafe } {
+    try {
+        let list = enumerator()?
+        defer release(list)
+        let device = default_endpoint(list, PLAYED)?
+        defer release(device)
+        id_text(device)
+    } catch { bloodcast.Fault { .. } => "" }
 }
 
 fn friendly_name(device: u64) -> str needs { Wasapi, Com, Kernel, std.Unsafe } {
@@ -154,78 +159,6 @@ fn wave_format(channels: u64) -> u64 needs { Kernel, std.Unsafe } {
     ])
 }
 
-fn asks_for(riid: u64, name: str) -> bool needs { Kernel, std.Unsafe } {
-    let id = guid(name)
-    defer Kernel.free(id)
-    peek64(riid) == peek64(id) && peek64(riid + 8) == peek64(id + 8)
-}
-
-/// The activation handler is a table of four functions followed by the event it sets.
-const HANDLER_EVENT: u64 = 40
-
-@target(os: "windows")
-@c_fn("bloodcast_win_handler_query")
-fn handler_query(this: u64, riid: u64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        provide { Services } {
-            let known = asks_for(riid, UNKNOWN) || asks_for(riid, AGILE) || asks_for(riid, ACTIVATION_HANDLER)
-            poke64(out, if known { this } else { 0 })
-            if known { 0 } else { -2147467262 }
-        }
-    }
-}
-
-@target(os: "windows")
-@c_fn("bloodcast_win_handler_count")
-fn handler_count(_this: u64) -> u32 { 1 }
-
-@target(os: "windows")
-@c_fn("bloodcast_win_handler_done")
-fn handler_done(this: u64, _operation: u64) -> i32 {
-    provide { std.Unsafe } {
-        provide { Services } {
-            let _ = Kernel.set_event(peek64(this + HANDLER_EVENT))
-        }
-    }
-    0
-}
-
-/// An audio client that hears programs rather than a device. Windows 10 build 20348 is the first to have it.
-fn program_client(pid: u32, only: bool) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    let process_loopback: u32 = 1
-    let parameters = words([process_loopback, pid, if only { 0 } else { 1 }])
-    defer Kernel.free(parameters)
-    let variant = block(24)
-    defer Kernel.free(variant)
-    let bytes_value: u16 = 65
-    std.ffi.MutPtr.from_raw<u16>(variant).write(bytes_value)
-    poke32(variant + 8, 12)
-    poke64(variant + 16, parameters)
-    // Never freed: the system may let go of it after the activation has been answered.
-    let handler = block(48)
-    poke64(handler, handler + 8)
-    poke64(handler + 8, std.ffi.CFn.raw(Callbacks.handler_query()))
-    poke64(handler + 16, std.ffi.CFn.raw(Callbacks.handler_count()))
-    poke64(handler + 24, std.ffi.CFn.raw(Callbacks.handler_count()))
-    poke64(handler + 32, std.ffi.CFn.raw(Callbacks.handler_done()))
-    let done = Kernel.create_event(0, 1, 0, 0)
-    defer { let _ = Kernel.close(done) }
-    poke64(handler + HANDLER_EVENT, done)
-    let path = wide("VAD\\Process_Loopback")
-    defer Kernel.free(path)
-    let interface = guid(AUDIO_CLIENT)
-    defer Kernel.free(interface)
-    let operation: u64 = 0
-    check(Wasapi.activate_async(path, interface, variant, handler, mut operation), "hear the system")?
-    if Kernel.wait(done, 3000) != 0 { fail bloodcast.Fault { why: "the system did not answer about its sound" } }
-    defer release(operation)
-    let answer = block(16)
-    defer Kernel.free(answer)
-    check(Com.i2(method(operation, 3), operation, answer, answer + 8), "hear the system")?
-    check(peek_i32(answer), "hear the system")?
-    peek64(answer + 8)
-}
-
 fn device_client(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let list = enumerator()?
     defer release(list)
@@ -266,7 +199,6 @@ fn start_client(client: u64, flags: u64, channels: u64, buffer_ticks: u64, servi
 /// Opens `feed` and starts capturing it, or fails when the system will not give it.
 pub fn Intake.open(feed: Feed) -> Intake needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let (client, channels, flags) = match feed {
-        .Programs { pid, only } => (program_client(pid, only)?, 2u64, LOOPBACK | CONVERTED)
         .Endpoint { id, of_played } => {
             if of_played {
                 (device_client(id, PLAYED)?, 2u64, LOOPBACK | CONVERTED)

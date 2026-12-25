@@ -12,6 +12,8 @@ const LEVEL_LASTS: i64 = 300_000_000
 const QUIET_AFTER: i64 = 200_000_000
 const QUIET_BEHIND: i64 = 100_000_000
 const NS_A_FRAME: f64 = 1_000_000_000.0 / 48_000.0
+/// How often the system is asked which device plays its sound.
+const LOOK_AGAIN: i64 = 500_000_000
 /// Jitter that is let be before a track is padded or trimmed: 10 ms.
 const SLACK_FRAMES: u64 = 480
 
@@ -119,8 +121,8 @@ pub struct Listen {
     pub mic: bool = false
     /// Empty means the microphone the system uses.
     pub mic_id: str = ""
-    /// For a test: the only process to hear, instead of all but this one.
-    pub only: u32 = 0
+    /// For a test: the playing device to hear, instead of the system's.
+    pub device: str = ""
     /// Where the holds and the levels are.
     pub gate: u64 = 0
     pub meter: u64 = 0
@@ -144,6 +146,28 @@ struct Deck {
     priv covered_ns: i64
     priv gone: bool = false
     priv broken: bool = false
+    /// The playing device being heard. Empty for a microphone, and for a test that names its device.
+    priv device: str = ""
+    priv looked_ns: i64 = 0
+}
+
+/// Whether to open the device `now` that plays the system's sound, when `heard` is the one being recorded.
+pub fn moves_to(now: str, heard: str, gone: bool) -> bool { !now.is_empty() && !heard.is_empty() && (gone || now != heard) }
+
+/// Goes on recording the system's sound when it moves to another device, headphones for one, or its device came back.
+fn Deck.follow(mut d: Deck) needs { Services, std.Unsafe } {
+    let now = now_ns()
+    if d.device.is_empty() || now - d.looked_ns < LOOK_AGAIN { return }
+    d.looked_ns = now
+    let playing = playing_device()
+    if !moves_to(playing, d.device, d.gone) { return }
+    try {
+        let next = Intake.open(.Endpoint { id: playing.clone(), of_played: true })?
+        d.intake.close()
+        d.intake = next
+        d.device = playing
+        d.gone = false
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
 }
 
 /// Writes what `frames` heard from `from_ns` add to the track. `data` of 0 is silence.
@@ -199,26 +223,18 @@ fn Deck.close(mut d: Deck) -> Option<Taped> needs { Mf, Com, Kernel, std.Unsafe 
     .Some(Taped { mic: d.mic, start_ns: d.strip.start_ns })
 }
 
-/// The stream of everything the computer plays but us. Where the system cannot leave us out, all of it.
-fn system_intake(only: u32) -> Intake needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    let pid = if only != 0 { only } else { Kernel.current_process_id() }
-    try { Intake.open(.Programs { pid, only: only != 0 })? } catch {
-        bloodcast.Fault { why } => {
-            if only != 0 { fail bloodcast.Fault { why: why.clone() } }
-            say_error("bloodcast: $why, so the app's own sound is recorded too\n")
-            Intake.open(.Endpoint { id: "", of_played: true })?
-        }
-    }
-}
-
 fn deck(o: Listen, mic: bool) -> Option<Deck> needs { Services, std.Unsafe } {
     try {
-        let intake = if mic { Intake.open(.Endpoint { id: o.mic_id.clone(), of_played: false })? } else { system_intake(o.only)? }
+        // Windows can also leave our own sound out, but what is heard that way comes up to 65 ms late,
+        // and we are silent while we record.
+        let device = if mic || !o.device.is_empty() { "" } else { playing_device() }
+        let heard = if mic { o.mic_id.clone() } else if o.device.is_empty() { device.clone() } else { o.device.clone() }
+        let intake = Intake.open(.Endpoint { id: heard, of_played: !mic })?
         let path = "${o.dir}/${if mic { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }}"
         let name = wide(path)
         let _ = Kernel.delete_file(name)
         Kernel.free(name)
-        .Some(Deck { intake, mic, path, covered_ns: now_ns() })
+        .Some(Deck { intake, mic, path, covered_ns: now_ns(), device })
     } catch { bloodcast.Fault { why } => {
         say_error("bloodcast: $why\n")
         .None
@@ -251,6 +267,7 @@ fn listen_until_stopped(o: Listen, station: std.ffi.MutPtr<Station>) -> Heard ne
         let now = if stopped { station.read().end_ns } else { now_ns() }
         for i in 0..decks.len() {
             decks[i].drain(o.gate, o.meter)
+            if !stopped { decks[i].follow() }
             // At the end the silence runs to the very end of the recording.
             let owed = if stopped { frames_between(decks[i].covered_ns, now) } else { quiet_frames(decks[i].covered_ns, now) }
             decks[i].pad(o.gate, owed)
