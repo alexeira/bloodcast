@@ -25,6 +25,10 @@ const SHEET: str = "Bloodcast sheet"
 /// The levels `dress_panel` is asked for are the Mac's: the sheets are at this one, our plates above the picture's.
 const SHEET_LEVEL: i64 = 25
 const PICTURE_LEVEL: i64 = 26
+/// Attributes of `DwmSetWindowAttribute`.
+const BACKDROP_TYPE: u32 = 38
+const BORDER_COLOR: u32 = 34
+const CORNER_PREFERENCE: u32 = 33
 
 /// The points of a window on a display of `scale` pixels a point for one point of the main display,
 /// which has `main`. Spots are in the main display's points everywhere.
@@ -222,16 +226,23 @@ fn stacked_as(title: str) -> Option<Stacked> {
     }
 }
 
+fn set_attribute_of(window: u64, attribute: u32, value: u32) needs { User, Kernel, std.Unsafe } {
+    let cell = words([value])
+    let _ = User.set_window_attribute(window, attribute, cell, 4)
+    Kernel.free(cell)
+}
+
 /// Keeps one of our panels where its `level` says among the sheets. The panel rounds itself and the toolkit
 /// already keeps it out of captures.
 pub fn dress_panel(title: str, level: i64 = 27) needs { Services, std.Unsafe } {
     let list = own_windows(.Some(title.clone()))
     if list.len() == 0 { return }
     let window = list[0]
-    let backdrop_type: u32 = 38
-    let none = words([1])
-    let _ = User.set_window_attribute(window, backdrop_type, none, 4)
-    Kernel.free(none)
+    // No backdrop, which is a black square behind a panel that rounds itself, and neither the border nor
+    // the rounding the system would add of its own.
+    set_attribute_of(window, BACKDROP_TYPE, 1)
+    set_attribute_of(window, BORDER_COLOR, 0xFFFF_FFFE)
+    set_attribute_of(window, CORNER_PREFERENCE, 1)
     if level <= PICTURE_LEVEL {
         restack_picture(window, level < SHEET_LEVEL)
     } else if sheet_above(window) {
@@ -376,6 +387,9 @@ pub fn open_link(url: str) needs { Services, std.Unsafe } {
 }
 
 pub fn reveal_file(path: str) needs { Services, std.Unsafe } { shell_open("explorer.exe", reveal_arguments(path)) }
+
+/// Privacy & security, Camera. A fixed address of the system's own, never one from outside.
+pub fn open_camera_settings() needs { Services, std.Unsafe } { shell_open("ms-settings:privacy-webcam", "") }
 
 /// The system's dialog for a folder, set to start at `start` and not yet shown.
 pub fn folder_dialog(start: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {

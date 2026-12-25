@@ -20,8 +20,6 @@ const TYPE_CHANGED: u32 = 0x20
 /// The property under which a camera's window keeps it.
 const GLASS: std.ffi.CStr = c"bloodcast.glass"
 const MESSAGES_ONLY: u64 = 0xFFFF_FFFF_FFFF_FFFD
-/// How long whoever opens a camera to look at it waits to be told why it will not.
-const OPENING_MS: u32 = 5000
 /// How long a recording waits for the encoder of a camera that is already live.
 const READYING_MS: u32 = 2000
 const MADE_FRAME_NS: i64 = 33_333_333
@@ -182,6 +180,9 @@ struct Glass {
     range: u32
     at_ns: i64
     seq: u64
+    /// The thread has ended, or nobody is left while it has not: whichever comes second frees the glass.
+    done: u64
+    left: u64
 }
 
 /// A reader's own copy of the newest picture, whose `pixels` it frees.
@@ -487,6 +488,12 @@ fn camera_thread(at: u64) -> u32 {
             let g = std.ffi.MutPtr.from_raw<Glass>(at).read()
             let _ = Kernel.set_event(g.ready)
             let _ = Kernel.set_event(g.fresh)
+            let cell = lock(at)
+            let last = cell.read()
+            last.done = 1
+            cell.write(last)
+            unlock(cell)
+            if last.left != 0 { free_glass(at) }
         }
     }
     0
@@ -544,7 +551,7 @@ pub fn glass_take(wanted: Wanted) -> u64 needs { Services, std.Unsafe } {
         lock: block(8), order, order_len, thread: 0
         ready: Kernel.create_event(0, manual, 0, 0), fresh: Kernel.create_event(0, 0, 0, 0), quit: Kernel.create_event(0, manual, 0, 0)
         users: 1, window: 0, media: 0, dead: 0, why: 0, why_len: 0
-        pixels: 0, room: 0, w: 0, h: 0, matrix: 0, range: 0, at_ns: 0, seq: 0
+        pixels: 0, room: 0, w: 0, h: 0, matrix: 0, range: 0, at_ns: 0, seq: 0, done: 0, left: 0
     })
     let class = wide("STATIC")
     let window = User.create_window(0, class, title, 0, 0, 0, 0, 0, MESSAGES_ONLY, 0, 0, 0)
@@ -564,7 +571,18 @@ pub fn glass_take(wanted: Wanted) -> u64 needs { Services, std.Unsafe } {
     at
 }
 
-/// Leaves a camera, which is let go of when nobody is left.
+fn free_glass(at: u64) needs { Kernel, std.Unsafe } {
+    let last = std.ffi.MutPtr.from_raw<Glass>(at).read()
+    for handle in [last.thread, last.ready, last.fresh, last.quit] {
+        if handle != 0 {
+            let _ = Kernel.close(handle)
+        }
+    }
+    for memory in [last.lock, last.order, last.why, last.pixels, at] { Kernel.free(memory) }
+}
+
+/// Leaves a camera, which is let go of when nobody is left. It does not wait: a camera can take seconds to
+/// open or to answer, so its own thread ends it.
 pub fn glass_drop(at: u64) needs { Services, std.Unsafe } {
     if at == 0 { return }
     let g = hold_glass(at, -1, .None)
@@ -574,24 +592,20 @@ pub fn glass_drop(at: u64) needs { Services, std.Unsafe } {
         let _ = User.destroy_window(g.window)
     }
     let _ = Kernel.set_event(g.quit)
-    if g.thread != 0 && Kernel.wait(g.thread, 1000) != 0 {
-        // A camera that sends nothing keeps its thread waiting: shutting its source ends the wait.
-        let cell = lock(at)
-        let media = cell.read().media
-        if media != 0 {
-            let _ = Com.i0(method(media, 12), media)
-        }
+    let cell = lock(at)
+    let now = cell.read()
+    if now.done != 0 || now.thread == 0 {
         unlock(cell)
-        // A driver that hangs keeps the memory its thread may still write.
-        if Kernel.wait(g.thread, 2000) != 0 { return }
+        free_glass(at)
+        return
     }
-    let last = std.ffi.MutPtr.from_raw<Glass>(at).read()
-    for handle in [last.thread, last.ready, last.fresh, last.quit] {
-        if handle != 0 {
-            let _ = Kernel.close(handle)
-        }
+    // A camera that sends nothing keeps its thread waiting: shutting its source ends the wait.
+    if now.media != 0 && now_ns() - now.at_ns > 500_000_000 {
+        let _ = Com.i0(method(now.media, 12), now.media)
     }
-    for memory in [last.lock, last.order, last.why, last.pixels, at] { Kernel.free(memory) }
+    now.left = 1
+    cell.write(now)
+    unlock(cell)
 }
 
 /// Takes the camera `id`, or the first one when it is empty, without waiting for it. 0 when there is none.
@@ -609,21 +623,10 @@ pub fn camera_for(id: str) -> u64 needs { Services, std.Unsafe } {
 @derive(Copy)
 pub struct Eye { priv glass: u64 }
 
-/// Looks through `wanted`. Whoever opens it fails when it is refused within a few seconds; whoever joins an
-/// open one is not kept waiting, as a camera that sends nothing would hold them up at every try.
+/// Looks through `wanted` without waiting for it: `Eye.failure` and `Eye.newest` tell how it went.
 pub fn Eye.look_through(wanted: Wanted) -> Eye needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let at = glass_take(wanted)
     if at == 0 { fail bloodcast.Fault { why: "could not open the camera" } }
-    let g = hold_glass(at, 0, .None)
-    if g.users == 1 {
-        let _ = Kernel.wait(g.ready, OPENING_MS)
-    }
-    let now = hold_glass(at, 0, .None)
-    if now.dead != 0 {
-        let why = kept(now.why, now.why_len)
-        glass_drop(at)
-        fail bloodcast.Fault { why }
-    }
     Eye { glass: at }
 }
 
@@ -639,6 +642,12 @@ pub fn Eye.open(id: str) -> Eye needs { Services, std.Unsafe } fails { bloodcast
 }
 
 pub fn Eye.gone(e: Eye) -> bool needs { Kernel, std.Unsafe } { hold_glass(e.glass, 0, .None).dead != 0 }
+
+/// Why the camera gives no picture and will not, once that is known.
+pub fn Eye.failure(e: Eye) -> Option<str> needs { Kernel, std.Unsafe } {
+    let g = hold_glass(e.glass, 0, .None)
+    if g.dead == 0 { .None } else { .Some(kept(g.why, g.why_len)) }
+}
 
 /// Where the camera's `Glass` is, which a `Sight` names.
 pub fn Eye.glass(e: Eye) -> u64 { e.glass }

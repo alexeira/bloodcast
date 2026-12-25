@@ -1,0 +1,247 @@
+/// The floating picture while it has no picture: blood rising in it with drops falling in, drained when
+/// something is wrong, and opening from the middle over the first picture. All of it is drawn on the canvas,
+/// the same on every system.
+namespace bloodcast
+
+/// Seconds the reveal of the first picture takes, and the share of them in which the blood first fills it.
+const REVEAL: f64 = 0.6
+const SURGE: f64 = 0.3
+/// Seconds the blood takes to drain away when something is wrong.
+const DRAIN: f64 = 0.7
+/// Seconds of waiting before words say so.
+const WAITING_AFTER: f64 = 4.0
+const DROP_PERIOD: f64 = 1.7
+/// The share of a drop's period that it falls.
+const DROP_FALL: f64 = 0.55
+const PULSE_PERIOD: f64 = 1.25
+/// The level the blood rises towards, as a share of the height, and the one it drains to.
+const LEVEL_FULL: f64 = 0.46
+const LEVEL_START: f64 = 0.07
+const LEVEL_DRAINED: f64 = 0.07
+/// How far inside the picture's edge the blood stays: under the ring.
+const FACE_INSET: f64 = 1.5
+const COLUMNS: u64 = 84
+const WEDGES: u64 = 48
+
+const FACE_GROUND: u32 = 0x120a0b
+const BLOOD_DEEP: u32 = 0x6e0f1e
+const BLOOD_HOT: u32 = 0xf4475f
+
+/// Why the floating picture has none to show.
+@derive(Copy, Eq, Show)
+pub enum CameraTrouble { Denied, Busy, Unplugged, Silent, Failed }
+
+/// The trouble a system's words for a refused camera speak of.
+pub fn camera_trouble(why: str) -> CameraTrouble {
+    if why.starts_with("allow the camera") {
+        .Denied
+    } else if why == "another app is using the camera" {
+        .Busy
+    } else if why == "the camera is gone" || why == "that camera is not there" {
+        .Unplugged
+    } else {
+        .Failed
+    }
+}
+
+/// The reason said in the picture, and what a press on it does. `name` is the camera's own.
+pub fn trouble_words(trouble: CameraTrouble, name: str) -> (str, str) {
+    match trouble {
+        .Denied => ("allow the camera in Settings", "open Settings")
+        .Busy => ("another app is using the camera", "try again")
+        .Unplugged => ("the camera was unplugged", "try again")
+        .Silent => ("${cut(name, 16)} sends no picture. is its app open?", "try again")
+        .Failed => ("could not open the camera", "try again")
+    }
+}
+
+/// The highest and lowest point at `x` of the rounded square of `side` whose corners have `radius`, a
+/// little inside its edge. Both are the middle where `x` is outside it.
+pub fn face_span(x: f64, side: f64, radius: f64) -> (f64, f64) {
+    let r = std.num.max<f64>(radius - FACE_INSET, 0.0)
+    let (low, high) = (FACE_INSET, side - FACE_INSET)
+    if x < low || x > high { return (side / 2.0, side / 2.0) }
+    let into = std.num.max<f64>(std.num.max<f64>(low + r - x, x - (high - r)), 0.0)
+    let cut_off = r - std.f64.sqrt(std.num.max<f64>(r * r - into * into, 0.0))
+    (low + cut_off, high - cut_off)
+}
+
+/// How far from the middle the same shape's edge is in the direction `dx`, `dy`, a unit vector.
+pub fn face_reach(dx: f64, dy: f64, side: f64, radius: f64) -> f64 {
+    let half = side / 2.0 - FACE_INSET
+    let r = std.num.min<f64>(std.num.max<f64>(radius - FACE_INSET, 0.0), half)
+    let (ax, ay) = (std.f64.abs(dx), std.f64.abs(dy))
+    let flat = half / std.num.max<f64>(ax, ay)
+    let core = half - r
+    if flat * ax <= core || flat * ay <= core { return flat }
+    // Past both straight sides: the edge is the corner's circle.
+    let along = (ax + ay) * core
+    along + std.f64.sqrt(std.num.max<f64>(along * along - 2.0 * core * core + r * r, 0.0))
+}
+
+/// The level of the blood `waited` seconds after it began to rise.
+pub fn liquid_level(waited: f64) -> f64 {
+    LEVEL_START + (LEVEL_FULL - LEVEL_START) * (1.0 - std.f64.exp(-std.num.max<f64>(waited, 0.0) / 1.3))
+}
+
+fn eased(p: f64) -> f64 {
+    let k = clamp(p, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// The two beats of a heart in one period, `0..1`.
+fn heartbeat(t: f64) -> f64 {
+    let p = t / PULSE_PERIOD - std.f64.floor(t / PULSE_PERIOD)
+    thump((p - 0.12) / 0.07) + 0.6 * thump((p - 0.36) / 0.07)
+}
+
+fn thump(off: f64) -> f64 { std.f64.exp(-off * off) }
+
+/// The blood at one moment.
+@derive(Copy)
+struct Pool {
+    side: f64
+    radius: f64
+    level: f64
+    /// Seconds on its own clock. Its waves move with it.
+    t: f64
+    /// How high its waves are, in points.
+    wave: f64
+    /// How far a drop that has just landed still shakes it, in points.
+    ripple: f64
+    since_drop: f64
+}
+
+/// Where the surface is at `x`. `behind` is the wave at the back, which moves against the front one.
+fn Pool.surface(p: Pool, x: f64, behind: bool) -> f64 {
+    let turn = if behind { 2.4 } else { 0.0 }
+    let calm = p.side * (1.0 - p.level) - (if behind { 4.0 } else { 0.0 })
+    let waves = std.f64.sin(x * 0.052 + p.t * 2.4 + turn) + 0.45 * std.f64.sin(x * 0.115 - p.t * 3.3 + turn)
+    let off = (x - p.side / 2.0) / 20.0
+    let shake = p.ripple * std.f64.exp(-off * off) * std.f64.cos(off * 3.0 - p.since_drop * 16.0) * std.f64.exp(-p.since_drop * 5.0)
+    calm + p.wave * waves - shake
+}
+
+/// Fills the shape from the surface down, in columns that overlap so that no seam shows.
+fn Pool.pour(p: Pool, mut c: ui.canvas.Ctx, behind: bool, color: u32) {
+    let step = p.side / COLUMNS.to_f64()
+    let style = ui.canvas.StrokeStyle { width: (step + 0.6).to_f32(), ink: rgb(color) }
+    for i in 0..COLUMNS {
+        let x = (i.to_f64() + 0.5) * step
+        let (top, foot) = face_span(x, p.side, p.radius)
+        let from = std.num.max<f64>(p.surface(x, behind), top)
+        if foot - from < 0.5 { continue }
+        c.line(ui.canvas.Pt.new(x.to_f32(), from.to_f32()), ui.canvas.Pt.new(x.to_f32(), foot.to_f32()), style)
+    }
+}
+
+/// A line along a surface: the light on the front one, and on the back one what smooths the columns' steps.
+fn Pool.edge(p: Pool, mut c: ui.canvas.Ctx, behind: bool, color: u32) {
+    let step = p.side / 33.0
+    let style = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(color), caps: ui.CAP_ROUND }
+    for i in 0..33u64 {
+        let (a, b) = (i.to_f64() * step, (i + 1).to_f64() * step)
+        let (ya, yb) = (p.surface(a, behind), p.surface(b, behind))
+        let (top_a, foot_a) = face_span(a, p.side, p.radius)
+        let (top_b, foot_b) = face_span(b, p.side, p.radius)
+        if ya <= top_a + 2.0 || yb <= top_b + 2.0 || ya >= foot_a - 2.0 || yb >= foot_b - 2.0 { continue }
+        c.line(ui.canvas.Pt.new(a.to_f32(), ya.to_f32()), ui.canvas.Pt.new(b.to_f32(), yb.to_f32()), style)
+    }
+}
+
+/// A drop `r` wide on each side with its middle at `x`, `y`, pointed at the top.
+fn teardrop(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x, y), r / 2.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: r, ink })
+    c.tri_solid(ui.canvas.Pt.new(x, y - r * 2.4), ui.canvas.Pt.new(x + r * 0.9, y - r * 0.45), ui.canvas.Pt.new(x - r * 0.9, y - r * 0.45), ink, 0)
+}
+
+/// The blood rising `waited` seconds in, breathing like a pulse. `still` holds it where it would rest.
+fn draw_waiting(mut c: ui.canvas.Ctx, side: f64, radius: f64, waited: f64, still: bool) {
+    let since_drop = (waited / DROP_PERIOD - std.f64.floor(waited / DROP_PERIOD)) - DROP_FALL
+    let landed = !still && since_drop >= 0.0 && waited > DROP_PERIOD * DROP_FALL
+    let level = if still { LEVEL_FULL * 0.9 } else { liquid_level(waited) + 0.014 * heartbeat(waited) }
+    let pool = Pool {
+        side, radius, level, t: if still { 0.0 } else { waited }, wave: 3.2
+        ripple: if landed { 5.0 } else { 0.0 }, since_drop: std.num.max<f64>(since_drop * DROP_PERIOD, 0.0)
+    }
+    pool.pour(mut c, true, BLOOD_DEEP)
+    pool.edge(mut c, true, BLOOD_DEEP)
+    pool.pour(mut c, false, RED)
+    pool.edge(mut c, false, BLOOD_HOT)
+    if still || since_drop >= 0.0 { return }
+    let fallen = (since_drop + DROP_FALL) / DROP_FALL
+    let (from, to) = (side * 0.16, pool.surface(side / 2.0, false))
+    teardrop(mut c, (side / 2.0).to_f32(), (from + (to - from) * fallen * fallen).to_f32(), 4.6, rgb(RED))
+}
+
+/// What is left `gone` seconds after something went wrong, when the blood stood at `from`.
+fn draw_drained(mut c: ui.canvas.Ctx, side: f64, radius: f64, from: f64, gone: f64) {
+    let k = eased(gone / DRAIN)
+    let pool = Pool { side, radius, level: mix(from, LEVEL_DRAINED, k), t: 0.0, wave: 3.2 * (1.0 - k) + 1.0, ripple: 0.0, since_drop: 0.0 }
+    pool.pour(mut c, false, BLOOD_DEEP)
+    pool.edge(mut c, false, BLOOD_HOT)
+}
+
+/// One side of the `i`th wedge of the film around the hole: its point on the hole, its point on the edge,
+/// and how much blood lies between them.
+fn wedge_edge(i: u64, hole: f64, side: f64, radius: f64) -> (ui.canvas.Pt, ui.canvas.Pt, f64) {
+    let angle = 2.0 * std.f64.acos(-1.0) * i.to_f64() / WEDGES.to_f64()
+    let (dx, dy) = (std.f64.cos(angle), std.f64.sin(angle))
+    let middle = side / 2.0
+    let out = face_reach(dx, dy, side, radius)
+    let near = std.num.min<f64>(hole, out)
+    (ui.canvas.Pt.new((middle + dx * near).to_f32(), (middle + dy * near).to_f32()),
+        ui.canvas.Pt.new((middle + dx * out).to_f32(), (middle + dy * out).to_f32()), out - near)
+}
+
+/// The blood `p` of the way through the reveal of the first picture: first it fills the whole shape from
+/// where it stood, then it opens from the middle.
+fn draw_reveal(mut c: ui.canvas.Ctx, side: f64, radius: f64, from: f64, t: f64, p: f64) {
+    if p < SURGE {
+        let k = eased(p / SURGE)
+        let pool = Pool { side, radius, level: mix(from, 1.1, k), t, wave: 3.2 + 3.0 * (1.0 - k), ripple: 0.0, since_drop: 0.0 }
+        pool.pour(mut c, false, RED)
+        pool.edge(mut c, false, BLOOD_HOT)
+        return
+    }
+    let open = eased((p - SURGE) / (1.0 - SURGE))
+    let hole = open * face_reach(0.7071067811865476, 0.7071067811865476, side, radius)
+    let rim = ui.canvas.StrokeStyle { width: 2.6, ink: rgb(BLOOD_HOT), caps: ui.CAP_ROUND }
+    let (deep, bright) = (rgb(BLOOD_DEEP), rgb(RED))
+    for i in 0..WEDGES {
+        let (inner_a, outer_a, left_a) = wedge_edge(i, hole, side, radius)
+        let (inner_b, outer_b, left_b) = wedge_edge(i + 1, hole, side, radius)
+        if left_a <= 0.0 && left_b <= 0.0 { continue }
+        c.tri(inner_a, outer_a, outer_b, bright, deep, deep, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        c.tri(inner_a, outer_b, inner_b, bright, deep, bright, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
+        if left_a > 1.0 && left_b > 1.0 && hole > 2.0 { c.line(inner_a, inner_b, rim) }
+    }
+}
+
+/// The words of a trouble and, under them, what a press does about it.
+fn draw_trouble<M>(mut v: ui.View<M>, side: f32, reason: str, action: str) {
+    v.col("trouble", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { v =>
+        let lines = wrapped(reason, 17)
+        for i in 0..lines.len() {
+            v.row_at("line", i, ui.Box { h: .Hug, w: .Hug }) { v => say_in(mut v, "t", lines[i], 12.0, WHITE) }
+        }
+        let wide = text_w(action, BOLD, 11.0) + 20.0
+        let pill = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 6.0 })
+        let words = ink(mut v, BOLD, 11.0, VOID)
+        v.col("action", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+            v.stack("button", ui.Box { w: .Fixed(wide), h: .Fixed(22.0) }) { v =>
+                v.rect("pill", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), style: pill })
+                v.row("word", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center }) { v => v.text("t", action, words) }
+            }
+        }
+    }
+}
+
+/// Small words over the blood once the wait is long.
+fn draw_still_waiting<M>(mut v: ui.View<M>, side: f32) {
+    v.col("waiting", ui.Box { w: .Fixed(side), h: .Fixed(side * 0.58), align: .Center, justify: .Center, gap: 2.0 }) { v =>
+        for i in 0..2u64 {
+            v.row_at("line", i, ui.Box { h: .Hug, w: .Hug }) { v => say_in(mut v, "t", if i == 0 { "still waiting" } else { "for the camera" }, 11.0, WHITE) }
+        }
+    }
+}

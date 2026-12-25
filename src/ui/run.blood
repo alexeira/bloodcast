@@ -141,8 +141,9 @@ fn State.pretend(mut s: State, fake: Fake) {
         .Lost => { s.folder_lost = true }
         .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: "Micrófono (Realtek High Definition Audio)" }, Device { id: "desk", name: "Studio USB" }] }
         .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
-        .Pictured => { s.bubble.why = ""; s.bubble.pictured = true }
-        .Refused => { s.bubble.why = "allow the camera in System Settings, under Privacy & Security" }
+        .Pictured => s.see_picture()
+        .Starting => s.await_picture()
+        .Trouble(trouble) => s.fail_camera(trouble)
     }
 }
 
@@ -167,7 +168,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: s.bar_width(), h: tall }
             origin: .Some(origin_of(s.bar_window(), main.h))
-            focus: .Activating, visible: s.bar_shows()
+            focus: .Activating, visible: s.bar_shows() && s.panel_ready(s.bar_up)
         } })
         sh.on_close(.Quit)
         if s.bar_shows() && s.strip_shows() {
@@ -201,6 +202,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: hud_width(), h: HUD_H }
             origin: .Some(origin_of(s.bar_window(), main.h))
+            visible: s.panel_ready(s.hud_up)
         } })
         sh.on_close(.Shut)
     }
@@ -209,13 +211,25 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         sh.window_with(.Bubble, "Bloodcast camera", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: side, h: side }
             origin: .Some(picture_seat(s.bubble.x.x.to_f32(), s.bubble.y.x.to_f32(), side, main.h.to_f32()))
-            focus: .NoKey
+            focus: .NoKey, visible: s.panel_ready(s.bubble.up)
         } })
     }
+    // A panel still to be dressed is not left waiting for the next breath.
+    if s.panel_waits() { sh.every("dress", std.time.millis(16), .Tick) }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
     let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
+}
+
+/// Whether a floating panel may be shown. Windows gives a new one a backdrop that is a black square until it
+/// is taken away, so there it is shown once it has been dressed.
+fn State.panel_ready(s: State, up: bool) -> bool { up || s.touring || !shows_once_dressed() }
+
+fn State.panel_waits(s: State) -> bool {
+    s.bar_shows() && s.screen is .Home && !s.panel_ready(s.bar_up)
+        || s.screen is .Counting | .Recording && !s.panel_ready(s.hud_up)
+        || s.bubble_shows() && s.bubble.placed && !s.panel_ready(s.bubble.up)
 }
 
 /// Whether an area being recorded has its marks around it.
@@ -289,6 +303,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let bar_dressed = false
     let hud_dressed = false
     let pointed = false
+    let faced = ""
     let grew_down = false
     if !touring && first_launch() && !calm { s.welcome = .Some(DESKTOP_SETTLES) }
     let painted = -1.0
@@ -382,6 +397,11 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             }
             r.invalidate(.Bubble)
         }
+        if s.bubble_shows() {
+            let face = s.bubble_face()
+            if s.bubble_animating() || face != faced { r.invalidate(.Bubble) }
+            faced = face
+        }
         if broken.len() > 0 { fail Fault { why: broken } }
         if s.pick is .Some(_) && s.screen is .Home { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }
         if s.ringed() { pin_window(r.window_handle(.Ring), s.ring_spot()) }
@@ -402,7 +422,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, BAR_ROUND.to_f64()))
             menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, BAR_ROUND.to_f64()))
             devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, BAR_ROUND.to_f64()))
-            if s.bubble_shows() { s.dress_bubble() }
+            if s.bubble_shows() { s.dress_bubble(r.find_slot(.Bubble) is .Some(_)) }
+            // Dressed just now, or before: the next turn shows them.
+            if !(s.screen is .Home) { s.bar_up = false } else if s.bar_shows() && r.find_slot(.Bar) is .Some(_) { s.bar_up = true }
+            if !busy { s.hud_up = false } else if r.find_slot(.Hud) is .Some(_) { s.hud_up = true }
             if s.bar_shows() { list_in_taskbar("Bloodcast controls") }
             if busy { list_in_taskbar("Recording") }
             if close_pressed("Bloodcast") && s.screen is .Edit { s.leave() }
