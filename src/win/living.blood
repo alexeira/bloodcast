@@ -1,0 +1,340 @@
+/// The artery, the drop and its splash in HLSL, a line by line translation of `src/mac/living.blood`.
+namespace bloodcast.win
+
+pub const LIVING: str = r##"
+cbuffer Vein : register(b0) {
+    float v_w, v_h, v_scale, v_time;
+    float v_from, v_to, v_head, v_duration;
+    float v_beat, v_fill, v_hover, v_margin;
+    float v_zooms, v_clicks, v_flow, v_hot;
+    float v_edge, v_ghost_from, v_ghost_to, v_unused;
+};
+// Each zoom is its start, end, scale and whether it is lit.
+cbuffer Swells : register(b1) { float4 swells[64]; };
+cbuffer Drips : register(b2) { float4 drips[128]; };
+cbuffer Drop : register(b3) { float d_w, d_h, d_scale, d_time, d_px, d_py, d_near, d_press, d_bare; };
+cbuffer Fall : register(b4) { float f_w, f_h, f_scale, f_t, f_bar_w, f_bar_h, f_middle, f_unused; };
+
+RWTexture2D<unorm float4> result : register(u0);
+
+static const float3 VOID_INK = float3(0.0392, 0.0392, 0.0392);
+static const float3 RED = float3(0.8627, 0.1216, 0.2275);
+static const float3 BONE = float3(0.929, 0.925, 0.906);
+
+// The two levels of the timeline, in points from its top. `app.blood` has the same numbers.
+static const float ARTERY = 36.0;
+static const float LANE = 91.0;
+
+float3 to_linear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow(abs((c + 0.055) / 1.055), 2.4); }
+float3 to_srgb(float3 l) { return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(abs(l), 1.0 / 2.4) - 0.055; }
+
+// The Mac hands its window a colour already multiplied by alpha; here it takes straight alpha.
+float4 see_through(float3 c, float alpha) {
+    if (alpha <= 0.0) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float3 shown = saturate(c) * alpha;
+    if (alpha >= 1.0) { return float4(shown, 1.0); }
+    return float4(to_srgb(saturate(to_linear(shown) / alpha)), alpha);
+}
+
+float hash(float2 p) {
+    float3 q = frac(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return frac((q.x + q.y) * q.z);
+}
+float noise(float2 p) {
+    float2 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(hash(i), hash(i + float2(1, 0)), f.x), lerp(hash(i + float2(0, 1)), hash(i + 1.0), f.x), f.y);
+}
+float fuse(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float to_x(float t) { return v_margin + t / v_duration * (v_w - 2.0 * v_margin); }
+
+float girth(float x) {
+    float near = (x - to_x(v_head)) / 15.0;
+    float r = 8.5 + 3.4 * v_beat * exp(-near * near);
+    return r * (0.95 + 0.13 * noise(float2(x * 0.045 - v_time * 0.35, v_time * 0.22)));
+}
+
+float spine(float x) {
+    return ARTERY + 2.6 * (noise(float2(x * 0.011, v_time * 0.13)) - 0.5) * 2.0;
+}
+
+// Distance to the vessel in x, and the thickness it is measured against in y.
+float2 vessel(float2 p) {
+    float x = clamp(p.x, v_margin, v_w - v_margin);
+    float r = girth(x), y = spine(x);
+    float d = length(p - float2(x, y)) - r;
+    float body = r;
+    [loop] for (int i = 0; i < int(v_clicks); i++) {
+        float cx = to_x(drips[i >> 2][i & 3]);
+        if (abs(p.x - cx) > 26.0) { continue; }
+        float cr = girth(cx), low = spine(cx) + cr;
+        float sway = 0.8 * sin(v_time * 1.3 + cx);
+        float2 at = float2(cx + sway, low + 9.0);
+        float drip = length(p - at) - 4.1;
+        float k = clamp((p.y - low + 3.0) / 11.0, 0.0, 1.0);
+        float neck = abs(p.x - cx - sway * k) - lerp(2.6, 1.3, k);
+        neck = max(neck, max(low - 4.0 - p.y, p.y - at.y));
+        float e = fuse(drip, neck, 3.0);
+        if (e < d) { body = lerp(body, 4.1, smoothstep(low - 2.0, low + 4.0, p.y)); }
+        d = fuse(d, e, 7.0);
+    }
+    return float2(d, body);
+}
+
+float3 wet(float2 slope, float k, float tone) {
+    float3 n = float3(slope * k, sqrt(max(1.0 - k * k, 0.0)));
+    float lit = max(dot(n, normalize(float3(-0.35, -0.72, 0.6))), 0.0);
+    float gloss = pow(max(dot(n, normalize(float3(-0.22, -0.62, 0.95))), 0.0), 46.0);
+    float rim = pow(abs(1.0 - n.z), 3.0) * max(n.y, 0.0);
+    float3 c = lerp(RED * 0.20, RED * 1.06, smoothstep(0.02, 0.92, lit)) * tone;
+    return c + float3(1.0, 0.80, 0.78) * gloss * 0.72 + RED * rim * 0.35;
+}
+
+// A zoom: a cell lying on the lane under the artery, fatter the closer it brings the camera.
+float2 cell(float from, float to, float scale, float2 p) {
+    float a = to_x(from) + 1.0, b = to_x(to) - 1.0;
+    float r = min(clamp(10.5 + (scale - 1.0) * 2.2, 11.0, 17.0), max((b - a) * 0.5, 3.0));
+    float x = clamp(p.x, a + r, max(b - r, a + r));
+    float live = 0.97 + 0.07 * noise(float2(p.x * 0.05 + from * 7.0, v_time * 0.25));
+    return float2(length(p - float2(x, LANE)) - r * live, r);
+}
+
+[numthreads(16, 16, 1)]
+void draw_vein(uint3 id : SV_DispatchThreadID) {
+    float2 p = (float2(id.xy) + 0.5) / v_scale;
+    float3 c = VOID_INK;
+    float t = (p.x - v_margin) / (v_w - 2.0 * v_margin) * v_duration;
+    float at = clamp(t, 0.0, v_duration);
+
+    float every = v_duration > 90.0 ? 10.0 : (v_duration > 25.0 ? 5.0 : 1.0);
+    float tick = abs(frac(t / every + 0.5) - 0.5) * every / v_duration * (v_w - 2.0 * v_margin);
+    if (t > -0.01 && t < v_duration + 0.01) { c += 0.16 * smoothstep(0.9, 0.3, tick) * step(v_h - 7.0, p.y); }
+
+    float2 f = vessel(p);
+    float cover = saturate(0.5 - f.x * v_scale);
+    float glow = exp(-max(f.x, 0.0) / 11.0) * 0.16;
+    bool alive = at >= v_from && at <= v_to;
+    if (v_fill >= 0.0) { alive = alive && at <= lerp(v_from, v_to, v_fill); }
+    if (alive) { c += RED * glow; }
+
+    float inside_lane = step(v_margin, p.x) * step(p.x, v_w - v_margin);
+    c = lerp(c, float3(0.15, 0.15, 0.15), inside_lane * saturate(1.0 - abs(p.y - LANE) * v_scale + 0.25));
+    [loop] for (int i = 0; i < int(v_zooms); i++) {
+        float4 z = swells[i];
+        float ax = to_x(z.x), bx = to_x(z.y);
+        if (p.x < ax - 30.0 || p.x > bx + 30.0 || p.y < LANE - 40.0) { continue; }
+        float2 g = cell(z.x, z.y, z.z, p);
+        float hot = float(int(v_hot) == i);
+        c += RED * exp(-max(g.x, 0.0) / 8.0) * (0.10 + 0.14 * hot) * (1.0 - z.w * 0.5);
+        c = lerp(c, BONE, z.w * smoothstep(1.1, 0.4, abs(g.x - 3.0)));
+        float skin = saturate(0.5 - g.x * v_scale);
+        if (skin > 0.0) {
+            float e = 0.75;
+            float2 s = float2(cell(z.x, z.y, z.z, p + float2(e, 0)).x - cell(z.x, z.y, z.z, p - float2(e, 0)).x,
+                              cell(z.x, z.y, z.z, p + float2(0, e)).x - cell(z.x, z.y, z.z, p - float2(0, e)).x);
+            s /= max(length(s), 0.0001);
+            float grain = 0.80 + 0.34 * noise(p * float2(0.07, 0.15) + z.x * 3.0);
+            float3 body = wet(s, clamp(1.0 + g.x / g.y, 0.0, 1.0), grain * (0.92 + 0.22 * hot));
+            // The two ribs you pull to make it longer or shorter.
+            float show = max(hot, z.w);
+            float left = abs(p.x - ax - 8.0), right = abs(bx - 8.0 - p.x);
+            float tall = step(abs(p.y - LANE), 5.5) * step(34.0, bx - ax);
+            float wide = 0.9 + 0.6 * hot * float(int(v_edge) == (left < right ? 1 : 2));
+            body = lerp(body, BONE, show * tall * 0.92 * saturate((wide - min(left, right)) * v_scale + 0.5));
+            c = lerp(c, body, skin);
+        }
+    }
+    if (v_ghost_to > v_ghost_from) {
+        float g = cell(v_ghost_from, v_ghost_to, 2.0, p).x;
+        float dash = step(0.45, frac((p.x + p.y) / 7.0));
+        c = lerp(c, RED * 0.30, 0.5 * saturate(0.5 - g * v_scale));
+        c = lerp(c, RED, dash * smoothstep(1.1, 0.4, abs(g)));
+    }
+
+    if (cover > 0.0) {
+        float3 inside;
+        if (alive) {
+            float e = 0.75;
+            float2 slope = float2(vessel(p + float2(e, 0)).x - vessel(p - float2(e, 0)).x,
+                                  vessel(p + float2(0, e)).x - vessel(p - float2(0, e)).x);
+            slope /= max(length(slope), 0.0001);
+            float k = clamp(1.0 + f.x / f.y, 0.0, 1.0);
+            float2 q = float2(p.x - v_flow * 34.0 * (1.0 - 0.45 * k), p.y);
+            float cells = noise(q * float2(0.075, 0.17)) * 0.65 + noise(q * float2(0.19, 0.33) + 9.0) * 0.35;
+            float played = at <= v_head ? 1.0 : 0.62;
+            inside = wet(slope, k, (0.72 + 0.52 * cells) * played);
+        } else {
+            float hatch = smoothstep(0.30, 0.42, abs(frac((p.x + p.y) / 5.0) - 0.5));
+            inside = lerp(VOID_INK, float3(0.17, 0.17, 0.17), hatch);
+            inside = lerp(inside, float3(0.36, 0.36, 0.36), smoothstep(-1.5, -0.6, f.x));
+        }
+        c = lerp(c, inside, cover);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        float at_x = to_x(i == 0 ? v_from : v_to) + (i == 0 ? -1.0 : 1.0);
+        float held = float(int(v_edge) == 3 + i);
+        float2 q = abs(p - float2(at_x, ARTERY)) - float2(1.4 + 0.8 * held, 14.0 + 2.0 * held);
+        float grip = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
+        c = lerp(c, lerp(float3(0.62, 0.62, 0.62), BONE, held), saturate(0.5 - grip * v_scale));
+    }
+
+    float hx = to_x(v_head);
+    float bar = abs(p.x - hx);
+    c = lerp(c, BONE, saturate(1.0 - bar * v_scale + 0.25) * step(9.0, p.y) * step(p.y, v_h - 9.0));
+    float2 tip = p - float2(hx, 7.0);
+    float pin = max(length(tip) - (4.6 + 1.5 * float(int(v_edge) == 5)), -100.0);
+    float taper = abs(tip.x) - 4.0 * (1.0 - clamp((tip.y - 1.0) / 8.0, 0.0, 1.0));
+    pin = min(pin, max(taper, max(1.0 - tip.y, tip.y - 9.0)));
+    c = lerp(c, BONE, saturate(0.5 - pin * v_scale));
+
+    if (v_hover >= 0.0) {
+        float ghost = abs(p.x - to_x(v_hover));
+        c = lerp(c, BONE, 0.30 * saturate(1.0 - ghost * v_scale + 0.25) * step(9.0, p.y) * step(p.y, v_h - 9.0));
+    }
+    c += (hash(float2(id.xy) + frac(v_time) * 91.0) - 0.5) * 0.028;
+    result[id.xy] = float4(saturate(c), 1.0);
+}
+
+float body(float3 p) {
+    float t = d_time;
+    if (d_bare > 0.0) {
+        // The logo's drop. Its tip trails behind when it travels, and it swells to meet the pointer.
+        p.y = -p.y;
+        float tip = clamp((p.y + 0.30) / 0.98, -0.4, 1.0);
+        p.x += (d_px * 0.55 + 0.035 * sin(t * 1.7)) * tip * tip;
+        p.y += d_py * 0.10;
+        float r1 = 0.47 + 0.05 * d_near + 0.010 * sin(t * 2.4), r2 = 0.03, h = lerp(1.0, 0.80, d_near) + 0.12 * d_py;
+        float b = (r1 - r2) / h, k = sqrt(1.0 - b * b);
+        float2 q = float2(length(p.xz), p.y + 0.30);
+        float c = dot(q, float2(-b, k));
+        float s = c < 0.0 ? length(q) - r1 : (c > k * h ? length(q - float2(0.0, h)) - r2 : dot(q, float2(k, b)) - r1);
+        return s * 0.72;
+    }
+    float calm = 1.0 - 0.75 * d_near;
+    float2 lean = float2(d_px, d_py) * 0.20 * d_near;
+    p.xy -= lean;
+    p *= 1.0 + 0.10 * d_press;
+    float tilt = 0.35 * calm * sin(t * 0.23);
+    float3 q = float3(cos(tilt) * p.x + sin(tilt) * p.y, cos(tilt) * p.y - sin(tilt) * p.x, p.z);
+    float3 wide = float3(1.0 - 0.26 * calm, 1.0 + 0.16 * calm, 1.0);
+    float s = (length(q * wide) - (0.55 + 0.06 * d_near + 0.012 * sin(t * 2.4))) * 0.86;
+    for (int i = 0; i < 4; i++) {
+        float a = float(i) * 1.7 + t * (0.26 + 0.05 * float(i));
+        float3 o = float3(cos(a) * 0.74, sin(a * 1.23 + float(i)) * 0.30, sin(a * 0.7) * 0.30) * calm;
+        s = fuse(s, length(q - o) - (0.19 - 0.030 * float(i)), 0.46);
+    }
+    for (int i = 0; i < 3; i++) {
+        float a = float(i) * 2.3 + t * 0.21;
+        float far = 0.88 + 0.13 * sin(t * 0.6 + float(i) * 2.0);
+        s = fuse(s, length(p - float3(cos(a) * far, sin(a) * far * 0.84, 0.1)) - (0.052 + 0.018 * float(i)), 0.13);
+    }
+    float ripple = sin(p.x * 7.0 + t * 1.4) * sin(p.y * 6.0 - t * 1.1) * sin(p.z * 6.0 + t);
+    return s + ripple * 0.016 * calm;
+}
+
+[numthreads(16, 16, 1)]
+void draw_drop(uint3 id : SV_DispatchThreadID) {
+    float2 size = float2(d_w, d_h);
+    float2 px = (float2(id.xy) + 0.5) / d_scale;
+    float2 uv = (px * 2.0 - size) / min(size.x, size.y) * 1.12;
+    float3 ro = float3(uv, 2.2), rd = float3(0, 0, -1);
+    float depth = 0.0, closest = 9.0;
+    bool hit = false;
+    [loop] for (int i = 0; i < 56; i++) {
+        float s = body(ro + rd * depth);
+        closest = min(closest, s);
+        if (s < 0.0025) { hit = true; break; }
+        depth += s * 0.86;
+        if (depth > 4.2) { break; }
+    }
+    float grain = hash(float2(id.xy) + frac(d_time) * 57.0);
+    float3 c = VOID_INK + RED * exp(-max(closest, 0.0) * 5.0) * 0.13;
+    float alpha = hit ? 1.0 : saturate(1.0 - (closest - 0.0025) / (1.6 / (min(size.x, size.y) * d_scale)));
+    float dust = hash(floor(px / 1.5));
+    c += step(0.9988, dust) * 0.34 * hash(floor(px / 1.5) + 3.0);
+    if (hit) {
+        float3 p = ro + rd * depth;
+        float2 e = float2(0.004, 0);
+        float3 n = normalize(float3(body(p + e.xyy) - body(p - e.xyy), body(p + e.yxy) - body(p - e.yxy), body(p + e.yyx) - body(p - e.yyx)));
+        float3 key = normalize(float3(-0.55, -0.70, 0.62));
+        float lit = max(dot(n, key), 0.0), wrap = max((dot(n, key) + 0.35) / 1.35, 0.0);
+        float gloss = pow(max(dot(n, normalize(key + float3(0, 0, 1))), 0.0), 88.0);
+        float sheen = pow(max(dot(n, normalize(float3(0.72, 0.42, 0.55))), 0.0), 20.0);
+        float rim = pow(abs(1.0 - max(n.z, 0.0)), 2.6);
+        c = lerp(RED * 0.10, RED * 1.02, wrap * wrap * 0.55 + lit * 0.45);
+        c += float3(1.0, 0.86, 0.84) * gloss * 0.95 + RED * sheen * 0.30 + RED * rim * 0.42;
+        // Stippled shadow, like the prints on blood-lang.org.
+        c *= 1.0 - 0.55 * step(lit * 1.5 + 0.16, grain) * (1.0 - gloss);
+    }
+    if (d_bare > 0.0) {
+        c = hit ? c : RED * 0.35;
+        result[id.xy] = see_through(c, alpha);
+        return;
+    }
+    float edge = smoothstep(1.0, 0.80, max(abs(uv.x) / (size.x / min(size.x, size.y)), abs(uv.y) / (size.y / min(size.x, size.y))) / 1.12);
+    c = lerp(VOID_INK, c, edge) + (grain - 0.5) * 0.022;
+    result[id.xy] = float4(saturate(c), 1.0);
+}
+
+float splash(float3 p) {
+    float t = f_t, k = 1.0 - exp(-t * 5.6), swing = exp(-t * 5.0) * sin(t * 24.0);
+    float3 half_size = float3(lerp(0.42, f_bar_w * 0.005, k) * (1.0 + 0.05 * swing), lerp(0.36, f_bar_h * 0.005, k) * (1.0 - 0.22 * swing), lerp(0.34, 0.12, k));
+    float round_by = min(lerp(0.34, 0.14, k), min(half_size.y, half_size.z) * 0.98);
+    float3 q = p;
+    q.y += sin(p.x * 5.0 + t * 18.0) * 0.045 * exp(-t * 6.0);
+    q = abs(q) - half_size + round_by;
+    float s = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - round_by;
+    float cling = 0.03 + 0.24 * exp(-t * 6.0);
+    for (int i = 0; i < 13; i++) {
+        float n = float(i), a = hash(float2(n, 3.0)), b = hash(float2(n, 11.0));
+        float side = (n - 6.0) / 6.0;
+        float2 v = float2(side * 2.7 + (a - 0.5) * 0.9, 4.7 + 2.6 * b - abs(side) * 1.5);
+        float3 at = float3(v.x * t, -(v.y * t - 7.6 * t * t) - 0.10, (a - 0.5) * 0.4);
+        float r = (0.055 + 0.075 * b) * (1.0 - smoothstep(0.50, 0.86, t));
+        float strand = (0.075 - 0.02 * a) * (1.0 - smoothstep(0.10, 0.30 + 0.12 * b, t));
+        if (strand > 0.004) {
+            float3 root = float3(v.x * t * 0.62, 0.0, at.z * 0.5), along = at - root;
+            float u = clamp(dot(p - root, along) / dot(along, along), 0.0, 1.0);
+            s = fuse(s, length(p - root - along * u) - strand * lerp(1.5, 0.55, u), cling);
+        }
+        if (r > 0.004) { s = fuse(s, length(p - at) - r, cling * 0.6); }
+    }
+    return s * 0.8;
+}
+
+[numthreads(16, 16, 1)]
+void draw_fall(uint3 id : SV_DispatchThreadID) {
+    float2 px = (float2(id.xy) + 0.5) / f_scale;
+    float3 ro = float3((px - float2(f_w * 0.5, f_middle)) / 100.0, 1.4), rd = float3(0, 0, -1);
+    float depth = 0.0, closest = 9.0;
+    bool hit = false;
+    [loop] for (int i = 0; i < 44; i++) {
+        float s = splash(ro + rd * depth);
+        closest = min(closest, s);
+        if (s < 0.003) { hit = true; break; }
+        depth += s;
+        if (depth > 2.4) { break; }
+    }
+    float alpha = hit ? 1.0 : saturate(1.0 - (closest - 0.003) * 100.0 * f_scale);
+    float3 c = RED * 0.35;
+    if (hit) {
+        float3 p = ro + rd * depth;
+        float2 e = float2(0.005, 0);
+        float3 n = normalize(float3(splash(p + e.xyy) - splash(p - e.xyy), splash(p + e.yxy) - splash(p - e.yxy), splash(p + e.yyx) - splash(p - e.yyx)));
+        float3 key = normalize(float3(-0.55, -0.70, 0.62));
+        float lit = max(dot(n, key), 0.0), wrap = max((dot(n, key) + 0.35) / 1.35, 0.0);
+        float gloss = pow(max(dot(n, normalize(key + float3(0, 0, 1))), 0.0), 88.0);
+        float dry = smoothstep(0.60, 0.88, f_t);
+        c = lerp(RED * 0.12, RED * 1.02, wrap * wrap * 0.55 + lit * 0.45) + float3(1.0, 0.86, 0.84) * gloss * 0.95;
+        c *= 1.0 - 0.55 * step(lit * 1.5 + 0.16, hash(float2(id.xy) + frac(f_t) * 57.0)) * (1.0 - gloss) * (1.0 - dry);
+        c = lerp(c, VOID_INK, dry);
+    }
+    result[id.xy] = see_through(c, alpha);
+}
+"##

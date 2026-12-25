@@ -1,0 +1,327 @@
+/// Windows around the app's own windows: dialogs, Explorer, the close button, the pointer and
+/// the settings the user has made for the whole system.
+namespace bloodcast.win
+
+const TOPMOST: i64 = -1
+const KEEP_PLACE: u32 = 0x0013
+const KEEP_ORDER: u32 = 0x0014
+const WINDOW_PROCEDURE: i32 = -4
+const PREVIOUS_IN_ORDER: u32 = 3
+const SET_CURSOR: u32 = 0x20
+const CLOSE: u32 = 0x10
+const DESTROYED: u32 = 0x82
+/// Where the pointer is over the window's own picture.
+const CLIENT_AREA: i64 = 1
+
+/// The names our windows keep things under.
+const OLD_PROCEDURE: str = "bloodcast.procedure"
+const POINTER_SHAPE: str = "bloodcast.pointer"
+const STAYS: str = "bloodcast.stays"
+const CLOSE_PRESSED: str = "bloodcast.closed"
+
+/// The title of the sheets over the displays.
+const SHEET: str = "Bloodcast sheet"
+
+/// The points of a window on a display of `scale` pixels a point for one point of the main display,
+/// which has `main`. Spots are in the main display's points everywhere.
+pub fn sheet_zoom(main: f64, scale: f64) -> f64 { if scale > 0.0 { main / scale } else { 1.0 } }
+
+
+fn whole(points: f64, main: f64) -> i64 { std.f64.round(points * main).to_i64() }
+
+/// The pixels of a spot given in the main display's points.
+pub fn pixels_of(spot: bloodcast.Spot, main: f64) -> Rect {
+    Rect { x: whole(spot.x, main), y: whole(spot.y, main), w: whole(spot.w, main), h: whole(spot.h, main) }
+}
+
+pub fn display_zoom(id: u32) -> f64 needs { Services, std.Unsafe } {
+    let list = monitors()
+    for m in list { if id_of(m.handle) == id { return sheet_zoom(main_scale(list), m.scale) } }
+    1.0
+}
+
+/// The window of the toolkit behind `host`, or zero for one that is never shown.
+fn window_of(host: u64) -> u64 needs { Toolkit } { if host == 0 { 0 } else { Toolkit.window_of_host(host) } }
+
+/// Puts a window of ours exactly over `spot`. The toolkit places a window before it knows the
+/// scaling of the display it lands on.
+pub fn pin_window(host: u64, spot: bloodcast.Spot) needs { Services, std.Unsafe } {
+    let window = window_of(host)
+    if window == 0 { return }
+    let want = pixels_of(spot, main_scale(monitors()))
+    let at = block(16)
+    let _ = User.window_rect(window, at)
+    let now = rect_at(at)
+    Kernel.free(at)
+    if now.x == want.x && now.y == want.y && now.w == want.w && now.h == want.h { return }
+    let _ = User.set_window_position(window, 0, low32(want.x), low32(want.y), low32(want.w), low32(want.h), KEEP_ORDER)
+}
+
+fn property(window: u64, name: str) -> u64 needs { User, Kernel } {
+    let at = wide(name)
+    defer Kernel.free(at)
+    User.property(window, at)
+}
+
+fn set_property(window: u64, name: str, value: u64) needs { User, Kernel } {
+    let at = wide(name)
+    defer Kernel.free(at)
+    let _ = User.set_property(window, at, value)
+}
+
+fn drop_property(window: u64, name: str) needs { User, Kernel } {
+    let at = wide(name)
+    defer Kernel.free(at)
+    let _ = User.remove_property(window, at)
+}
+
+/// Our own windows, or the ones titled `title`.
+fn own_windows(title: Option<str>) -> Vec<u64> needs { User, Kernel } {
+    let name = if title is .Some(words) { wide(words) } else { 0 }
+    defer Kernel.free(name)
+    let me = Kernel.current_process_id()
+    let out: Vec<u64> = []
+    let window: u64 = 0
+    loop {
+        window = User.next_window(0, window, 0, name)
+        if window == 0 { break }
+        let pid: u32 = 0
+        let _ = User.window_process(window, mut pid)
+        if pid == me { out.push(window) }
+    }
+    out
+}
+
+/// Answers a window of ours before the toolkit does: the pointer's shape, and a close button that
+/// only asks.
+@target(os: "windows")
+@c_fn("bloodcast_win_window")
+fn window_procedure(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let old = property(window, OLD_PROCEDURE)
+            if message == SET_CURSOR && (lparam & 0xFFFF) == CLIENT_AREA {
+                let shape = property(window, POINTER_SHAPE)
+                if shape != 0 {
+                    let _ = User.set_cursor(shape)
+                    return 1
+                }
+            }
+            if message == CLOSE && property(window, STAYS) != 0 {
+                set_property(window, CLOSE_PRESSED, 1)
+                return 0
+            }
+            if message == DESTROYED {
+                for name in [OLD_PROCEDURE, POINTER_SHAPE, STAYS, CLOSE_PRESSED] { drop_property(window, name) }
+                let _ = User.set_window_long(window, WINDOW_PROCEDURE, old)
+            }
+            User.call_procedure(old, window, message, wparam, lparam)
+        }
+    }
+}
+
+fn answer_for(window: u64) needs { User, Kernel, Callbacks, std.Unsafe } {
+    if property(window, OLD_PROCEDURE) != 0 { return }
+    let old = User.set_window_long(window, WINDOW_PROCEDURE, std.ffi.CFn.raw(Callbacks.window()))
+    set_property(window, OLD_PROCEDURE, old)
+}
+
+/// Whether the close button of the window `title` was pressed since the last call.
+/// From the first call on the window stays open, and the press is only noted.
+pub fn close_pressed(title: str) -> bool needs { Services, std.Unsafe } {
+    let list = own_windows(.Some(title.clone()))
+    if list.len() == 0 { return false }
+    let window = list[0]
+    answer_for(window)
+    set_property(window, STAYS, 1)
+    if property(window, CLOSE_PRESSED) == 0 { return false }
+    drop_property(window, CLOSE_PRESSED)
+    true
+}
+
+/// The system's image for what is under the pointer. Windows has no open or closed hand.
+pub fn cursor_resource(shape: bloodcast.Shown) -> u64 {
+    match shape {
+        .Arrow => 32512
+        .Point | .Open => 32649
+        .Closed => 32646
+        .Sides => 32644
+        .Tall => 32645
+        .Cross => 32515
+        .Falling => 32642
+        .Rising => 32643
+    }
+}
+
+pub fn show_pointer(shape: bloodcast.Shown) needs { Services, std.Unsafe } {
+    let cursor = User.load_cursor(0, cursor_resource(shape))
+    let at = block(8)
+    defer Kernel.free(at)
+    let under = if User.cursor_position(at) != 0 { User.window_at(peek64(at)) } else { 0 }
+    for window in own_windows(.None) {
+        if User.is_visible(window) == 0 { continue }
+        answer_for(window)
+        set_property(window, POINTER_SHAPE, cursor)
+        if window == under {
+            let _ = User.set_cursor(cursor)
+        }
+    }
+}
+
+fn sheet_above(window: u64) -> bool needs { User, Kernel, std.Unsafe } {
+    let above = User.neighbour(window, PREVIOUS_IN_ORDER)
+    while above != 0 {
+        if User.is_visible(above) != 0 && text_of(above, false) == SHEET { return true }
+        above = User.neighbour(above, PREVIOUS_IN_ORDER)
+    }
+    false
+}
+
+/// Keeps one of our panels above the sheets. The panel rounds itself and the toolkit already keeps
+/// it out of captures.
+pub fn dress_panel(title: str) needs { Services, std.Unsafe } {
+    let list = own_windows(.Some(title.clone()))
+    if list.len() == 0 { return }
+    let window = list[0]
+    let backdrop_type: u32 = 38
+    let none = words([1])
+    let _ = User.set_window_attribute(window, backdrop_type, none, 4)
+    Kernel.free(none)
+    if sheet_above(window) {
+        let _ = User.set_window_position(window, TOPMOST, 0, 0, 0, 0, KEEP_PLACE)
+    }
+}
+
+/// Hands the keyboard to the app that is about to be recorded.
+pub fn bring_forward(pid: i32) needs { Services, std.Unsafe } {
+    let window: u64 = 0
+    loop {
+        window = User.next_window(0, window, 0, 0)
+        if window == 0 { return }
+        let owner: u32 = 0
+        let _ = User.window_process(window, mut owner)
+        if owner == pid.cast_unsigned() && User.is_visible(window) != 0 && !text_of(window, false).is_empty() {
+            let _ = User.set_foreground(window)
+            return
+        }
+    }
+}
+
+/// Whether the user turned off the system's animations.
+pub fn reduce_motion() -> bool needs { Services, std.Unsafe } {
+    let animations: u32 = 0x1042
+    let on = words([1])
+    defer Kernel.free(on)
+    let _ = User.system_parameter(animations, 0, on, 0)
+    peek32(on) == 0
+}
+
+/// Whether this is the first time the app opens here, going by a file kept in `dir`. Says so once.
+pub fn first_launch_in(dir: str) -> bool needs { Services, std.Unsafe } {
+    let folder = wide(dir)
+    let _ = Kernel.create_directory(folder, 0)
+    Kernel.free(folder)
+    let file = wide("$dir/welcomed")
+    defer Kernel.free(file)
+    let write: u32 = 0x4000_0000
+    let only_new: u32 = 1
+    let normal: u32 = 0x80
+    let handle = Kernel.create_file(file, write, 0, 0, only_new, normal, 0)
+    if handle == std.u64.MAX { return false }
+    let _ = Kernel.close(handle)
+    true
+}
+
+fn environment(name: str) -> str needs { Kernel, std.Unsafe } {
+    let key = wide(name)
+    defer Kernel.free(key)
+    let value = block(2048)
+    defer Kernel.free(value)
+    let length = Kernel.environment(key, value, 1024)
+    if length == 0 || length >= 1024 { "" } else { utf8_of(value) }
+}
+
+pub fn first_launch() -> bool needs { Services, std.Unsafe } {
+    let data = environment("APPDATA")
+    if data.is_empty() { false } else { first_launch_in("$data/Bloodcast") }
+}
+
+/// The path of the folder the program is in, with `/` between its parts.
+pub fn program_dir() -> str needs { Services, std.Unsafe } {
+    let path = block(2048)
+    defer Kernel.free(path)
+    let length = Kernel.module_path(0, path, 1024)
+    if length == 0 || length >= 1024 { return "" }
+    std.path.parent(utf8_of(path).replace("\\", "/")) ?? ""
+}
+
+/// How Explorer is asked to show one file.
+pub fn reveal_arguments(path: str) -> str { "/select,\"${path.replace("/", "\\")}\"" }
+
+fn shell_open(file: str, arguments: str) needs { Services, std.Unsafe } {
+    let verb = wide("open")
+    let what = wide(file)
+    let with = wide(arguments)
+    let shown_normally: i32 = 1
+    let _ = Shell.execute(0, verb, what, with, 0, shown_normally)
+    Kernel.free(verb)
+    Kernel.free(what)
+    Kernel.free(with)
+}
+
+/// Opens a web page; nothing but a web address is handed to the shell.
+pub fn open_link(url: str) needs { Services, std.Unsafe } {
+    if url.starts_with("https://") { shell_open(url, "") }
+}
+
+pub fn reveal_file(path: str) needs { Services, std.Unsafe } { shell_open("explorer.exe", reveal_arguments(path)) }
+
+/// The system's dialog for a folder, set to start at `start` and not yet shown.
+pub fn folder_dialog(start: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let class = guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")
+    let interface = guid("d57c7288-d4ad-4768-be02-9d969532d960")
+    let dialog: u64 = 0
+    let in_process: u32 = 1
+    let made = Dx.create_instance(class, 0, in_process, interface, mut dialog)
+    Kernel.free(class)
+    Kernel.free(interface)
+    check(made, "open the folder dialog")?
+    let options: u64 = 0
+    check(Com.o0(method(dialog, 10), dialog, mut options), "open the folder dialog")?
+    let folders_of_the_file_system: u64 = 0x60
+    check(Com.i1(method(dialog, 9), dialog, (options & 0xFFFF_FFFF) | folders_of_the_file_system), "open the folder dialog")?
+    let path = wide(start.replace("/", "\\"))
+    let item_interface = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
+    let item: u64 = 0
+    // A folder that is gone leaves the dialog where the system would open it.
+    if Shell.item_of_path(path, 0, item_interface, mut item) >= 0 {
+        let _ = Com.i1(method(dialog, 12), dialog, item)
+        release(item)
+    }
+    Kernel.free(path)
+    Kernel.free(item_interface)
+    dialog
+}
+
+/// Waits for the answer; nothing means it was cancelled.
+pub fn choose_folder(start: str) -> Option<str> needs { Services, std.Unsafe } {
+    try {
+        let dialog = folder_dialog(start)?
+        defer release(dialog)
+        if Com.i1(method(dialog, 3), dialog, User.active_window()) < 0 { return .None }
+        let item: u64 = 0
+        check(Com.o0(method(dialog, 20), dialog, mut item), "read the folder")?
+        defer release(item)
+        let file_system_path: u64 = 0x8005_8000
+        let name: u64 = 0
+        check(Com.o1(method(item, 5), item, file_system_path, mut name), "read the folder")?
+        defer Dx.task_free(name)
+        .Some(utf8_of(name).replace("\\", "/"))
+    } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); .None } }
+}
+
+/// Where the fonts and pictures are: beside the program, or in the folder it was started from.
+pub fn asset_dir() -> str needs { Services, std.sys.Fs, std.Unsafe } {
+    let beside = "${program_dir()}/assets"
+    if (std.sys.Fs.exists("$beside/fonts/anton.ttf") ?? false) { beside } else { "assets" }
+}

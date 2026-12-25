@@ -1,13 +1,14 @@
 /// The floating controls: the bar, the window pictures and the settings above it, and the recording bar.
 namespace bloodcast
 
-/// The 44 point buttons between the two separators. A camera button makes it four.
-const BAR_BUTTONS: f32 = 3.0
-pub const BAR_W: f32 = 446.0 + BAR_BUTTONS * 44.0
+/// The 44 point buttons between the two separators: microphone and sound where they can be
+/// recorded, then the settings. A camera button adds one.
+fn bar_buttons() -> f32 { if records_sound() { 3.0 } else { 1.0 } }
+pub fn bar_width() -> f32 { 446.0 + bar_buttons() * 44.0 }
 const BAR_H: f32 = 60.0
 const BAR_ROUND: f32 = 14.0
 /// The right edge of the settings button, from the left edge of the bar. It is the last of the buttons.
-const GEAR_RIGHT: f32 = 312.6 + BAR_BUTTONS * 44.0
+fn gear_right() -> f32 { 312.6 + bar_buttons() * 44.0 }
 /// Where the bar and the recording bar rest, from the foot of the main display.
 const BAR_FOOT: f32 = 96.0
 const UPDATE_H: f32 = 40.0
@@ -22,13 +23,14 @@ const THUMB_GAP: f32 = 12.0
 const STRIP_H: f32 = 153.0
 const MENU_W: f32 = 270.0
 const MENU_ROW: f32 = 38.0
-const HUD_W: f32 = 440.0
+/// The recording bar, without its meter and its pause button where there are none.
+fn hud_width() -> f32 { 440.0 - (if records_sound() { 0.0 } else { 92.0 }) - (if can_pause() { 0.0 } else { 44.0 }) }
 const HUD_H: f32 = 60.0
 
 fn State.tells_of_update(s: State) -> bool { !s.tray && !(s.update.phase() is .Quiet) }
 
 fn State.warning(s: State) -> str {
-    if s.notice.len() > 0 { s.notice.clone() } else if s.folder_lost { "the save folder cannot be used. recording to Movies/Bloodcast." } else { "" }
+    if s.notice.len() > 0 { s.notice.clone() } else if s.folder_lost { "the save folder cannot be used. recording to ${library_words()}." } else { "" }
 }
 
 pub fn State.bar_height(s: State) -> f32 {
@@ -45,7 +47,7 @@ fn State.strip_width(s: State) -> f32 {
 fn State.menu_height(s: State) -> f32 {
     let rows = match s.menu {
         .Mics => 1 + std.num.max<u64>(s.mics.len(), 1)
-        _ => 3
+        _ => if records_sound() { 3 } else { 2 }
     }
     14.0 + rows.to_f32() * MENU_ROW
 }
@@ -159,8 +161,10 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
             gap(mut v, "g6", 18.0)
             rule(mut v, "r2")
             gap(mut v, "g7", 18.0)
-            input_button(mut v, "mic", .Mic, s.settings.mic_on, if s.ear is .Some(_) || s.touring { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic)
-            input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound)
+            if records_sound() {
+                input_button(mut v, "mic", .Mic, s.settings.mic_on, if s.ear is .Some(_) || s.touring { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic)
+                input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound)
+            }
             icon_button(mut v, "settings", .Gear, !(s.menu is .Shut), .Settings)
             gap(mut v, "g8", 18.0)
             rule(mut v, "r3")
@@ -267,9 +271,9 @@ fn draw_menu(s: State, mut v: ui.View<Msg>) {
                 menu_row(mut v, i + 1, cut(s.mics[i].name, 26), "", now, .PickMic(i + 1))
             }
         } else {
-            menu_row(mut v, 0, "Save to", folder_words(if s.settings.folder.is_empty() || s.folder_lost { "Movies/Bloodcast" } else { s.settings.folder }, 20), false, .Folder)
+            menu_row(mut v, 0, "Save to", folder_words(if s.settings.folder.is_empty() || s.folder_lost { library_words() } else { s.settings.folder }, 20), false, .Folder)
             menu_row(mut v, 1, "Countdown", "${s.settings.countdown} s", false, .Countdown)
-            menu_row(mut v, 2, "Microphone", s.mic_words(), false, .Mics)
+            if records_sound() { menu_row(mut v, 2, "Microphone", s.mic_words(), false, .Mics) }
         }
     }
     choosing_keys(s, mut v)
@@ -329,9 +333,11 @@ fn draw_hud(s: State, mut v: ui.View<Msg>) {
             stamp_button(mut v, "stop", "CANCEL", 14.0, true, .Stop, 74.0, 36.0)
         } else {
             gap(mut v, "g2", 18.0)
-            meter(mut v, "level", if held { 0.0 } else { s.level })
-            gap(mut v, "g3", 18.0)
-            icon_button(mut v, "pause", if held { .Play } else { .Pause }, held, .Pause)
+            if records_sound() {
+                meter(mut v, "level", if held { 0.0 } else { s.level })
+                gap(mut v, "g3", 18.0)
+            }
+            if can_pause() { icon_button(mut v, "pause", if held { .Play } else { .Pause }, held, .Pause) }
             if s.sure is .Some((.Again, _)) { sure_button(mut v, "again", .Again) } else { icon_button(mut v, "again", .Redo, false, .Again) }
             if s.sure is .Some((.Discard, _)) { sure_button(mut v, "bin", .Discard) } else { icon_button(mut v, "bin", .Bin, false, .Discard) }
             gap(mut v, "g4", 18.0)

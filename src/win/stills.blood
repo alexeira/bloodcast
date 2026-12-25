@@ -1,0 +1,182 @@
+/// Small pictures of windows for choosing one, taken on a thread of their own. Each window draws
+/// itself into ours, so nothing flashes a capture border around it.
+namespace bloodcast.win
+
+const NO_STILL: u64 = 1
+/// What the interface writes over `pixels` once the picture is its own.
+const TAKEN: u64 = 2
+const WHOLE_WINDOW: u32 = 2
+const HALFTONE: i32 = 4
+const SOURCE_COPY: u32 = 0x00CC_0020
+
+/// One picture asked for. `pixels` is written once by the thread: 0 until it has answered,
+/// `NO_STILL` when there is none, or else `w * h` BGRA pixels.
+@derive(Copy) @repr(C)
+struct Still { id: u64, w: u64, h: u64, pixels: u64 }
+
+/// `quit` is written by the interface, the rest before the thread starts.
+@derive(Copy) @repr(C)
+struct Batch { count: u64, stills: u64, quit: u64 }
+
+/// `pixels` is empty when the window gave no picture.
+struct Thumb { id: u32, w: u64, h: u64, pixels: Vec<u8> }
+
+pub struct Stills {
+    priv thumbs: Vec<Thumb> = []
+    priv batch: u64 = 0
+    priv thread: u64 = 0
+}
+
+pub fn Stills.none() -> Stills { Stills {} }
+
+pub fn Stills.has(s: Stills, id: u32) -> bool {
+    for t in s.thumbs { if t.id == id { return t.pixels.len() > 0 } }
+    false
+}
+
+fn even_pixels(x: f64) -> u64 { std.num.max<u64>(2, x.to_u64() / 2 * 2) }
+
+/// The low half of a number, as Windows takes its 32-bit ones.
+pub fn low32(x: i64) -> i32 { x.cast_unsigned().to_u32().cast_signed() }
+
+/// The pixels a window of `w` by `h` points takes to fit in `wide` by `high`, keeping its shape.
+pub fn fitted(w: f64, h: f64, wide: u64, high: u64) -> (u64, u64) {
+    let k = std.num.min<f64>(wide.to_f64() / std.num.max<f64>(w, 1.0), high.to_f64() / std.num.max<f64>(h, 1.0))
+    (even_pixels(w * k), even_pixels(h * k))
+}
+
+fn Stills.collect(mut s: Stills) needs { Kernel, std.Unsafe } {
+    if s.batch == 0 { return }
+    let batch = std.ffi.MutPtr.from_raw<Batch>(s.batch).read()
+    // Asked before the pictures are read, so that all of a finished batch is seen.
+    let over = Kernel.wait(s.thread, 0) == 0
+    let stills = std.ffi.MutPtr.from_raw<Still>(batch.stills)
+    for i in 0..batch.count {
+        let still = stills.read_at(i)
+        if still.pixels == 0 || still.pixels == TAKEN { continue }
+        let pixels: Vec<u8> = []
+        if still.pixels != NO_STILL {
+            for k in 0..still.w * still.h * 4 { pixels.push(peek8(still.pixels + k)) }
+            Kernel.free(still.pixels)
+        }
+        s.thumbs.push(Thumb { id: still.id.to_u32(), w: still.w, h: still.h, pixels })
+        stills.write_at(i, Still { pixels: TAKEN, ..still })
+    }
+    if !over { return }
+    let _ = Kernel.close(s.thread)
+    Kernel.free(batch.stills)
+    Kernel.free(s.batch)
+    s.batch = 0
+}
+
+/// Lets go of the pictures of windows that are not asked for any more.
+fn Stills.keep(mut s: Stills, windows: Vec<bloodcast.Seen>) {
+    let i: u64 = 0
+    while i < s.thumbs.len() {
+        if (windows.find_index { w => w.id == s.thumbs[i].id }) is .None { let _ = try s.thumbs.remove(i) } else { i += 1 }
+    }
+}
+
+/// Collects the pictures that have arrived and asks for those missing among `windows`, each to fit
+/// in `wide` by `high` pixels. An empty list lets every picture go.
+pub fn Stills.turn(mut s: Stills, windows: Vec<bloodcast.Seen>, wide: u64, high: u64) needs { Services, std.Unsafe } {
+    s.collect()
+    s.keep(windows)
+    if s.batch != 0 {
+        if windows.len() == 0 {
+            let cell = std.ffi.MutPtr.from_raw<Batch>(s.batch)
+            let batch = cell.read()
+            cell.write(Batch { quit: 1, ..batch })
+        }
+        return
+    }
+    let missing: Vec<Still> = []
+    for w in windows {
+        if (s.thumbs.find_index { t => t.id == w.id }) is .Some(_) { continue }
+        let (pw, ph) = fitted(w.spot.w, w.spot.h, wide, high)
+        missing.push(Still { id: w.id.to_u64(), w: pw, h: ph, pixels: 0 })
+    }
+    if missing.len() == 0 { return }
+    let stills = std.ffi.MutPtr.from_raw<Still>(Kernel.calloc(missing.len(), std.mem.size_of<Still>()))
+    for i in 0..missing.len() { stills.write_at(i, missing[i]) }
+    let cell = std.ffi.MutPtr.from_raw<Batch>(Kernel.calloc(1, std.mem.size_of<Batch>()))
+    cell.write(Batch { count: missing.len(), stills: stills.raw(), quit: 0 })
+    let id: u32 = 0
+    s.thread = Kernel.create_thread(0, 0, Callbacks.still(), cell.raw(), 0, mut id)
+    if s.thread != 0 { s.batch = cell.raw() }
+}
+
+pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { ui.WindowHost } {
+    for t in s.thumbs {
+        if t.id != id || t.pixels.len() == 0 { continue }
+        if ui.ExternalSlot.new(slot) is .Some(place) { let _ = w.upload_external(place, t.pixels.view_of(), t.w, t.h, .Bgra8) }
+    }
+}
+
+/// A picture GDI draws into, whose rows are read at the returned address. Zero when there is none.
+fn drawing(dc: u64, w: u64, h: u64) -> (u64, u64) needs { Gdi, Kernel, std.Unsafe } {
+    let header = words([40, w.to_u32(), 0u32.wrapping_sub(h.to_u32()), 0x0020_0001, 0, 0, 0, 0, 0, 0])
+    defer Kernel.free(header)
+    let bits: u64 = 0
+    let bitmap = Gdi.dib(dc, header, 0, mut bits, 0, 0)
+    (bitmap, bits)
+}
+
+/// The window as it draws itself now, cut to what is visible of it and shrunk to the size asked for.
+fn picture_of_window(still: Still) -> u64 needs { User, Gdi, Kernel, std.Unsafe } {
+    let window = handle_of(still.id.to_u32())
+    if User.is_hung(window) != 0 { return NO_STILL }
+    let at = block(16)
+    let _ = User.window_rect(window, at)
+    let whole = rect_at(at)
+    Kernel.free(at)
+    let seen = window_bounds(window)
+    if whole.w <= 0 || whole.h <= 0 || seen.w <= 0 || seen.h <= 0 { return NO_STILL }
+    let from = Gdi.memory_dc(0)
+    let into = Gdi.memory_dc(0)
+    defer {
+        let _ = Gdi.delete_dc(from)
+        let _ = Gdi.delete_dc(into)
+    }
+    let (full, _) = drawing(from, whole.w.to_u64(), whole.h.to_u64())
+    let (small, pixels) = drawing(into, still.w, still.h)
+    if full == 0 || small == 0 {
+        let _ = Gdi.delete(full)
+        let _ = Gdi.delete(small)
+        return NO_STILL
+    }
+    let was_from = Gdi.select(from, full)
+    let was_into = Gdi.select(into, small)
+    defer {
+        let _ = Gdi.select(from, was_from)
+        let _ = Gdi.select(into, was_into)
+        let _ = Gdi.delete(full)
+        let _ = Gdi.delete(small)
+    }
+    if User.print_window(window, from, WHOLE_WINDOW) == 0 { return NO_STILL }
+    let _ = Gdi.stretch_mode(into, HALFTONE)
+    let ok = Gdi.stretch(into, 0, 0, low32(still.w.cast_signed()), low32(still.h.cast_signed()),
+        from, low32(seen.x - whole.x), low32(seen.y - whole.y), low32(seen.w), low32(seen.h), SOURCE_COPY)
+    if ok == 0 { return NO_STILL }
+    let kept = Kernel.calloc(still.w * still.h, 4)
+    for k in 0..still.w * still.h { poke32(kept + k * 4, peek32(pixels + k * 4) | 0xFF00_0000) }
+    kept
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_still")
+fn still_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let cell = std.ffi.MutPtr.from_raw<Batch>(at)
+            let batch = cell.read()
+            let stills = std.ffi.MutPtr.from_raw<Still>(batch.stills)
+            for i in 0..batch.count {
+                let still = stills.read_at(i)
+                let pixels = if cell.read().quit == 0 { picture_of_window(still) } else { NO_STILL }
+                stills.write_at(i, Still { pixels, ..still })
+            }
+        }
+    }
+    0
+}
