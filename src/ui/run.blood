@@ -223,15 +223,22 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Mac, std.Unsafe } {
 }
 
 /// Whether the pointer is over a control, and whether that is one to drag.
-fn under_pointer(r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
-    for i in 0..r.live.len() {
-        let id = r.live[i].session.scene.hovered()
-        if id.is_none() { continue }
-        let .Some(node) = r.live[i].session.scene.slab.v.decl.find(id) else { return (true, false) }
-        for m in r.live[i].session.scene.slab.v.decl.marks { if m.node == node && m.draggable { return (true, true) } }
-        return (true, false)
+fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
+    let found = (false, false)
+    for i in 0..r.open_count() {
+        let leased = r.take_slot(i)
+        if move leased is .Some(lw) {
+            let id = lw.session.scene.hovered()
+            if !found.0 && !id.is_none() {
+                found = (true, false)
+                if lw.session.scene.slab.v.decl.find(id) is .Some(node) {
+                    for m in lw.session.scene.slab.v.decl.marks { if m.node == node && m.draggable { found = (true, true) } }
+                }
+            }
+            r.restore_slot(i, move lw)
+        }
     }
-    (false, false)
+    found
 }
 
 /// Where the app keeps its fonts and pictures: beside the program in a checkout, or inside the bundle.
@@ -325,7 +332,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             hud_dressed = busy && (hud_dressed || dress("Recording", 26))
             if closing() && s.screen is .Edit { s.leave() }
         }
-        let (control, slider) = under_pointer(r)
+        let (control, slider) = under_pointer(mut r)
         s.pointer = s.shown(control, slider)
         if !touring && (control || s.pointer != .Arrow || pointed) { show_pointer(s.pointer) }
         pointed = s.pointer != .Arrow
