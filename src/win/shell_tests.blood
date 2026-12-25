@@ -1,0 +1,50 @@
+namespace bloodcast.win
+
+test "an icon is averaged down and its colours are freed of their alpha" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Kernel } {
+                // Red beside clear in the first square of four: half there, and all of what is there red.
+                let square = block(64)
+                poke32(square, 0xFFFF_0000)
+                poke32(square + 16, 0xFFFF_0000)
+                let into = block(16)
+                shrunk(square, 4, 2, into)
+                assert peek32(into) == 0x7FFF_0000
+                assert peek32(into + 4) == 0
+                let clear = block(64)
+                shrunk(clear, 4, 2, into)
+                assert peek32(into) == 0
+                let half = block(64)
+                for i in 0..16u64 { poke32(half + i * 4, 0x8040_4040) }
+                shrunk(half, 4, 2, into)
+                assert peek32(into) == 0x807F_7F7F
+            }
+        }
+    }
+}
+
+test "a window wears the app's icon on the taskbar and in the switcher" {
+    // Needs a window, so it says something only on Windows. It is never made visible.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services, Unseen } {
+                let _ = Dx.initialize_runtime(1)
+                let badge = badge_of("assets/icon.png")
+                assert badge.big != 0 && badge.small != 0
+                let class = wide("STATIC")
+                let title = wide("bloodcast icon test")
+                let popup: u32 = 0x8000_0000
+                let window = Unseen.create(0, class, title, popup, -32_000, -32_000, 1, 1, 0, 0, 0, 0)
+                assert window != 0 && User.is_visible(window) == 0
+                wear(window, badge)
+                let get_icon: u32 = 0x7F
+                assert Unseen.send(window, get_icon, 1, 0) == badge.big.cast_signed()
+                assert Unseen.send(window, get_icon, 0, 0) == badge.small.cast_signed()
+                let _ = Unseen.destroy(window)
+                Kernel.free(class)
+                Kernel.free(title)
+            }
+        }
+    }
+}

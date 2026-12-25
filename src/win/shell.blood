@@ -1,0 +1,91 @@
+/// What makes the program an app of its own on Windows: no console when it is double-clicked, and its
+/// icon on the taskbar and in Alt+Tab.
+namespace bloodcast.win
+
+const SET_ICON: u32 = 0x80
+const CLASS_ICON: i32 = -14
+const CLASS_SMALL_ICON: i32 = -34
+
+/// The program is linked as one with windows, so that a double click opens no console. Run from a terminal
+/// it has to ask for that terminal before it can print there. Output that was redirected already has its place.
+pub fn use_parent_console() needs { Kernel } {
+    let standard_output: u32 = 0xFFFF_FFF5
+    let out = Kernel.std_handle(standard_output)
+    if out != 0 && out != std.u64.MAX { return }
+    let of_the_parent: u32 = 0xFFFF_FFFF
+    let _ = Kernel.attach_console(of_the_parent)
+}
+
+/// The icons of the app as the system takes them, or 0.
+@derive(Copy)
+pub struct Badge {
+    pub big: u64 = 0
+    pub small: u64 = 0
+}
+
+/// Averages a `from` by `from` picture of premultiplied BGRA pixels down to `side`, with straight alpha.
+pub fn shrunk(pixels: u64, from: u64, side: u64, into: u64) needs { std.Unsafe } {
+    for y in 0..side {
+        for x in 0..side {
+            let (left, right) = (x * from / side, std.num.max<u64>((x + 1) * from / side, x * from / side + 1))
+            let (top, bottom) = (y * from / side, std.num.max<u64>((y + 1) * from / side, y * from / side + 1))
+            let sum = [0u64; 4]
+            for v in top..bottom {
+                for u in left..right {
+                    let p = peek32(pixels + (v * from + u) * 4)
+                    for c in 0..4u64 { sum[c] += ((p >> (c.to_u32() * 8)) & 255).to_u64() }
+                }
+            }
+            let count = (right - left) * (bottom - top)
+            let alpha = sum[3] / count
+            let out = alpha.to_u32() << 24
+            if alpha > 0 {
+                for c in 0..3u64 { out |= std.num.min<u64>(255, sum[c] * 255 / sum[3]).to_u32() << (c.to_u32() * 8) }
+            }
+            poke32(into + (y * side + x) * 4, out)
+        }
+    }
+}
+
+fn icon_of(pixels: u64, from: u64, side: u64) -> u64 needs { User, Gdi, Kernel, std.Unsafe } {
+    let width = side.to_u32()
+    // A top-down bitmap of 32 bits a pixel.
+    let header = words([40, width, 0u32.wrapping_sub(width), 1 | (32 << 16), 0, 0, 0, 0, 0, 0])
+    defer Kernel.free(header)
+    let bits: u64 = 0
+    let colour = Gdi.dib(0, header, 0, mut bits, 0, 0)
+    if colour == 0 { return 0 }
+    defer { let _ = Gdi.delete(colour) }
+    shrunk(pixels, from, side, bits)
+    let mask = Gdi.bitmap(width.to_i32(), width.to_i32(), 1, 1, 0)
+    defer { let _ = Gdi.delete(mask) }
+    let info = block(32)
+    defer Kernel.free(info)
+    poke32(info, 1)
+    poke64(info + 16, mask)
+    poke64(info + 24, colour)
+    User.create_icon(info)
+}
+
+/// The icons made of the square PNG at `path`.
+pub fn badge_of(path: str) -> Badge needs { Services, std.Unsafe } {
+    try {
+        let (pixels, w, h) = read_png(path)?
+        defer Kernel.free(pixels)
+        if w != h || w < 32 { return Badge {} }
+        Badge { big: icon_of(pixels, w, 256), small: icon_of(pixels, w, 32) }
+    } catch { bloodcast.Fault { .. } => Badge {} }
+}
+
+/// Gives `window`, and every window of its class, the app's icon.
+pub fn wear(window: u64, badge: Badge) needs { User } {
+    if badge.big == 0 || badge.small == 0 { return }
+    let _ = User.set_class_value(window, CLASS_ICON, badge.big)
+    let _ = User.set_class_value(window, CLASS_SMALL_ICON, badge.small)
+    let _ = User.send_message(window, SET_ICON, 1, badge.big)
+    let _ = User.send_message(window, SET_ICON, 0, badge.small)
+}
+
+pub fn wear_on_our_windows(badge: Badge) needs { User, Kernel } {
+    for window in own_windows(.None) { wear(window, badge) }
+}
