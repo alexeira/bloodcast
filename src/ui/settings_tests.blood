@@ -1,0 +1,107 @@
+namespace bloodcast
+
+fn kept_in(path: str) -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    State { painter: move painter, settings_file: path.clone() }
+}
+
+test "settings survive being saved, and both inputs are off the first time" {
+    provide { std.sys.MemFs } {
+        let first = Settings.load("/h/Bloodcast/settings.json")
+        assert !first.mic_on && !first.sound_on && first.countdown == 3 && first.folder == ""
+        let s = Settings { folder: "/films", countdown: 10, mic: "usb", mic_on: true, sound_on: true }
+        s.save("/h/Bloodcast/settings.json")?
+        assert Settings.load("/h/Bloodcast/settings.json") == s
+    }
+}
+
+test "a broken or partial settings file never stops the app" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/broken.json", std.bytes.of_str("{\"countdown\": "))?
+        assert Settings.load("/h/broken.json") == Settings {}
+        std.sys.Fs.write("/h/binary.json", [255, 254])?
+        assert Settings.load("/h/binary.json") == Settings {}
+        std.sys.Fs.write("/h/partial.json", std.bytes.of_str("{\"sound_on\": true}"))?
+        assert Settings.load("/h/partial.json") == Settings { sound_on: true }
+        std.sys.Fs.write("/h/odd.json", std.bytes.of_str("{\"countdown\": 4000000, \"mic_on\": true}"))?
+        assert Settings.load("/h/odd.json") == Settings { mic_on: true }
+    }
+}
+
+test "every choice in the bar is written down at once" {
+    provide { std.Unsafe, bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = kept_in("/h/settings.json")?
+            s.mics = [Device { id: "built-in", name: "Built in" }, Device { id: "usb", name: "USB" }]
+            s.toggle_sound()
+            s.pick_mic(2)
+            s.settings.countdown = s.settings.next_countdown()
+            s.keep()
+            assert Settings.load("/h/settings.json") == Settings { countdown: 5, mic: "usb", mic_on: true, sound_on: true }
+            s.pick_mic(0)
+            assert Settings.load("/h/settings.json").mic_on == false
+            s.toggle_mic()
+            assert Settings.load("/h/settings.json") == Settings { countdown: 5, mic: "usb", mic_on: true, sound_on: true }
+        }
+    }
+}
+
+test "the countdown goes round its four waits" {
+    let s = Settings {}
+    let seen: Vec<u64> = []
+    for _ in 0..4u64 {
+        s.countdown = s.next_countdown()
+        seen.push(s.countdown)
+    }
+    assert seen == [5, 10, 0, 3]
+}
+
+test "what is recorded follows the two inputs and the microphones plugged in" {
+    let mics: Vec<Device> = [Device { id: "built-in", name: "Built in" }, Device { id: "usb", name: "USB" }]
+    assert Settings {}.inputs(mics) == Inputs {}
+    assert Settings { mic: "usb", mic_on: true, sound_on: true }.inputs(mics) == Inputs { sound: true, mic: .Some("usb") }
+    assert Settings { mic: "gone", mic_on: true }.inputs(mics) == Inputs { mic: .Some("") }
+    assert Settings { mic: "usb" }.inputs(mics) == Inputs {}
+}
+
+test "a save folder that is gone or cannot be written gives way to the default one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/films")?
+        std.sys.Fs.write("/not-a-folder", [1])?
+        assert Settings { folder: "/films" }.root("/default") == "/films" && !Settings { folder: "/films" }.folder_lost()
+        assert Settings { folder: "/taken/out" }.root("/default") == "/default" && Settings { folder: "/taken/out" }.folder_lost()
+        assert !std.sys.Fs.exists("/taken/out")?
+        assert Settings { folder: "/not-a-folder" }.root("/default") == "/default"
+        assert Settings {}.root("/default") == "/default" && !Settings {}.folder_lost()
+    }
+}
+
+test "the tray shows the chosen folder and the default one, newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/default/2026-12-20 10.00.00 Old.cast")?
+        std.sys.Fs.make_dir_all("/default/2026-12-24 10.00.00 Newer.cast")?
+        std.sys.Fs.make_dir_all("/films/2026-12-22 10.00.00 Between.cast")?
+        std.sys.Fs.make_dir_all("/films/holiday")?
+        let found = casts_in(["/default", "/films"])
+        assert [c.dir.clone() for c in found] == ["/default/2026-12-24 10.00.00 Newer.cast", "/films/2026-12-22 10.00.00 Between.cast", "/default/2026-12-20 10.00.00 Old.cast"]
+        assert casts_in(["/default", "/gone"]).len() == 2
+    }
+}
+
+test "a second recording in the same second gets a folder of its own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let first = fresh_cast("/r", "2026-12-24 10.00.00 Safari")
+        std.sys.Fs.make_dir_all(first)?
+        let second = fresh_cast("/r", "2026-12-24 10.00.00 Safari")
+        std.sys.Fs.make_dir_all(second)?
+        assert first == "/r/2026-12-24 10.00.00 Safari.cast" && second == "/r/2026-12-24 10.00.00 Safari 2.cast"
+        assert fresh_cast("/r", "2026-12-24 10.00.00 Safari") == "/r/2026-12-24 10.00.00 Safari 3.cast"
+    }
+}
+
+test "a long folder keeps its end" {
+    assert folder_words("/Users/a/Movies/Bloodcast", 20) == "Movies/Bloodcast"
+    assert folder_words("/Volumes/Work/a very long project name", 12) == "…roject name"
+}

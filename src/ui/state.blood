@@ -9,6 +9,10 @@ pub enum Win {
     Hud
     /// The floating controls the app opens with.
     Bar
+    /// The window pictures above the bar.
+    Strip
+    /// The settings above their button.
+    Menu
     /// The sheet over display `n` on which a source is pointed at.
     Veil(u64)
     /// The marks around an area while it is recorded.
@@ -42,6 +46,20 @@ pub enum Reach { None, Draw { x: f64, y: f64 }, Move { dx: f64, dy: f64 }, Side 
 pub enum Msg {
     Choose(SourceKind)
     Tray
+    Mic
+    Sound
+    Settings
+    Folder
+    Countdown
+    Mics
+    PickMic(u64)
+    Pause
+    Again
+    Discard
+    /// The pointer is on a picture of the strip.
+    Thumb(u64)
+    Step(i64)
+    Scroll(f32)
     Back
     Veil { touch: Touch, x: f64, y: f64 }
     Allow
@@ -78,6 +96,10 @@ pub enum Msg {
 
 pub struct Cast { pub name: str, pub dir: str }
 
+/// What the settings button has open.
+@derive(Copy, Eq, Show)
+pub enum Menu { Shut, Rows, Mics }
+
 pub struct State {
     pub screen: Screen = .Home
     pub allowed: bool = true
@@ -112,8 +134,27 @@ pub struct State {
     /// Seconds since the last turn of the loop.
     pub dt: f64 = 0.0
     pub elapsed: f64 = 0.0
-    pub inputs: Inputs = Inputs {}
     pub recorder: Option<Recorder> = .None
+    /// The folder of the recording being made, and of no other.
+    pub taking: str = ""
+    pub pause: Pause = Pause {}
+    /// The button that asked "sure?", and when.
+    pub sure: Option<(Ask, f64)> = .None
+    pub settings: Settings = Settings {}
+    /// Where `settings` is written. Empty writes nothing, as in a tour or a test.
+    pub settings_file: str = ""
+    pub folder_lost: bool = false
+    pub menu: Menu = .Shut
+    pub asking_folder: bool = false
+    pub mics: Vec<Device> = []
+    pub ear: Option<Ear> = .None
+    /// The microphone `ear` was last opened for, whether or not it opened.
+    pub ear_for: Option<str> = .None
+    /// How loud the microphone or the recording is, `0..1`.
+    pub level: f32 = 0.0
+    pub strip_first: u64 = 0
+    pub wheel: f32 = 0.0
+    pub stills: Stills = Stills {}
     pub dir: str = ""
     pub project: Project = Project.blank()
     pub poses: Vec<Pose> = []
@@ -146,6 +187,8 @@ pub struct State {
     pub painter: Painter
     pub swatches: bool = false
     pub touring: bool = false
+    /// The system asks for less motion.
+    pub calm: bool = false
     pub update: Updates = Updates {}
     /// When the welcome began, on the app's clock.
     pub welcome: Option<f64> = .None
@@ -157,9 +200,11 @@ pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: s
 
 pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let painter = Painter.new()?
-    let s = State { painter: move painter, casts: casts(), update: Updates.new() }
+    let settings = Settings.load(settings_file())
+    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: settings_file() }
+    s.check_folder()
     s.allowed = screen_allowed()
     s.screens = screens()
+    s.list_mics()
     s
 }
-

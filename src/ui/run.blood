@@ -87,10 +87,59 @@ fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
     s.painter.still(mut w, S_THUMB + i.to_u32(), wide, high, dir, p.from, p.take.duration, u)?
 }
 
-/// The small drop in the recording panel, which beats once a second.
-fn State.paint_hud(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost } fails { Fault } {
-    let pulse = std.f64.exp(-4.0 * (s.time - std.f64.floor(s.time)))
-    s.painter.drop(mut w, S_HUD, 96, 96, Drop { w: 48.0, h: 48.0, scale: 2.0, time: s.time.to_f32(), near: pulse.to_f32(), bare: 1.0 })?
+/// What the strip shows, so that its pictures are bound again only when that changes. Empty while it is hidden.
+fn State.strip_key(s: State) -> str {
+    if !s.strip_shows() { return "" }
+    let key = "${s.strip_start()}:"
+    for i in s.strip_start()..s.strip_start() + s.strip_count() {
+        let id = s.windows[i].id
+        key.push("$id${if s.touring || s.stills.has(id) { "+" } else { "" }} ")
+    }
+    key
+}
+
+fn State.paint_strip(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost } fails { Fault } {
+    let (wide, high) = (px(THUMB_W, 2.0), px(THUMB_H, 2.0))
+    let first = s.strip_start()
+    for k in 0..s.strip_count() {
+        let id = s.windows[first + k].id
+        let slot = S_WINDOW + k.to_u32()
+        // A tour's windows are invented, and so are their pictures.
+        if s.touring {
+            let u = Uniforms { out_w: wide.to_f32(), out_h: high.to_f32(), background: (id % 6).to_f32(), has_video: 0.0 }
+            s.painter.backdrop(mut w, slot, wide, high, u)?
+        } else {
+            s.stills.show(mut w, slot, id)
+        }
+    }
+}
+
+/// What a tour puts in place of the desktop, a recording or the system, none of which it may touch.
+fn State.pretend(mut s: State, fake: Fake) {
+    match fake {
+        .Desk(n) => {
+            let apps = ["Safari", "Terminal", "Notes", "Figma", "Mail", "Xcode", "Music", "Calendar", "Preview", "Maps"]
+            let sizes: [(f64, f64); 5] = [(1440.0, 900.0), (960.0, 640.0), (820.0, 700.0), (1600.0, 1000.0), (1200.0, 800.0)]
+            let out: Vec<Seen> = []
+            for i in 0..std.num.min<u64>(n, apps.len()) {
+                let (w, h) = sizes[i % 5]
+                let k = i.to_f64()
+                out.push(Seen { id: i.to_u32() + 1, pid: 0, name: apps[i].clone(), spot: Spot { x: 80.0 + 46.0 * k, y: 60.0 + 34.0 * k, w: w / 1.8, h: h / 1.8 } })
+            }
+            s.windows = out
+        }
+        .Record(secs) => {
+            s.screen = .Recording
+            s.elapsed = secs
+            s.pick = .None
+            s.menu = .Shut
+        }
+        .Denied => { s.allowed = false }
+        .Notice(words) => { s.notice = words.clone() }
+        .Level(x) => { s.level = x }
+        .Lost => { s.folder_lost = true }
+        .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Air" }, Device { id: "usb", name: "Studio USB" }] }
+    }
 }
 
 fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
@@ -111,13 +160,28 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
     }
     if s.screen is .Home {
+        let left = (main.w.to_f32() - BAR_W) / 2.0
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: BAR_W, h: tall }
             // A new height moves the window's foot, so the origin has to differ to be applied again.
-            origin: .Some(ui.app.Point { x: (main.w.to_f32() - BAR_W) / 2.0, y: 96.0 + tall / 4096.0 })
+            origin: .Some(ui.app.Point { x: left, y: BAR_FOOT + tall / 4096.0 })
             focus: .Activating, visible: s.bar_shows()
         } })
         sh.on_close(.Quit)
+        if s.bar_shows() && s.strip_shows() {
+            let wide = s.strip_width()
+            sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+                size: ui.app.Size { w: wide, h: STRIP_H }
+                origin: .Some(ui.app.Point { x: (main.w.to_f32() - wide) / 2.0, y: BAR_FOOT + tall + 12.0 })
+            } })
+        }
+        if s.bar_shows() && !(s.menu is .Shut) {
+            let high = s.menu_height()
+            sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+                size: ui.app.Size { w: MENU_W, h: high }
+                origin: .Some(ui.app.Point { x: left + GEAR_RIGHT - MENU_W, y: BAR_FOOT + tall + 2.0 + high / 4096.0 })
+            } })
+        }
     }
     if s.pick is .Some(_) && s.screen is .Home {
         for i in 0..s.screens.len() {
@@ -138,10 +202,12 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if busy {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: HUD_W, h: HUD_H }
-            origin: .Some(ui.app.Point { x: (main.w.to_f32() - HUD_W) / 2.0, y: 84.0 })
+            origin: .Some(ui.app.Point { x: (main.w.to_f32() - HUD_W) / 2.0, y: BAR_FOOT })
         } })
     }
-    if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(if s.breathing() { 40 } else { 500 }), .Tick) }
+    // An open microphone moves its line; nothing else on a resting bar does.
+    let beat: i64 = if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
+    if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
 /// Whether the pointer is over a control, and whether that is one to drag.
@@ -187,6 +253,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let start = now_ns()
     s.touring = touring
     let calm = reduce_motion()
+    s.calm = calm
+    if touring { s.settings_file = "" }
+    let strip_bound = ""
+    let strip_dressed = false
+    let menu_dressed = false
+    let heard: f32 = 0.0
     let hotkey = false
     let broken = ""
     let bar_dressed = false
@@ -201,13 +273,37 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let now = (now_ns() - start).to_f64() / 1_000_000_000.0
         s.dt = clamp(now - s.time, 0.0, 0.1)
         s.time = now
-        if s.recorder is .Some(rec) { s.elapsed = rec.elapsed() }
+        if s.recorder is .Some(rec) {
+            s.elapsed = s.pause.running(rec.elapsed())
+            let (system, mic) = rec.levels()
+            s.level = std.num.max<f64>(system, mic).to_f32()
+        }
+        if s.asking_folder {
+            s.asking_folder = false
+            if !touring {
+                let start_in = if s.settings.folder.is_empty() || s.folder_lost { library_dir() } else { s.settings.folder.clone() }
+                if choose_folder(start_in) is .Some(path) { s.set_folder(path) }
+                r.invalidate(.Bar)
+            }
+        }
+        let asked = s.sure is .Some(_)
+        s.forget_question()
+        if asked && s.sure is .None { r.invalidate(.Hud) }
         s.watch_job()
         s.update.turn(s.time)
         if s.free_to_restart() { r.request_quit() }
         s.count_down()
+        s.listen()
+        if (s.level - heard).abs() > 0.04 {
+            heard = s.level
+            r.invalidate(.Bar)
+        }
         if s.stale && s.time - s.touched > 0.4 { s.save() }
         if s.pick is .Some(_) && s.time - s.seen_at > 0.4 { s.look_around() }
+        if !touring {
+            let none: Vec<Seen> = []
+            s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
+        }
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
         let at: Win = match s.screen {
@@ -229,7 +325,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if !due { return }
             try {
                 match what {
-                    .Hud => s.paint_hud(mut w)?
+                    .Hud | .Strip | .Menu => {}
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
@@ -238,10 +334,20 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }
+        let shows = s.strip_key()
+        if shows.is_empty() { strip_bound = "" } else if shows != strip_bound && r.find_slot(.Strip) is .Some(_) {
+            let _ = r.with_window(.Strip) { mut w =>
+                try { s.paint_strip(mut w)? } catch { Fault { why } => { broken = why.clone() } }
+            }
+            strip_bound = shows
+            r.invalidate(.Strip)
+        }
         if broken.len() > 0 { fail Fault { why: broken } }
         if !touring {
             bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", 26, BAR_ROUND.to_f64()))
             hud_dressed = busy && (hud_dressed || dress_panel("Recording", 26, BAR_ROUND.to_f64()))
+            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", 26, BAR_ROUND.to_f64()))
+            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", 26, BAR_ROUND.to_f64()))
             if close_pressed("Bloodcast") && s.screen is .Edit { s.leave() }
         }
         let (control, slider) = under_pointer(mut r)
@@ -252,12 +358,15 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             // Without a window nothing else turns the main run loop, which AVPlayer reports on.
             turn_system_loop(0.004)
             let next = Next.More
-            // The script names the sheet when it wants it; the rest of the time it is where the user is.
-            let on: Win = if tour.sheet && at is .Veil(_) { .Veil(0) } else if at is .Veil(_) { .Bar } else { at }
+            // The script names a window when it wants one; the rest of the time it is where the user is.
+            let usual: Win = if at is .Veil(_) { .Bar } else { at }
+            let named: Win = tour.on ?? usual
+            let on: Win = if r.find_slot(named) is .Some(_) { named } else { usual }
             let _ = r.with_window(on) { mut w => next = tour.go(s, w) }
             match next {
                 .More => {}
                 .Welcome => s.welcome = .Some(s.time)
+                .Pretend(fake) => { s.pretend(fake); strip_bound = ""; r.invalidate_all() }
                 .Done => { if s.stale { s.save() }; return 0 }
                 .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
                 .Shoot(path) => if r.find_slot(on) is .Some(ix) {

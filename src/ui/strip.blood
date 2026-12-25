@@ -1,0 +1,64 @@
+/// The strip of window pictures above the bar: what it shows, and choosing a window from it.
+namespace bloodcast
+
+/// How many windows the strip shows at once.
+const STRIP_SHOWN: u64 = 6
+/// Points of wheel travel that move the strip by one window.
+const STRIP_NOTCH: f32 = 48.0
+
+pub fn State.strip_shows(s: State) -> bool { s.screen is .Home && s.pick == .Some(.Window) && s.windows.len() > 0 }
+
+fn State.strip_count(s: State) -> u64 { std.num.min<u64>(s.windows.len(), STRIP_SHOWN) }
+
+/// The window at the left end. Windows that closed can leave the strip scrolled past its end.
+pub fn State.strip_start(s: State) -> u64 {
+    if s.windows.len() <= STRIP_SHOWN { 0 } else { std.num.min<u64>(s.strip_first, s.windows.len() - STRIP_SHOWN) }
+}
+
+/// Where the target is in the list of windows.
+fn State.chosen_window(s: State) -> Option<u64> {
+    let .Some(t) = s.target else { return .None }
+    s.windows.find_index { w => w.id == t.id }
+}
+
+/// Takes window `i` as a click on the real one does.
+fn State.choose_window(mut s: State, i: u64) {
+    if s.pick != .Some(.Window) || i >= s.windows.len() { return }
+    let w = s.windows[i]
+    s.near_on = false
+    s.aim_drop(Target { kind: .Window, id: w.id, pid: w.pid, name: w.name.clone(), spot: w.spot })
+    s.locked = true
+}
+
+/// Moves the choice one window to the side from the keyboard, so the drop goes there at once.
+fn State.step_window(mut s: State, by: i64) {
+    if s.pick != .Some(.Window) || s.windows.len() == 0 { return }
+    let last = s.windows.len() - 1
+    let i = if s.chosen_window() is .Some(at) {
+        if by < 0 { if at > 0 { at - 1 } else { 0 } } else { std.num.min<u64>(at + 1, last) }
+    } else { s.strip_start() }
+    s.choose_window(i)
+    if s.target is .Some(t) {
+        let (x, y) = s.drop_home(t.spot)
+        s.drop_x = Spring { x }
+        s.drop_y = Spring { x: y }
+    }
+    let first = s.strip_start()
+    s.strip_first = if i < first { i } else if i >= first + STRIP_SHOWN { i + 1 - STRIP_SHOWN } else { first }
+}
+
+fn State.scroll_strip(mut s: State, by: f32) {
+    if s.windows.len() <= STRIP_SHOWN { return }
+    s.wheel += by
+    let first = s.strip_start()
+    let most = s.windows.len() - STRIP_SHOWN
+    while s.wheel >= STRIP_NOTCH {
+        s.wheel -= STRIP_NOTCH
+        if first < most { first += 1 }
+    }
+    while s.wheel <= -STRIP_NOTCH {
+        s.wheel += STRIP_NOTCH
+        if first > 0 { first -= 1 }
+    }
+    s.strip_first = first
+}

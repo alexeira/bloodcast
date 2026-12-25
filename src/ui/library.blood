@@ -4,26 +4,36 @@ namespace bloodcast
 /// How many recordings the tray shows.
 const TRAY: u64 = 6
 
-/// The recordings on disk, newest first.
-fn casts() -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
-    let root = library_dir()
-    let names: Vec<str> = []
-    let list = std.sys.Fs.list(root) ?? []
-    for e in list { if e.name.ends_with(".cast") { names.push(e.name.clone()) } }
-    names.sort_by { a, b => b.cmp(a) }
-    [Cast { name: "${n[0..n.len() - 5]}", dir: std.path.join(root, n) } for n in names]
+/// The recordings on disk, newest first: those of the chosen folder and those of the default one.
+fn casts(folder: str) -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = [library_dir()]
+    if !folder.is_empty() && folder != roots[0] { roots.push(folder.clone()) }
+    casts_in(roots)
+}
+
+fn casts_in(roots: Vec<str>) -> Vec<Cast> needs { std.sys.Fs } {
+    let out: Vec<Cast> = []
+    for root in roots {
+        let list = std.sys.Fs.list(root) ?? []
+        for e in list {
+            if e.name.ends_with(".cast") { out.push(Cast { name: "${e.name[0..e.name.len() - 5]}", dir: std.path.join(root, e.name) }) }
+        }
+    }
+    out.sort_by { a, b => b.name.cmp(a.name) }
+    out
 }
 
 fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
-    s.casts = casts()
+    s.check_folder()
+    s.casts = casts(s.settings.folder)
     s.thumbs = 0
 }
 
 pub fn State.thumb_count(s: State) -> u64 { std.num.min<u64>(s.casts.len(), TRAY) }
 
-
 fn State.toggle_tray(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.pick = .None
+    s.menu = .Shut
     s.notice = ""
     s.tray = !s.tray
     if s.tray { s.list_casts() }
