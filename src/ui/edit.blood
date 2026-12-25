@@ -1,0 +1,80 @@
+/// Editing: opening a recording, moving through it, saving it, and leaving.
+namespace bloodcast
+
+/// Leaves the editor for the controls. A render keeps it open.
+pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.play(false)
+    s.save()
+    s.list_casts()
+    s.pick = .None
+    s.screen = .Home
+}
+
+pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native } {
+    s.player.close()
+    s.painter.load_cursors(p.take, dir)
+    s.player = Player.open(dir)
+    s.poses = p.poses()
+    s.head = p.from
+    s.project = move p
+    s.dir = move dir
+    s.zoom = .None
+    s.job_state = .None
+    s.notice = ""
+    s.remark = ""
+    s.panel = 0
+    s.over = .None
+    s.over_frame = .None
+    s.hold = .None
+    s.tray = false
+    s.pick = .None
+    s.dirty = true
+    s.screen = .Edit
+    s.seek(s.head)
+}
+
+fn State.seek(mut s: State, t: f64) {
+    s.head = t
+    s.player.seek(t)
+    s.dirty = true
+}
+
+fn State.play(mut s: State, on: bool) needs { Native } {
+    s.player.set_playing(on)
+    s.dirty = true
+}
+
+fn State.save(mut s: State) needs { std.sys.Fs } {
+    s.stale = false
+    try { s.project.save(s.dir)? } catch { std.sys.IoError { path, .. } => { s.notice = "could not write to $path" } }
+}
+
+/// Recomputes the motion after an edit that moves the camera.
+fn State.rebake(mut s: State) {
+    s.poses = s.project.poses()
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+}
+
+/// Where the preview sits: the largest canvas that fits the room left by the panels.
+fn State.stage_size(s: State) -> (f32, f32) {
+    let room_w = std.num.max<f32>(s.win.w - SIDE - 56.0, 80.0)
+    let room_h = std.num.max<f32>(s.win.h - TOP - FOOT - 28.0, 80.0)
+    let (w, h) = canvas(s.project.look, s.project.take, 1080)
+    let k = std.num.min<f32>(room_w / w.to_f32(), room_h / h.to_f32())
+    (std.f32.floor(w.to_f32() * k), std.f32.floor(h.to_f32() * k))
+}
+
+fn State.toggle_play(mut s: State) needs { Native } {
+    let start = !s.player.playing()
+    if start && s.head >= s.project.to - 0.05 { s.seek(s.project.from) }
+    s.play(start)
+}
+
+/// Pauses and steps `by` seconds.
+fn State.nudge(mut s: State, by: f64) needs { Native } {
+    s.play(false)
+    s.seek(clamp(s.head + by, 0.0, s.project.take.duration))
+}

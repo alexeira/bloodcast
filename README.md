@@ -112,7 +112,7 @@ and Metal directly. Windows and text come from Blood's `ui` package, which has O
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
 | `src/mac/living.blood` | the artery and the drop |
-| `src/ui/` | state, windows, widgets and loop |
+| `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
 | `install.sh`, `scripts/disk-image.sh` | the two ways to install it |

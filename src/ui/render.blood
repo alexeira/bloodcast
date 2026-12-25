@@ -1,0 +1,39 @@
+/// The finished video: asking for it, and following it until it is written.
+namespace bloodcast
+
+/// Follows a running export. A finished one leaves its result behind.
+fn State.watch_job(mut s: State) needs { Native, std.sys.Fs } {
+    let over = false
+    let done = false
+    if s.job is .Some(j) {
+        let now = j.state()
+        over = !(now is .Running { .. })
+        s.job_out = "${j.out[0..j.out.len() - 5]}"
+        done = now is .Done { .. }
+        s.job_length = j.length
+        s.job_state = .Some(move now)
+        if over { j.close() }
+        s.dirty = true
+    }
+    if !over { return }
+    s.job = .None
+    try {
+        if done { std.sys.Fs.rename("${s.job_out}.part", s.job_out)? } else { std.sys.Fs.remove("${s.job_out}.part")? }
+    } catch {
+        std.sys.IoError { path, .. } => if done { s.job_state = .Some(.Failed("could not write to $path")) }
+    }
+}
+
+/// Saves, then renders beside the recording.
+fn State.start_render(mut s: State) needs { Native, std.sys.Fs } {
+    if !(s.job is .None) { return }
+    s.play(false)
+    s.save()
+    let name = std.path.normalize(s.dir)
+    let out = "${name[0..name.len() - 5]} ${s.render.short}p.mp4"
+    // Written beside the target and renamed at the end, so cancelling keeps an earlier render.
+    let _ = try std.sys.Fs.remove("$out.part")
+    s.job_state = .None
+    s.panel = 2
+    s.job = .Some(Job.start(s.project, s.dir, "$out.part", s.render))
+}

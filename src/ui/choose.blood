@@ -1,0 +1,187 @@
+/// Choosing what to record: the screen, window or area under the pointer, and the drop that waits on it.
+namespace bloodcast
+
+/// The smallest area, and how close to its edge the pointer takes the edge, in points.
+const AREA_MIN: f64 = 96.0
+const AREA_EDGE: f64 = 9.0
+/// Room the drop and its words need inside a source, in points.
+const DROP_WIDE: f64 = 360.0
+const DROP_TALL: f64 = 290.0
+const DROP_REACH: f64 = 62.0
+
+/// Starts pointing at sources of one kind, or stops when it is already doing that.
+fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
+    s.allowed = screen_allowed()
+    s.tray = false
+    s.notice = ""
+    s.target = .None
+    s.locked = false
+    s.near_on = false
+    if !s.allowed || s.pick == .Some(kind) { s.pick = .None; return }
+    s.pick = .Some(kind)
+    s.screens = screens()
+    s.reach = .None
+    s.over_area = .None
+    if kind is .Area {
+        let last = s.area
+        s.set_area(last)
+        return
+    }
+    s.look_around()
+    let (x, y) = pointer_now() ?? return
+    s.point_at(x, y)
+}
+
+/// Reads the desktop again. Windows come and go while the user is choosing.
+fn State.look_around(mut s: State) needs { Native } {
+    s.windows = windows_now()
+    s.seen_at = s.time
+}
+
+/// Points at `area` if it is whole and on a display that is still there.
+fn State.set_area(mut s: State, area: Spot) {
+    s.area = area
+    let i = s.display_of(area)
+    if area.w < AREA_MIN || area.h < AREA_MIN || i >= s.screens.len() || !s.screens[i].spot.holds(area.x + area.w / 2.0, area.y + area.h / 2.0) {
+        s.target = .None
+        return
+    }
+    s.aim_drop(Target { kind: .Area, id: s.screens[i].id, pid: 0, name: "Area", spot: area })
+}
+
+/// What the pointer would take of the area at `x`, `y`.
+pub fn State.reach_at(s: State, x: f64, y: f64) -> Reach {
+    let a = s.area
+    let near = Spot { x: a.x - AREA_EDGE, y: a.y - AREA_EDGE, w: a.w + 2.0 * AREA_EDGE, h: a.h + 2.0 * AREA_EDGE }
+    if s.target is .None || !near.holds(x, y) { return .Draw { x, y } }
+    let across: i32 = if std.f64.abs(x - a.x) <= AREA_EDGE { -1 } else if std.f64.abs(x - a.x - a.w) <= AREA_EDGE { 1 } else { 0 }
+    let down: i32 = if std.f64.abs(y - a.y) <= AREA_EDGE { -1 } else if std.f64.abs(y - a.y - a.h) <= AREA_EDGE { 1 } else { 0 }
+    if across == 0 && down == 0 { .Move { dx: x - a.x, dy: y - a.y } } else { .Side { across, down } }
+}
+
+/// Changes the area with the pointer at `x`, `y`. It never leaves the display it is on.
+pub fn State.stretch(mut s: State, x: f64, y: f64) {
+    if s.screens.len() == 0 { return }
+    let a = s.area
+    let d = match s.reach {
+        .None => return
+        .Draw { x: x0, y: y0 } => s.screens[s.display_of(Spot { x: x0, y: y0, w: 1.0, h: 1.0 })].spot
+        _ => s.screens[s.display_of(a)].spot
+    }
+    let px = clamp(x, d.x, d.x + d.w)
+    let py = clamp(y, d.y, d.y + d.h)
+    let next = match s.reach {
+        .None => a
+        .Draw { x: x0, y: y0 } => Spot { x: std.num.min<f64>(x0, px), y: std.num.min<f64>(y0, py), w: std.f64.abs(px - x0), h: std.f64.abs(py - y0) }
+        .Move { dx, dy } => Spot { x: clamp(x - dx, d.x, d.x + d.w - a.w), y: clamp(y - dy, d.y, d.y + d.h - a.h), w: a.w, h: a.h }
+        .Side { across, down } => {
+            let left = if across < 0 { std.num.min<f64>(px, a.x + a.w - AREA_MIN) } else { a.x }
+            let right = if across > 0 { std.num.max<f64>(px, a.x + AREA_MIN) } else { a.x + a.w }
+            let top = if down < 0 { std.num.min<f64>(py, a.y + a.h - AREA_MIN) } else { a.y }
+            let foot = if down > 0 { std.num.max<f64>(py, a.y + AREA_MIN) } else { a.y + a.h }
+            Spot { x: left, y: top, w: right - left, h: foot - top }
+        }
+    }
+    s.set_area(next)
+}
+
+/// The source at `x`, `y` on the desktop.
+pub fn State.source_at(s: State, x: f64, y: f64) -> Option<Target> {
+    let .Some(kind) = s.pick else { return .None }
+    if kind is .Window {
+        for w in s.windows {
+            if w.spot.holds(x, y) { return .Some(Target { kind, id: w.id, pid: w.pid, name: w.name.clone(), spot: w.spot }) }
+        }
+        return .None
+    }
+    for i in 0..s.screens.len() {
+        let d = s.screens[i]
+        if d.spot.holds(x, y) {
+            return .Some(Target { kind, id: d.id, pid: 0, name: if s.screens.len() == 1 { "Entire screen" } else { "Display " }, spot: d.spot })
+        }
+    }
+    .None
+}
+
+/// The display that shows the middle of `spot`, or most likely does.
+pub fn State.display_of(s: State, spot: Spot) -> u64 {
+    let best: u64 = 0
+    let most = -1.0
+    for i in 0..s.screens.len() {
+        let d = s.screens[i].spot
+        let w = std.num.min<f64>(d.x + d.w, spot.x + spot.w) - std.num.max<f64>(d.x, spot.x)
+        let h = std.num.min<f64>(d.y + d.h, spot.y + spot.h) - std.num.max<f64>(d.y, spot.y)
+        if w > 0.0 && h > 0.0 && w * h > most { most = w * h; best = i }
+    }
+    best
+}
+
+/// Where the drop rests for a target: the middle of the part of it that is on its display.
+pub fn State.drop_home(s: State, spot: Spot) -> (f64, f64) {
+    if s.screens.len() == 0 { return (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0) }
+    let d = s.screens[s.display_of(spot)].spot
+    let left = std.num.max<f64>(d.x, spot.x)
+    let top = std.num.max<f64>(d.y, spot.y)
+    let right = std.num.min<f64>(d.x + d.w, spot.x + spot.w)
+    let foot = std.num.min<f64>(d.y + d.h, spot.y + spot.h)
+    let x = clamp((left + right) / 2.0, d.x + DROP_WIDE / 2.0, d.x + d.w - DROP_WIDE / 2.0)
+    // Too small to hold the drop: it waits under the source, or over it where there is no floor left.
+    if right - left < DROP_WIDE || foot - top < DROP_TALL {
+        if d.y + d.h - foot > DROP_TALL { return (x, foot + 100.0) }
+        if top - d.y > DROP_TALL { return (x, top - 170.0) }
+    }
+    ((left + right) / 2.0, (top + foot) / 2.0 - 26.0)
+}
+
+fn State.on_drop(s: State, x: f64, y: f64) -> bool {
+    let dx = x - s.drop_x.x
+    let dy = y - s.drop_y.x
+    s.target is .Some(_) && dx * dx + dy * dy < DROP_REACH * DROP_REACH
+}
+
+fn State.aim_drop(mut s: State, move t: Target) {
+    let (x, y) = s.drop_home(t.spot)
+    if s.target is .None {
+        s.drop_x = Spring { x }
+        s.drop_y = Spring { x: y }
+    }
+    s.target = .Some(move t)
+}
+
+/// The pointer moved to `x`, `y` on the desktop.
+pub fn State.point_at(mut s: State, x: f64, y: f64) {
+    s.near_on = s.reach is .None && s.on_drop(x, y)
+    if s.pick == .Some(.Area) {
+        s.over_area = if s.near_on { .None } else { s.reach_at(x, y) }
+        s.stretch(x, y)
+        return
+    }
+    if s.near_on || s.locked { return }
+    let found = s.source_at(x, y)
+    if move found is .Some(t) { s.aim_drop(move t) } else { s.target = .None }
+}
+
+/// The pointer touched the sheet at `x`, `y` on the desktop.
+fn State.veil(mut s: State, touch: Touch, x: f64, y: f64, mut cmds: ui.Cmds<Msg>) {
+    if !(s.screen is .Home) { return }
+    match touch {
+        .Down => if s.on_drop(x, y) { cmds.send(.Record) } else if s.pick == .Some(.Area) {
+            s.near_on = false
+            s.reach = s.reach_at(x, y)
+            s.stretch(x, y)
+        } else {
+            s.locked = false
+            s.point_at(x, y)
+            s.locked = s.target is .Some(_)
+        }
+        .Move => s.point_at(x, y)
+        .Leave => { s.near_on = false; s.over_area = .None }
+        .Up => { s.reach = .None; if s.pick is .Some(_) { s.point_at(x, y) } }
+    }
+}
+
+/// Asks for the screen again, after macOS has not let it be seen.
+fn State.allow_screen(mut s: State) needs { Native } {
+    ask_for_screen()
+    s.allowed = screen_allowed()
+}
