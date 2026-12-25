@@ -1,0 +1,57 @@
+namespace winrec
+
+test "a GUID is laid out as Windows reads it" {
+    let bytes = guid_bytes("00112233-4455-6677-8899-aAbBcCdDeEfF")
+    let expected: [u8; 16] = [0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    assert bytes.len() == 16
+    for i in 0..16u64 { assert bytes[i] == expected[i] }
+}
+
+test "a 60 fps source jittering on a 165 Hz display loses no frame" {
+    let due: i64 = 0
+    let refresh: i64 = 60_606
+    for n in 0..600i64 {
+        let first_composition_after_paint = (n * TICKS_PER_FRAME + refresh - 1) / refresh * refresh
+        assert take_frame(mut due, first_composition_after_paint)
+    }
+}
+
+test "a 165 Hz source is cut to 60 a second" {
+    let due: i64 = 0
+    let taken: u64 = 0
+    for n in 0..1650i64 {
+        if take_frame(mut due, n * 60_606) { taken += 1 }
+    }
+    assert taken >= 599 && taken <= 601
+}
+
+test "a frame after a long pause is taken once, not as a burst" {
+    let due: i64 = 0
+    assert take_frame(mut due, 0)
+    assert take_frame(mut due, 50_000_000)
+    assert !take_frame(mut due, 50_010_000)
+}
+
+test "the counter turns into 100 ns ticks without overflowing after weeks of uptime" {
+    assert to_ticks(10_000_000, 10_000_000) == 10_000_000
+    assert to_ticks(3_000_000 * 3_000_000 + 1_500_000, 3_000_000) == 30_000_005_000_000
+}
+
+test "the matrix in the file follows the converter's size rule" {
+    assert converter_matrix(540) == 2
+    assert converter_matrix(576) == 2
+    assert converter_matrix(578) == 1
+    assert converter_matrix(1080) == 1
+}
+
+test "a window past the virtual screen does not overlap it" {
+    let screen = Rect { x: -1920, y: 0, w: 3840, h: 1080 }
+    assert !overlaps(Rect { x: 2120, y: 1280, w: 960, h: 540 }, screen)
+    assert !overlaps(Rect { x: 1920, y: 0, w: 960, h: 540 }, screen)
+    assert overlaps(Rect { x: 1919, y: 1079, w: 960, h: 540 }, screen)
+}
+
+test "the JSON sits beside the video" {
+    assert json_path("take.mp4") == "take.json"
+    assert json_path("take") == "take.json"
+}

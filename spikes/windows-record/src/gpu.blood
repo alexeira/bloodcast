@@ -1,0 +1,46 @@
+namespace winrec
+
+pub shareable extern service Graphics {
+    fn create_device(adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, level_count: u32, sdk: u32, mut device: u64, mut level: u32, mut context: u64) -> i32 = "D3D11CreateDevice";
+    fn wrap_device(dxgi: u64, mut out: u64) -> i32 = "CreateDirect3D11DeviceFromDXGIDevice";
+    fn initialize_runtime(kind: u32) -> i32 = "RoInitialize";
+    fn create_string(text: u64, length: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn delete_string(string: u64) -> i32 = "WindowsDeleteString";
+    fn activation_factory(class: u64, iid: u64, mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn task_free(at: u64) = "CoTaskMemFree";
+}
+
+pub const IID_TEXTURE: str = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
+
+@derive(Copy)
+pub struct Gpu {
+    pub device: u64
+    pub context: u64
+}
+
+/// A hardware device that both the capture pool and the video encoder can share.
+pub fn open_gpu() -> Gpu needs { Graphics, Call, Kernel, std.Unsafe } fails { Refused } {
+    let device: u64 = 0
+    let context: u64 = 0
+    let level: u32 = 0
+    let bgra_and_video: u32 = 0x820
+    check(Graphics.create_device(0, 1, 0, bgra_and_video, 0, 0, 7, mut device, mut level, mut context), "D3D11CreateDevice")?
+    let threads = query(device, "9B7E4E00-342C-4106-A19F-4F2704F689F0")?
+    let _ = Call.i1(method(threads, 5), threads, 1)
+    release(threads)
+    Gpu { device, context }
+}
+
+pub fn factory(class: str, iid: str) -> u64 needs { Graphics, Kernel, std.Unsafe } fails { Refused } {
+    let text = wide(class)
+    let name: u64 = 0
+    check(Graphics.create_string(text, class.len().to_u32(), mut name), "WindowsCreateString")?
+    let id = guid(iid)
+    let out: u64 = 0
+    let result = Graphics.activation_factory(name, id, mut out)
+    let _ = Graphics.delete_string(name)
+    Kernel.free(id)
+    Kernel.free(text)
+    check(result, "RoGetActivationFactory $class")?
+    out
+}
