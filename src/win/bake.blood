@@ -1,0 +1,61 @@
+/// The shaders compiled ahead of time. Compiling them takes over two seconds, so a packaged app carries the
+/// result beside its fonts; without it, as while developing, they are compiled when they are needed.
+namespace bloodcast.win
+
+const EVERY_SHADER: u64 = 10
+
+fn shader_named(i: u64) -> (str, std.ffi.CStr) {
+    match i {
+        0 => (SHADER.clone(), c"to_bgra")
+        1 => (SHADER.clone(), c"to_nv12")
+        2 => (SHADER.clone(), c"paint_backdrop")
+        3 => (SHADER.clone(), c"capture_to_nv12")
+        4 => (LIVING.clone(), c"draw_vein")
+        5 => (LIVING.clone(), c"draw_drop")
+        6 => (LIVING.clone(), c"draw_fall")
+        7 => ("$SHADER$INSET_SHADER", c"inset_nv12")
+        8 => ("$SHADER$INSET_SHADER", c"inset_alone")
+        _ => ("$SHADER$INSET_SHADER", c"inset_bgra")
+    }
+}
+
+/// The file of a compiled shader. It names the source it came from, so that an old one is never used for a new source.
+pub fn baked_name(source: str, entry: str) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..source.len() { h = (h ^ source.byte(i).to_u64()).wrapping_mul(0x100_0000_01b3) }
+    "$entry-${hex((h >> 32).to_u32())}${hex((h & 0xFFFF_FFFF).to_u32())}.cso".replace("0x", "")
+}
+
+/// The compiled shader that came with the app, when it did.
+fn baked(source: str, entry: std.ffi.CStr) -> Option<Vec<u8>> needs { Kernel, std.Unsafe } {
+    let name = entry.to_str() catch { std.Malformed { .. } => return .None }
+    let read: u32 = 0x8000_0000
+    let file = open_file("${program_dir()}/assets/shaders/${baked_name(source, name)}", read)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = Kernel.close(file) }
+    let size: i64 = 0
+    if Kernel.seek_file(file, 0, mut size, 2) == 0 || size < 32 || size > 4_000_000 { return .None }
+    let code = file_bytes(file, 0, size.cast_unsigned()) ?? return .None
+    if !kind_is(code.view_of(), 0, "DXBC") { return .None }
+    .Some(move code)
+}
+
+/// Compiles every shader into the folder `dir`, which must exist.
+pub fn bake_shaders(dir: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    for i in 0..EVERY_SHADER {
+        let (source, entry) = shader_named(i)
+        let name = entry.to_str() catch { std.Malformed { .. } => fail bloodcast.Fault { why: "a shader has no name" } }
+        let blob = compiled(source, entry)?
+        defer release(blob)
+        let code = std.bytes.Bytes.with_capacity(blob_length(blob))
+        for k in 0..blob_length(blob) { code.push_byte(peek8(blob_at(blob) + k)) }
+        let path = wide("$dir/${baked_name(source, name)}")
+        defer Kernel.free(path)
+        let (write, always_new, normal): (u32, u32, u32) = (0x4000_0000, 2, 0x80)
+        let file = Kernel.create_file(path, write, 0, 0, always_new, normal, 0)
+        let written: u32 = 0
+        let ok = file != std.u64.MAX && Kernel.write_file(file, code.view_of(), code.len().to_u32(), mut written, 0) != 0 && written.to_u64() == code.len()
+        if file != std.u64.MAX { let _ = Kernel.close(file) }
+        if !ok { fail bloodcast.Fault { why: "could not write the shader $name" } }
+    }
+}
