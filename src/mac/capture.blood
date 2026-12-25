@@ -71,6 +71,7 @@ pub struct Recorder {
     priv film: std.ffi.MutPtr<Film>
     priv trail: std.ffi.MutPtr<Trail>
     priv booth: Booth
+    priv lens: Option<Lens> = .None
     pub dir: str
     pub name: str
     pub w: u64
@@ -401,7 +402,7 @@ fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, ob
 }
 
 /// Starts recording `source`, and the sound that `inputs` asks for, into the existing folder `dir`.
-pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let content = shareable()?
@@ -476,6 +477,13 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     // Started first, so that the sound covers the picture from its first frame.
     let booth = Booth.open(content, inputs, dir)
     errdefer { let _ = booth.close(0) }
+    let lens: Option<Lens> = if inputs.camera is .Some(id) { Lens.open(id, dir, booth.gate()) } else { .None }
+    errdefer {
+        if lens is .Some(l) {
+            l.cut()
+            let _ = l.close(0, 0)
+        }
+    }
     let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
     film.write(Film { pace: bloodcast.Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0, gate: booth.gate(), pending: 0 })
     let output = Mac.new(output_class())
@@ -503,7 +511,7 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     stream_call("could not start recording", stream, true)?
     Mac.source_resume(timer)
     Recorder {
-        stream, output, timer, frames_q, pointer_q, film, trail, booth, dir: dir.clone(), name: source.name.clone(), w, h
+        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, dir: dir.clone(), name: source.name.clone(), w, h
         scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
     }
 }
@@ -546,11 +554,12 @@ fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<bloodcast.Cursor>, Ve
 /// Seconds recorded so far: held time does not count.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth.holds().place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0 }
 
-/// Stops recording and finishes the movie and the sound.
-pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+/// Stops recording and finishes the movie, the sound and the camera.
+pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let now = now_ns()
+    if r.lens is .Some(l) { l.cut() }
     Mac.source_cancel(r.timer)
     drain(r.pointer_q, std.ffi.Ptr.from_raw<u8>(r.trail.raw()))
     let stopped = try stream_call("could not stop recording", r.stream, false)
@@ -561,6 +570,9 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
     let end = holds.place(now).0
     if holds.resumed() is .Some(at) { film.settle(at, true) } else { film.settle(0, false) }
     let tracks = r.booth.close(film.first_ns)
+    if r.lens is .Some(l) {
+        if l.close(film.first_ns, end) is .Some(track) { tracks.push(track) }
+    }
     defer {
         Mac.free(trail.points)
         Mac.free(trail.clicks)

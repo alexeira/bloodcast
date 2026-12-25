@@ -65,8 +65,12 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let poses = p.poses()
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
+    defer r.close_insets()
     let reader = Reader.open(dir, p.from, p.to)?
     defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
 
     let err: u64 = 0
     let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url(out), constant(c"AVFileTypeMPEG4"), mut err) ?? fail fault("could not create the movie", .Some(Obj { raw: err }))
@@ -93,6 +97,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let last = bloodcast.Pose {}
     let last_cursor: u64 = 0
     let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
     for i in 0..count {
         let inner = Mac.pool_push()
         defer Mac.pool_pop(inner)
@@ -100,15 +105,20 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         let (image, fresh) = reader.at(t)
         let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
-        if how.skip && !fresh && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye == NONE { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && inset is .Some(_) || !bloodcast.camera_unmoved(inset, last_inset)
+        if how.skip && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
         last = pose
         last_cursor = cursor
         last_at = i
+        last_inset = inset
         let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
         let target: u64 = 0
         if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail bloodcast.Fault { why: "no memory for another frame" } }
         tag_color(Obj { raw: target })
-        let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
+        let over: Option<Overlay> = if inset is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
+        let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true, over)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
         made.written += 1
         if flights.len() < IN_FLIGHT {
             flights.push(flight)
@@ -140,11 +150,17 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
     needs { Mac, Gpu, Cinema, std.Unsafe } fails { bloodcast.Fault } {
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
+    defer r.close_insets()
     let movie = Reader.open(dir, t, p.take.duration)?
     let (image, _) = movie.at(t)
-    let (u, cursor) = p.frame(p.poses(), t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let poses = p.poses()
+    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
+    let (eye, _) = roll.frame(t)?
+    let over: Option<Overlay> = if eye != NONE && p.inset(p.filmed_path(poses), t, w.to_f64(), h.to_f64()) is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
     let target = surface(w, h)?
-    let took = r.draw(image, target, u, cursor, false)?.done()
+    let took = r.draw(image, target, u, cursor, false, over)?.done()
     save_png(target, out)?
     took
 }

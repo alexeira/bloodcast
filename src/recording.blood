@@ -4,6 +4,7 @@ namespace bloodcast
 pub const MOVIE: str = "screen.mp4"
 pub const SOUND_FILE: str = "sound.m4a"
 pub const MIC_FILE: str = "mic.m4a"
+pub const CAMERA_FILE: str = "camera.mp4"
 const FRAME_NS: i64 = 16_666_667
 /// Seconds the picture has to stop for before anyone notices.
 const STOP_SEEN: f64 = 0.1
@@ -31,6 +32,8 @@ pub struct Inputs {
     pub sound: bool = false
     /// The `id` of a microphone. Empty means the one the system uses.
     pub mic: Option<str> = .None
+    /// The `id` of a camera. Empty means the one the system uses.
+    pub camera: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -206,4 +209,84 @@ pub fn whole_pixels(area: Spot, on: Spot, scale: f64) -> (f64, f64, f64, f64) {
     let w = even(clamp(std.f64.round(area.w * scale), 0.0, on.w * scale - left)).to_f64()
     let h = even(clamp(std.f64.round(area.h * scale), 0.0, on.h * scale - top)).to_f64()
     (on.x + left / scale, on.y + top / scale, w / scale, h / scale)
+}
+
+/// What was asked for and is not among `tracks`: it was refused, would not start or gave nothing.
+pub fn Inputs.missing(i: Inputs, tracks: Vec<Track>) -> Vec<TrackKind> {
+    let asked: Vec<TrackKind> = []
+    if i.sound { asked.push(.SystemAudio) }
+    if i.mic is .Some(_) { asked.push(.Microphone) }
+    if i.camera is .Some(_) { asked.push(.Camera) }
+    let out: Vec<TrackKind> = []
+    for kind in asked {
+        let there = false
+        for t in tracks { there = there || t.kind == kind }
+        if !there { out.push(kind) }
+    }
+    out
+}
+
+/// The most frames a second kept of a camera.
+pub const CAMERA_FPS: u64 = 30
+const CAMERA_FRAME_NS: i64 = 33_333_333
+/// Three quarters of a frame, so that jitter at the camera's own rate drops nothing.
+const CAMERA_GAP_NS: i64 = 25_000_000
+
+/// Where the frames of a camera go in its file, which starts with its first one.
+@derive(Copy) @repr(C)
+pub struct CameraClock { start_ns: i64 = 0, last_ns: i64 = 0, frames: u64 = 0 }
+
+/// The time in the file, in nanoseconds, of a frame seen at `at` on the host clock, or `.None` when it is left out
+/// because the recording was held or it follows the last one too closely.
+pub fn CameraClock.place(mut c: CameraClock, holds: Holds, at: i64) -> Option<i64> {
+    let (t, held) = holds.place(at)
+    if held || c.frames > 0 && t - c.last_ns < CAMERA_GAP_NS { return .None }
+    if c.frames == 0 { c.start_ns = t }
+    c.last_ns = t
+    c.frames += 1
+    .Some(t - c.start_ns)
+}
+
+/// Seconds into a screen recording whose first frame was at `zero`, on the recording's clock.
+pub fn CameraClock.offset(c: CameraClock, zero: i64) -> f64 { (c.start_ns - zero).to_f64() / 1_000_000_000.0 }
+
+/// How long the file is when the recording ends at `end`: the last picture is held until then.
+pub fn CameraClock.length(c: CameraClock, end: i64) -> i64 { std.num.max<i64>(end, c.last_ns + CAMERA_FRAME_NS) - c.start_ns }
+
+/// A size a camera offers, and the most frames a second it gives at it.
+@derive(Copy, Eq, Show)
+pub struct CameraFormat { pub w: u64, pub h: u64, pub fps: f64 }
+
+/// Which of `formats` to record: up to 1080p, a smooth one before a larger one. When all are larger, the smallest.
+pub fn best_camera_format(formats: Vec<CameraFormat>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..formats.len() {
+        let f = formats[i]
+        let fits = std.num.max<u64>(f.w, f.h) <= 1920 && std.num.min<u64>(f.w, f.h) <= 1080
+        let area = f.w * f.h
+        let rank = (
+            if fits { 1u64 } else { 0 },
+            if f.fps >= 23.9 { 1u64 } else { 0 },
+            if fits { area } else { std.u64.MAX - area },
+            std.f64.round(std.num.min<f64>(f.fps, CAMERA_FPS.to_f64())).to_u64()
+        )
+        let better = rank.0 > most.0 || rank.0 == most.0 && (rank.1 > most.1 || rank.1 == most.1
+            && (rank.2 > most.2 || rank.2 == most.2 && rank.3 > most.3))
+        if best is .None || better {
+            best = .Some(i)
+            most = rank
+        }
+    }
+    best
+}
+
+/// The weights of red and blue in the brightness of a picture, from the name of its YCbCr matrix.
+/// A picture that names none is taken for what cameras of its height use.
+pub fn camera_weights(matrix: str, high: u64) -> (f64, f64) {
+    if matrix.contains("709") { return (0.2126, 0.0722) }
+    if matrix.contains("601") { return (0.299, 0.114) }
+    if matrix.contains("2020") { return (0.2627, 0.0593) }
+    if matrix.contains("240M") { return (0.212, 0.087) }
+    if high >= 720 { (0.2126, 0.0722) } else { (0.299, 0.114) }
 }

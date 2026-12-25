@@ -124,3 +124,66 @@ test "a meter reads nothing at silence and full at full scale" {
     assert loudness(-90.0) == 0.0 && loudness(0.0) == 1.0 && loudness(3.0) == 1.0
     assert loudness(-30.0) == 0.5
 }
+
+test "what was asked for and left no track is told, each input by itself" {
+    let all = Inputs { sound: true, mic: .Some(""), camera: .Some("") }
+    let sound = Track { kind: .SystemAudio, file: SOUND_FILE }
+    let voice = Track { kind: .Microphone, file: MIC_FILE }
+    let face = Track { kind: .Camera, file: CAMERA_FILE }
+    assert all.missing([sound.clone(), voice.clone(), face.clone()]).len() == 0
+    assert all.missing([sound.clone(), voice.clone()]) == [TrackKind.Camera]
+    assert all.missing([face.clone()]) == [TrackKind.SystemAudio, .Microphone]
+    assert Inputs {}.missing([]).len() == 0
+    assert Inputs { camera: .Some("x") }.missing([sound]) == [TrackKind.Camera]
+}
+
+const MS: i64 = 1_000_000
+
+test "a camera's file starts with its first frame, and held time is in none of it" {
+    let holds = Holds {}
+    let clock = CameraClock {}
+    assert clock.place(holds, 5000 * MS) == .Some(0)
+    assert clock.place(holds, 5033 * MS) == .Some(33 * MS)
+    holds.hold(true, 5050 * MS)
+    assert clock.place(holds, 5066 * MS) is .None
+    assert clock.place(holds, 6000 * MS) is .None
+    holds.hold(false, 7050 * MS)
+    assert clock.place(holds, 7066 * MS) == .Some(66 * MS)
+    assert clock.offset(4000 * MS) == 1.0 && clock.offset(5500 * MS) == -0.5
+    assert clock.length(8000 * MS) == 3000 * MS
+    assert clock.length(5000 * MS) == 66 * MS + 33_333_333
+}
+
+test "a fast camera is kept at 30 frames a second, and jitter at 30 loses nothing" {
+    let fast = CameraClock {}
+    let kept: u64 = 0
+    for i in 0..60u64 { if fast.place(Holds {}, 1000 * MS + i.to_i64() * 16_666_667) is .Some(_) { kept += 1 } }
+    assert kept == 30
+    let uneven = CameraClock {}
+    for ms in [0i64, 36, 66, 97, 134, 164] { assert uneven.place(Holds {}, 1000 * MS + ms * MS) is .Some(_) }
+    assert uneven.place(Holds {}, 1000 * MS + 100 * MS) is .None
+}
+
+test "a camera records its largest smooth format up to 1080p" {
+    let f: Vec<CameraFormat> = [
+        CameraFormat { w: 640, h: 480, fps: 60.0 }
+        CameraFormat { w: 3840, h: 2160, fps: 30.0 }
+        CameraFormat { w: 1920, h: 1080, fps: 5.0 }
+        CameraFormat { w: 1280, h: 720, fps: 30.0 }
+        CameraFormat { w: 1920, h: 1440, fps: 30.0 }
+    ]
+    assert best_camera_format(f) == .Some(3)
+    f.push(CameraFormat { w: 1920, h: 1080, fps: 29.97 })
+    assert best_camera_format(f) == .Some(5)
+    f.push(CameraFormat { w: 1920, h: 1080, fps: 60.0 })
+    assert best_camera_format(f) == .Some(5)
+    assert best_camera_format([CameraFormat { w: 3840, h: 2160, fps: 30.0 }, CameraFormat { w: 2560, h: 1440, fps: 30.0 }]) == .Some(1)
+    assert best_camera_format([]) is .None
+}
+
+test "a picture's own matrix is read, and one is assumed by its height when it names none" {
+    assert camera_weights("ITU_R_601_4", 1080) == (0.299, 0.114)
+    assert camera_weights("ITU_R_709_2", 480) == (0.2126, 0.0722)
+    assert camera_weights("", 480) == (0.299, 0.114)
+    assert camera_weights("", 720) == (0.2126, 0.0722)
+}

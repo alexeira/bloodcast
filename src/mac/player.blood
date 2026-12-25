@@ -34,12 +34,21 @@ pub struct Player {
     /// Where each sound track plays, and the file it came from.
     priv lanes: Vec<Obj> = []
     priv files: Vec<str> = []
+    /// The camera's file, and its picture to show with `frame`.
+    priv roll: Roll = Roll.none()
+    priv eye: Obj = NONE
 }
 
 /// No recording yet.
 pub fn Player.none() -> Player { Player {} }
 
 pub fn Player.open(dir: str) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+    let saved = saved_project(dir)
+    // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
+    // A camera that cannot be read leaves the preview without it.
+    let filmed = saved.tracks.find_index { t => t.kind is .Camera }
+    let track: Option<bloodcast.Track> = if filmed is .Some(i) { .Some(saved.tracks[i].clone()) } else { .None }
+    let roll = try { Roll.open(dir, track)? } catch { bloodcast.Fault { .. } => Roll.none() }
     let sounds = saved_sounds(dir)
     let lanes: Vec<Obj> = []
     let item = NONE
@@ -56,12 +65,13 @@ pub fn Player.open(dir: str) -> Player needs { Mac, Cinema, Mixer, Reel, std.Uns
     let player = Mac.retain(Reel.player_new(Reel.AVPlayer(), item))
     Reel.may_wait(player, false)
     Reel.at_end(player, 1)
-    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds] }
+    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds], roll: move roll }
 }
 
-pub fn Player.close(p: Player) needs { Mac, Reel } {
+pub fn Player.close(p: Player) needs { Mac, Cinema, Reel } {
     if p.player == NONE { return }
     Reel.pause(p.player)
+    p.roll.close()
     Mac.release(p.player)
     Mac.release(p.output)
     if p.frame != NONE { Mac.release(p.frame) }
@@ -87,7 +97,7 @@ pub fn Player.time(p: Player) -> f64 needs { Reel } {
 }
 
 /// The frame of the recording to show now, and whether it is new.
-pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Reel, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Cinema, Reel, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
     if p.player == NONE { return (NONE, false) }
     if p.wanted is .Some(t) && p.busy.read() == 0 {
         p.wanted = .None
@@ -98,13 +108,16 @@ pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Reel, std.Unsafe, 
         Reel.seek(p.player, CMTime.seconds(t), CMTime.ns(0), CMTime.ns(0), b)
         objc.once_block_release(move b)
     }
+    // The camera's file is read by the time shown, so it keeps to the screen through seeks and pauses.
+    let (eye, seen) = try { p.roll.frame(p.time())? } catch { bloodcast.Fault { .. } => (NONE, false) }
+    p.eye = eye
     match Reel.frame(p.output, Reel.time(p.player), .None) {
         .Some(f) => {
             if p.frame != NONE { Mac.release(p.frame) }
             p.frame = f
             (f, true)
         }
-        .None => (p.frame, false)
+        .None => (p.frame, seen)
     }
 }
 

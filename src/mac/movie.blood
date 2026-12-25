@@ -16,6 +16,7 @@ pub extern service Cinema {
     @objc("startReading") fn reader_start(r: Obj) -> bool
     @objc("cancelReading") fn reader_cancel(r: Obj)
     @objc("copyNextSampleBuffer") fn next(o: Obj) -> Option<Obj>
+    @objc("duration") fn length(a: Obj) -> CMTime
 }
 
 @derive(Copy)
@@ -29,9 +30,9 @@ pub struct Reader {
 }
 
 /// What the decoder should produce: the encoder's own format, in memory the GPU can read.
-fn planar() -> Obj needs { Mac, std.Unsafe } {
+fn planar(format: u64 = 0x34323076) -> Obj needs { Mac, std.Unsafe } {
     let d = Mac.dict_new(Mac.NSMutableDictionary())
-    Mac.dict_set(d, int(0x34323076), constant(c"kCVPixelBufferPixelFormatTypeKey"))
+    Mac.dict_set(d, int(format), constant(c"kCVPixelBufferPixelFormatTypeKey"))
     Mac.dict_set(d, yes(true), constant(c"kCVPixelBufferMetalCompatibilityKey"))
     Mac.dict_set(d, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
     d
@@ -39,11 +40,16 @@ fn planar() -> Obj needs { Mac, std.Unsafe } {
 
 /// Opens the movie in `dir` to be read from `from` up to `to` seconds.
 pub fn Reader.open(dir: str, from: f64, to: f64) -> Reader needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
-    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/${bloodcast.MOVIE}"), .None)
-    let track = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeVideo"))) ?? fail bloodcast.Fault { why: "$dir has no recording" }
+    Reader.of("$dir/${bloodcast.MOVIE}", "$dir has no recording", from, to)?
+}
+
+/// The same for any movie, decoded to `format`. `none` says what a file without a picture means.
+pub fn Reader.of(path: str, none: str, from: f64, to: f64, format: u64 = 0x34323076) -> Reader needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url(path), .None)
+    let track = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeVideo"))) ?? fail bloodcast.Fault { why: none.clone() }
     let err: u64 = 0
     let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), asset, mut err) ?? fail fault("could not open the recording", .Some(Obj { raw: err }))
-    let output = Cinema.output_init(Mac.alloc(Cinema.AVAssetReaderTrackOutput()), track, planar())
+    let output = Cinema.output_init(Mac.alloc(Cinema.AVAssetReaderTrackOutput()), track, planar(format))
     Cinema.output_copies(output, false)
     Cinema.reader_add(reader, output)
     Cinema.reader_range(reader, CMTimeRange { start: CMTime.seconds(from), duration: CMTime.seconds(to - from) })
@@ -77,6 +83,7 @@ pub fn Reader.at(mut r: Reader, t: f64) -> (Obj, bool) needs { Mac, Cinema } {
 }
 
 pub fn Reader.close(r: Reader) needs { Mac, Cinema } {
+    if r.reader == NONE { return }
     Cinema.reader_cancel(r.reader)
     if r.shown is .Some(s) { Mac.release(s.sample) }
     if r.ahead is .Some(s) { Mac.release(s.sample) }
