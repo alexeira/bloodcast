@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2-alpha
+
+- A zoom moves on both axes together, whatever the shape of the recording. When it was narrower or wider than the
+  video, one axis used to wait for the other, and the camera turned a corner.
+
 ## 0.1.1-alpha
 
 - Speaks up about a recording only when the picture visibly stopped, and says when. Single lost frames, which nobody

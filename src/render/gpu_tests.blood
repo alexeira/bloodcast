@@ -1,16 +1,51 @@
 namespace bloodcast
 
-test "a zooming recording never jumps, and once it is larger than the canvas it covers it" {
-    let cases: Vec<(f64, f64, f64)> = [(946.0, 1028.0, 0.0), (1920.0, 1080.0, 1.0), (1000.0, 3000.0, 0.3)]
-    for (src_w, src_h, focus) in cases {
+test "the space around a zooming recording only shrinks, and is gone on arrival" {
+    let shapes: Vec<(f64, f64)> = [(806.0, 536.0), (946.0, 1028.0), (1920.0, 1080.0), (1000.0, 3000.0)]
+    for (src_w, src_h) in shapes {
         let s = Stage.new(Look {}, 1920.0, 1080.0, src_w, src_h)
-        let last = s.card(Pose { zoom: 1.0, focus_x: focus, focus_y: focus })
-        assert std.f64.abs(last.0 + last.2 / 2.0 - 960.0) < 0.001
-        for i in 1..400 {
-            let c = s.card(Pose { zoom: 1.0 + i.to_f64() / 100.0, focus_x: focus, focus_y: focus })
-            assert std.f64.abs(c.0 - last.0) < 30.0
-            if c.2 >= s.room_w { assert c.0 <= s.x + 0.001 && c.0 + c.2 >= s.x + s.room_w - 0.001 }
-            last = c
+        for scale in [1.2f64, 2.0, 4.0] {
+            for at in [0.0f64, 0.3, 1.0] {
+                let wide = 0.5 / std.num.max<f64>(1.0, scale / s.room().x)
+                let high = 0.5 / std.num.max<f64>(1.0, scale / s.room().y)
+                let focus_x = focus_for(clamp(at, wide, 1.0 - wide), scale)
+                let focus_y = focus_for(clamp(at, high, 1.0 - high), scale)
+                let last = s.card(Pose { zoom: 1.0, focus_x, focus_y })
+                assert std.f64.abs(last.0 + last.2 / 2.0 - 960.0) < 0.001 && std.f64.abs(last.1 + last.3 / 2.0 - 540.0) < 0.001
+                for i in 1..101 {
+                    let c = s.card(Pose { zoom: 1.0 + (scale - 1.0) * i.to_f64() / 100.0, focus_x, focus_y })
+                    assert c.0 <= last.0 + 0.001 && c.0 + c.2 >= last.0 + last.2 - 0.001
+                    assert c.1 <= last.1 + 0.001 && c.1 + c.3 >= last.1 + last.3 - 0.001
+                    last = c
+                }
+                if last.2 >= s.room_w { assert last.0 <= s.x + 0.001 && last.0 + last.2 >= s.x + s.room_w - 0.001 }
+                if last.3 >= s.room_h { assert last.1 <= s.y + 0.001 && last.1 + last.3 >= s.y + s.room_h - 0.001 }
+            }
+        }
+    }
+}
+
+fn middle(s: Stage, poses: Vec<Pose>, t: f64) -> (f64, f64) {
+    let (x, y, w, h) = s.card(pose_at(poses, t))
+    (x + w / 2.0, y + h / 2.0)
+}
+
+test "a zoom moves the picture on both axes together, whatever the shape of the recording" {
+    let shapes: Vec<(f64, f64)> = [(806.0, 536.0), (946.0, 1028.0), (1920.0, 1080.0), (1000.0, 3000.0), (3000.0, 600.0)]
+    for (src_w, src_h) in shapes {
+        let s = Stage.new(Look {}, 1920.0, 1080.0, src_w, src_h)
+        for manual in [false, true] {
+            let click = Sample { t: 1.5, x: 0.07, y: 0.12 }
+            let poses = bake(6.0, [Sample { t: 0.0, x: 0.07, y: 0.12 }], [click], [Zoom { start: 1.0, end: 4.0, scale: 3.5, manual, x: 0.07, y: 0.12 }], Feel {}, s.room())
+            for (from, to) in [(1.0f64, 3.9f64), (4.0, 5.9)] {
+                let (x0, y0) = middle(s, poses, from)
+                let (x1, y1) = middle(s, poses, to)
+                for i in 0..60 {
+                    let (x, y) = middle(s, poses, from + (to - from) * i.to_f64() / 60.0)
+                    if std.f64.abs(x1 - x0) < 1.0 || std.f64.abs(y1 - y0) < 1.0 { continue }
+                    assert std.f64.abs((x - x0) / (x1 - x0) - (y - y0) / (y1 - y0)) < 0.02
+                }
+            }
         }
     }
 }
