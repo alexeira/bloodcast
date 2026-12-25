@@ -32,3 +32,81 @@ test "held time is not in the movie of the off-screen test window" {
         }
     }
 }
+
+@target(os: "windows")
+shareable extern service Spent {
+    fn process() -> u64 = "GetCurrentProcess";
+    fn times(process: u64, created: u64, exited: u64, kernel: u64, user: u64) -> i32 = "GetProcessTimes";
+}
+
+/// Seconds of processor this process has used.
+fn processor_seconds() -> f64 needs { Kernel, Spent, std.Unsafe } {
+    let at = block(32)
+    defer Kernel.free(at)
+    let _ = Spent.times(Spent.process(), at, at + 8, at + 16, at + 24)
+    (peek64(at + 16) + peek64(at + 24)).to_f64() / 10_000_000.0
+}
+
+/// A 1080p NV12 picture in BT.601 video range: red, blue, green and grey quarters.
+fn quarters() -> u64 needs { Kernel, std.Unsafe } {
+    let (w, h): (u64, u64) = (1920, 1080)
+    let colours: [[u8; 3]; 4] = [[88, 106, 214], [129, 171, 63], [112, 90, 72], [126, 128, 128]]
+    let out = block(w * h * 3 / 2)
+    for y in 0..h {
+        for x in 0..w { poke8(out + y * w + x, colours[(y / 540) * 2 + x / 960][0]) }
+    }
+    for y in 0..h / 2 {
+        for x in 0..w { poke8(out + w * h + y * w + x, colours[(y / 270) * 2 + x / 960][1 + x % 2]) }
+    }
+    out
+}
+
+/// The same window, with a camera made in memory beside it, or without. `BLOODCAST_CAMERA_CAST` names a
+/// folder that gets a cast of each, and needs the window open for 40 seconds (`winrec pattern --seconds 40`).
+test "a camera beside the off-screen test window costs the screen no frames" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services, Spent } {
+                if std.sys.Env.var("BLOODCAST_CAMERA_CAST") is .Some(root) {
+                    use_physical_pixels()
+                    let list = sources()?
+                    let found = list.find_index { s => s.kind is .Window && s.name == "winrec" && s.detail == "winrec-test-pattern" }
+                    let pick = found ?? fail bloodcast.Fault { why: "the test window is not open" }
+                    let pixels = quarters()
+                    let made: Wanted = .Made { pixels, w: 1920, h: 1080, lasts: 1_000_000, matrix: 2, range: 2 }
+                    for (name, camera, pause) in [("plain", false, false), ("camera", true, false), ("paused", true, true)] {
+                        let dir = "$root/$name"
+                        std.sys.Fs.make_dir_all(dir)?
+                        let eyes: Vec<Eye> = []
+                        if camera { eyes.push(Eye.look_through(made.clone())?) }
+                        let glass = if camera { glass_take(made.clone()) } else { 0 }
+                        let inputs = bloodcast.Inputs { camera: if camera { .Some("") } else { .None } }
+                        let used = processor_seconds()
+                        let began = now_ns()
+                        let r = Recorder.filming(list[pick], dir, inputs, glass)?
+                        if pause {
+                            sleep_secs(4)
+                            r.hold(true)
+                            sleep_secs(2)
+                            r.hold(false)
+                            sleep_secs(4)
+                        } else {
+                            sleep_secs(10)
+                        }
+                        let (take, stop, tracks) = r.stop()?
+                        let cpu = processor_seconds() - used
+                        let span = (now_ns() - began).to_f64() / 1_000_000_000.0
+                        for e in eyes { e.close() }
+                        let offset = if tracks.len() > 0 { tracks[0].offset } else { 0.0 }
+                        dbg("$name: ${take.frames} frames, ${take.dropped} dropped, longest stop ${stop.lasts} s, movie ${take.duration} s, ${cpu} s of processor in ${span} s, camera from $offset s")
+                        assert inputs.missing(tracks).len() == 0
+                        let p = bloodcast.Project.new(move take)
+                        p.tracks = tracks
+                        p.save(dir)?
+                    }
+                    Kernel.free(pixels)
+                }
+            }
+        }
+    }
+}
