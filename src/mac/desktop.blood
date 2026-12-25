@@ -2,7 +2,7 @@
 namespace bloodcast.mac
 
 /// The Windows services are here so that whatever wires the app for one system wires it for both.
-pub bundle Services = { Mac, Gpu, Audio, Mixer, Cinema, Plasma, Reel, Work, Vault, objc.BlockSys, objc.DarwinBlockRuntime, ui.MacUnsafeHost, bloodcast.win.Services }
+pub bundle Services = { Mac, Shelf, Gpu, Audio, Mixer, Cinema, Plasma, Reel, Work, Vault, objc.BlockSys, objc.DarwinBlockRuntime, ui.MacUnsafeHost, bloodcast.win.Services }
 
 pub fn library_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Movies/Bloodcast") }
 
@@ -128,4 +128,188 @@ pub fn show_pointer(shape: bloodcast.Shown) needs { Mac } {
         .Falling => Mac.corner(c, 12, 3)
         .Rising => Mac.corner(c, 9, 3)
     })
+}
+
+pub fn settings_file() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Library/Application Support/Bloodcast/settings.json") }
+
+@target(os: "macos")
+pub extern service Shelf {
+    @objc_class("NSOpenPanel") fn NSOpenPanel() -> Class
+    @objc("openPanel") fn open_panel(c: Class) -> Obj
+    @objc("setCanChooseDirectories:") fn panel_folders(p: Obj, on: bool)
+    @objc("setCanChooseFiles:") fn panel_files(p: Obj, on: bool)
+    @objc("setCanCreateDirectories:") fn panel_creates(p: Obj, on: bool)
+    @objc("setPrompt:") fn panel_prompt(p: Obj, word: Obj)
+    @objc("setDirectoryURL:") fn panel_start(p: Obj, url: Obj)
+    @objc("runModal") fn panel_run(p: Obj) -> i64
+    @objc("URL") fn panel_url(p: Obj) -> Obj
+    @objc("path") fn url_path(u: Obj) -> Obj
+    @objc_class("SCScreenshotManager") fn SCScreenshotManager() -> Class
+    @objc("captureSampleBufferWithFilter:configuration:completionHandler:")
+    fn screenshot(c: Class, filter: Obj, cfg: Obj, b: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @c_symbol("bloodcast_on_still") fn on_still_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+}
+
+pub fn choose_folder(start: str) -> Option<str> needs { Mac, Shelf } {
+    pooled() {
+        let panel = Shelf.open_panel(Shelf.NSOpenPanel())
+        Shelf.panel_folders(panel, true)
+        Shelf.panel_files(panel, false)
+        Shelf.panel_creates(panel, true)
+        Shelf.panel_prompt(panel, text("Choose"))
+        Shelf.panel_start(panel, file_url(start))
+        if Shelf.panel_run(panel) != 1 { return .None }
+        .Some(string_of(Shelf.url_path(Shelf.panel_url(panel))))
+    }
+}
+
+/// One picture asked for. `image` is written once by the background queue: `0` until it has answered,
+/// `1` when there is none, or else the retained pixel buffer.
+@derive(Copy) @repr(C)
+struct Still { id: u64, w: u64, h: u64, image: u64 }
+
+const NO_STILL: u64 = 1
+/// What the interface writes over `image` once the picture is its own.
+const TAKEN: u64 = 2
+
+/// `quit` is written by the interface, the rest before the queue starts.
+@derive(Copy) @repr(C)
+struct Batch { count: u64, stills: u64, quit: u64, finished: u64 }
+
+pub struct Stills {
+    priv ids: Vec<u32> = []
+    priv images: Vec<Obj> = []
+    priv batch: u64 = 0
+}
+
+pub fn Stills.none() -> Stills { Stills {} }
+
+pub fn Stills.has(s: Stills, id: u32) -> bool {
+    for i in 0..s.ids.len() { if s.ids[i] == id { return s.images[i] != NONE } }
+    false
+}
+
+/// The pixels a window of `w` by `h` points takes to fit in `wide` by `high`, keeping its shape.
+fn fitted(w: f64, h: f64, wide: u64, high: u64) -> (u64, u64) {
+    let k = std.num.min<f64>(wide.to_f64() / std.num.max<f64>(w, 1.0), high.to_f64() / std.num.max<f64>(h, 1.0))
+    (std.num.max<u64>(2, bloodcast.even(w * k)), std.num.max<u64>(2, bloodcast.even(h * k)))
+}
+
+fn Stills.collect(mut s: Stills) needs { Mac, std.Unsafe } {
+    if s.batch == 0 { return }
+    let batch = std.ffi.MutPtr.from_raw<Batch>(s.batch).read()
+    // Asked before the pictures are read, so that all of a finished batch is seen.
+    let over = Mac.sema_wait(Obj { raw: batch.finished }, 0) == 0
+    let stills = std.ffi.MutPtr.from_raw<Still>(batch.stills)
+    for i in 0..batch.count {
+        let still = stills.read_at(i)
+        if still.image == 0 || still.image == TAKEN { continue }
+        s.ids.push(still.id.to_u32())
+        s.images.push(if still.image == NO_STILL { NONE } else { Obj { raw: still.image } })
+        stills.write_at(i, Still { image: TAKEN, ..still })
+    }
+    if !over { return }
+    Mac.release(Obj { raw: batch.finished })
+    Mac.free(batch.stills)
+    Mac.free(s.batch)
+    s.batch = 0
+}
+
+fn Stills.keep(mut s: Stills, windows: Vec<bloodcast.Seen>) needs { Mac } {
+    let ids: Vec<u32> = []
+    let images: Vec<Obj> = []
+    for i in 0..s.ids.len() {
+        if (windows.find_index { w => w.id == s.ids[i] }) is .Some(_) {
+            ids.push(s.ids[i])
+            images.push(s.images[i])
+        } else if s.images[i] != NONE {
+            Mac.release(s.images[i])
+        }
+    }
+    s.ids = ids
+    s.images = images
+}
+
+pub fn Stills.turn(mut s: Stills, windows: Vec<bloodcast.Seen>, wide: u64, high: u64) needs { Mac, Shelf, Work, std.Unsafe } {
+    s.collect()
+    if s.ids.len() > 0 { s.keep(windows) }
+    if s.batch != 0 {
+        if windows.len() == 0 {
+            let cell = std.ffi.MutPtr.from_raw<Batch>(s.batch)
+            let batch = cell.read()
+            cell.write(Batch { quit: 1, ..batch })
+        }
+        return
+    }
+    let missing: Vec<Still> = []
+    for w in windows {
+        if s.ids.contains(w.id) { continue }
+        let (pw, ph) = fitted(w.spot.w, w.spot.h, wide, high)
+        missing.push(Still { id: w.id.to_u64(), w: pw, h: ph, image: 0 })
+    }
+    if missing.len() == 0 { return }
+    let stills = std.ffi.MutPtr.from_raw<Still>(Mac.calloc(missing.len(), std.mem.size_of<Still>()))
+    for i in 0..missing.len() { stills.write_at(i, missing[i]) }
+    let cell = std.ffi.MutPtr.from_raw<Batch>(Mac.calloc(1, std.mem.size_of<Batch>()))
+    cell.write(Batch { count: missing.len(), stills: stills.raw(), quit: 0, finished: Mac.sema_new(0).raw })
+    Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Shelf.on_still_ptr())
+    s.batch = cell.raw()
+}
+
+pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { ui.WindowHost, ui.MacUnsafeHost } {
+    for i in 0..s.ids.len() { if s.ids[i] == id && s.images[i] != NONE { bind(mut w, slot, s.images[i]) } }
+}
+
+/// The retained pixel buffer of one window as it looks now, or `NO_STILL`.
+fn shoot(content: Obj, still: Still) -> u64 needs { Mac, Shelf, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let list = Mac.windows(content)
+    for i in 0..Mac.count(list) {
+        let win = Mac.at(list, i)
+        if Mac.window_id(win).to_u64() != still.id { continue }
+        let filter = Mac.filter_window(Mac.alloc(Mac.SCContentFilter()), win)
+        defer Mac.release(filter)
+        let cfg = Mac.new(Mac.SCStreamConfiguration())
+        defer Mac.release(cfg)
+        Mac.cfg_width(cfg, still.w)
+        Mac.cfg_height(cfg, still.h)
+        Mac.cfg_cursor(cfg, false)
+        Mac.cfg_format(cfg, 0x42475241)
+        Mac.cfg_no_shadow(cfg, true)
+        let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
+        defer Mac.free(cell.raw())
+        let done = Mac.sema_new(0)
+        defer Mac.release(done)
+        let block = Mac.content_block() { sample, _ =>
+            if sample is .Some(b) && Mac.sample_image(b) is .Some(image) { cell.write(Mac.retain(image).raw) }
+            let _ = Mac.sema_signal(done)
+        }
+        defer objc.once_block_release(move block)
+        Shelf.screenshot(Shelf.SCScreenshotManager(), filter, cfg, block)
+        let _ = Mac.sema_wait(done, std.u64.MAX)
+        return if cell.read() == 0 { NO_STILL } else { cell.read() }
+    }
+    NO_STILL
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_still")
+pub fn on_still(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac, Shelf, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let cell = std.ffi.MutPtr.from_raw<Batch>(ctx.raw())
+        let batch = cell.read()
+        let stills = std.ffi.MutPtr.from_raw<Still>(batch.stills)
+        let pool = Mac.pool_push()
+        let content = try shareable()
+        for i in 0..batch.count {
+            let still = stills.read_at(i)
+            let image = match content {
+                .Ok(c) => if cell.read().quit == 0 { shoot(c, still) } else { NO_STILL }
+                .Err(_) => NO_STILL
+            }
+            stills.write_at(i, Still { image, ..still })
+        }
+        if content is .Ok(c) { Mac.release(c) }
+        Mac.pool_pop(pool)
+        let _ = Mac.sema_signal(Obj { raw: batch.finished })
+    }
 }

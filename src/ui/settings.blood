@@ -1,0 +1,171 @@
+/// What the app remembers between launches, and the folder recordings go to.
+namespace bloodcast
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    /// Where new recordings go. Empty means the default folder.
+    pub folder: str = ""
+    pub countdown: u64 = 3
+    /// The `id` of the microphone. Empty means the one the system uses.
+    pub mic: str = ""
+    pub mic_on: bool = false
+    pub sound_on: bool = false
+}
+
+/// The settings kept at `path`. A missing or broken file gives the defaults.
+pub fn Settings.load(path: str) -> Settings needs { std.sys.Fs } {
+    let waits: Vec<u64> = [0, 3, 5, 10]
+    let s = try { std.json.decode<Settings>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Settings {}
+    }
+    if (waits.find_index { n => n == s.countdown }) is .None { s.countdown = 3 }
+    s
+}
+
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(s)))?
+}
+
+/// The microphone to use among `mics`: the chosen one while it is plugged in, else the system's.
+fn Settings.mic_among(s: Settings, mics: Vec<Device>) -> str {
+    if (mics.find_index { m => m.id == s.mic }) is .Some(_) { s.mic.clone() } else { "" }
+}
+
+pub fn Settings.inputs(s: Settings, mics: Vec<Device>) -> Inputs {
+    Inputs { sound: s.sound_on, mic: if s.mic_on { .Some(s.mic_among(mics)) } else { .None } }
+}
+
+fn Settings.next_countdown(s: Settings) -> u64 {
+    match s.countdown {
+        0 => 3
+        3 => 5
+        5 => 10
+        _ => 0
+    }
+}
+
+/// Whether a file can be made in `folder`. Never creates the folder: a drive that was taken out stays out.
+fn writable(folder: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(folder) ?? false) { return false }
+    let probe = "$folder/.bloodcast-probe"
+    try {
+        std.sys.Fs.write(probe, [])?
+        std.sys.Fs.remove(probe)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Where the next recording goes: the chosen folder while it works, else `fallback`.
+fn Settings.root(s: Settings, fallback: str) -> str needs { std.sys.Fs } {
+    if !s.folder.is_empty() && writable(s.folder) { s.folder.clone() } else { fallback.clone() }
+}
+
+fn Settings.folder_lost(s: Settings) -> bool needs { std.sys.Fs } { !s.folder.is_empty() && !writable(s.folder) }
+
+/// A folder for a recording called `name` in `root` that holds none yet.
+fn fresh_cast(root: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(root, "$name.cast")
+    let n: u64 = 2
+    while (std.sys.Fs.exists(dir) ?? false) {
+        dir = std.path.join(root, "$name $n.cast")
+        n += 1
+    }
+    dir
+}
+
+/// The last two parts of a folder's path, cut from the front to `n` characters.
+fn folder_words(path: str, n: u64) -> str {
+    let parts = [p.clone() for p in path.split("/") if p.len() > 0]
+    let words = if parts.len() < 2 { path.clone() } else { "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}" }
+    let all: u64 = 0
+    for _ in words.chars() { all += 1 }
+    if all <= n { return words }
+    let out = "…"
+    let i: u64 = 0
+    for c in words.chars() {
+        if i + n > all { out.push_scalar(c) }
+        i += 1
+    }
+    out
+}
+
+/// Writes the settings down, where there is a file to write them to.
+fn State.keep(mut s: State) needs { std.sys.Fs } {
+    if s.settings_file.is_empty() { return }
+    try { s.settings.save(s.settings_file)? } catch { std.sys.IoError { .. } => { s.notice = "the settings could not be saved" } }
+}
+
+fn State.check_folder(mut s: State) needs { std.sys.Fs } { s.folder_lost = s.settings.folder_lost() }
+
+/// Takes `path` as the folder for new recordings.
+fn State.set_folder(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
+    s.settings.folder = if path == library_dir() { "" } else { path.clone() }
+    s.keep()
+    s.list_casts()
+}
+
+fn State.toggle_menu(mut s: State) needs { Native } {
+    if !(s.menu is .Shut) {
+        s.menu = .Shut
+        return
+    }
+    s.pick = .None
+    s.target = .None
+    s.tray = false
+    s.list_mics()
+    s.menu = .Rows
+}
+
+/// The microphones plugged in now. A tour names invented ones instead.
+fn State.list_mics(mut s: State) needs { Native } {
+    if !s.touring { s.mics = microphones() }
+}
+
+fn State.toggle_mic(mut s: State) needs { Native, std.sys.Fs } {
+    s.menu = .Shut
+    s.settings.mic_on = !s.settings.mic_on
+    s.close_ear()
+    s.notice = ""
+    s.keep()
+}
+
+fn State.toggle_sound(mut s: State) needs { std.sys.Fs } {
+    s.menu = .Shut
+    s.settings.sound_on = !s.settings.sound_on
+    s.keep()
+}
+
+/// Row `i` of the microphones: none first, then each one, or the system's when none is listed.
+fn State.pick_mic(mut s: State, i: u64) needs { Native, std.sys.Fs } {
+    s.close_ear()
+    s.notice = ""
+    s.settings.mic_on = i > 0
+    if i > 0 { s.settings.mic = if i <= s.mics.len() { s.mics[i - 1].id.clone() } else { "" } }
+    s.menu = .Rows
+    s.keep()
+}
+
+fn State.close_ear(mut s: State) needs { Native } {
+    let old: Option<Ear> = .None
+    std.mem.swap(mut old, mut s.ear)
+    if old is .Some(e) { e.close() }
+    s.ear_for = .None
+    s.level = 0.0
+}
+
+/// Keeps the microphone open while the bar shows it on, and reads how loud it is.
+fn State.listen(mut s: State) needs { Native } {
+    let want = s.bar_shows() && s.settings.mic_on && !s.touring
+    if !want {
+        if !s.touring && s.screen is .Home { s.close_ear() }
+        return
+    }
+    let mic = s.settings.mic_among(s.mics)
+    if s.ear_for != .Some(mic.clone()) {
+        s.close_ear()
+        s.ear_for = .Some(mic.clone())
+        try { s.ear = .Some(Ear.open(mic)?) } catch { Fault { why } => { s.notice = why.clone() } }
+    }
+    if s.ear is .Some(e) { s.level = e.level().to_f32() }
+}

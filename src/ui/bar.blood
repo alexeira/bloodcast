@@ -1,0 +1,341 @@
+/// The floating controls: the bar, the window pictures and the settings above it, and the recording bar.
+namespace bloodcast
+
+/// The 44 point buttons between the two separators. A camera button makes it four.
+const BAR_BUTTONS: f32 = 3.0
+pub const BAR_W: f32 = 446.0 + BAR_BUTTONS * 44.0
+const BAR_H: f32 = 60.0
+const BAR_ROUND: f32 = 14.0
+/// The right edge of the settings button, from the left edge of the bar. It is the last of the buttons.
+const GEAR_RIGHT: f32 = 312.6 + BAR_BUTTONS * 44.0
+/// Where the bar and the recording bar rest, from the foot of the main display.
+const BAR_FOOT: f32 = 96.0
+const UPDATE_H: f32 = 40.0
+const NOTICE_H: f32 = 34.0
+const ASK_H: f32 = 84.0
+const CAST_W: f32 = 172.0
+const CAST_H: f32 = 97.0
+const ROW_H: f32 = 145.0
+const THUMB_W: f32 = 132.0
+const THUMB_H: f32 = 80.0
+const THUMB_GAP: f32 = 12.0
+const STRIP_H: f32 = 153.0
+const MENU_W: f32 = 270.0
+const MENU_ROW: f32 = 38.0
+const HUD_W: f32 = 440.0
+const HUD_H: f32 = 60.0
+
+fn State.tells_of_update(s: State) -> bool { !s.tray && !(s.update.phase() is .Quiet) }
+
+fn State.warning(s: State) -> str {
+    if s.notice.len() > 0 { s.notice.clone() } else if s.folder_lost { "the save folder cannot be used. recording to Movies/Bloodcast." } else { "" }
+}
+
+pub fn State.bar_height(s: State) -> f32 {
+    let rows = ((s.thumb_count() + 2) / 3).to_f32()
+    let more = if !s.allowed { ASK_H } else if s.tray { if rows == 0.0 { 46.0 } else { 18.0 + rows * ROW_H } } else if s.warning().len() > 0 { NOTICE_H } else { 0.0 }
+    BAR_H + more + (if s.tells_of_update() { UPDATE_H } else { 0.0 })
+}
+
+fn State.strip_width(s: State) -> f32 {
+    let n = s.strip_count().to_f32()
+    30.0 + n * THUMB_W + std.f32.max(n - 1.0, 0.0) * THUMB_GAP
+}
+
+fn State.menu_height(s: State) -> f32 {
+    let rows = match s.menu {
+        .Mics => 1 + std.num.max<u64>(s.mics.len(), 1)
+        _ => 3
+    }
+    14.0 + rows.to_f32() * MENU_ROW
+}
+
+fn plate_style<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(VOID)), radius: BAR_ROUND, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true, pad })
+}
+
+fn gap<M>(mut v: ui.View<M>, key: str, w: f32) { v.spacer(key, .Fixed(w), .Fixed(1.0)) }
+
+fn rule<M>(mut v: ui.View<M>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(28.0), style: st })
+}
+
+/// The keys of whatever is being chosen, on every window that takes part in it.
+fn choosing_keys(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .Record)
+    if s.pick == .Some(.Window) {
+        v.key(.Left, ui.Mods {}, .Step(-1))
+        v.key(.Right, ui.Mods {}, .Step(1))
+    }
+}
+
+/// `2026-12-24 16.50.12 Safari` as its app and its day and time.
+fn cast_words(name: str) -> (str, str) {
+    if name.len() < 21 || !name.is_ascii() { return (name.clone(), "") }
+    ("${name[20..]}", "${name[5..10]} ${name[11..13]}:${name[14..16]}")
+}
+
+fn draw_tray(s: State, mut v: ui.View<Msg>) {
+    if s.casts.len() == 0 {
+        v.row("empty", ui.Box { h: .Fixed(46.0), align: .Center }) { v => say_in(mut v, "none", "nothing recorded yet.", 13.0, DIM) }
+        return
+    }
+    v.spacer("top", .Fill, .Fixed(18.0))
+    for row in 0..(s.thumb_count() + 2) / 3 {
+        v.row_at("r", row, ui.Box { h: .Fixed(ROW_H), gap: 11.0 }) { v =>
+            for i in row * 3..std.num.min<u64>(row * 3 + 3, s.thumb_count()) {
+                let hot = v.is_hovered(v.id_at("t", i))
+                let edge = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: if hot { 2.0 } else { 1.0 }, border: .Some(rgb(if hot { RED } else { LINE })) })
+                let (name, day) = cast_words(s.casts[i].name)
+                v.col_at("t", i, ui.Box { w: .Fixed(CAST_W), gap: 4.0 }) { v =>
+                    v.on_click(.Open(i))
+                    v.stack("p", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H) }) { v =>
+                        if i < s.thumbs { picture(mut v, "i", S_THUMB + i.to_u32(), CAST_W, CAST_H) }
+                        v.rect("e", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H), style: if i < s.thumbs { v.style(ui.Style { border_w: if hot { 2.0 } else { 1.0 }, border: .Some(rgb(if hot { RED } else { LINE })) }) } else { edge } })
+                    }
+                    say_in(mut v, "n", cut(name, 24), 11.0, if hot { WHITE } else { SOFT })
+                    say_in(mut v, "d", if hot { "open" } else { day.clone() }, 11.0, if hot { RED } else { DIM })
+                }
+            }
+        }
+    }
+}
+
+fn draw_update(u: Updates, mut v: ui.View<Msg>) {
+    let version = if u.release() is .Some(r) { r.version.clone() } else { "" }
+    v.row("update", ui.Box { h: .Fixed(UPDATE_H), align: .Center, gap: 14.0, pad: ui.Insets { left: 19.0, top: 12.0, right: 19.0, bottom: 0.0 } }) { v =>
+        match u.phase() {
+            .Found => {
+                say_in(mut v, "what", "${cut(version, 16)} is out", 13.0, WHITE)
+                link(mut v, "news", "what is new ↗", 13.0, DIM, .News)
+                v.space()
+                link(mut v, "go", "update", 13.0, RED, .Update)
+            }
+            .Installing => say_in(mut v, "what", "updating to ${cut(version, 16)}. it will open again.", 13.0, SOFT)
+            .Installed => say_in(mut v, "what", "updated. opening again.", 13.0, SOFT)
+            .Failed(why) => {
+                say_in(mut v, "what", cut(why, 50), 13.0, ERROR)
+                v.space()
+                link(mut v, "go", "try again", 13.0, RED, .Update)
+            }
+            .Quiet => {}
+        }
+    }
+}
+
+/// The controls the app opens with: close, what to record, what to hear, and the recordings.
+fn draw_bar(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets.zero())
+    v.col("bar", ui.Box { h: .Fill, style: plate }) { v =>
+        if s.tells_of_update() { draw_update(s.update, mut v) }
+        let side = ui.Insets.xy(19.0, 0.0)
+        if !s.allowed {
+            v.col("ask", ui.Box { h: .Fixed(ASK_H), justify: .End, gap: 6.0, pad: side }) { v =>
+                say_in(mut v, "why", "macOS has not let bloodcast see the screen.", 13.0, WHITE)
+                v.row("how", ui.Box { align: .Center, gap: 10.0 }) { v =>
+                    say_in(mut v, "how", "allow it, then open the app again.", 13.0, DIM)
+                    link(mut v, "go", "System Settings ↗", 13.0, RED, .Allow)
+                }
+            }
+        } else if s.tray {
+            v.col("tray", ui.Box { pad: side }) { v => draw_tray(s, mut v) }
+        } else if s.warning().len() > 0 {
+            v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: .End, pad: side }) { v => say_in(mut v, "n", cut(s.warning(), 68), 13.0, ERROR) }
+        }
+        v.row("row", ui.Box { h: .Fixed(BAR_H - 2.0), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
+            close_button(mut v, "quit", .Quit)
+            gap(mut v, "g1", 6.0)
+            rule(mut v, "r1")
+            gap(mut v, "g2", 14.0)
+            picture(mut v, "mark", S_MARK, 30.0, 30.0)
+            gap(mut v, "g3", 18.0)
+            tab(mut v, "screen", "SCREEN", s.pick == .Some(.Display), .Choose(.Display), 40.0)
+            gap(mut v, "g4", 18.0)
+            tab(mut v, "window", "WINDOW", s.pick == .Some(.Window), .Choose(.Window), 40.0)
+            gap(mut v, "g5", 18.0)
+            tab(mut v, "area", "AREA", s.pick == .Some(.Area), .Choose(.Area), 40.0)
+            gap(mut v, "g6", 18.0)
+            rule(mut v, "r2")
+            gap(mut v, "g7", 18.0)
+            input_button(mut v, "mic", .Mic, s.settings.mic_on, if s.ear is .Some(_) || s.touring { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic)
+            input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound)
+            icon_button(mut v, "settings", .Gear, !(s.menu is .Shut), .Settings)
+            gap(mut v, "g8", 18.0)
+            rule(mut v, "r3")
+            gap(mut v, "g9", 18.0)
+            tab(mut v, "casts", "RECORDINGS", s.tray, .Tray, 40.0)
+        }
+    }
+    choosing_keys(s, mut v)
+}
+
+/// The size a window of `w` by `h` points takes inside its thumbnail.
+fn thumb_fit(w: f64, h: f64) -> (f32, f32) {
+    let k = std.num.min<f64>(THUMB_W.to_f64() / std.num.max<f64>(w, 1.0), THUMB_H.to_f64() / std.num.max<f64>(h, 1.0))
+    ((w * k).to_f32(), (h * k).to_f32())
+}
+
+/// Hovering a picture chooses its window as a click does, and the wheel moves the strip.
+fn thumb_input(mut v: ui.View<Msg>, i: u64) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } | .Move => .Send(.Thumb(i))
+            .Wheel { dx, dy, .. } => .Send(.Scroll(dx + dy))
+            _ => .Pass
+        }
+    }
+}
+
+fn draw_strip(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 0.0 })
+    let first = s.strip_start()
+    let chosen = s.chosen_window()
+    v.col("strip", ui.Box { h: .Fill, style: plate }) { v =>
+        v.row("thumbs", ui.Box { gap: THUMB_GAP }) { v =>
+            for i in first..first + s.strip_count() {
+                let w = s.windows[i]
+                let on = chosen == .Some(i)
+                let hot = v.hover_within(v.id_at("t", i - first))
+                let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on || hot { RED } else { LINE })) })
+                let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)) })
+                v.col_at("t", i - first, ui.Box { w: .Fixed(THUMB_W), h: .Fixed(123.0) }) { v =>
+                    v.stack("p", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H) }) { v =>
+                        v.rect("bg", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H), style: ground })
+                        if s.touring || s.stills.has(w.id) {
+                            let (pw, ph) = thumb_fit(w.spot.w, w.spot.h)
+                            v.col("fit", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H), align: .Center, justify: .Center }) { v =>
+                                picture(mut v, "i", S_WINDOW + (i - first).to_u32(), pw, ph)
+                            }
+                        }
+                        v.rect("edge", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H), style: frame })
+                    }
+                    v.spacer("x", .Fill, .Fixed(6.0))
+                    v.row("n", ui.Box { h: .Fixed(19.0), align: .Center }) { v => say_in(mut v, "t", cut(w.name, 17), 12.0, if on || hot { WHITE } else { SOFT }) }
+                    v.row("s", ui.Box { h: .Fixed(18.0), align: .Center }) { v => say_in(mut v, "t", "${w.spot.w.to_u64()}×${w.spot.h.to_u64()}", 11.0, MUTED) }
+                    thumb_input(mut v, i)
+                }
+                thumb_input(mut v, i)
+            }
+        }
+        if s.windows.len() > s.strip_count() {
+            let all = s.strip_width() - 30.0
+            let each = all / s.windows.len().to_f32()
+            v.spacer("y", .Fill, .Fixed(6.0))
+            v.row("more", ui.Box { h: .Fixed(2.0) }) { v =>
+                gap(mut v, "before", each * first.to_f32())
+                let st = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+                v.rect("here", ui.Box { w: .Fixed(each * s.strip_count().to_f32()), h: .Fixed(2.0), style: st })
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => .Send(.Scroll(dx + dy))
+            _ => .Pass
+        }
+    }
+    choosing_keys(s, mut v)
+}
+
+fn menu_row(mut v: ui.View<Msg>, i: u64, label: str, value: str, dot: bool, move msg: Msg) {
+    let hot = v.hover_within(v.id_at("row", i))
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(rgb(HOVER)) })
+    v.row_at("row", i, ui.Box { h: .Fixed(MENU_ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { v =>
+        v.on_click(move msg)
+        say_in(mut v, "l", label, 13.0, if hot || dot { WHITE } else { SOFT })
+        v.space()
+        say_in(mut v, "v", value, 13.0, MUTED)
+        if dot {
+            let red = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 3.0 })
+            v.rect("on", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: red })
+        }
+    }
+}
+
+/// The settings: where to save, how long to wait, and which microphone.
+fn draw_menu(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets.all(7.0))
+    v.col("menu", ui.Box { h: .Fill, style: plate }) { v =>
+        if s.menu is .Mics {
+            menu_row(mut v, 0, "none", "", !s.settings.mic_on, .PickMic(0))
+            let mic = s.settings.mic_among(s.mics)
+            if s.mics.len() == 0 { menu_row(mut v, 1, "system default", "", s.settings.mic_on, .PickMic(1)) }
+            for i in 0..s.mics.len() {
+                let now = s.settings.mic_on && (s.mics[i].id == mic || mic.is_empty() && i == 0)
+                menu_row(mut v, i + 1, cut(s.mics[i].name, 26), "", now, .PickMic(i + 1))
+            }
+        } else {
+            menu_row(mut v, 0, "Save to", folder_words(if s.settings.folder.is_empty() || s.folder_lost { "Movies/Bloodcast" } else { s.settings.folder }, 20), false, .Folder)
+            menu_row(mut v, 1, "Countdown", "${s.settings.countdown} s", false, .Countdown)
+            menu_row(mut v, 2, "Microphone", s.mic_words(), false, .Mics)
+        }
+    }
+    choosing_keys(s, mut v)
+}
+
+fn State.mic_words(s: State) -> str {
+    if !s.settings.mic_on { return "none" }
+    let mic = s.settings.mic_among(s.mics)
+    for i in 0..s.mics.len() {
+        if s.mics[i].id == mic || mic.is_empty() && i == 0 { return cut(s.mics[i].name, 15) }
+    }
+    "system default"
+}
+
+/// `m:ss`
+fn minutes(t: f64) -> str {
+    let all = clamp(t, 0.0, 359999.0).to_u64()
+    "${all / 60}:${if all % 60 < 10 { "0" } else { "" }}${all % 60}"
+}
+
+/// How loud it is: red over hatching.
+fn meter<M>(mut v: ui.View<M>, key: str, level: f32) {
+    let (w, h): (f32, f32) = (74.0, 9.0)
+    let full = w * ui.clamp01(level)
+    v.canvas_static(key, ui.Size { w, h }) { c =>
+        c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+        for i in 0..18u64 {
+            let x = i.to_f32() * 5.0
+            if x - h < full { continue }
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x - h, h), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x3a3836) })
+        }
+        if full > 0.5 { c.line(ui.canvas.Pt.new(0.0, h / 2.0), ui.canvas.Pt.new(full, h / 2.0), ui.canvas.StrokeStyle { width: h, ink: rgb(RED) }) }
+        c.clear_clip()
+    }
+}
+
+/// The dot that beats while frames are being kept.
+fn dot<M>(mut v: ui.View<M>, key: str, strength: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(RED, strength)), radius: 5.0 })
+    v.rect(key, ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: st })
+}
+
+fn draw_hud(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets { left: 23.0, top: 0.0, right: 11.0, bottom: 0.0 })
+    let held = s.held
+    v.row("hud", ui.Box { h: .Fill, align: .Center, style: plate }) { v =>
+        let counting = s.screen is .Counting
+        // Stepped, so that a beat does not make a new style every frame.
+        let beat = if s.calm { 1.0 } else { (std.f64.round((0.675 + 0.325 * std.f64.cos(s.time * 4.488)) * 16.0) / 16.0).to_f32() }
+        dot(mut v, "dot", if counting || held { 0.35 } else { beat })
+        gap(mut v, "g1", 18.0)
+        v.row("time", ui.Box { w: .Fixed(52.0), align: .Center }) { v =>
+            say_in(mut v, "t", if counting { "${s.count}" } else { minutes(s.elapsed) }, 17.0, if held { SOFT } else { WHITE })
+        }
+        if counting {
+            v.space()
+            stamp_button(mut v, "stop", "CANCEL", 14.0, true, .Stop, 74.0, 36.0)
+        } else {
+            gap(mut v, "g2", 18.0)
+            meter(mut v, "level", if held { 0.0 } else { s.level })
+            gap(mut v, "g3", 18.0)
+            icon_button(mut v, "pause", if held { .Play } else { .Pause }, held, .Pause)
+            if s.sure is .Some((.Again, _)) { sure_button(mut v, "again", .Again) } else { icon_button(mut v, "again", .Redo, false, .Again) }
+            if s.sure is .Some((.Discard, _)) { sure_button(mut v, "bin", .Discard) } else { icon_button(mut v, "bin", .Bin, false, .Discard) }
+            gap(mut v, "g4", 18.0)
+            stamp_button(mut v, "stop", "STOP", 14.0, true, .Stop, 66.0, 36.0)
+        }
+    }
+}

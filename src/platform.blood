@@ -27,6 +27,7 @@ pub fn main() -> u8 {
                 let _ = bloodcast.mac.should_close(bloodcast.mac.NONE, bloodcast.mac.Mac.sel(c"x"), bloodcast.mac.NONE)
                 bloodcast.mac.on_render(std.ffi.Ptr.null())
                 bloodcast.mac.on_errand(std.ffi.Ptr.null())
+                bloodcast.mac.on_still(std.ffi.Ptr.null())
             }
             command_line()
         }
@@ -49,6 +50,14 @@ pub fn library_dir() -> str needs { std.sys.Env } {
 }
 pub fn asset_dir() -> str needs { Native, std.sys.Fs } {
     if std.os.target() is .Windows { "assets" } else { bloodcast.mac.asset_dir() }
+}
+/// Where the settings are kept between launches.
+pub fn settings_file() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { bloodcast.win.settings_file() } else { bloodcast.mac.settings_file() }
+}
+/// The system's own dialog for a folder, starting at `start`. Waits for the answer; nothing means it was cancelled.
+pub fn choose_folder(start: str) -> Option<str> needs { Native } {
+    if std.os.target() is .Windows { .None } else { bloodcast.mac.choose_folder(start) }
 }
 
 /// The displays and ordinary app windows that can be recorded, displays first.
@@ -86,13 +95,32 @@ pub fn microphones() -> Vec<Device> needs { Native } {
     if std.os.target() is .Windows { [] } else { bloodcast.mac.microphones() }
 }
 
+/// Small still pictures of windows, for choosing one. They are taken away from the interface thread.
+pub struct Stills { priv mac: bloodcast.mac.Stills = bloodcast.mac.Stills.none() }
+
+/// Collects the pictures that have arrived and asks for those missing among `windows`, each to fit
+/// in `wide` by `high` pixels. An empty list lets every picture go.
+pub fn Stills.turn(mut s: Stills, windows: Vec<Seen>, wide: u64, high: u64) needs { Native } {
+    if std.os.target() is .Windows { return }
+    s.mac.turn(windows, wide, high)
+}
+pub fn Stills.has(s: Stills, id: u32) -> bool { s.mac.has(id) }
+/// Binds the picture of window `id` to an image slot of `w`, once there is one.
+pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { Native, ui.WindowHost } { s.mac.show(mut w, slot, id) }
+
 /// Listens to a microphone to show its level before recording. Nothing is kept.
 pub struct Ear { priv mac: bloodcast.mac.Ear }
 
-pub fn Ear.open(mic: str) -> Ear needs { Native } fails { Fault } { Ear { mac: bloodcast.mac.Ear.open(mic)? } }
+pub fn Ear.open(mic: str) -> Ear needs { Native } fails { Fault } {
+    if std.os.target() is .Windows { fail Fault { why: "microphones are not on Windows yet" } }
+    Ear { mac: bloodcast.mac.Ear.open(mic)? }
+}
 /// `0..1`.
-pub fn Ear.level(e: Ear) -> f64 needs { Native } { e.mac.level() }
-pub fn Ear.close(e: Ear) needs { Native } { e.mac.close() }
+pub fn Ear.level(e: Ear) -> f64 needs { Native } { if std.os.target() is .Windows { 0.0 } else { e.mac.level() } }
+pub fn Ear.close(e: Ear) needs { Native } {
+    if std.os.target() is .Windows { return }
+    e.mac.close()
+}
 
 /// Holds the recorder of the system it runs on and nothing in the other list.
 pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str }
