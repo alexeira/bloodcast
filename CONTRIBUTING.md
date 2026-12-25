@@ -5,7 +5,7 @@ things to move.
 
 ## Reporting a bug
 
-Open an issue with what you did, what happened and what you expected. The version of macOS, the chip and the number
+Open an issue with what you did, what happened and what you expected. The version of the system, the chip or graphics card and the number
 of displays matter more than they look: most of what breaks here depends on them.
 
 **A recording shows your screen.** Look at every frame before attaching one, and prefer a recording made for the
@@ -21,7 +21,7 @@ project weighs a change against:
 - **Rendering stays at the speed of the video encoder.** A change to `export.blood`, `gpu.blood` or `shader.blood`
   comes with its time before and after.
 - **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that Blood does not ship.
-- **It stays on the Mac.** No account and no telemetry. The look for updates is the only connection there will be.
+- **It stays on your computer.** No account and no telemetry. The look for updates is the only connection there will be.
 
 ## Setting up
 

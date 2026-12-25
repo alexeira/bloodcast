@@ -7,10 +7,13 @@ commit. Only the latest version gets fixes.
 ## What it does with your data
 
 - It records only between the countdown and the stop, and only what you pointed at.
-- Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`. They are not encrypted.
+- It opens the camera and the microphone only while their switches are on.
+- Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`, `Videos\Bloodcast` on Windows, or the
+  folder you choose. They are not encrypted.
 - It does not read the keyboard: only its own shortcuts.
-- The app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
-  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none.
+- The Mac app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
+  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none, and neither
+  does the app for Windows.
 
 ## Updates
 
@@ -21,7 +24,8 @@ A version that is not newer is never installed.
 
 ## Known limits
 
-- Builds have no Apple certificate and are not notarized. Build it yourself, or trust whoever gave you the build.
-- Opening a recording folder that someone else made runs their file through Apple's video decoder and this project's
+- Builds have no Apple certificate and are not notarized, and the one for Windows is not signed at all. Build it yourself,
+  or trust whoever gave you the build.
+- Opening a recording folder that someone else made runs their file through the system's video decoder and this project's
   JSON reader. Treat it like any file from a stranger.
-- It is written in Blood, whose ownership checker is itself pre-alpha, and it calls macOS through unsafe bindings.
+- It is written in Blood, whose ownership checker is itself pre-alpha, and it calls macOS and Windows through unsafe bindings.

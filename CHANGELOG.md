@@ -2,6 +2,9 @@
 
 ## 0.3.0-alpha
 
+- The first version for Windows, in `Bloodcast-windows.zip`: records a screen, a window or an area with sound, a
+  microphone and a camera, and has the same editor and render. Experimental: it has only been tried on one PC with an
+  NVIDIA card, it is not signed and it does not update itself.
 - Records a camera beside the screen, the Mac's own or an iPhone, in a file of its own. You see yourself in a round
   picture on the desktop that you can drag from corner to corner, and that is not in the recording.
 - Blood fills the picture while the camera starts. When it gives none, it says why and what to do about it.

@@ -2,12 +2,13 @@
 
 # Bloodcast
 
-A native screen recorder for macOS that moves the camera for you, written in [Blood](https://blood-lang.org).
+A native screen recorder for macOS and Windows that moves the camera for you, written in [Blood](https://blood-lang.org).
 Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer.
 
 > [!WARNING]
 > **Early alpha.** Blood itself is pre-alpha and changes without notice, and so will this. It has only been
-> tried on a couple of Macs, with one display each. Keep the original of anything you cannot record twice.
+> tried on a couple of Macs and one Windows PC, with one display each. Keep the original of anything you cannot
+> record twice.
 
 ![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
 
@@ -15,14 +16,17 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 
 - **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
 - **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
-- **Records you too.** Your camera, a microphone and the sound of the Mac, each in a file of its own, so all of it can
+- **Records you too.** Your camera, a microphone and the sound of the computer, each in a file of its own, so all of it can
   still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
-- **Stays on your Mac.** No account and no telemetry. The app you download asks GitHub once a day whether there is a
-  newer version, and you can [turn that off](#updates). The one you build never connects to anything.
+- **Stays on your computer.** No account and no telemetry. On the Mac the app you download asks GitHub once a day
+  whether there is a newer version, and you can [turn that off](#updates). The one for Windows, and the one you build,
+  never connect to anything.
 
 ## Try it
+
+### On a Mac
 
 It needs Apple Silicon and macOS 15 or later. In a terminal:
 
@@ -41,10 +45,21 @@ System Settings → Privacy & Security → Open Anyway.
 macOS asks for the screen recording permission the first time. Allow it, then open the app again. It asks for the
 camera and the microphone only when you turn them on.
 
+### On Windows
+
+The first version for Windows, and the least tried: so far on one PC with Windows 11 and an NVIDIA card. It is meant for
+64-bit Windows 11.
+
+Download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
+extract all of it and open `Bloodcast.exe`. It is not signed, so Windows may warn about an unknown publisher: More info →
+Run anyway. It does not update itself yet.
+
+If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/issues) which graphics card it has.
+
 ### Updates
 
-When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
-the app before anything is replaced. To stop looking for them:
+On the Mac, when there is a newer version the bar says so, and one click installs it. Every update is checked against a
+key inside the app before anything is replaced. To stop looking for them:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
@@ -52,7 +67,7 @@ defaults write dev.bloodcast.app SkipUpdateCheck -bool true
 
 ### Build it yourself
 
-With [Blood](https://github.com/anomalyco/blood) installed:
+With [Blood](https://github.com/anomalyco/blood) installed, on a Mac:
 
 ```sh
 git clone https://github.com/alexeira/bloodcast && cd bloodcast
@@ -66,14 +81,19 @@ allow it once more:
 tccutil reset ScreenCapture dev.bloodcast.app
 ```
 
+On Windows it also takes LLVM, PowerShell 7 and Visual Studio's C++ build tools. Then `scripts\windows-app.ps1` leaves the
+app in `dist\windows`.
+
 ## Use it
+
+On Windows, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
 | Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
 | Record | press the drop, or Return |
-| Stop | Shift Cmd 2 anywhere, or the timer |
-| Record your camera, a microphone, the Mac's sound | their switches on the bar. The settings beside them choose which, the countdown and the save folder |
+| Stop | Shift Cmd 2 anywhere, or STOP |
+| Record your camera, a microphone, the computer's sound | their switches on the bar. The settings beside them choose which, the countdown and the save folder |
 | Pause, start again, throw away | beside the timer. The last two ask first |
 | Move the bar | drag its six dots. A double click on them sends it back |
 | Open an earlier recording | RECORDINGS on the bar |
@@ -117,13 +137,14 @@ and Metal directly, and their counterparts on Windows. Windows and text come fro
 | `src/recording.blood`, `src/stage.blood` | what a recording holds, and where it lands on the canvas |
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
-| `src/win/` | the same for Windows, unfinished |
+| `src/win/` | the same for Windows, with Direct3D and Media Foundation |
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
-| `install.sh`, `scripts/disk-image.sh` | the two ways to install it |
+| `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |
+| `scripts/windows-app.ps1` | the app for Windows, in a zip |
 
 Every file shares the namespace `bloodcast`: folders sort the code and mean nothing to the compiler. Tests sit beside
 what they test.
@@ -136,8 +157,7 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Cuts in the middle, captions, an app notarized by Apple. A Windows version is being written: `src/win/` already records
-and renders, and nothing of it is released yet.
+Cuts in the middle, captions, an app notarized by Apple, a signed one for Windows that updates itself, Linux.
 
 ## Contributing
 
