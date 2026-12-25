@@ -1,0 +1,258 @@
+/// The compositor in HLSL, a line by line translation of `src/mac/shader.blood`, compiled when it is first needed.
+namespace bloodcast.win
+
+pub const SHADER: str = r##"
+cbuffer Frame : register(b0) {
+    float out_w, out_h, src_w, src_h;
+    float card_x, card_y, card_w, card_h;
+    float was_x, was_y, was_w, was_h;
+    float cur_x, cur_y, cur_w, cur_h;
+    float cwas_x, cwas_y, cur_alpha, radius;
+    float shadow, splash_x, splash_y, splash;
+    float splash_size, background, seed, has_video;
+};
+
+Texture2D<float> luma : register(t0);
+Texture2D<float2> chroma : register(t1);
+Texture2D<float4> back : register(t2);
+Texture2D<float4> cursor : register(t3);
+SamplerState bilinear : register(s0);
+SamplerState sprite : register(s1);
+RWTexture2D<unorm float4> out_rgb : register(u0);
+RWTexture2D<unorm float> out_y : register(u1);
+RWTexture2D<unorm float2> out_c : register(u2);
+RWTexture2D<float4> out_back : register(u3);
+
+float hash(float2 p) {
+    float3 q = frac(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return frac((q.x + q.y) * q.z);
+}
+
+float noise(float2 p) {
+    float2 i = floor(p), f = frac(p);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return lerp(lerp(hash(i), hash(i + float2(1, 0)), f.x), lerp(hash(i + float2(0, 1)), hash(i + 1.0), f.x), f.y);
+}
+
+float fbm(float2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) { s += a * noise(p); p = mul(p, float2x2(1.6, 1.2, -1.2, 1.6)); a *= 0.5; }
+    return s;
+}
+
+float rounded(float2 p, float2 center, float2 half_size, float r) {
+    float2 q = abs(p - center) - half_size + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Printed ink: a staggered grid of dots that grow with `tone`.
+float halftone(float2 px, float pitch, float tone) {
+    float2x2 turn = float2x2(0.866, 0.5, -0.5, 0.866);
+    float2 g = mul(px, turn) / pitch;
+    float2 cell = frac(g) - 0.5;
+    float r = sqrt(clamp(tone, 0.0, 1.0)) * 0.72;
+    return smoothstep(r + 0.09, r - 0.09, length(cell));
+}
+
+static const float3 VOID_INK = float3(0.0392, 0.0392, 0.0392);
+static const float3 RED = float3(0.8627, 0.1216, 0.2275);
+static const float3 DEEP = float3(0.227, 0.024, 0.055);
+static const float3 BONE = float3(0.929, 0.925, 0.906);
+
+float3 backdrop(float2 px, float2 size, int kind) {
+    float unit = size.y / 1080.0;
+    if (size.y > size.x) { unit = size.x / 1080.0; }
+    float2 p = px / unit;
+    float2 uv = px / size;
+    float2 c = (px - 0.5 * size) / min(size.x, size.y);
+    float grain = hash(floor(p) + 7.0) - 0.5;
+    if (kind == 0) {
+        float2 a = uv - float2(0.02, 0.12), b = uv - float2(0.95, 1.0);
+        float glow = exp(-6.0 * dot(a, a)) + 0.35 * exp(-9.0 * dot(b, b));
+        return VOID_INK + RED * glow * 0.30 * (0.75 + 0.5 * fbm(c * 3.0)) + grain * 0.012;
+    }
+    if (kind == 1) {
+        float2 q = float2(fbm(c * 1.7 + 3.1), fbm(c * 1.7 + 9.7));
+        float h = fbm(c * 1.5 + 2.6 * q);
+        float e = 0.012;
+        float hx = fbm((c + float2(e, 0)) * 1.5 + 2.6 * q) - h, hy = fbm((c + float2(0, e)) * 1.5 + 2.6 * q) - h;
+        float3 n = normalize(float3(-hx * 26.0, -hy * 26.0, 1.0));
+        float facing = max(dot(n, normalize(float3(-0.5, -0.65, 0.6))), 0.0);
+        float gloss = pow(max(dot(n, normalize(float3(-0.35, -0.5, 1.0))), 0.0), 42.0);
+        return lerp(DEEP * 0.55, RED * 0.92, smoothstep(0.15, 0.95, facing)) + float3(1.0, 0.78, 0.76) * gloss * 0.42 + grain * 0.015;
+    }
+    if (kind == 2) {
+        float tone = smoothstep(1.15, 0.0, length((uv - float2(0.12, 1.05)) * float2(0.9, 1.1))) * (0.72 + 0.5 * fbm(c * 2.4 + 5.0));
+        return lerp(VOID_INK, RED, halftone(p, 11.0, tone * 0.86));
+    }
+    if (kind == 3) {
+        float fibre = fbm(c * float2(40.0, 9.0)) - 0.5;
+        float speck = step(0.9985, hash(floor(p / 2.0) + 31.0));
+        return BONE + fibre * 0.030 + grain * 0.022 - speck * float3(0.10, 0.42, 0.38);
+    }
+    if (kind == 4) {
+        float k = clamp(0.5 + dot(c, float2(0.55, 0.62)), 0.0, 1.0);
+        return lerp(RED * 1.02, DEEP, smoothstep(0.0, 1.0, k + 0.16 * (fbm(c * 2.0) - 0.5))) + grain * 0.016;
+    }
+    float stripe = smoothstep(0.34, 0.46, abs(frac((p.x + p.y) / 13.0) - 0.5) * 2.0 * 0.62);
+    float fade = 0.55 + 0.45 * smoothstep(0.9, 0.0, length(c));
+    return lerp(VOID_INK, float3(0.175, 0.175, 0.175), stripe * fade);
+}
+
+[numthreads(16, 16, 1)]
+void paint_backdrop(uint3 id : SV_DispatchThreadID) {
+    out_back[id.xy] = float4(saturate(backdrop(float2(id.xy) + 0.5, float2(out_w, out_h), int(background))), 1.0);
+}
+
+float3 to_rgb(float y, float2 c) {
+    float l = (y - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 u = (c - 128.0 / 255.0) * (255.0 / 224.0);
+    return float3(l + 1.5748 * u.y, l - 0.1873 * u.x - 0.4681 * u.y, l + 1.8556 * u.x);
+}
+
+float read_luma(float2 uv) { return luma.SampleLevel(bilinear, uv, 0.0); }
+
+// Catmull-Rom in nine bilinear reads: keeps text crisp when the camera moves in.
+float sharp(float2 uv, float2 size) {
+    float2 p = uv * size, mid = floor(p - 0.5) + 0.5, f = p - mid;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w = w1 + w2;
+    float2 a = (mid - 1.0) / size, b = (mid + w2 / w) / size, c = (mid + 2.0) / size;
+    float s = 0.0;
+    s += read_luma(float2(b.x, a.y)) * w.x * w0.y;
+    s += read_luma(float2(a.x, b.y)) * w0.x * w.y;
+    s += read_luma(b) * w.x * w.y;
+    s += read_luma(float2(c.x, b.y)) * w3.x * w.y;
+    s += read_luma(float2(b.x, c.y)) * w.x * w3.y;
+    s += read_luma(a) * w0.x * w0.y;
+    s += read_luma(float2(c.x, a.y)) * w3.x * w0.y;
+    s += read_luma(float2(a.x, c.y)) * w0.x * w3.y;
+    s += read_luma(c) * w3.x * w3.y;
+    return s;
+}
+
+float3 recording(float2 px) {
+    float2 src = float2(src_w, src_h), size = float2(card_w, card_h);
+    float2 uv = (px - float2(card_x, card_y)) / size;
+    float2 old = (px - float2(was_x, was_y)) / float2(was_w, was_h);
+    float travel = length((uv - old) * size);
+    if (travel > 1.2) {
+        int n = min(int(travel * 0.5) + 2, 14);
+        float jitter = hash(px + seed) - 0.5;
+        float y = 0.0;
+        float2 c = float2(0.0, 0.0);
+        for (int i = 0; i < n; i++) {
+            float2 at = lerp(uv, old, (float(i) + 0.5 + jitter) / float(n));
+            y += read_luma(at);
+            c += chroma.SampleLevel(bilinear, at, 0.0);
+        }
+        return to_rgb(y / float(n), c / float(n));
+    }
+    float scale = card_w / src_w;
+    float2 c = chroma.SampleLevel(bilinear, uv, 0.0);
+    if (scale > 1.02) { return to_rgb(sharp(uv, src), c); }
+    if (scale > 0.98) { return to_rgb(read_luma(uv), c); }
+    // Each bilinear read averages two source pixels across, so this many cover one output pixel.
+    int n = min(int(ceil(0.5 / scale)) + 1, 5);
+    float y = 0.0;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+        y += read_luma(uv + ((float2(i, j) + 0.5) / float(n) - 0.5) / size);
+    }
+    return to_rgb(y / float(n * n), c);
+}
+
+float3 compose(float2 px) {
+    float2 half_size = 0.5 * float2(card_w, card_h);
+    float2 center = float2(card_x, card_y) + half_size;
+    float edge = rounded(px, center, half_size, radius);
+    float cover = has_video * saturate(0.5 - edge);
+    float3 rgb = float3(0.0, 0.0, 0.0);
+    if (cover < 1.0) {
+        rgb = back.Load(int3(int2(px), 0)).rgb;
+        if (shadow > 0.0) {
+            float reach = min(out_w, out_h) * 0.055;
+            float wide_edge = rounded(px, center + float2(0, reach * 0.42), half_size, radius + reach * 0.2);
+            float close_edge = rounded(px, center + float2(0, reach * 0.06), half_size, radius);
+            float k = 0.52 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(close_edge, 0.0) / (reach * 0.10));
+            rgb *= 1.0 - saturate(k * shadow);
+        }
+    }
+    if (cover > 0.0) { rgb = lerp(rgb, recording(px), cover); }
+
+    if (splash >= 0.0) {
+        float2 d = px - float2(splash_x, splash_y);
+        float t = saturate(splash / 0.55), grown = 1.0 - pow(abs(1.0 - t), 3.0), reach_of = splash_size;
+        float r = length(d);
+        if (r < reach_of * 1.5) {
+            float ring = smoothstep(reach_of * 0.16 * (1.0 - t) + 0.8, 0.0, abs(r - reach_of * (0.18 + 0.66 * grown)));
+            float ink = ring * (1.0 - t);
+            float a = atan2(d.y, d.x) / 6.2832 * 7.0;
+            float drop_at = (floor(a) + 0.5) / 7.0 * 6.2832, spin = hash(float2(floor(a), 3.0));
+            float2 bead = float2(cos(drop_at), sin(drop_at)) * reach_of * (0.25 + (0.62 + 0.4 * spin) * grown);
+            ink = max(ink, smoothstep(0.8, -0.8, length(d - bead) - reach_of * (0.075 + 0.05 * spin) * (1.0 - t * t)));
+            rgb = lerp(rgb, RED, ink * 0.95);
+        }
+    }
+
+    if (cur_alpha > 0.0) {
+        float2 at = float2(cur_x, cur_y), size = float2(cur_w, cur_h), was = float2(cwas_x, cwas_y);
+        float2 lo = min(at, was) - 1.0, hi = max(at, was) + size + 1.0;
+        if (all(px > lo) && all(px < hi)) {
+            uint pixels_wide, pixels_high;
+            cursor.GetDimensions(pixels_wide, pixels_high);
+            float lod = log2(float(pixels_wide) / size.x);
+            int n = clamp(int(length(at - was) * 0.4) + 1, 1, 10);
+            float4 ink = float4(0.0, 0.0, 0.0, 0.0);
+            for (int i = 0; i < n; i++) {
+                float2 o = lerp(at, was, (float(i) + 0.5) / float(n) - 0.5 / float(n));
+                ink += cursor.SampleLevel(sprite, (px - o) / size, max(lod - 0.35, 0.0));
+            }
+            ink *= cur_alpha / float(n);
+            rgb = rgb * (1.0 - ink.a) + ink.rgb;
+        }
+    }
+    return saturate(rgb);
+}
+
+[numthreads(16, 16, 1)]
+void to_bgra(uint3 id : SV_DispatchThreadID) {
+    out_rgb[id.xy] = float4(compose(float2(id.xy) + 0.5), 1.0);
+}
+
+float luma_of(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
+
+void write_block(uint2 id, float3 rgb[4]) {
+    float3 sum = float3(0.0, 0.0, 0.0);
+    for (uint i = 0; i < 4; i++) {
+        sum += rgb[i];
+        out_y[id * 2 + uint2(i & 1, i >> 1)] = (16.0 + 219.0 * luma_of(rgb[i])) / 255.0;
+    }
+    sum *= 0.25;
+    float y = luma_of(sum);
+    out_c[id] = (128.0 + 224.0 * float2((sum.b - y) / 1.8556, (sum.r - y) / 1.5748)) / 255.0;
+}
+
+[numthreads(16, 16, 1)]
+void to_nv12(uint3 id : SV_DispatchThreadID) {
+    float3 rgb[4];
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = id.xy * 2 + uint2(i & 1, i >> 1);
+        rgb[i] = compose(float2(at) + 0.5);
+    }
+    write_block(id.xy, rgb);
+}
+
+// A captured BGRA picture into the recording's NV12. `src_w` and `src_h` are how much of it the source still covers.
+[numthreads(16, 16, 1)]
+void capture_to_nv12(uint3 id : SV_DispatchThreadID) {
+    float3 rgb[4];
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = id.xy * 2 + uint2(i & 1, i >> 1);
+        rgb[i] = float3(0.0, 0.0, 0.0);
+        if (at.x < uint(src_w) && at.y < uint(src_h)) { rgb[i] = back.Load(int3(at, 0)).rgb; }
+    }
+    write_block(id.xy, rgb);
+}
+"##

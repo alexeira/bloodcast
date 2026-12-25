@@ -1,0 +1,168 @@
+/// Draws one frame of the edit on the graphics card, and turns a captured picture into the encoder's planes.
+namespace bloodcast.win
+
+@derive(Copy)
+struct Sprite { image: Image, w: f64, h: f64 }
+
+@derive(Copy, Eq)
+struct Backdrop { kind: u64 = 99, w: u64 = 0, h: u64 = 0 }
+
+/// Where a frame is drawn: an RGBA picture, or the two planes of an NV12 sample.
+@derive(Copy)
+pub enum Target {
+    Rgb { write: u64 }
+    Planar { luma: u64, chroma: u64 }
+}
+
+pub struct Renderer {
+    pub gpu: Gpu
+    priv bgra: u64
+    priv nv12: u64
+    priv paint: u64
+    priv constants: u64
+    priv bilinear: u64
+    priv sprite: u64
+    priv backdrop: Image = Image {}
+    priv backdrop_key: Backdrop = Backdrop {}
+    priv blank: Image
+    priv sprites: Vec<Sprite> = []
+}
+
+pub fn Renderer.new(gpu: Gpu) -> Renderer needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let zero = block(4)
+    defer Kernel.free(zero)
+    let blank = image(gpu, 1, 1, RGBA8, false)?
+    update(gpu, blank.texture, zero, 4)
+    Renderer {
+        gpu
+        bgra: shader(gpu, SHADER, c"to_bgra")?, nv12: shader(gpu, SHADER, c"to_nv12")?
+        paint: shader(gpu, SHADER, c"paint_backdrop")?
+        constants: constants(gpu, std.mem.size_of<bloodcast.Uniforms>())?
+        bilinear: sampler(gpu, false)?, sprite: sampler(gpu, true)?
+        blank
+    }
+}
+
+/// Loads the pointer images of `take` from its folder.
+pub fn Renderer.load_cursors(mut r: Renderer, take: bloodcast.Take, dir: str) needs { Dx, Com, Kernel, std.Unsafe } {
+    r.release_sprites()
+    for i in 0..take.cursors.len() {
+        let c = take.cursors[i]
+        let loaded = load_png(r.gpu, "$dir/cursor-$i.png") catch { bloodcast.Fault { .. } => r.blank }
+        r.sprites.push(Sprite { image: loaded, w: c.w, h: c.h })
+    }
+}
+
+fn Renderer.release_sprites(mut r: Renderer) needs { Com, std.Unsafe } {
+    for s in r.sprites { if s.image.texture != r.blank.texture { release_image(s.image) } }
+    r.sprites.clear()
+}
+
+fn load_png(gpu: Gpu, path: str) -> Image needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let (pixels, w, h) = read_png(path)?
+    defer Kernel.free(pixels)
+    mipmapped(gpu, pixels, w, h)?
+}
+
+pub fn Renderer.close(mut r: Renderer) needs { Com, std.Unsafe } {
+    r.release_sprites()
+    release_image(r.blank)
+    release_image(r.backdrop)
+    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite] { release(s) }
+}
+
+/// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
+/// 68 outputs, 70 samplers, 71 constant buffers.
+fn bind(context: u64, slot: u64, first: u64, objects: [u64; 4], count: u64) needs { Com, Kernel, std.Unsafe } {
+    let list = block(32)
+    for i in 0..4u64 { poke64(list + i * 8, objects[i]) }
+    let at = method(context, slot)
+    let _ = if slot == 68 { Com.i4(at, context, first, count, list, 0) } else { Com.i3(at, context, first, count, list) }
+    Kernel.free(list)
+}
+
+fn dispatch(context: u64, pipe: u64, w: u64, h: u64) needs { Com, std.Unsafe } {
+    let _ = Com.i3(method(context, 69), context, pipe, 0, 0)
+    let _ = Com.i3(method(context, 41), context, (w + 15) / 16, (h + 15) / 16, 1)
+}
+
+fn constant_values(gpu: Gpu, buffer: u64, u: bloodcast.Uniforms) needs { Com, Kernel, std.Unsafe } {
+    let at = block(std.mem.size_of<bloodcast.Uniforms>())
+    std.ffi.MutPtr.from_raw<bloodcast.Uniforms>(at).write(u)
+    update(gpu, buffer, at, 0)
+    Kernel.free(at)
+}
+
+/// Unbinds everything, or a picture written by one pass could not be read by the next.
+fn Renderer.unbind(r: Renderer) needs { Com, Kernel, std.Unsafe } {
+    bind(r.gpu.context, 68, 0, [0; 4], 4)
+    bind(r.gpu.context, 67, 0, [0; 4], 4)
+}
+
+/// Draws `u` into `target`, `w` by `h`. `video` is the recording's frame, or `.None` for the backdrop alone.
+pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: u64, h: u64, u: bloodcast.Uniforms, cursor: u64)
+    needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let context = r.gpu.context
+    let shown = u
+    let (luma, chroma) = match video {
+        .Some(p) => (p.luma, p.chroma)
+        .None => {
+            shown.has_video = 0.0
+            (r.blank.read, r.blank.read)
+        }
+    }
+    constant_values(r.gpu, r.constants, shown)
+    bind(context, 71, 0, [r.constants, 0, 0, 0], 1)
+    bind(context, 70, 0, [r.bilinear, r.sprite, 0, 0], 2)
+    let key = Backdrop { kind: u.background.to_u64(), w, h }
+    if r.backdrop_key != key {
+        release_image(r.backdrop)
+        r.backdrop = image(r.gpu, w, h, RGBA16F, true)?
+        r.backdrop_key = key
+        bind(context, 68, 3, [r.backdrop.write, 0, 0, 0], 1)
+        dispatch(context, r.paint, w, h)
+        r.unbind()
+    }
+    let sprite = if cursor < r.sprites.len() { r.sprites[cursor].image.read } else { r.blank.read }
+    bind(context, 67, 0, [luma, chroma, r.backdrop.read, sprite], 4)
+    match target {
+        .Rgb { write } => {
+            bind(context, 68, 0, [write, 0, 0, 0], 1)
+            dispatch(context, r.bgra, w, h)
+        }
+        .Planar { luma, chroma } => {
+            bind(context, 68, 1, [luma, chroma, 0, 0], 2)
+            dispatch(context, r.nv12, w / 2, h / 2)
+        }
+    }
+    r.unbind()
+}
+
+/// Turns captured pictures into the planes the encoder takes.
+pub struct Converter {
+    priv gpu: Gpu
+    priv pipe: u64
+    priv constants: u64
+}
+
+pub fn Converter.new(gpu: Gpu) -> Converter needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    Converter { gpu, pipe: shader(gpu, SHADER, c"capture_to_nv12")?, constants: constants(gpu, std.mem.size_of<bloodcast.Uniforms>())? }
+}
+
+/// Turns the BGRA picture `source` into NV12 planes, black beyond the `valid` part.
+pub fn Converter.convert(c: Converter, source: Image, valid: (u64, u64), target: Target) needs { Com, Kernel, std.Unsafe } {
+    let .Planar { luma, chroma } = target else { return }
+    let context = c.gpu.context
+    constant_values(c.gpu, c.constants, bloodcast.Uniforms { src_w: valid.0.to_f32(), src_h: valid.1.to_f32() })
+    bind(context, 71, 0, [c.constants, 0, 0, 0], 1)
+    bind(context, 67, 2, [source.read, 0, 0, 0], 1)
+    bind(context, 68, 1, [luma, chroma, 0, 0], 2)
+    dispatch(context, c.pipe, source.w / 2, source.h / 2)
+    bind(context, 68, 1, [0; 4], 2)
+    bind(context, 67, 2, [0; 4], 1)
+}
+
+pub fn Converter.close(c: Converter) needs { Com, std.Unsafe } {
+    release(c.pipe)
+    release(c.constants)
+}

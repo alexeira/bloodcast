@@ -1,0 +1,219 @@
+/// Renders a project to a movie with the decoder, compositor and encoder of the graphics card.
+///
+/// The encoder's pool of frames is what keeps the loop from running ahead of it. As on the Mac, a frame
+/// that would repeat the last one is not encoded again; the last one is simply shown for longer.
+namespace bloodcast.win
+
+/// A repeated frame is written at least this often, in seconds, so players can seek.
+const LONGEST_HOLD: f64 = 0.5
+
+/// Frame `i`, at `frame / fps` seconds, in 100 ns units.
+pub fn frame_ticks(frame: u64, fps: u64) -> i64 { (frame * 10_000_000 / fps).to_i64() }
+
+fn free_frame(movie: Movie) -> FreeFrame needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    for _ in 0..5000u64 {
+        if movie.frame()? is .Some(f) { return f }
+        Kernel.sleep(1)
+    }
+    fail bloodcast.Fault { why: "the encoder stopped" }
+}
+
+fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
+    needs { Services, Graphics, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short)
+    let poses = p.poses()
+    let r = Renderer.new(gpu)?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let reader = Reader.open(gpu, dir, p.take.w, p.take.h, p.from)?
+    defer reader.close()
+    let bits = w * h * how.fps / 10
+    let movie = Movie.open(gpu, out, Format {
+        w, h, fps: how.fps, codec: how.codec
+        bits: if how.codec is .H264 { bits * 3 / 2 } else { bits }
+        keyframes: how.fps * 2
+    })?
+    defer movie.close()
+    let clock = Stopwatch.new(gpu)?
+    defer clock.close()
+
+    let step = 1.0 / how.fps.to_f64()
+    let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = bloodcast.Rendered { frames: count }
+    let last = bloodcast.Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    for i in 0..count {
+        let t = p.from + i.to_f64() * step
+        let (shot, fresh) = reader.at(t)?
+        let pose = bloodcast.pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        if how.skip && !fresh && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
+        let blank = free_frame(movie)?
+        clock.start()
+        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor)?
+        clock.stop()
+        movie.submit(blank, frame_ticks(i, how.fps))?
+        made.written += 1
+        share.write(i.to_f64() / count.to_f64())
+        if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }
+    }
+    movie.finish(frame_ticks(count, how.fps))?
+    made.gpu = clock.total()
+    say_error("encoder: ${movie.encoder()}\n")
+    made
+}
+
+fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, Graphics, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let r = Renderer.new(gpu)?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let reader = Reader.open(gpu, dir, p.take.w, p.take.h, t)?
+    defer reader.close()
+    let (shot, _) = reader.at(t)?
+    let (u, cursor) = p.frame(p.poses(), t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let target = image(gpu, w, h, RGBA8, true)?
+    defer release_image(target)
+    let clock = Stopwatch.new(gpu)?
+    defer clock.close()
+    clock.start()
+    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor)?
+    clock.stop()
+    let took = clock.total()
+    save(gpu, target, out)?
+    took
+}
+
+/// Reads an RGBA picture back from the graphics card and writes it as a PNG.
+fn save(gpu: Gpu, picture: Image, path: str) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let (w, h) = (picture.w, picture.h)
+    let copy = readable(gpu, w, h, RGBA8)?
+    defer release(copy)
+    let _ = Com.i2(method(gpu.context, 47), gpu.context, copy, picture.texture)
+    let mapped = block(16)
+    defer Kernel.free(mapped)
+    let for_reading: u64 = 1
+    check(Com.i5(method(gpu.context, 14), gpu.context, copy, 0, for_reading, 0, mapped), "read the frame")?
+    let rows = peek64(mapped)
+    let pitch = peek32(mapped + 8).to_u64()
+    let pixels = Kernel.calloc(w * h, 3)
+    defer Kernel.free(pixels)
+    for y in 0..h {
+        for x in 0..w {
+            let rgba = peek32(rows + y * pitch + x * 4)
+            let at = pixels + (y * w + x) * 3
+            poke8(at, ((rgba >> 16) & 255).to_u8())
+            poke8(at + 1, ((rgba >> 8) & 255).to_u8())
+            poke8(at + 2, (rgba & 255).to_u8())
+        }
+    }
+    let _ = Com.i2(method(gpu.context, 15), gpu.context, copy, 0)
+    write_png(path, pixels, w, h, BGR_PIXELS, 3)?
+}
+
+/// One frame or one movie to render, as the thread is told.
+@derive(std.Json)
+struct Errand { project: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, still: bool = false, t: f64 = 0.0, w: u64 = 0, h: u64 = 0 }
+
+@derive(std.Json)
+struct Report { failed: str = "", frames: u64 = 0, written: u64 = 0, gpu: f64 = 0.0 }
+
+/// Shared with the render thread. `share` is read while it runs; the report only after it has ended.
+@derive(Copy) @repr(C)
+struct Desk {
+    errand: u64
+    errand_len: u64
+    report: u64
+    report_len: u64
+    share: u64
+    cancel: u64
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_render")
+fn render_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services, Graphics } {
+            let desk = std.ffi.MutPtr.from_raw<Desk>(at)
+            let d = desk.read()
+            let report = try {
+                let e = std.json.decode<Errand>(kept(d.errand, d.errand_len))?
+                if e.still {
+                    Report { gpu: still_now(e.project, e.dir, e.t, e.w, e.h, e.out)? }
+                } else {
+                    let made = render_now(e.project, e.dir, e.out, e.how, d.cancel, std.ffi.MutPtr.from_raw<f64>(d.share)) catch {
+                        bloodcast.Fault { why } => {
+                            // Half a movie is worth nothing.
+                            let path = wide(e.out)
+                            let _ = Kernel.delete_file(path)
+                            Kernel.free(path)
+                            fail bloodcast.Fault { why: why.clone() }
+                        }
+                    }
+                    Report { frames: made.frames, written: made.written, gpu: made.gpu }
+                }
+            } catch {
+                bloodcast.Fault { why } => Report { failed: why.clone() }
+                std.json.Bad { .. } => Report { failed: "the project could not be read" }
+            }
+            let done = desk.read()
+            let (out, length) = keep(std.json.encode(report))
+            done.report = out
+            done.report_len = length
+            desk.write(done)
+        }
+    }
+    0
+}
+
+/// Runs an errand on its own thread, telling `tick` how far it is, and cancels it when `tick` says so.
+fn on_thread(e: Errand, tick: f64 -> bool) -> Report needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (errand, errand_len) = keep(std.json.encode(e))
+    let desk = std.ffi.MutPtr.from_raw<Desk>(Kernel.calloc(1, std.mem.size_of<Desk>()))
+    let share = std.ffi.MutPtr.from_raw<f64>(Kernel.calloc(1, 8))
+    let cancel = Kernel.create_event(0, 1, 0, 0)
+    desk.write(Desk { errand, errand_len, report: 0, report_len: 0, share: share.raw(), cancel })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.render(), desk.raw(), 0, mut id)
+    if thread == 0 { fail bloodcast.Fault { why: "could not start rendering" } }
+    while Kernel.wait(thread, 20) != 0 {
+        if !tick(share.read()) {
+            let _ = Kernel.set_event(cancel)
+        }
+    }
+    let d = desk.read()
+    let text = kept(d.report, d.report_len)
+    let _ = Kernel.close(thread)
+    let _ = Kernel.close(cancel)
+    Kernel.free(d.errand)
+    Kernel.free(d.report)
+    Kernel.free(share.raw())
+    Kernel.free(desk.raw())
+    let report = std.json.decode<Report>(text) catch { std.json.Bad { .. } => fail bloodcast.Fault { why: "the render ended without a result" } }
+    if !report.failed.is_empty() { fail bloodcast.Fault { why: report.failed.clone() } }
+    report
+}
+
+/// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
+/// `tick` gets the share done and answers whether to carry on.
+pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let report = on_thread(Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how }, tick)?
+    let _ = tick(1.0)
+    bloodcast.Rendered { frames: report.frames, written: report.written, gpu: report.gpu }
+}
+
+/// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
+pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let errand = Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how: bloodcast.Render {}, still: true, t, w, h }
+    on_thread(errand, { _ => true })?.gpu
+}

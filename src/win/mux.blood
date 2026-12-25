@@ -1,0 +1,235 @@
+/// Writes NV12 textures to an MP4 through Media Foundation, which picks the hardware encoder.
+namespace bloodcast.win
+
+@target(os: "windows")
+pub shareable extern service Mf {
+    fn startup(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn device_manager(mut token: u32, mut out: u64) -> i32 = "MFCreateDXGIDeviceManager";
+    fn attributes(mut out: u64, size: u32) -> i32 = "MFCreateAttributes";
+    fn media_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    fn sample_allocator(iid: u64, mut out: u64) -> i32 = "MFCreateVideoSampleAllocatorEx";
+    fn sink_writer(url: u64, stream: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSinkWriterFromURL";
+    fn source_reader(url: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSourceReaderFromURL";
+}
+
+const VIDEO: str = "73646976-0000-0010-8000-00AA00389B71"
+pub const NV12_VIDEO: str = "3231564E-0000-0010-8000-00AA00389B71"
+const H264_VIDEO: str = "34363248-0000-0010-8000-00AA00389B71"
+const HEVC_VIDEO: str = "43564548-0000-0010-8000-00AA00389B71"
+const MAJOR_TYPE: str = "48EBA18E-F8C9-4687-BF11-0A74C9F96A8F"
+const SUBTYPE: str = "F7E34C9A-42E8-4714-B74B-CB29D72C35E5"
+const BITRATE: str = "20332624-FB0D-4D9E-BD0D-CBF6786C102E"
+const INTERLACE: str = "E2724BB8-E676-4806-B4B2-A8D6EFB44CCD"
+const FRAME_SIZE: str = "1652C33D-D6B2-4012-B834-72030849A37D"
+const FRAME_RATE: str = "C459A2E8-3D2C-4E44-B132-FEE5156C7BB0"
+const PIXEL_ASPECT: str = "C6376A1E-8D0A-4027-BE45-6D9A0AD39BB6"
+const YUV_MATRIX: str = "3E23D450-2C75-4D25-A00E-B91670D12327"
+const NOMINAL_RANGE: str = "C21B8EE5-B956-4071-8DAF-325EDF5CAB11"
+const PRIMARIES: str = "DBFBE4D7-0740-4EE0-8192-850AB0E21935"
+const TRANSFER: str = "5FB0FCE9-BE5C-4935-A811-EC838F8EED93"
+const PROFILE: str = "AD76A80B-2D5C-4E0B-B375-64E520137036"
+const DISABLE_THROTTLING: str = "08B845D8-2B74-4AFE-9D53-BE16D2D5AE4F"
+const BIND_FLAGS: str = "EACF97AD-065C-4408-BEE3-FDCBFD128BE2"
+const B_FRAMES: str = "8d390aac-dc5c-4200-b57f-814d04babab2"
+const KEYFRAME_EVERY: str = "95f31b26-95a4-41aa-9303-246a7fc6eef1"
+const RATE_CONTROL: str = "1c0608e9-370c-4710-8a58-cb6181c42423"
+
+/// What a movie is made of.
+@derive(Copy)
+pub struct Format {
+    pub w: u64
+    pub h: u64
+    pub fps: u64
+    pub codec: bloodcast.Codec
+    /// Average bits a second.
+    pub bits: u64
+    /// Frames from one key frame to the next.
+    pub keyframes: u64
+}
+
+/// A free NV12 texture of the encoder's pool.
+@derive(Copy)
+pub struct FreeFrame {
+    pub sample: u64
+    pub luma: u64
+    pub chroma: u64
+}
+
+pub struct Movie {
+    priv writer: u64
+    priv stream: u64
+    priv allocator: u64
+    priv gpu: Gpu
+    /// The sample held back until the next one says how long it lasts, or 0.
+    priv pending: u64 = 0
+    priv pending_at: i64 = 0
+    pub written: u64 = 0
+}
+
+/// A progressive video type of `subtype`, with nothing else said yet.
+pub fn video_type(subtype: str) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let kind: u64 = 0
+    check(Mf.media_type(mut kind), "describe the video")?
+    set_guid(kind, MAJOR_TYPE, VIDEO)?
+    set_guid(kind, SUBTYPE, subtype)?
+    kind
+}
+
+/// BT.709 in video range, as the compositor writes it.
+fn described(subtype: str, f: Format) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let kind = video_type(subtype)?
+    set_u32(kind, INTERLACE, 2)?
+    set_u64(kind, FRAME_SIZE, (f.w << 32) | f.h)?
+    set_u64(kind, FRAME_RATE, (f.fps << 32) | 1)?
+    set_u64(kind, PIXEL_ASPECT, (1u64 << 32) | 1)?
+    set_u32(kind, YUV_MATRIX, 1)?
+    set_u32(kind, NOMINAL_RANGE, 2)?
+    set_u32(kind, PRIMARIES, 2)?
+    set_u32(kind, TRANSFER, 5)?
+    kind
+}
+
+pub fn Movie.open(gpu: Gpu, path: str, f: Format) -> Movie needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 3), "create the movie")?
+    defer release(options)
+    set_u32(options, "A634A91C-822B-41B9-A494-4DE4643612B0", 1)?
+    set_unknown(options, "EC822DA2-E1E9-4B29-A0D8-563C719F5269", gpu.manager)?
+    set_u32(options, DISABLE_THROTTLING, 1)?
+    let url = wide(path)
+    defer Kernel.free(url)
+    let writer: u64 = 0
+    check(Mf.sink_writer(url, 0, options, mut writer), "create $path")?
+
+    let output = described(if f.codec is .H264 { H264_VIDEO } else { HEVC_VIDEO }, f)?
+    defer release(output)
+    set_u32(output, BITRATE, f.bits)?
+    set_u32(output, PROFILE, if f.codec is .H264 { 100 } else { 1 })?
+    let stream: u64 = 0
+    check(Com.o1(method(writer, 3), writer, output, mut stream), "set up the encoder")?
+
+    let input = described(NV12_VIDEO, f)?
+    defer release(input)
+    let encoding: u64 = 0
+    check(Mf.attributes(mut encoding, 3), "set up the encoder")?
+    defer release(encoding)
+    let unconstrained_variable_rate: u64 = 2
+    set_u32(encoding, RATE_CONTROL, unconstrained_variable_rate)?
+    set_u32(encoding, B_FRAMES, 0)?
+    set_u32(encoding, KEYFRAME_EVERY, f.keyframes)?
+    check(Com.i3(method(writer, 4), writer, stream, input, encoding), "start the encoder at ${f.w}×${f.h}")?
+    check(Com.i0(method(writer, 5), writer), "start the encoder")?
+
+    let interface = guid("545b3a48-3283-4f62-866f-a62d8f598f9f")
+    let allocator: u64 = 0
+    let made = Mf.sample_allocator(interface, mut allocator)
+    Kernel.free(interface)
+    check(made, "make room for the frames")?
+    check(Com.i1(method(allocator, 3), allocator, gpu.manager), "make room for the frames")?
+    let surface: u64 = 0
+    check(Mf.attributes(mut surface, 1), "make room for the frames")?
+    defer release(surface)
+    set_u32(surface, BIND_FLAGS, BIND_UNORDERED.to_u64())?
+    check(Com.i4(method(allocator, 7), allocator, 2, 8, surface, input), "make room for the frames")?
+    Movie { writer, stream, allocator, gpu }
+}
+
+/// A free frame to draw on, or nothing while the encoder holds them all.
+pub fn Movie.frame(m: Movie) -> Option<FreeFrame> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let sample: u64 = 0
+    let allocated = Com.o0(method(m.allocator, 6), m.allocator, mut sample)
+    let none_free: u32 = 0xC00D4A3E
+    if allocated.cast_unsigned() == none_free { return .None }
+    check(allocated, "make room for a frame")?
+    let (buffer, texture, slice) = texture_of(sample)?
+    let description = block(44)
+    let _ = Com.i1(method(texture, 10), texture, description)
+    let slices = peek32(description + 12)
+    Kernel.free(description)
+    let luma = write_view(m.gpu, texture, R8, slice.to_u32(), slices)?
+    let chroma = write_view(m.gpu, texture, RG8, slice.to_u32(), slices)?
+    let flat = query(buffer, "7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB")?
+    let out = block(4)
+    let measured = Com.i1(method(flat, 7), flat, out)
+    let length = peek32(out).to_u64()
+    Kernel.free(out)
+    release(flat)
+    check(measured, "measure a frame")?
+    check(Com.i1(method(buffer, 6), buffer, length), "measure a frame")?
+    release(texture)
+    release(buffer)
+    .Some(FreeFrame { sample, luma, chroma })
+}
+
+fn Movie.write_pending(mut m: Movie, until: i64) needs { Com, std.Unsafe } fails { bloodcast.Fault } {
+    if m.pending == 0 { return }
+    let sample = m.pending
+    check(Com.i1(method(sample, 36), sample, m.pending_at.cast_unsigned()), "time a frame")?
+    check(Com.i1(method(sample, 38), sample, (until - m.pending_at).cast_unsigned()), "time a frame")?
+    check(Com.i2(method(m.writer, 6), m.writer, m.stream, sample), "encode a frame")?
+    release(sample)
+    m.pending = 0
+    m.written += 1
+}
+
+/// Shows the drawn frame from `at`, in 100 ns units, until the next one.
+pub fn Movie.submit(mut m: Movie, f: FreeFrame, at: i64) needs { Com, std.Unsafe } fails { bloodcast.Fault } {
+    release(f.luma)
+    release(f.chroma)
+    m.write_pending(at)?
+    m.pending = f.sample
+    m.pending_at = at
+}
+
+/// Writes the last frame, held until `end`, and completes the file.
+pub fn Movie.finish(mut m: Movie, end: i64) needs { Com, std.Unsafe } fails { bloodcast.Fault } {
+    m.write_pending(end)?
+    check(Com.i0(method(m.writer, 11), m.writer), "finish the movie")?
+}
+
+pub fn Movie.close(m: Movie) needs { Com, std.Unsafe } {
+    release(m.pending)
+    release(m.writer)
+    release(m.allocator)
+}
+
+/// The name of the encoder Media Foundation chose, and whether it is the graphics card's.
+pub fn Movie.encoder(m: Movie) -> str needs { Dx, Com, Kernel, std.Unsafe } {
+    let names: str = "unknown"
+    let extended = query(m.writer, "588d72ab-5bc1-496a-8714-b70617141b25") catch { bloodcast.Fault { .. } => 0 }
+    if extended == 0 { return names }
+    defer release(extended)
+    for index in 0..8u64 {
+        let category = block(16)
+        let transform: u64 = 0
+        let found = Com.o3(method(extended, 14), extended, m.stream, index, category, mut transform)
+        Kernel.free(category)
+        if found < 0 { break }
+        let described: u64 = 0
+        if Com.o0(method(transform, 8), transform, mut described) >= 0 {
+            let name = attribute_text(described, "314FFBAE-5B41-4C95-9C19-4E7D586FACE3")
+            let hardware = attribute_text(described, "2FB866AC-B078-4942-AB6C-003D05CDA674")
+            if name.len() > 0 { names = if hardware.len() > 0 { "$name (hardware)" } else { name.clone() } }
+            release(described)
+        }
+        release(transform)
+    }
+    names
+}
+
+fn attribute_text(attributes: u64, key: str) -> str needs { Dx, Com, Kernel, std.Unsafe } {
+    let id = guid(key)
+    let cells = block(16)
+    let result = Com.i3(method(attributes, 13), attributes, id, cells, cells + 8)
+    let text = if result >= 0 {
+        let at = peek64(cells)
+        let text = utf8_of(at)
+        Dx.task_free(at)
+        text
+    } else {
+        ""
+    }
+    Kernel.free(cells)
+    Kernel.free(id)
+    text
+}

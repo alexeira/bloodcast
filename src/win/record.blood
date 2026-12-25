@@ -1,0 +1,365 @@
+/// Records a display or a window to a movie, and the pointer beside it.
+///
+/// The whole recording lives on a thread of its own, which takes its order and leaves its result as
+/// JSON. Frames go from the capture to the encoder without leaving the graphics card. Frames and
+/// pointer are timed by the performance counter, which is what lines them up.
+namespace bloodcast.win
+
+const FRAMES_PER_SECOND: u64 = 60
+const FRAME_TICKS: i64 = 166_667
+/// How long past the end to wait for frames drawn before it.
+const LATE_FRAME_MARGIN: i64 = 1_000_000
+const POLL_TICKS: i64 = 83_333
+
+@derive(std.Json)
+struct Order { dir: str, name: str, kind: bloodcast.SourceKind, id: u32, x: f64, y: f64, w: f64, h: f64 }
+
+@derive(std.Json)
+struct Outcome {
+    failed: str = ""
+    take: Option<bloodcast.Take> = .None
+    stop_at: f64 = 0.0
+    stop_lasts: f64 = 0.0
+}
+
+/// Shared with the recording thread. It writes before it signals `ready` or ends, and is read only after.
+@derive(Copy) @repr(C)
+struct Cell {
+    order: u64
+    order_len: u64
+    outcome: u64
+    outcome_len: u64
+    ready: u64
+    stop: u64
+    started_ns: i64
+    running: u64
+}
+
+pub struct Recorder { priv cell: std.ffi.MutPtr<Cell>, priv thread: u64, pub started_ns: i64 }
+
+/// Whether a frame `at` ticks into the recording is due, keeping 60 a second from a faster
+/// source; `due` is the next slot and moves on when the answer is yes.
+pub fn take_frame(mut due: i64, at: i64) -> bool {
+    if at + FRAME_TICKS / 2 < due { return false }
+    due += FRAME_TICKS
+    if due < at { due = at + FRAME_TICKS }
+    true
+}
+
+/// The longest time the picture stopped because the recording could not take what the screen did: the
+/// encoder had no room, or the loop came back too late. The capture is silent while nothing moves,
+/// so silence alone says nothing. Times are in ticks from the first frame.
+@derive(Copy)
+pub struct Holes { shown: i64 = 0, looked: i64 = 0, late: i64 = 0, away: i64 = 0, missing: bool = false, pub at: i64 = 0, pub lasts: i64 = 0 }
+
+/// Notes a look into the capture's pool. It holds three frames, so coming later than that may have cost some.
+pub fn Holes.look(mut h: Holes, now: i64) {
+    if h.looked != 0 && now - h.looked > 3 * FRAME_TICKS {
+        h.late = now
+        h.away = now - h.looked
+    }
+    h.looked = now
+}
+
+pub fn Holes.miss(mut h: Holes) { h.missing = true }
+
+fn Holes.stopped(mut h: Holes, lasts: i64) {
+    if lasts > h.lasts {
+        h.at = h.shown
+        h.lasts = lasts
+    }
+}
+
+/// Notes that the movie shows the screen as it is at `at`, and returns the frames a late look cost before it.
+pub fn Holes.show(mut h: Holes, at: i64) -> u64 {
+    if h.missing { h.stopped(at - h.shown) }
+    let lost: u64 = 0
+    if h.late != 0 {
+        // Frames that waited in the pool are older than the late look: the hole comes after them.
+        let held = std.num.min<i64>(at - h.shown, h.away)
+        lost = std.num.max<i64>(0, (held + FRAME_TICKS / 2) / FRAME_TICKS - 1).to_u64()
+        if lost > 0 { h.stopped(held) }
+        if at >= h.late { h.late = 0 }
+    }
+    h.missing = false
+    h.shown = at
+    lost
+}
+
+/// What the capture reads and how its pixels map to the recording and the screen.
+@derive(Copy)
+struct Aim {
+    grab: Grab
+    /// Where the recording starts inside the captured picture.
+    left: u64
+    top: u64
+    w: u64
+    h: u64
+    /// The recorded part of the screen, in pixels.
+    on: Rect
+    scale: f64
+    window: u64
+}
+
+fn even(pixels: u64) -> u64 { pixels / 2 * 2 }
+
+fn aim_of(o: Order) -> Aim needs { Dx, Com, User, Kernel, Callbacks, std.Unsafe } fails { bloodcast.Fault } {
+    let gone = bloodcast.Fault { why: "${o.name} is no longer on screen" }
+    if o.kind is .Window {
+        let window = handle_of(o.id)
+        if User.is_visible(window) == 0 { fail gone.clone() }
+        let item = open_item(.Window { handle: window })?
+        let (w, h) = (even(item.w), even(item.h))
+        release(item.handle)
+        return Aim { grab: .Window { handle: window }, left: 0, top: 0, w, h, on: window_bounds(window), scale: window_scale(window), window }
+    }
+    let list = monitors()
+    for m in list {
+        if id_of(m.handle) != o.id { continue }
+        let whole = Aim { grab: .Display { monitor: m.handle }, left: 0, top: 0, w: even(m.bounds.w.to_u64()), h: even(m.bounds.h.to_u64()), on: m.bounds, scale: m.scale, window: 0 }
+        if o.kind is .Display { return whole }
+        let points = list[0].scale
+        let area = bloodcast.Spot { x: o.x, y: o.y, w: o.w, h: o.h }
+        let display = spot_of(m.bounds, points)
+        let (x, y, w, h) = bloodcast.whole_pixels(area, display, points)
+        let left = std.f64.round((x - display.x) * points).to_u64()
+        let top = std.f64.round((y - display.y) * points).to_u64()
+        let (wide, high) = (std.f64.round(w * points).to_u64(), std.f64.round(h * points).to_u64())
+        return Aim {
+            grab: whole.grab, left, top, w: wide, h: high
+            on: Rect { x: m.bounds.x + left.to_i64(), y: m.bounds.y + top.to_i64(), w: wide.to_i64(), h: high.to_i64() }
+            scale: m.scale, window: 0
+        }
+    }
+    fail gone
+}
+
+struct Pointer {
+    points: Vec<Point> = []
+    clicks: Vec<Point> = []
+    shapes: Vec<Picture> = []
+    looks: Vec<bloodcast.CursorChange> = []
+    left: Button = Button {}
+    right: Button = Button {}
+    on: Rect
+    polls: u64 = 0
+}
+
+/// One poll. Look times are in seconds of the counter until the first frame is known.
+fn Pointer.poll(mut p: Pointer, aim: Aim) needs { User, Gdi, Kernel, std.Unsafe } {
+    let now = now_ticks()
+    if aim.window != 0 && p.polls % 6 == 0 {
+        let bounds = window_bounds(aim.window)
+        if bounds.w > 0 && bounds.h > 0 { p.on = bounds }
+    }
+    if p.polls % 10 == 0 { note_shape(mut p.shapes, mut p.looks, now.to_f64() / 10_000_000.0, aim.scale) }
+    p.polls += 1
+    let at = block(8)
+    defer Kernel.free(at)
+    if User.cursor_position(at) == 0 { return }
+    let x = (peek_i32(at).to_i64() - p.on.x).to_f64() / p.on.w.to_f64()
+    let y = (peek_i32(at + 4).to_i64() - p.on.y).to_f64() / p.on.h.to_f64()
+    note_point(mut p.points, now, x, y)
+    let left_button: i32 = 1
+    let right_button: i32 = 2
+    let left = p.left.pressed(User.key_state(left_button))
+    let right = p.right.pressed(User.key_state(right_button))
+    if (left || right) && x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 { p.clicks.push(Point { ticks: now, x, y }) }
+}
+
+/// Writes the pointer images into `dir`.
+fn save_shapes(shapes: Vec<Picture>, dir: str) -> Vec<bloodcast.Cursor> needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let out: Vec<bloodcast.Cursor> = []
+    for i in 0..shapes.len() {
+        let s = shapes[i]
+        write_png("$dir/cursor-$i.png", s.pixels, s.w, s.h, BGRA_PIXELS, 4)?
+        out.push(s.look)
+    }
+    out
+}
+
+fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, Graphics, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let aim = aim_of(o)?
+    let (w, h) = (aim.w, aim.h)
+    if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
+    let converter = Converter.new(gpu)?
+    defer converter.close()
+    let movie = Movie.open(gpu, "${o.dir}/${bloodcast.MOVIE}", Format {
+        w, h, fps: FRAMES_PER_SECOND, codec: .H264, bits: std.num.max<u64>(w * h * 12, 12_000_000), keyframes: 30
+    })?
+    defer movie.close()
+    let taken = image(gpu, w, h, BGRA8, false)?
+    defer release_image(taken)
+    let high_resolution: u32 = 2
+    let timer = Kernel.create_timer(0, 0, high_resolution, 0x1F0003)
+    defer { let _ = Kernel.close(timer) }
+
+    let pointer = Pointer { on: aim.on }
+    defer { for i in 0..pointer.shapes.len() { Kernel.free(pointer.shapes[i].pixels) } }
+    // Buttons already held are not clicks.
+    let _ = pointer.left.pressed(User.key_state(1))
+    let _ = pointer.right.pressed(User.key_state(2))
+
+    let item = open_item(aim.grab)?
+    let capture = start_capture(gpu, item)?
+    defer close_capture(capture)
+    let c = cell.read()
+    c.started_ns = now_ns()
+    c.running = 1
+    cell.write(c)
+    let _ = Kernel.set_event(c.ready)
+
+    let opened = now_ticks()
+    let start: i64 = 0
+    let end: i64 = 0
+    let due: i64 = 0
+    let last: i64 = 0
+    let dropped: u64 = 0
+    let holes = Holes {}
+    let next_poll: i64 = 0
+    loop {
+        if end == 0 && Kernel.wait(c.stop, 0) == 0 { end = now_ticks() }
+        if start != 0 { holes.look(now_ticks() - start) }
+        while next_frame(capture)? is .Some(frame) {
+            defer close_frame(frame)
+            if start == 0 { start = frame.ticks }
+            let at = frame.ticks - start
+            if (end != 0 && frame.ticks > end) || !take_frame(mut due, at) { continue }
+            if movie.frame()? is .Some(blank) {
+                let right = std.num.min<u64>(aim.left + w, frame.w)
+                let bottom = std.num.min<u64>(aim.top + h, frame.h)
+                let valid = (std.num.max<u64>(right, aim.left) - aim.left, std.num.max<u64>(bottom, aim.top) - aim.top)
+                if valid.0 > 0 && valid.1 > 0 {
+                    let area = words([aim.left.to_u32(), aim.top.to_u32(), 0, right.to_u32(), bottom.to_u32(), 1])
+                    Com.copy(method(gpu.context, 46), gpu.context, taken.texture, 0, 0, 0, 0, frame.texture, 0, area)
+                    Kernel.free(area)
+                }
+                converter.convert(taken, valid, .Planar { luma: blank.luma, chroma: blank.chroma })
+                movie.submit(blank, at)?
+                dropped += holes.show(at)
+                last = at
+            } else {
+                dropped += 1
+                holes.miss()
+            }
+        }
+        let now = now_ticks()
+        if now >= next_poll {
+            pointer.poll(aim)
+            next_poll = now + POLL_TICKS
+        }
+        if end != 0 && now - end >= LATE_FRAME_MARGIN { break }
+        if start == 0 && now - opened > 50_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        let two_milliseconds: i64 = -20_000
+        let _ = Kernel.set_timer(timer, mut two_milliseconds, 0, 0, 0, 0)
+        let _ = Kernel.wait(timer, 100)
+    }
+    if start == 0 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+    // A still screen sends nothing, so the last frame has to be held until the end.
+    let length = std.num.max<i64>(end - start, last + FRAME_TICKS)
+    dropped += holes.show(length)
+    movie.finish(length)?
+    let duration = length.to_f64() / 10_000_000.0
+    let cursors = save_shapes(pointer.shapes, o.dir)?
+    let zero = start.to_f64() / 10_000_000.0
+    let looks = [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in pointer.looks]
+    let take = bloodcast.Take {
+        name: o.name.clone(), w, h, scale: aim.scale, duration
+        frames: movie.written, dropped
+        samples: samples(pointer.points, start, duration)
+        clicks: samples(pointer.clicks, start, duration)
+        cursors, looks
+    }
+    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / 10_000_000.0, stop_lasts: holes.lasts.to_f64() / 10_000_000.0 }
+}
+
+pub fn keep(s: str) -> (u64, u64) needs { Kernel, std.Unsafe } {
+    let at = Kernel.calloc(s.len() + 1, 1)
+    for i in 0..s.len() { poke8(at + i, s.byte(i)) }
+    (at, s.len())
+}
+
+pub fn kept(at: u64, length: u64) -> str needs { std.Unsafe } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    for i in 0..length { bytes.push_byte(peek8(at + i)) }
+    bytes.to_str() ?? ""
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_record")
+fn record_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services, Graphics } {
+            let cell = std.ffi.MutPtr.from_raw<Cell>(at)
+            let first = cell.read()
+            let outcome = try {
+                let order = std.json.decode<Order>(kept(first.order, first.order_len))?
+                record(order, cell)?
+            } catch {
+                bloodcast.Fault { why } => Outcome { failed: why.clone() }
+                std.json.Bad { .. } => Outcome { failed: "the order to record could not be read" }
+            }
+            let c = cell.read()
+            let (out, length) = keep(std.json.encode(outcome))
+            c.outcome = out
+            c.outcome_len = length
+            cell.write(c)
+            let _ = Kernel.set_event(c.ready)
+        }
+    }
+    0
+}
+
+/// Frees what the thread and its starter shared, and returns what the thread left.
+fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let forever: u32 = 0xFFFF_FFFF
+    let _ = Kernel.wait(thread, forever)
+    let c = cell.read()
+    let text = kept(c.outcome, c.outcome_len)
+    let _ = Kernel.close(thread)
+    let _ = Kernel.close(c.ready)
+    let _ = Kernel.close(c.stop)
+    Kernel.free(c.order)
+    Kernel.free(c.outcome)
+    Kernel.free(cell.raw())
+    std.json.decode<Outcome>(text) catch { std.json.Bad { .. } => fail bloodcast.Fault { why: "the recording ended without a result" } }
+}
+
+/// Starts recording `source` into the existing folder `dir`.
+pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if inputs.sound || inputs.mic != .None { fail bloodcast.Fault { why: "recording sound is not on Windows yet" } }
+    let area = source.area
+    let (order, order_len) = keep(std.json.encode(Order {
+        dir: dir.clone(), name: source.name.clone(), kind: source.kind, id: source.id, x: area.x, y: area.y, w: area.w, h: area.h
+    }))
+    let cell = std.ffi.MutPtr.from_raw<Cell>(Kernel.calloc(1, std.mem.size_of<Cell>()))
+    let manual: i32 = 1
+    let ready = Kernel.create_event(0, manual, 0, 0)
+    let stop = Kernel.create_event(0, manual, 0, 0)
+    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0 })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.record(), cell.raw(), 0, mut id)
+    if thread == 0 { fail bloodcast.Fault { why: "could not start recording" } }
+    let forever: u32 = 0xFFFF_FFFF
+    let _ = Kernel.wait(ready, forever)
+    let c = cell.read()
+    if c.running == 0 {
+        let outcome = end_thread(cell, thread)?
+        fail bloodcast.Fault { why: outcome.failed.clone() }
+    }
+    Recorder { cell, thread, started_ns: c.started_ns }
+}
+
+/// Stops recording and finishes the movie.
+pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = Kernel.set_event(r.cell.read().stop)
+    let outcome = end_thread(r.cell, r.thread)?
+    if !outcome.failed.is_empty() { fail bloodcast.Fault { why: outcome.failed.clone() } }
+    let take = match move outcome.take {
+        .Some(t) => t
+        .None => fail bloodcast.Fault { why: "the recording ended without a result" }
+    }
+    (take, bloodcast.Stop { at: outcome.stop_at, lasts: outcome.stop_lasts })
+}
