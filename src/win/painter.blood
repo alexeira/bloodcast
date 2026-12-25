@@ -145,6 +145,10 @@ pub fn straight_pixel(pixel: u32) -> u32 {
     out
 }
 
+/// The planes the camera's pictures are put in, and their size.
+@derive(Copy)
+struct Lens { planes: Planes, w: u64, h: u64 }
+
 pub struct Painter {
     pub gpu: Gpu
     priv renderer: Renderer
@@ -162,6 +166,10 @@ pub struct Painter {
     priv badge: Badge = Badge {}
     /// Whether the recording plays, so a picture may come a frame late.
     priv moving: bool = false
+    priv face: Pane = Pane {}
+    /// The camera's newest picture, in memory and on the graphics card.
+    priv seen: Sight = Sight {}
+    priv lens: Vec<Lens> = []
 }
 
 pub fn Painter.new() -> Painter needs { Services, std.Unsafe } fails { bloodcast.Fault } {
@@ -215,6 +223,30 @@ pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Play
     p.renderer.draw(player.frame(), .Rgb { write: p.stage.target.write }, wide, high, u, cursor, overlay(player.eye(), camera))?
     p.stage.send(p.gpu)
     p.stage.show(p.gpu, mut w, slot, p.moving)?
+}
+
+/// The newest picture of `eye` as the video will show it, `side` pixels square. Says whether there was one:
+/// none before the first and none once the camera is gone.
+pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    if eye.gone() { return false }
+    if eye.newest(mut p.seen) {
+        let (wide, high) = (p.seen.w, p.seen.h)
+        if p.lens.len() == 0 || p.lens[0].w != wide || p.lens[0].h != high {
+            for l in p.lens { release_planes(l.planes) }
+            p.lens.clear()
+            p.lens.push(Lens { planes: planes(p.gpu, wide, high)?, w: wide, h: high })
+        }
+        update(p.gpu, p.lens[0].planes.texture, p.seen.pixels, wide)
+    }
+    // A picture taken from another camera is not this one's.
+    if p.seen.glass != eye.glass() || p.lens.len() == 0 { return false }
+    let (kr, kb) = bloodcast.camera_weights(matrix_name(p.seen.matrix), p.seen.h)
+    p.face.fit(p.gpu, side, side)?
+    p.renderer.portrait(Eyeful { planes: p.lens[0].planes, w: p.seen.w, h: p.seen.h, kr, kb, full: p.seen.range == 1 }, p.face.target, mirror, round)?
+    p.face.send(p.gpu)
+    p.face.show(p.gpu, mut w, slot, true)?
+    true
 }
 
 /// The frame at `at` of the recording in `dir`, composed. A movie that cannot be read draws nothing.

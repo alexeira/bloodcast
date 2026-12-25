@@ -10,6 +10,8 @@ pub shareable extern service Mf {
     fn sample_allocator(iid: u64, mut out: u64) -> i32 = "MFCreateVideoSampleAllocatorEx";
     fn sink_writer(url: u64, stream: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSinkWriterFromURL";
     fn source_reader(url: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSourceReaderFromURL";
+    fn devices(attributes: u64, mut list: u64, mut count: u32) -> i32 = "MFEnumDeviceSources";
+    fn reader_for(source: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSourceReaderFromMediaSource";
     fn memory_buffer(size: u32, mut out: u64) -> i32 = "MFCreateMemoryBuffer";
     fn sample(mut out: u64) -> i32 = "MFCreateSample";
 }
@@ -51,6 +53,9 @@ pub struct Format {
     pub keyframes: u64
     /// Whether it has a stereo sound track, fed with `Movie.hear`.
     pub sound: bool = false
+    /// Media Foundation's numbers for the matrix and range of the planes it is given.
+    pub matrix: u32 = 1
+    pub range: u32 = 2
 }
 
 /// A free NV12 texture of the encoder's pool.
@@ -61,6 +66,7 @@ pub struct FreeFrame {
     pub chroma: u64
 }
 
+@derive(Copy)
 pub struct Movie {
     priv writer: u64
     priv stream: u64
@@ -82,15 +88,15 @@ pub fn video_type(subtype: str) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fai
     kind
 }
 
-/// BT.709 in video range, as the compositor writes it.
+/// Unless `f` says otherwise, BT.709 in video range, as the compositor writes it.
 fn described(subtype: str, f: Format) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let kind = video_type(subtype)?
     set_u32(kind, INTERLACE, 2)?
     set_u64(kind, FRAME_SIZE, (f.w << 32) | f.h)?
     set_u64(kind, FRAME_RATE, (f.fps << 32) | 1)?
     set_u64(kind, PIXEL_ASPECT, (1u64 << 32) | 1)?
-    set_u32(kind, YUV_MATRIX, 1)?
-    set_u32(kind, NOMINAL_RANGE, 2)?
+    set_u32(kind, YUV_MATRIX, f.matrix.to_u64())?
+    set_u32(kind, NOMINAL_RANGE, f.range.to_u64())?
     set_u32(kind, PRIMARIES, 2)?
     set_u32(kind, TRANSFER, 5)?
     kind

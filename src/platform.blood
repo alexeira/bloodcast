@@ -63,6 +63,11 @@ pub fn display_zoom(id: u32) -> f64 needs { Native } {
 pub fn pin_window(host: u64, spot: Spot) needs { Native } {
     if std.os.target() is .Windows { bloodcast.win.pin_window(host, spot) }
 }
+/// Where the floating picture of oneself goes: `side` points wide with its top left at `x`, `y`, from the top
+/// left of the main display, which is `screen` high.
+pub fn picture_seat(x: f32, y: f32, side: f32, screen: f32) -> ui.app.Point needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.picture_seat(x.to_f64(), y.to_f64(), side.to_f64()) } else { seat(x, screen - y - side, side, screen) }
+}
 
 pub fn library_dir() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows { bloodcast.win.library_dir() } else { bloodcast.mac.library_dir() }
@@ -132,21 +137,19 @@ pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { Nati
 
 /// The cameras, an iPhone's among them when the system offers it, the system's own first.
 pub fn cameras() -> Vec<Device> needs { Native } {
-    if std.os.target() is .Windows { [] } else { bloodcast.mac.cameras() }
+    if std.os.target() is .Windows { bloodcast.win.cameras() } else { bloodcast.mac.cameras() }
 }
 
 /// The live picture of a camera, before and during a recording, which shares it.
-pub struct Eye { priv mac: bloodcast.mac.Eye }
+pub struct Eye { priv mac: Vec<bloodcast.mac.Eye>, priv win: Vec<bloodcast.win.Eye> }
 
 /// Looks through the camera `id`, or the system's own when it is empty. `Painter.eye` draws what it sees.
 pub fn Eye.open(camera: str) -> Eye needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { fail Fault { why: "cameras are not on Windows yet" } }
-    Eye { mac: bloodcast.mac.Eye.open(camera)? }
+    if std.os.target() is .Windows { Eye { mac: [], win: [bloodcast.win.Eye.open(camera)?] } } else { Eye { mac: [bloodcast.mac.Eye.open(camera)?], win: [] } }
 }
 /// Stops looking, which lets go of the camera unless it is recording.
 pub fn Eye.close(e: Eye) needs { Native } {
-    if std.os.target() is .Windows { return }
-    e.mac.close()
+    if std.os.target() is .Windows { e.win[0].close() } else { e.mac[0].close() }
 }
 
 /// Listens to a microphone to show its level before recording. Nothing is kept.
@@ -265,8 +268,7 @@ pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Play
 /// The newest picture of `eye` as the video will show it, `side` pixels square. Says whether there was one.
 pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
     needs { Native, ui.WindowHost } fails { Fault } {
-    if std.os.target() is .Windows { fail Fault { why: "cameras are not on Windows yet" } }
-    p.mac[0].eye(mut w, slot, eye.mac, side, mirror, round)?
+    if std.os.target() is .Windows { p.win[0].eye(mut w, slot, eye.win[0], side, mirror, round)? } else { p.mac[0].eye(mut w, slot, eye.mac[0], side, mirror, round)? }
 }
 /// The frame at `at` of the recording in `dir`, which ends at `to`. A movie that cannot be read draws nothing.
 pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, to: f64, u: Uniforms)
@@ -388,10 +390,10 @@ pub fn register_stop_hotkey(mut w: ui.Window) -> bool needs { ui.WindowHost } {
     if std.os.target() is .Windows { w.register_hotkey(1, 0x32, ui.Mods { cmd: true, shift: true }) } else { bloodcast.mac.register_stop_hotkey(mut w) }
 }
 /// Rounds one of our panels and sets how high it floats. False while it has no window yet, and
-/// always on Windows, where a sheet opened later would cover it unless this keeps being asked.
+/// always on Windows, where a sheet or panel opened later would cover it unless this keeps being asked.
 pub fn dress_panel(title: str, level: i64, radius: f64) -> bool needs { Native } {
     if std.os.target() is .Windows {
-        bloodcast.win.dress_panel(title)
+        bloodcast.win.dress_panel(title, level)
         false
     } else {
         bloodcast.mac.dress_panel(title, level, radius)

@@ -29,6 +29,7 @@ pub struct Renderer {
     /// Built when a camera is first drawn.
     priv inset_bgra: u64 = 0
     priv inset_nv12: u64 = 0
+    priv inset_alone: u64 = 0
     priv glazing: u64 = 0
 }
 
@@ -72,7 +73,7 @@ pub fn Renderer.close(mut r: Renderer) needs { Com, std.Unsafe } {
     r.release_sprites()
     release_image(r.blank)
     release_image(r.backdrop)
-    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.glazing] { release(s) }
+    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
 }
 
 /// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
@@ -144,24 +145,50 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: 
     r.unbind()
 }
 
+/// The camera's shaders, built when one is first drawn.
+fn Renderer.build_insets(mut r: Renderer) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if r.inset_bgra != 0 { return }
+    let source = "$SHADER$INSET_SHADER"
+    r.inset_nv12 = shader(r.gpu, source, c"inset_nv12")?
+    r.inset_alone = shader(r.gpu, source, c"inset_alone")?
+    r.glazing = constants(r.gpu, std.mem.size_of<Glazing>())?
+    r.inset_bgra = shader(r.gpu, source, c"inset_bgra")?
+}
+
+fn Renderer.set_glazing(r: Renderer, k: Glazing) needs { Com, Kernel, std.Unsafe } {
+    let at = block(std.mem.size_of<Glazing>() + 8)
+    std.ffi.MutPtr.from_raw<Glazing>(at).write(k)
+    update(r.gpu, r.glazing, at, 0)
+    Kernel.free(at)
+    bind(r.gpu.context, 71, 1, [r.glazing, 0, 0, 0], 1)
+}
+
+/// Draws the camera's picture alone into the square `target`, cut and mirrored as in the video, and clear around it.
+pub fn Renderer.portrait(mut r: Renderer, eye: Eyeful, target: Image, mirror: bool, round: f64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_insets()?
+    let side = target.w
+    let context = r.gpu.context
+    r.set_glazing(Glazing {
+        size: side.to_f32(), radius: (bloodcast.clamp(round, 0.0, 1.0) * side.to_f64() / 2.0).to_f32()
+        mirror: if mirror { 1.0 } else { 0.0 }, full: if eye.full { 1.0 } else { 0.0 }
+        kr: eye.kr.to_f32(), kb: eye.kb.to_f32(), src_w: eye.w.to_f32(), src_h: eye.h.to_f32()
+    })
+    bind(context, 70, 0, [r.bilinear, r.sprite, 0, 0], 2)
+    bind(context, 67, 6, [eye.planes.luma, eye.planes.chroma, 0, 0], 2)
+    bind(context, 68, 0, [target.write, 0, 0, 0], 1)
+    dispatch(context, r.inset_alone, side, side)
+    r.unbind()
+}
+
 /// Lays `over` onto the frame just drawn, whose textures are still bound.
 fn Renderer.lay(mut r: Renderer, over: Overlay, target: Target, w: u64, h: u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
-    if r.inset_bgra == 0 {
-        let source = "$SHADER$INSET_SHADER"
-        r.inset_bgra = shader(r.gpu, source, c"inset_bgra")?
-        r.inset_nv12 = shader(r.gpu, source, c"inset_nv12")?
-        r.glazing = constants(r.gpu, std.mem.size_of<Glazing>())?
-    }
+    r.build_insets()?
     let (k, right, bottom) = glazing_of(over, w, h)
     let left = k.left.to_u64()
     let top = k.top.to_u64()
     if right <= left || bottom <= top { return }
     let context = r.gpu.context
-    let at = block(std.mem.size_of<Glazing>() + 8)
-    std.ffi.MutPtr.from_raw<Glazing>(at).write(k)
-    update(r.gpu, r.glazing, at, 0)
-    Kernel.free(at)
-    bind(context, 71, 1, [r.glazing, 0, 0, 0], 1)
+    r.set_glazing(k)
     bind(context, 67, 6, [over.eye.planes.luma, over.eye.planes.chroma, 0, 0], 2)
     let planar = target is .Planar
     let per = if planar { 2u64 } else { 1u64 }

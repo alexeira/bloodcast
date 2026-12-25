@@ -1,0 +1,789 @@
+/// The cameras of Windows: listing them, holding one open for whoever looks at it, and recording it beside
+/// the screen.
+///
+/// One thread serves a camera however many are looking at it, so a preview and a recording never open it
+/// twice. It only keeps the newest picture. A recording writes those to its file on a thread of its own, so
+/// a camera that stalls or goes away neither holds up the screen nor keeps the file from being finished.
+namespace bloodcast.win
+
+const SOURCE_TYPE: str = "c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3"
+const VIDEO_CAPTURE: str = "8ac3587a-4ae7-42d8-99e0-0a6013eef90f"
+const CAMERA_NAME: str = "60d0e559-52f8-4fa2-bbce-acdb34a8ec01"
+const CAMERA_LINK: str = "58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f"
+const MEDIA_SOURCE: str = "279a808d-aec7-40c8-9c6b-a6b492c78a66"
+const CONVERTS: str = "0f81da2c-b537-4672-a8b2-a681b17307a3"
+/// When the device took the picture, on the performance counter in 100 ns units.
+const DEVICE_TIME: str = "8f3e35e7-2dcd-4887-8622-2a58baa652b0"
+const STREAM_FAILED: u32 = 0x1
+const TYPE_CHANGED: u32 = 0x20
+
+/// The property under which a camera's window keeps it.
+const GLASS: std.ffi.CStr = c"bloodcast.glass"
+const MESSAGES_ONLY: u64 = 0xFFFF_FFFF_FFFF_FFFD
+/// How long whoever opens a camera to look at it waits to be told why it will not.
+const OPENING_MS: u32 = 5000
+/// How long a recording waits for the encoder of a camera that is already live.
+const READYING_MS: u32 = 2000
+const MADE_FRAME_NS: i64 = 33_333_333
+
+/// What to look through. Only a device is asked for outside the tests.
+@derive(Eq, Show, std.Json)
+pub enum Wanted {
+    Device { id: str }
+    /// A movie file, played at its own pace through the same reader as a camera.
+    File { path: str }
+    /// The NV12 picture at `pixels` again and again, 30 a second, with its number drawn on it in 16 squares.
+    /// After `lasts` of them the source goes away.
+    Made { pixels: u64, w: u64, h: u64, lasts: u64, matrix: u32, range: u32 }
+}
+
+/// A native format of a camera, and how little work its pictures are.
+@derive(Copy)
+pub struct Offer { pub format: bloodcast.CameraFormat, pub rank: u64 }
+
+/// The rank of a format by the four letters that begin its subtype: NV12, YUY2, others, then MJPG.
+pub fn subtype_rank(letters: u32) -> u64 {
+    match letters {
+        0x3231_564E => 0
+        0x3259_5559 => 1
+        0x4750_4A4D => 3
+        _ => 2
+    }
+}
+
+/// Which of `offers` to record: `best_camera_format`, and of those it holds equal the cheapest one, at
+/// the lowest rate.
+pub fn choose_offer(offers: Vec<Offer>) -> Option<u64> {
+    let left = [i for i in 0..offers.len()]
+    let order: Vec<u64> = []
+    while left.len() > 0 {
+        let least: u64 = 0
+        for k in 1..left.len() {
+            let (a, b) = (offers[left[k]], offers[left[least]])
+            if a.rank < b.rank || a.rank == b.rank && a.format.fps < b.format.fps { least = k }
+        }
+        order.push(left[least])
+        let _ = try left.remove(least)
+    }
+    let best = bloodcast.best_camera_format([offers[i].format for i in order]) ?? return .None
+    .Some(order[best])
+}
+
+/// Cameras made by a program have no hardware behind their link.
+fn made_by_program(id: str) -> bool { id.contains("swd#") || id.contains("SWD#") || id.contains("root#") || id.contains("ROOT#") }
+
+fn comes_before(a: bloodcast.Device, b: bloodcast.Device) -> bool {
+    let (x, y) = (made_by_program(a.id), made_by_program(b.id))
+    if x != y { return y }
+    let name = text_before(a.name, b.name)
+    name < 0 || name == 0 && text_before(a.id, b.id) < 0
+}
+
+fn text_before(a: str, b: str) -> i64 {
+    for i in 0..std.num.min<u64>(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return if a.byte(i) < b.byte(i) { -1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// A camera plugged into the machine comes before one made by a program, and the rest goes by name, so that
+/// the first is the same every time.
+pub fn camera_order(found: Vec<bloodcast.Device>) -> Vec<bloodcast.Device> {
+    let out: Vec<bloodcast.Device> = []
+    for d in found {
+        let at: u64 = 0
+        while at < out.len() && comes_before(out[at], d) { at += 1 }
+        let tail: Vec<bloodcast.Device> = []
+        while out.len() > at { if (try out.pop()).ok() is .Some(x) { tail.push(x) } }
+        out.push(d.clone())
+        while tail.len() > 0 { if (try tail.pop()).ok() is .Some(x) { out.push(x) } }
+    }
+    out
+}
+
+/// What to say when the system refuses a camera with `code`.
+pub fn camera_refusal(code: u32) -> str {
+    match code {
+        0x8007_0005 => "allow the camera in Settings, under Privacy & security, Camera"
+        0xC00D_3704 | 0xC00D_3EA3 => "another app is using the camera"
+        0xC00D_3EA2 => "the camera is gone"
+        _ => "could not open the camera (${hex(code)})"
+    }
+}
+
+fn granted(result: i32) fails { bloodcast.Fault } {
+    if result < 0 { fail bloodcast.Fault { why: camera_refusal(result.cast_unsigned()) } }
+}
+
+/// The capture devices, each to be released.
+fn activations() -> Vec<u64> needs { Dx, Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    // Fails harmlessly on a thread that already has an apartment.
+    let _ = Dx.initialize_runtime(1)
+    check(Mf.startup(0x0002_0070, 0), "start Media Foundation")?
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 1), "look for cameras")?
+    defer release(options)
+    set_guid(options, SOURCE_TYPE, VIDEO_CAPTURE)?
+    let list: u64 = 0
+    let count: u32 = 0
+    check(Mf.devices(options, mut list, mut count), "look for cameras")?
+    let out = [peek64(list + i * 8) for i in 0..count.to_u64()]
+    Dx.task_free(list)
+    out
+}
+
+/// The cameras there are. Listing them opens none.
+pub fn cameras() -> Vec<bloodcast.Device> needs { Services, std.Unsafe } {
+    let found: Vec<bloodcast.Device> = []
+    try {
+        for one in activations()? {
+            found.push(bloodcast.Device { id: attribute_text(one, CAMERA_LINK), name: attribute_text(one, CAMERA_NAME) })
+            release(one)
+        }
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+    camera_order(found)
+}
+
+/// What the camera's thread shares with those who look. Everything that changes is read and written under `lock`.
+@derive(Copy) @repr(C)
+struct Glass {
+    lock: u64
+    order: u64
+    order_len: u64
+    thread: u64
+    /// Set once the first picture or a refusal has arrived.
+    ready: u64
+    /// Set at each picture, for the one recording that waits for them.
+    fresh: u64
+    quit: u64
+    /// Changed by the interface thread only, as `window` is.
+    users: u64
+    window: u64
+    /// The device's media source, while it is open.
+    media: u64
+    dead: u64
+    why: u64
+    why_len: u64
+    pixels: u64
+    room: u64
+    w: u64
+    h: u64
+    /// Media Foundation's numbers for the picture's matrix and range.
+    matrix: u32
+    range: u32
+    at_ns: i64
+    seq: u64
+}
+
+/// A reader's own copy of the newest picture, whose `pixels` it frees.
+@derive(Copy)
+pub struct Sight {
+    pub glass: u64 = 0
+    pub pixels: u64 = 0
+    pub room: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub matrix: u32 = 0
+    pub range: u32 = 0
+    pub at_ns: i64 = 0
+    pub seq: u64 = 0
+}
+
+fn lock(at: u64) -> std.ffi.MutPtr<Glass> needs { Kernel, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Glass>(at)
+    Kernel.lock(cell.read().lock)
+    cell
+}
+
+fn unlock(cell: std.ffi.MutPtr<Glass>) needs { Kernel, std.Unsafe } { Kernel.unlock(cell.read().lock) }
+
+/// Copies the camera's picture into `s` when it is another than the one there. Says whether it did.
+fn newest(at: u64, mut s: Sight) -> bool needs { Kernel, std.Unsafe } {
+    let cell = lock(at)
+    defer unlock(cell)
+    let g = cell.read()
+    if g.seq == 0 || s.glass == at && s.seq == g.seq { return false }
+    let length = g.w * g.h * 3 / 2
+    if s.room < length {
+        Kernel.free(s.pixels)
+        s.pixels = block(length)
+        s.room = length
+    }
+    Kernel.move_memory(s.pixels, g.pixels, length)
+    s.glass = at
+    s.w = g.w
+    s.h = g.h
+    s.matrix = g.matrix
+    s.range = g.range
+    s.at_ns = g.at_ns
+    s.seq = g.seq
+    true
+}
+
+/// Makes the picture at `data` the camera's newest.
+fn publish(at: u64, data: u64, shape: Shape, at_ns: i64) needs { Kernel, std.Unsafe } {
+    let length = shape.w * shape.h * 3 / 2
+    let cell = lock(at)
+    let g = cell.read()
+    if g.room < length {
+        Kernel.free(g.pixels)
+        g.pixels = block(length)
+        g.room = length
+    }
+    Kernel.move_memory(g.pixels, data, length)
+    g.w = shape.w
+    g.h = shape.h
+    g.matrix = shape.matrix
+    g.range = shape.range
+    g.at_ns = at_ns
+    g.seq += 1
+    cell.write(g)
+    unlock(cell)
+    let _ = Kernel.set_event(g.fresh)
+    let _ = Kernel.set_event(g.ready)
+}
+
+/// When a picture was taken, on the performance counter in ticks: what the device says, unless that is not
+/// within a second of when it `arrived`.
+pub fn taken_ticks(device: i64, arrived: i64) -> i64 {
+    if device > arrived - 10_000_000 && device < arrived + 10_000_000 { device } else { arrived }
+}
+
+/// An open source reader and what its pictures are.
+@derive(Copy)
+struct Optic { reader: u64, media: u64, shape: Shape, mjpg: bool }
+
+fn device_source(id: str) -> u64 needs { Dx, Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let found: u64 = 0
+    for one in activations()? {
+        if found == 0 && attribute_text(one, CAMERA_LINK) == id { found = one } else { release(one) }
+    }
+    if found == 0 { fail bloodcast.Fault { why: "that camera is not there" } }
+    defer release(found)
+    let interface = guid(MEDIA_SOURCE)
+    defer Kernel.free(interface)
+    let media: u64 = 0
+    granted(Com.o1(method(found, 33), found, interface, mut media))?
+    media
+}
+
+fn subtype_letters(kind: u64) -> u32 needs { Com, Kernel, std.Unsafe } {
+    let key = guid(SUBTYPE)
+    defer Kernel.free(key)
+    let out = block(16)
+    defer Kernel.free(out)
+    if Com.i2(method(kind, 10), kind, key, out) < 0 { return 0 }
+    peek32(out)
+}
+
+fn native_type(reader: u64, i: u64) -> Option<u64> needs { Com, std.Unsafe } {
+    let kind: u64 = 0
+    if Com.o2(method(reader, 5), reader, FIRST_VIDEO, i, mut kind) < 0 { return .None }
+    .Some(kind)
+}
+
+/// What the reader now delivers. Cameras that do not name their matrix or range are read as the system does:
+/// by their height, and in full range only when they compress to JPEG.
+fn shape_delivered(reader: u64, mjpg: bool) -> Shape needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let kind: u64 = 0
+    granted(Com.o1(method(reader, 6), reader, FIRST_VIDEO, mut kind))?
+    defer release(kind)
+    let size = number(kind, 8, SIZE_SAID)
+    let matrix = (number(kind, 7, MATRIX_SAID) & 0xFFFF_FFFF).to_u32()
+    let range = (number(kind, 7, RANGE_SAID) & 0xFFFF_FFFF).to_u32()
+    let (w, h) = (size >> 32, size & 0xFFFF_FFFF)
+    if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 { fail bloodcast.Fault { why: "the camera's picture cannot be used" } }
+    Shape {
+        w, h, length: 0.0
+        matrix: if matrix != 0 { matrix } else if h >= 720 { 1 } else { 2 }
+        range: if range != 0 { range } else if mjpg { 1 } else { 2 }
+    }
+}
+
+/// Asks `reader` for the best of its formats, delivered as NV12.
+fn tune(reader: u64) -> bool needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let offers: Vec<Offer> = []
+    for i in 0..1000u64 {
+        let kind = native_type(reader, i) ?? break
+        let size = number(kind, 8, SIZE_SAID)
+        let rate = number(kind, 8, FRAME_RATE)
+        let fps = (rate >> 32).to_f64() / std.num.max<u64>(rate & 0xFFFF_FFFF, 1).to_f64()
+        offers.push(Offer { format: bloodcast.CameraFormat { w: size >> 32, h: size & 0xFFFF_FFFF, fps }, rank: subtype_rank(subtype_letters(kind)) })
+        release(kind)
+    }
+    let best = choose_offer(offers) ?? fail bloodcast.Fault { why: "the camera offers no picture" }
+    if native_type(reader, best) is .Some(kind) {
+        let _ = Com.i3(method(reader, 7), reader, FIRST_VIDEO, 0, kind)
+        release(kind)
+    }
+    let wanted = video_type(NV12_VIDEO)?
+    defer release(wanted)
+    granted(Com.i3(method(reader, 7), reader, FIRST_VIDEO, 0, wanted))?
+    offers[best].rank == 3
+}
+
+fn open_optic(wanted: Wanted) -> Optic needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 1), "open the camera")?
+    defer release(options)
+    set_u32(options, CONVERTS, 1)?
+    let media: u64 = 0
+    let reader: u64 = 0
+    match wanted {
+        .Device { id } => {
+            media = device_source(id)?
+            granted(Mf.reader_for(media, options, mut reader))?
+        }
+        .File { path } => {
+            let url = wide(path)
+            defer Kernel.free(url)
+            granted(Mf.source_reader(url, options, mut reader))?
+        }
+        .Made { .. } => fail bloodcast.Fault { why: "there is nothing to open" }
+    }
+    let mjpg = tune(reader)?
+    Optic { reader, media, shape: shape_delivered(reader, mjpg)?, mjpg }
+}
+
+/// The next sample, the time the file gives it and what the reader says of the stream.
+fn read_sample(reader: u64) -> (u64, i64, u32) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let out = block(32)
+    defer Kernel.free(out)
+    granted(Com.i6(method(reader, 9), reader, FIRST_VIDEO, 0, out, out + 8, out + 16, out + 24))?
+    (peek64(out + 24), peek64(out + 16).cast_signed(), peek32(out + 8))
+}
+
+/// Publishes the picture of `sample`, taken at `ticks`.
+fn take_picture(at: u64, sample: u64, shape: Shape, ticks: i64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let buffer: u64 = 0
+    granted(Com.o0(method(sample, 41), sample, mut buffer))?
+    defer release(buffer)
+    let out = block(16)
+    defer Kernel.free(out)
+    granted(Com.i3(method(buffer, 3), buffer, out, out + 8, out + 12))?
+    if peek32(out + 12).to_u64() >= shape.w * shape.h * 3 / 2 { publish(at, peek64(out), shape, ticks * 100) }
+    let _ = Com.i0(method(buffer, 4), buffer)
+}
+
+fn told_to_quit(quit: u64) -> bool needs { Kernel } { Kernel.wait(quit, 0) == 0 }
+
+/// Waits until `due` on the counter. Says whether the camera was let go of meanwhile.
+fn quit_before(quit: u64, due_ns: i64) -> bool needs { Kernel } {
+    let left = (due_ns - now_ns()) / 1_000_000
+    Kernel.wait(quit, if left > 0 { left.cast_unsigned().to_u32() } else { 0 }) == 0
+}
+
+/// Reads until the camera is let go of. Fails when it is refused or goes away.
+fn look(at: u64, wanted: Wanted) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let o = open_optic(wanted)?
+    let cell = lock(at)
+    let g = cell.read()
+    g.media = o.media
+    cell.write(g)
+    unlock(cell)
+    defer {
+        let cell = lock(at)
+        let g = cell.read()
+        g.media = 0
+        cell.write(g)
+        unlock(cell)
+        release(o.reader)
+        if o.media != 0 {
+            let _ = Com.i0(method(o.media, 12), o.media)
+            release(o.media)
+        }
+    }
+    let shape = o.shape
+    let began = now_ns()
+    while !told_to_quit(g.quit) {
+        let (sample, stamp, flags) = read_sample(o.reader)?
+        defer release(sample)
+        if flags & STREAM_FAILED != 0 { fail bloodcast.Fault { why: "the camera is gone" } }
+        if flags & TYPE_CHANGED != 0 { shape = shape_delivered(o.reader, o.mjpg)? }
+        if flags & END_OF_STREAM != 0 { fail bloodcast.Fault { why: "the camera is gone" } }
+        if sample == 0 { continue }
+        if wanted is .File && quit_before(g.quit, began + stamp * 100) { break }
+        let arrived = now_ticks()
+        let device = number(sample, 8, DEVICE_TIME).cast_signed()
+        take_picture(at, sample, shape, taken_ticks(device, arrived))?
+    }
+}
+
+/// Draws `count` as 16 squares across the middle of an NV12 picture, the highest bit first, all inside the
+/// centred square that the finished video shows.
+fn draw_number(pixels: u64, w: u64, h: u64, count: u64) needs { std.Unsafe } {
+    let side = std.num.min<u64>(w, h) / 20
+    for bit in 0..16u64 {
+        let level: u8 = if (count >> (15 - bit)) & 1 != 0 { 235 } else { 16 }
+        let left = w / 2 - 8 * side + bit * side
+        for y in h / 2 - side / 2..h / 2 + side / 2 {
+            for x in left + 1..left + side - 1 { poke8(pixels + y * w + x, level) }
+        }
+    }
+}
+
+fn play_made(at: u64, pixels: u64, w: u64, h: u64, lasts: u64, matrix: u32, range: u32) needs { Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let quit = std.ffi.MutPtr.from_raw<Glass>(at).read().quit
+    let length = w * h * 3 / 2
+    let frame = block(length)
+    defer Kernel.free(frame)
+    let began = now_ns()
+    let count: u64 = 0
+    while !quit_before(quit, began + count.to_i64() * MADE_FRAME_NS) {
+        if count >= lasts { fail bloodcast.Fault { why: "the camera is gone" } }
+        Kernel.move_memory(frame, pixels, length)
+        draw_number(frame, w, h, count)
+        publish(at, frame, Shape { w, h, matrix, range, length: 0.0 }, now_ns())
+        count += 1
+    }
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_camera")
+fn camera_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let first = std.ffi.MutPtr.from_raw<Glass>(at).read()
+            let why: str = ""
+            try {
+                let wanted = std.json.decode<Wanted>(kept(first.order, first.order_len))?
+                if wanted is .Made { pixels, w, h, lasts, matrix, range } { play_made(at, pixels, w, h, lasts, matrix, range)? } else { look(at, wanted)? }
+            } catch {
+                bloodcast.Fault { why: said } => why = said.clone()
+                std.json.Bad { .. } => why = "could not open the camera"
+            }
+            if !why.is_empty() {
+                let (text, length) = keep(why)
+                let cell = lock(at)
+                let g = cell.read()
+                g.why = text
+                g.why_len = length
+                g.dead = 1
+                cell.write(g)
+                unlock(cell)
+                say_error("bloodcast: $why\n")
+            }
+            let g = std.ffi.MutPtr.from_raw<Glass>(at).read()
+            let _ = Kernel.set_event(g.ready)
+            let _ = Kernel.set_event(g.fresh)
+        }
+    }
+    0
+}
+
+/// The message-only window under which the open camera titled `title` is found.
+fn glass_window(title: u64) -> u64 needs { User, Kernel, std.Unsafe } {
+    let class = wide("STATIC")
+    defer Kernel.free(class)
+    let me = Kernel.current_process_id()
+    let window: u64 = 0
+    loop {
+        window = User.next_window(MESSAGES_ONLY, window, class, title)
+        if window == 0 { return 0 }
+        let pid: u32 = 0
+        let _ = User.window_process(window, mut pid)
+        if pid == me { return window }
+    }
+    0
+}
+
+/// Changes how many use the camera by `by` and whether it has a window, and returns the camera as it then is.
+fn hold_glass(at: u64, by: i64, window: Option<u64>) -> Glass needs { Kernel, std.Unsafe } {
+    let cell = lock(at)
+    defer unlock(cell)
+    let g = cell.read()
+    g.users = (g.users.to_i64() + by).cast_unsigned()
+    if window is .Some(w) { g.window = w }
+    cell.write(g)
+    g
+}
+
+/// Joins those using `wanted`, opening it for the first. Returns where its `Glass` is, or 0.
+/// Only the interface thread calls this and `glass_drop`, so the camera is never opened twice.
+pub fn glass_take(wanted: Wanted) -> u64 needs { Services, std.Unsafe } {
+    let title = wide("bloodcast camera ${std.json.encode(wanted)}")
+    defer Kernel.free(title)
+    let found = glass_window(title)
+    if found != 0 {
+        let at = User.property(found, GLASS)
+        if hold_glass(at, 0, .None).dead == 0 {
+            let _ = hold_glass(at, 1, .None)
+            return at
+        }
+        // One that went away and is wanted again is opened anew: the old one stays with those who hold it.
+        let _ = User.remove_property(found, GLASS)
+        let _ = User.destroy_window(found)
+        let _ = hold_glass(at, 0, .Some(0))
+    }
+    let at = block(std.mem.size_of<Glass>())
+    let (order, order_len) = keep(std.json.encode(wanted))
+    let manual: i32 = 1
+    let cell = std.ffi.MutPtr.from_raw<Glass>(at)
+    cell.write(Glass {
+        lock: block(8), order, order_len, thread: 0
+        ready: Kernel.create_event(0, manual, 0, 0), fresh: Kernel.create_event(0, 0, 0, 0), quit: Kernel.create_event(0, manual, 0, 0)
+        users: 1, window: 0, media: 0, dead: 0, why: 0, why_len: 0
+        pixels: 0, room: 0, w: 0, h: 0, matrix: 0, range: 0, at_ns: 0, seq: 0
+    })
+    let class = wide("STATIC")
+    let window = User.create_window(0, class, title, 0, 0, 0, 0, 0, MESSAGES_ONLY, 0, 0, 0)
+    Kernel.free(class)
+    let _ = User.set_property(window, GLASS, at)
+    let g = cell.read()
+    g.window = window
+    cell.write(g)
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.camera(), at, 0, mut id)
+    g.thread = thread
+    cell.write(g)
+    if thread == 0 {
+        glass_drop(at)
+        return 0
+    }
+    at
+}
+
+/// Leaves a camera, which is let go of when nobody is left.
+pub fn glass_drop(at: u64) needs { Services, std.Unsafe } {
+    if at == 0 { return }
+    let g = hold_glass(at, -1, .None)
+    if g.users > 0 { return }
+    if g.window != 0 {
+        let _ = User.remove_property(g.window, GLASS)
+        let _ = User.destroy_window(g.window)
+    }
+    let _ = Kernel.set_event(g.quit)
+    if g.thread != 0 && Kernel.wait(g.thread, 1000) != 0 {
+        // A camera that sends nothing keeps its thread waiting: shutting its source ends the wait.
+        let cell = lock(at)
+        let media = cell.read().media
+        if media != 0 {
+            let _ = Com.i0(method(media, 12), media)
+        }
+        unlock(cell)
+        // A driver that hangs keeps the memory its thread may still write.
+        if Kernel.wait(g.thread, 2000) != 0 { return }
+    }
+    let last = std.ffi.MutPtr.from_raw<Glass>(at).read()
+    for handle in [last.thread, last.ready, last.fresh, last.quit] {
+        if handle != 0 {
+            let _ = Kernel.close(handle)
+        }
+    }
+    for memory in [last.lock, last.order, last.why, last.pixels, at] { Kernel.free(memory) }
+}
+
+/// Takes the camera `id`, or the first one when it is empty, without waiting for it. 0 when there is none.
+pub fn camera_for(id: str) -> u64 needs { Services, std.Unsafe } {
+    let chosen = id.clone()
+    if chosen.is_empty() {
+        let list = cameras()
+        if list.len() == 0 { return 0 }
+        chosen = list[0].id.clone()
+    }
+    glass_take(.Device { id: chosen })
+}
+
+/// The live picture of a camera.
+@derive(Copy)
+pub struct Eye { priv glass: u64 }
+
+/// Looks through `wanted`. Fails when it is refused within a few seconds.
+pub fn Eye.look_through(wanted: Wanted) -> Eye needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let at = glass_take(wanted)
+    if at == 0 { fail bloodcast.Fault { why: "could not open the camera" } }
+    let g = std.ffi.MutPtr.from_raw<Glass>(at).read()
+    let _ = Kernel.wait(g.ready, OPENING_MS)
+    let now = hold_glass(at, 0, .None)
+    if now.dead != 0 {
+        let why = kept(now.why, now.why_len)
+        glass_drop(at)
+        fail bloodcast.Fault { why }
+    }
+    Eye { glass: at }
+}
+
+/// Looks through the camera `id`, or the first one when it is empty.
+pub fn Eye.open(id: str) -> Eye needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let chosen = id.clone()
+    if chosen.is_empty() {
+        let list = cameras()
+        if list.len() == 0 { fail bloodcast.Fault { why: "that camera is not there" } }
+        chosen = list[0].id.clone()
+    }
+    Eye.look_through(.Device { id: chosen })?
+}
+
+pub fn Eye.gone(e: Eye) -> bool needs { Kernel, std.Unsafe } { hold_glass(e.glass, 0, .None).dead != 0 }
+
+/// Where the camera's `Glass` is, which a `Sight` names.
+pub fn Eye.glass(e: Eye) -> u64 { e.glass }
+
+/// Copies the newest picture into `s`, when it is another than the one there.
+pub fn Eye.newest(e: Eye, mut s: Sight) -> bool needs { Kernel, std.Unsafe } { newest(e.glass, mut s) }
+
+/// Stops looking. The camera is let go of with its last user.
+pub fn Eye.close(e: Eye) needs { Services, std.Unsafe } { glass_drop(e.glass) }
+
+/// Shared with the thread that writes a camera's file. `clock` is read only after it has ended.
+@derive(Copy) @repr(C)
+struct Spool {
+    glass: u64
+    path: u64
+    path_len: u64
+    gate: u64
+    ready: u64
+    stop: u64
+    /// When the recording ended, set before `stop`.
+    end_ns: i64
+    clock: bloodcast.CameraClock
+    kept: u64
+}
+
+/// What writes the file, once the first picture has said how large it is.
+struct Canister { gpu: Gpu, movie: Movie, upload: Planes, w: u64, h: u64 }
+
+fn load_canister(path: str, s: Sight) -> Canister needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    let movie = Movie.open(gpu, path, Format {
+        w: s.w, h: s.h, fps: bloodcast.CAMERA_FPS, codec: .H264
+        bits: std.num.max<u64>(s.w * s.h * 7, 5_000_000)
+        // A key frame twice a second, so that the preview can jump into it.
+        keyframes: bloodcast.CAMERA_FPS / 2
+        matrix: s.matrix, range: s.range
+    })?
+    Canister { gpu, movie, upload: planes(gpu, s.w, s.h)?, w: s.w, h: s.h }
+}
+
+/// Encodes the picture of `s` at `at` ticks of the file. Says whether the encoder had room for it.
+fn Canister.expose(mut c: Canister, s: Sight, at: i64) -> bool needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let blank = c.movie.frame()? ?? return false
+    update(c.gpu, c.upload.texture, s.pixels, s.w)
+    let (buffer, texture, slice) = texture_of(blank.sample)?
+    let area = words([0, 0, 0, c.w.to_u32(), c.h.to_u32(), 1])
+    Com.copy(method(c.gpu.context, 46), c.gpu.context, texture, slice, 0, 0, 0, c.upload.texture, 0, area)
+    Kernel.free(area)
+    release(texture)
+    release(buffer)
+    c.movie.submit(blank, at)?
+    true
+}
+
+fn Canister.close(c: Canister) needs { Com, std.Unsafe } {
+    c.movie.close()
+    release_planes(c.upload)
+    close_gpu(c.gpu)
+}
+
+/// Writes the camera's pictures until the recording stops. A file with no picture in it is not left behind.
+fn film(spool: std.ffi.MutPtr<Spool>, path: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let first = spool.read()
+    let fresh = std.ffi.MutPtr.from_raw<Glass>(first.glass).read().fresh
+    let clock = bloodcast.CameraClock {}
+    let seen = Sight {}
+    defer Kernel.free(seen.pixels)
+    let reel: Vec<Canister> = []
+    defer { for i in 0..reel.len() { reel[i].close() } }
+    // Opening the encoder takes a while, and the pictures of that while would be lost: a live camera has
+    // it opened before the screen is recorded.
+    if newest(first.glass, mut seen) { reel.push(load_canister(path, seen)?) }
+    let _ = Kernel.set_event(first.ready)
+    let exposed: u64 = 0
+    loop {
+        let _ = Kernel.wait(fresh, 10)
+        let stopped = Kernel.wait(first.stop, 0) == 0
+        if newest(first.glass, mut seen) && !(stopped && seen.at_ns > spool.read().end_ns) {
+            let next = clock
+            if next.place(holds_at(first.gate), seen.at_ns) is .Some(at) {
+                if reel.len() == 0 { reel.push(load_canister(path, seen)?) }
+                if seen.w == reel[0].w && seen.h == reel[0].h && reel[0].expose(seen, at / 100)? {
+                    clock = next
+                    exposed += 1
+                }
+            }
+        }
+        if stopped { break }
+    }
+    if exposed == 0 { return }
+    let end = holds_at(first.gate).place(spool.read().end_ns).0
+    reel[0].movie.finish(clock.length(end) / 100)?
+    let done = spool.read()
+    done.clock = clock
+    done.kept = 1
+    spool.write(done)
+    say_error("camera encoder: ${reel[0].movie.encoder()}\n")
+}
+
+fn forget_file(path: str) needs { Kernel } {
+    let name = wide(path)
+    let _ = Kernel.delete_file(name)
+    Kernel.free(name)
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_film")
+fn film_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let spool = std.ffi.MutPtr.from_raw<Spool>(at)
+            let s = spool.read()
+            let path = kept(s.path, s.path_len)
+            try { film(spool, path)? } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+            if spool.read().kept == 0 { forget_file(path) } else { declare_601(path) }
+            let _ = Kernel.set_event(s.ready)
+        }
+    }
+    0
+}
+
+/// The camera side of a recording. `thread` is 0 when there is none.
+@derive(Copy)
+pub struct Reel {
+    priv spool: u64 = 0
+    priv thread: u64 = 0
+}
+
+/// Records the camera at `glass` into `dir`, with the holds that are at `gate`. Nothing when `glass` is 0.
+pub fn Reel.open(glass: u64, dir: str, gate: u64) -> Reel needs { Services, std.Unsafe } {
+    if glass == 0 { return Reel {} }
+    let file = "$dir/${bloodcast.CAMERA_FILE}"
+    forget_file(file)
+    let (path, path_len) = keep(file)
+    let spool = block(std.mem.size_of<Spool>())
+    let manual: i32 = 1
+    let ready = Kernel.create_event(0, manual, 0, 0)
+    let stop = Kernel.create_event(0, manual, 0, 0)
+    std.ffi.MutPtr.from_raw<Spool>(spool).write(Spool { glass, path, path_len, gate, ready, stop, end_ns: 0, clock: bloodcast.CameraClock {}, kept: 0 })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.film(), spool, 0, mut id)
+    if thread != 0 {
+        let _ = Kernel.wait(ready, READYING_MS)
+    }
+    Reel { spool, thread }
+}
+
+/// Tells the reel that the recording ended at `end_ns` on the host clock.
+pub fn Reel.stop(r: Reel, end_ns: i64) needs { Kernel, std.Unsafe } {
+    if r.thread == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<Spool>(r.spool)
+    let s = cell.read()
+    s.end_ns = end_ns
+    cell.write(s)
+    let _ = Kernel.set_event(s.stop)
+}
+
+/// Waits for the file of a stopped reel and says what track it is, when it holds a picture.
+/// `zero` is when the screen's first frame was, on the recording's clock.
+pub fn Reel.close(r: Reel, zero: i64) -> Option<bloodcast.Track> needs { Kernel, std.Unsafe } {
+    if r.thread == 0 { return .None }
+    // A thread stuck in the encoder keeps its memory.
+    if Kernel.wait(r.thread, 10_000) != 0 { return .None }
+    let s = std.ffi.MutPtr.from_raw<Spool>(r.spool).read()
+    let _ = Kernel.close(r.thread)
+    let _ = Kernel.close(s.ready)
+    let _ = Kernel.close(s.stop)
+    Kernel.free(s.path)
+    Kernel.free(r.spool)
+    if s.kept == 0 { return .None }
+    .Some(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE, offset: s.clock.offset(zero) })
+}
