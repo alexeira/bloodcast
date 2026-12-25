@@ -164,27 +164,22 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
     }
     if s.screen is .Home {
-        let wide = s.bar_width()
-        let left = (main.w.to_f32() - wide) / 2.0
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
-            size: ui.app.Size { w: wide, h: tall }
-            // A new height moves the window's foot, so the origin has to differ to be applied again.
-            origin: .Some(seat(left, BAR_FOOT + tall / 4096.0, tall, main.h.to_f32()))
+            size: ui.app.Size { w: s.bar_width(), h: tall }
+            origin: .Some(origin_of(s.bar_window(), main.h))
             focus: .Activating, visible: s.bar_shows()
         } })
         sh.on_close(.Quit)
         if s.bar_shows() && s.strip_shows() {
-            let wide = s.strip_width()
             sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
-                size: ui.app.Size { w: wide, h: STRIP_H }
-                origin: .Some(seat((main.w.to_f32() - wide) / 2.0, BAR_FOOT + tall + 12.0, STRIP_H, main.h.to_f32()))
+                size: ui.app.Size { w: s.strip_width(), h: STRIP_H }
+                origin: .Some(origin_of(s.strip_window(), main.h))
             } })
         }
         if s.bar_shows() && !(s.menu is .Shut) {
-            let high = s.menu_height()
             sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
-                size: ui.app.Size { w: MENU_W, h: high }
-                origin: .Some(seat(left + s.gear_right() - MENU_W, BAR_FOOT + tall + 2.0 + high / 4096.0, high, main.h.to_f32()))
+                size: ui.app.Size { w: MENU_W, h: s.menu_height() }
+                origin: .Some(origin_of(s.menu_window(), main.h))
             } })
         }
     }
@@ -210,7 +205,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if busy {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: hud_width(), h: HUD_H }
-            origin: .Some(seat((main.w.to_f32() - hud_width()) / 2.0, BAR_FOOT, HUD_H, main.h.to_f32()))
+            origin: .Some(origin_of(s.bar_window(), main.h))
         } })
     }
     if s.bubble_shows() && s.bubble.placed {
@@ -239,13 +234,18 @@ fn State.ring_spot(s: State) -> Spot {
 fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
     let found = (false, false)
     for i in 0..r.open_count() {
+        let bar = r.slot_id(i) is .Bar | .Hud
         let leased = r.take_slot(i)
         if move leased is .Some(lw) {
             let id = lw.session.scene.hovered()
             if !found.0 && !id.is_none() {
                 found = (true, false)
                 if lw.session.scene.slab.v.decl.find(id) is .Some(node) {
-                    for m in lw.session.scene.slab.v.decl.marks { if m.node == node && m.draggable { found = (true, true) } }
+                    for m in lw.session.scene.slab.v.decl.marks {
+                        if m.node == node && m.draggable { found = (true, true) }
+                        // An empty part of a bar takes the hand that moves it, and is no button.
+                        if m.node == node && m.input_handler && bar { found = (false, false) }
+                    }
                 }
             }
             r.restore_slot(i, move lw)
@@ -291,6 +291,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let bar_dressed = false
     let hud_dressed = false
     let pointed = false
+    let grew_down = false
     if !touring && first_launch() && !calm { s.welcome = .Some(DESKTOP_SETTLES) }
     let painted = -1.0
     let marked: Option<Win> = .None
@@ -321,7 +322,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.free_to_restart() { r.request_quit() }
         s.count_down()
         s.listen()
+        s.turn_bar()
         s.turn_bubble()
+        if s.screen is .Home && s.bar_grows_down() != grew_down {
+            grew_down = !grew_down
+            r.invalidate(.Bar)
+        }
         if !touring && !(s.menu is .Shut) {
             let front = true
             let _ = r.with_window(.Bar) { w => front = w.panel_has_key_focus() }
@@ -386,6 +392,16 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if broken.len() > 0 { fail Fault { why: broken } }
         if s.pick is .Some(_) && s.screen is .Home { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }
         if s.ringed() { pin_window(r.window_handle(.Ring), s.ring_spot()) }
+        // A moved bar can be on a display with its own scaling, so it is placed as the sheets are.
+        if s.settings.bar is .Some(_) {
+            if s.screen is .Home {
+                pin_window(r.window_handle(.Bar), s.bar_window())
+                if s.strip_shows() { pin_window(r.window_handle(.Strip), s.strip_window()) }
+                if !(s.menu is .Shut) { pin_window(r.window_handle(.Menu), s.menu_window()) }
+            } else if busy {
+                pin_window(r.window_handle(.Hud), s.bar_window())
+            }
+        }
         if !touring {
             bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, BAR_ROUND.to_f64()))
             hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))

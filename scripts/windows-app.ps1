@@ -1,0 +1,78 @@
+param([string]$Out = "dist\windows")
+$ErrorActionPreference = "Stop"
+Set-Location (Join-Path $PSScriptRoot "..")
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class Resources {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr BeginUpdateResourceW(string file, bool deleteOthers);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool UpdateResourceW(IntPtr update, IntPtr type, IntPtr name, ushort language, byte[] data, uint size);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool EndUpdateResourceW(IntPtr update, bool discard);
+}
+"@
+
+function Stop-Unless($ok, $what) { if (-not $ok) { throw "windows-app: $what" } }
+
+function Get-IconImage($source, [int]$side) {
+  $margin = [int]($source.Width * 0.09765625)
+  $inner = New-Object Drawing.Rectangle $margin, $margin, ($source.Width - 2 * $margin), ($source.Height - 2 * $margin)
+  $image = New-Object Drawing.Bitmap $side, $side
+  $canvas = [Drawing.Graphics]::FromImage($image)
+  $canvas.InterpolationMode = "HighQualityBicubic"
+  $canvas.PixelOffsetMode = "HighQuality"
+  $canvas.DrawImage($source, (New-Object Drawing.Rectangle 0, 0, $side, $side), $inner, "Pixel")
+  $canvas.Dispose()
+  $bytes = New-Object IO.MemoryStream
+  $image.Save($bytes, [Drawing.Imaging.ImageFormat]::Png)
+  $image.Dispose()
+  , $bytes.ToArray()
+}
+
+function Set-AppIcon($program, $picture) {
+  $iconType = [IntPtr]3; $groupType = [IntPtr]14; $neutral = [uint16]0
+  $source = [Drawing.Bitmap]::FromFile((Resolve-Path $picture))
+  $sides = 16, 20, 24, 32, 40, 48, 64, 128, 256
+  $group = New-Object IO.MemoryStream
+  $list = New-Object IO.BinaryWriter $group
+  $list.Write([uint16]0); $list.Write([uint16]1); $list.Write([uint16]$sides.Count)
+  $update = [Resources]::BeginUpdateResourceW($program, $false)
+  Stop-Unless ($update -ne [IntPtr]::Zero) "could not open $program"
+  for ($i = 0; $i -lt $sides.Count; $i++) {
+    $data = Get-IconImage $source $sides[$i]
+    Stop-Unless ([Resources]::UpdateResourceW($update, $iconType, [IntPtr]($i + 1), $neutral, $data, $data.Length)) "could not add an icon"
+    $byteSide = [byte]($sides[$i] % 256)
+    $list.Write($byteSide); $list.Write($byteSide); $list.Write([byte]0); $list.Write([byte]0)
+    $list.Write([uint16]1); $list.Write([uint16]32); $list.Write([uint32]$data.Length); $list.Write([uint16]($i + 1))
+  }
+  $listed = $group.ToArray()
+  Stop-Unless ([Resources]::UpdateResourceW($update, $groupType, [IntPtr]1, $neutral, $listed, $listed.Length)) "could not list the icons"
+  Stop-Unless ([Resources]::EndUpdateResourceW($update, $false)) "could not save the icons"
+  $source.Dispose()
+}
+
+function Get-Runtime {
+  $studio = "${env:ProgramFiles(x86)}\Microsoft Visual Studio"
+  $found = Get-ChildItem "$studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" -ErrorAction SilentlyContinue |
+    Sort-Object { [version]$_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+  Stop-Unless $found "the Visual C++ runtime is not in $studio"
+  $found.FullName
+}
+
+$version = (Select-String -Path package.blood -Pattern '^    version: "(.*)"$').Matches[0].Groups[1].Value
+$app = Join-Path $Out "Bloodcast"
+Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$app\assets" | Out-Null
+
+blood pkg fetch
+Stop-Unless ($LASTEXITCODE -eq 0) "the packages did not arrive"
+$env:BLOOD_CPU = "generic"
+blood build -o "$app\Bloodcast.exe"
+Stop-Unless ($LASTEXITCODE -eq 0) "the build failed"
+
+Set-AppIcon (Resolve-Path "$app\Bloodcast.exe").Path "assets\icon.png"
+Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png "$app\assets"
+Copy-Item (Get-Runtime) $app
+Copy-Item LICENSE "$app\LICENSE.txt"
+Compress-Archive -Path $app -DestinationPath "$Out\Bloodcast-$version-windows.zip"
+Write-Output "built $Out\Bloodcast-$version-windows.zip"
