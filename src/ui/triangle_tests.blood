@@ -1,0 +1,108 @@
+namespace bloodcast
+
+/// A menu 270 wide with its submenu to the right: Countdown is row 1, Microphone 2 and Camera 3.
+fn aside() -> Spot { Spot { x: 272.0, y: 76.0, w: 270.0, h: 166.0 } }
+fn countdown() -> Option<Under> { .Some(Under { row: 1, opens: false }) }
+fn microphone() -> Option<Under> { .Some(Under { row: 2, opens: true }) }
+fn camera() -> Option<Under> { .Some(Under { row: 3, opens: true }) }
+
+/// The pointer resting on the microphone's row, whose submenu shows.
+fn on_microphones() -> Intent {
+    let i = Intent {}
+    i.moved(135.0, 100.0, microphone(), .None, 0.0)
+    i
+}
+
+test "a move is towards the submenu while it stays between the lines to the ends of its near edge" {
+    let sub = aside()
+    assert towards(150.0, 120.0, 170.0, 122.0, sub) && towards(150.0, 120.0, 170.0, 140.0, sub)
+    assert towards(150.0, 120.0, 160.0, 130.0, sub) && !towards(150.0, 120.0, 160.0, 134.0, sub)
+    assert towards(150.0, 120.0, 160.0, 118.0, sub) && !towards(150.0, 120.0, 160.0, 108.0, sub)
+    assert !towards(150.0, 120.0, 130.0, 120.0, sub) && !towards(150.0, 120.0, 150.0, 140.0, sub) && !towards(150.0, 120.0, 150.0, 120.0, sub)
+}
+
+test "a submenu on the left is aimed at the same way, by its right edge" {
+    let sub = Spot { x: 0.0, y: 76.0, w: 268.0, h: 166.0 }
+    assert towards(400.0, 120.0, 380.0, 130.0, sub) && towards(400.0, 120.0, 390.0, 128.0, sub)
+    assert !towards(400.0, 120.0, 420.0, 120.0, sub) && !towards(400.0, 120.0, 400.0, 140.0, sub)
+    assert !towards(100.0, 120.0, 90.0, 120.0, sub)
+}
+
+test "a submenu higher or lower than its row is aimed at up or down" {
+    let higher = Spot { x: 272.0, y: 0.0, w: 270.0, h: 100.0 }
+    assert towards(150.0, 130.0, 170.0, 120.0, higher) && !towards(150.0, 130.0, 170.0, 132.0, higher)
+    let lower = Spot { x: 272.0, y: 200.0, w: 270.0, h: 100.0 }
+    assert towards(150.0, 120.0, 170.0, 140.0, lower) && !towards(150.0, 120.0, 170.0, 118.0, lower)
+}
+
+test "every point on the way from the tip to the near edge is towards it, and none behind the tip" (seed: u64, mut random: std.Tape) {
+    let sub = Spot { x: random.pick(2000).to_f64() - 1000.0, y: random.pick(2000).to_f64() - 1000.0, w: 100.0 + random.pick(400).to_f64(), h: 40.0 + random.pick(600).to_f64() }
+    let left = random.pick(2) == 0
+    let off = 1.0 + random.pick(500).to_f64()
+    let tx = if left { sub.x - off } else { sub.x + sub.w + off }
+    let ty = random.pick(2000).to_f64() - 1000.0
+    let edge = if left { sub.x } else { sub.x + sub.w }
+    let end = sub.y + random.pick(sub.h.to_u64() + 1).to_f64()
+    let share = (1.0 + random.pick(999).to_f64()) / 1000.0
+    assert towards(tx, ty, tx + (edge - tx) * share, ty + (end - ty) * share, sub)
+    assert !towards(tx, ty, tx - (edge - tx) * share, ty + (end - ty) * share, sub)
+}
+
+test "crossing another row on the way to the submenu leaves it open until the pointer stops" {
+    let i = on_microphones()
+    i.moved(175.0, 116.0, microphone(), .Some(aside()), 1.0)
+    i.moved(200.0, 130.0, camera(), .Some(aside()), 1.02)
+    assert i.held && i.settle(.Some(2), 1.02) == .Some(2) && i.waits(.Some(2))
+    assert i.settle(.Some(2), 1.31) == .Some(2)
+    assert i.settle(.Some(2), 1.33) == .Some(3) && !i.held && !i.waits(.Some(3))
+}
+
+test "the tip follows the pointer on its way, however long the way takes" {
+    let i = on_microphones()
+    for step in 1..12u64 {
+        let k = step.to_f64()
+        i.moved(135.0 + 12.0 * k, 100.0 + 6.0 * k, if k < 4.0 { microphone() } else { camera() }, .Some(aside()), 0.25 * k)
+        assert i.settle(.Some(2), 0.25 * k) == .Some(2)
+    }
+}
+
+test "a pointer that turns away is given a moment, and then the row under it takes over" {
+    let i = on_microphones()
+    i.moved(175.0, 116.0, microphone(), .Some(aside()), 1.0)
+    i.moved(174.0, 135.0, camera(), .Some(aside()), 1.1)
+    assert i.settle(.Some(2), 1.1) == .Some(2)
+    i.moved(150.0, 140.0, camera(), .Some(aside()), 1.25)
+    assert i.settle(.Some(2), 1.25) == .Some(2)
+    assert i.settle(.Some(2), 1.31) == .Some(3)
+}
+
+test "a pointer that never set out for the submenu changes it at once" {
+    let i = on_microphones()
+    i.moved(135.0, 140.0, camera(), .Some(aside()), 1.0)
+    assert !i.held && i.settle(.Some(2), 1.0) == .Some(3)
+    i.moved(135.0, 60.0, countdown(), .Some(aside()), 1.01)
+    assert i.settle(.Some(3), 1.01) == .None
+}
+
+test "the first submenu waits for the pointer to rest on its row" {
+    let i = Intent {}
+    i.moved(135.0, 100.0, microphone(), .None, 1.0)
+    assert i.waits(.None) && i.settle(.None, 1.09) == .None
+    i.moved(140.0, 100.0, microphone(), .None, 1.095)
+    assert i.settle(.None, 1.11) == .Some(2)
+    let passing = Intent {}
+    passing.moved(135.0, 100.0, microphone(), .None, 1.0)
+    passing.moved(135.0, 60.0, countdown(), .None, 1.05)
+    assert !passing.waits(.None) && passing.settle(.None, 2.0) == .None
+}
+
+test "off every row, in the gap or off the display, the submenu stays" {
+    let i = on_microphones()
+    i.moved(175.0, 116.0, microphone(), .Some(aside()), 1.0)
+    i.left()
+    assert i.settle(.Some(2), 1.1) == .Some(2) && i.settle(.Some(2), 9.0) == .Some(2) && !i.waits(.Some(2))
+    i.moved(-9000.0, -9000.0, .None, .Some(aside()), 9.1)
+    assert i.settle(.Some(2), 20.0) == .Some(2)
+    i.reached()
+    assert i.settle(.Some(2), 30.0) == .Some(2) && !i.held
+}

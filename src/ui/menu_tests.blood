@@ -1,0 +1,253 @@
+namespace bloodcast
+
+const REALTEK: str = "Micrófono (Realtek High Definition Audio)"
+const ENDLESS: str = "Micrófono de la cámara web del monitor de la sala de reuniones grande (USB 3.0 Superior)"
+
+/// The open menu of a resting bar, with invented microphones and cameras.
+fn menu_open() -> State needs { Native } fails { Fault } {
+    let s = standing()?
+    s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: REALTEK }]
+    s.cameras = [Device { id: "built-in", name: "FaceTime HD" }]
+    s.menu = .Rows
+    s
+}
+
+/// The middle of row `i`, as its window has it.
+fn row_y(i: u64) -> f64 { 7.0 + 38.0 * i.to_f64() + 19.0 }
+
+fn point_at(mut s: State, sub: bool, x: f64, y: f64, time: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.time = time
+    send(mut s, .MenuPointer { sub, x, y })
+    s.turn_menu()
+}
+
+fn wait_until(mut s: State, time: f64) {
+    s.time = time
+    s.turn_menu()
+}
+
+test "the menu and the submenu are as wide as their longest words, and choosing a device moves nothing" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = menu_open()?
+        let wide = s.menu_wide()
+        assert wide > 270.0 && wide <= 460.0
+        assert cut_middle(REALTEK, value_room(wide, .Microphone)) == REALTEK
+        s.show_submenu(.Mics)
+        let sub = s.sub_wide()
+        assert cut_middle(REALTEK, name_room(sub)) == REALTEK && sub >= 270.0
+        s.settings.mic_on = true
+        for mic in ["built-in", "usb"] {
+            s.settings.mic = mic.clone()
+            assert s.menu_wide() == wide && s.sub_wide() == sub
+        }
+        s.show_submenu(.Cameras)
+        assert s.sub_wide() == 270.0
+        s.mics = []
+        s.cameras = []
+        assert s.menu_wide() == 270.0
+    } }
+}
+
+test "a name longer than the widest menu is cut in its middle, its end in sight" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = menu_open()?
+        s.mics = [Device { id: "usb", name: ENDLESS }]
+        s.settings.mic_on = true
+        s.show_submenu(.Mics)
+        assert s.menu_wide() == 460.0 && s.sub_wide() == 460.0
+        for room in [value_room(460.0, .Microphone), name_room(460.0)] {
+            let cut = cut_middle(ENDLESS, room)
+            assert cut.starts_with("Micrófono") && cut.ends_with("(USB 3.0 Superior)") && cut.contains("…")
+            assert words_w(cut) <= room && words_w(cut) > room - 16.0
+        }
+        assert cut_middle("Studio USB", 200.0) == "Studio USB"
+        assert cut_middle("Studio USB", words_w("Studio USB")) == "Studio USB"
+    } }
+}
+
+test "a submenu goes to the right, to the left where there is no room, and stays on the display" {
+    let d = Spot { w: 1440.0, h: 900.0 }
+    let menu = Spot { x: 500.0, y: 600.0, w: 300.0, h: 166.0 }
+    assert beside(d, menu, 300.0, 166.0, 676.0, 2.0) == Spot { x: 802.0, y: 676.0, w: 300.0, h: 166.0 }
+    let far = Spot { x: 1100.0, ..menu }
+    assert beside(d, far, 300.0, 166.0, 676.0, 2.0).x == 798.0
+    let low = beside(d, menu, 300.0, 400.0, 676.0, 2.0)
+    assert low.y == 500.0 && low.h == 400.0
+    assert beside(d, menu, 300.0, 100.0, 10.0, 2.0).y == MENU_ROOM
+    let narrow = Spot { w: 700.0, h: 900.0 }
+    assert beside(narrow, Spot { x: 100.0, ..menu }, 460.0, 100.0, 300.0, 2.0).x == 240.0
+    assert beside(narrow, Spot { x: 300.0, ..menu }, 460.0, 100.0, 300.0, 2.0).x == 0.0
+}
+
+test "the menu is centred on the gear and held on its display, and opening the submenu does not move it" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = menu_open()?
+        let sides: Vec<bool> = []
+        let bar = s.bar_window()
+        let menu = s.menu_window()
+        assert close_to(middle_x(menu), bar.x + s.gear_middle().to_f64())
+        for (x, y) in [(0.5f64, 0.9f64), (1.0, 0.9), (0.0, 0.9), (1.0, 0.0), (0.0, 0.0), (0.5, 0.5)] {
+            s.settings.bar = .Some(BarPlace { display: 1, x, y })
+            s.menu = .Rows
+            let shut = s.menu_window()
+            assert whole_on(shut, main_screen())
+            for of in [Menu.Mics, Menu.Cameras] {
+                s.show_submenu(of)
+                let sub = s.devices_window()
+                let row = s.open_line() ?? 99
+                assert s.menu_window() == shut && whole_on(sub, main_screen()) && !overlap(sub, shut)
+                assert (sub.x < shut.x) == (shut.x + shut.w + 2.0 + sub.w > 1440.0)
+                sides.push(sub.x < shut.x)
+                assert close_to(sub.y, shut.y + 38.0 * row.to_f64()) || close_to(sub.y + sub.h, 900.0)
+            }
+        }
+        assert sides.contains(true) && sides.contains(false)
+    } }
+}
+
+test "the submenu opens to the pointer resting on its row, and holds while the pointer crosses to it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.0, y: 0.9 })
+            let x = s.menu_wide().to_f64() / 2.0
+            point_at(mut s, false, x, row_y(2), 1.0)
+            assert s.menu is .Rows && s.menu_waits()
+            wait_until(mut s, 1.11)
+            assert s.menu is .Mics && !s.menu_waits()
+            assert s.devices_window().x > s.menu_window().x
+            point_at(mut s, false, x + 60.0, row_y(2) + 12.0, 2.0)
+            point_at(mut s, false, x + 100.0, row_y(3) - 8.0, 2.05)
+            assert s.menu is .Mics && s.pane.intent.held
+            send(mut s, .MenuLeft { sub: false })
+            point_at(mut s, true, 40.0, row_y(1), 2.1)
+            wait_until(mut s, 9.0)
+            assert s.menu is .Mics && s.pane.sub_over == .Some(1)
+            point_at(mut s, false, x, row_y(3), 10.0)
+            assert s.menu is .Cameras
+            point_at(mut s, false, x, row_y(1), 11.0)
+            assert s.menu is .Rows
+            point_at(mut s, false, 3.0, 3.0, 12.0)
+            assert s.menu is .Rows && s.pane.intent.over is .None
+        }
+    } }
+}
+
+test "the triangle holds for a submenu on the left too" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            s.settings.bar = .Some(BarPlace { display: 1, x: 1.0, y: 0.9 })
+            let x = s.menu_wide().to_f64() / 2.0
+            point_at(mut s, false, x, row_y(2), 1.0)
+            wait_until(mut s, 1.11)
+            assert s.devices_window().x < s.menu_window().x
+            point_at(mut s, false, x - 60.0, row_y(2) + 12.0, 2.0)
+            point_at(mut s, false, x - 100.0, row_y(3) - 8.0, 2.05)
+            assert s.menu is .Mics
+            wait_until(mut s, 2.4)
+            assert s.menu is .Cameras
+        }
+    } }
+}
+
+test "what is used elsewhere closes the menu, and what is used on it does not" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            let stays: Vec<Msg> = [.Countdown, .Mics, .PickMic(0), .Cameras, .PickCamera(1), .PickCamera(0), .Tick,
+                .MenuPointer { sub: true, x: 3.0, y: 3.0 }, .MenuLeft { sub: true },
+                .Carry { touch: .Move, x: 1.0, y: 1.0, grip: true, twice: false }, .Carry { touch: .Up, x: 1.0, y: 1.0, grip: false, twice: false }]
+            for msg in stays {
+                send(mut s, msg)
+                assert !(s.menu is .Shut)
+            }
+            let closes: Vec<Msg> = [.Settings, .Folder, .Tray, .Camera, .Mic, .Sound,
+                .Carry { touch: .Down, x: 90.0, y: 30.0, grip: false, twice: false }, .Bubble { touch: .Down, x: 9.0, y: 9.0 }]
+            for msg in closes {
+                s.shut_menu()
+                s.menu = .Mics
+                send(mut s, msg)
+                assert s.menu is .Shut
+            }
+            // These would read the desktop, open a browser or ask a permission, so only their rule is asked.
+            assert Msg.Choose(.Display).dismisses_menu() && Msg.Allow.dismisses_menu() && Msg.News.dismisses_menu() && Msg.Update.dismisses_menu()
+        }
+    } }
+}
+
+test "choosing a device marks it and leaves its submenu open" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            send(mut s, .Mics)
+            send(mut s, .PickMic(2))
+            assert s.menu is .Mics && s.chosen(.Mics) == 2 && s.mic_words() == REALTEK
+            send(mut s, .PickMic(0))
+            assert s.menu is .Mics && s.chosen(.Mics) == 0 && s.mic_words() == "none"
+        }
+    } }
+}
+
+test "the keyboard on a window of the menu is still the app in front" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = menu_open()?
+        for holder in [Win.Bar, Win.Menu, Win.Devices, Win.Bubble] {
+            s.menu_follows_app(menu_in_front { w => w == .Bar })
+            s.menu_follows_app(menu_in_front { w => w == holder })
+            assert s.menu is .Rows
+        }
+        s.menu_follows_app(menu_in_front { _ => false })
+        assert s.menu is .Shut
+    } }
+}
+
+fn menu_press(mut s: State, key: MenuKey) needs { Native, std.sys.Env, std.sys.Fs } { send(mut s, .MenuKey(key)) }
+
+test "arrows move, right goes into a submenu, left and escape come back one level" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            menu_press(mut s, .Up)
+            assert s.pane.cursor == .Some(3)
+            menu_press(mut s, .Down)
+            menu_press(mut s, .Down)
+            assert s.pane.cursor == .Some(1)
+            menu_press(mut s, .Right)
+            assert s.menu is .Rows
+            menu_press(mut s, .Down)
+            menu_press(mut s, .Right)
+            assert s.menu is .Mics && s.pane.inside && s.pane.cursor == .Some(0)
+            menu_press(mut s, .Down)
+            menu_press(mut s, .Down)
+            assert s.pane.cursor == .Some(2)
+            assert s.menu_key(.Enter) is .Some(.PickMic(2))
+            send(mut s, .PickMic(2))
+            assert s.menu is .Mics && s.pane.cursor == .Some(2)
+            send(mut s, .Back)
+            assert s.menu is .Rows && !s.pane.inside && s.pane.cursor == .Some(2)
+            menu_press(mut s, .Right)
+            assert s.pane.cursor == .Some(2)
+            send(mut s, .Back)
+            send(mut s, .Back)
+            assert s.menu is .Shut
+        }
+    } }
+}
+
+test "enter chooses the row the keys or the pointer are on" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = menu_open()?
+            assert s.menu_key(.Enter) is .None
+            menu_press(mut s, .Down)
+            assert s.menu_key(.Enter) is .Some(.Folder)
+            menu_press(mut s, .Down)
+            assert s.menu_key(.Enter) is .Some(.Countdown)
+            point_at(mut s, false, 100.0, row_y(3), 1.0)
+            assert s.menu_key(.Enter) is .None && s.menu is .Cameras && s.pane.inside
+            point_at(mut s, true, 100.0, row_y(1), 2.0)
+            assert s.menu_key(.Enter) is .Some(.PickCamera(1))
+        }
+    } }
+}

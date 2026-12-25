@@ -1,0 +1,439 @@
+/// The settings menu and the submenu of its microphones or cameras: rows, widths, pointer, keys and windows.
+namespace bloodcast
+
+const MENU_LEAST: f32 = 270.0
+/// Wide enough for a whole `Micrófono (Realtek High Definition Audio)` beside its label.
+const MENU_MOST: f32 = 460.0
+const MENU_ROW: f32 = 38.0
+/// From the edge of a menu to its rows, and from the edge of a row to its words.
+const MENU_PAD: f32 = 7.0
+const ROW_PAD: f32 = 12.0
+const ROW_GAP: f32 = 6.0
+const CHEVRON_W: f32 = 6.0
+const CHOSEN_DOT: f32 = 6.0
+const MENU_TEXT: f32 = 13.0
+
+@derive(Copy, Eq, Show)
+pub enum Line { Folder, Countdown, Microphone, Camera }
+
+@derive(Copy, Eq, Show)
+pub enum MenuKey { Up, Down, Right, Enter }
+
+/// Where the pointer went on the menu or its submenu, in that window's points. None is off it.
+@derive(Copy)
+pub struct PointerNews { pub sub: bool, pub at: Option<(f64, f64)> }
+
+/// What the pointer and the keys are doing in the open menu.
+pub struct MenuPane {
+    pub intent: Intent = Intent {},
+    pub news: Vec<PointerNews> = [],
+    /// The row the keys are on: of the submenu when `inside`, else of the menu.
+    pub cursor: Option<u64> = .None,
+    pub inside: bool = false,
+    pub sub_over: Option<u64> = .None,
+    /// What the menu's windows showed when they were last asked to draw.
+    pub drawn: str = "",
+}
+
+fn Line.opens(l: Line) -> Menu {
+    match l {
+        .Microphone => .Mics
+        .Camera => .Cameras
+        .Folder | .Countdown => .Rows
+    }
+}
+
+fn Line.label(l: Line) -> str {
+    match l {
+        .Folder => "Save to"
+        .Countdown => "Countdown"
+        .Microphone => "Microphone"
+        .Camera => "Camera"
+    }
+}
+
+pub fn State.menu_lines(s: State) -> Vec<Line> {
+    let out: Vec<Line> = [.Folder, .Countdown]
+    if records_sound() { out.push(.Microphone) }
+    if s.cameras.len() > 0 { out.push(.Camera) }
+    out
+}
+
+/// The row of the menu whose submenu shows.
+pub fn State.open_line(s: State) -> Option<u64> {
+    if s.menu is .Shut || s.menu is .Rows { return .None }
+    s.menu_lines().find_index { l => l.opens() == s.menu }
+}
+
+/// The rows of a submenu: none first, then each device, or the system's microphone when none is listed.
+pub fn State.choices(s: State, of: Menu) -> Vec<str> {
+    let out: Vec<str> = ["none"]
+    if of is .Mics {
+        for m in s.mics { out.push(m.name.clone()) }
+        if s.mics.len() == 0 { out.push("system default") }
+    } else if of is .Cameras {
+        for c in s.cameras { out.push(c.name.clone()) }
+    }
+    out
+}
+
+/// The row of a submenu that says what is recorded now.
+pub fn State.chosen(s: State, of: Menu) -> u64 {
+    if of is .Mics {
+        if !s.settings.mic_on { return 0 }
+        let mic = s.settings.mic_among(s.mics)
+        1 + (s.mics.find_index { m => m.id == mic } ?? 0)
+    } else {
+        if !s.settings.camera_on || s.cameras.len() == 0 { return 0 }
+        let camera = s.settings.camera_among(s.cameras)
+        1 + (s.cameras.find_index { c => c.id == camera } ?? 0)
+    }
+}
+
+fn State.mic_words(s: State) -> str { s.choices(.Mics)[s.chosen(.Mics)].clone() }
+
+fn State.camera_words(s: State) -> str { s.choices(.Cameras)[s.chosen(.Cameras)].clone() }
+
+fn State.line_value(s: State, l: Line) -> str {
+    match l {
+        .Folder => folder_words(if s.settings.folder.is_empty() || s.folder_lost { library_words() } else { s.settings.folder }, 20)
+        .Countdown => "${s.settings.countdown} s"
+        .Microphone => s.mic_words()
+        .Camera => s.camera_words()
+    }
+}
+
+fn words_w(s: str) -> f32 { text_w(s, MONO, MENU_TEXT) }
+
+/// The room in a menu row `wide` points that is left of its value.
+fn value_room(wide: f32, l: Line) -> f32 {
+    wide - 2.0 * (MENU_PAD + ROW_PAD) - words_w(l.label()) - 2.0 * ROW_GAP - (if l.opens() is .Rows { 0.0 } else { ROW_GAP + CHEVRON_W })
+}
+
+fn name_room(wide: f32) -> f32 { wide - 2.0 * (MENU_PAD + ROW_PAD) - 2.0 * ROW_GAP - CHOSEN_DOT }
+
+fn menu_fit(needs: f32) -> f32 { std.f32.clamp((needs + 0.999).to_u64().to_f32(), MENU_LEAST, MENU_MOST) }
+
+/// Wide enough for every value a row can come to show, so that choosing one moves nothing.
+pub fn State.menu_wide(s: State) -> f32 {
+    let needs: f32 = 0.0
+    for l in s.menu_lines() {
+        let widest = match l {
+            .Countdown => words_w("10 s")
+            .Folder => words_w(s.line_value(l))
+            .Microphone | .Camera => {
+                let most: f32 = 0.0
+                for name in s.choices(l.opens()) { most = std.f32.max(most, words_w(name)) }
+                most
+            }
+        }
+        needs = std.f32.max(needs, widest - value_room(0.0, l))
+    }
+    menu_fit(needs)
+}
+
+pub fn State.sub_wide(s: State) -> f32 {
+    let needs: f32 = 0.0
+    for name in s.choices(s.menu) { needs = std.f32.max(needs, words_w(name) - name_room(0.0)) }
+    menu_fit(needs)
+}
+
+fn rows_high(n: u64) -> f32 { 2.0 * MENU_PAD + n.to_f32() * MENU_ROW }
+
+pub fn State.menu_height(s: State) -> f32 { rows_high(s.menu_lines().len()) }
+
+pub fn State.sub_height(s: State) -> f32 { rows_high(s.choices(s.menu).len()) }
+
+/// `s` whole where it fits in `room`, else cut in its middle, so that its end still shows.
+pub fn cut_middle(s: str, room: f32) -> str {
+    if words_w(s) <= room + 0.01 { return s.clone() }
+    let all: u64 = 0
+    for _ in s.chars() { all += 1 }
+    let fits = (std.f32.max(room, 0.0) / words_w("x") + 0.001).to_u64()
+    let keep = std.num.max<u64>(fits, 3) - 1
+    let head = keep / 2
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == head { out.push("…") }
+        if i < head || i + (keep - head) >= all { out.push_scalar(c) }
+        i += 1
+    }
+    out
+}
+
+/// The row of a menu `wide` points with `n` rows under the point `x`, `y` of its window.
+fn row_under(x: f64, y: f64, wide: f32, n: u64) -> Option<u64> {
+    let (px, py) = (x.to_f32(), y.to_f32())
+    if px < MENU_PAD || px >= wide - MENU_PAD || py < MENU_PAD { return .None }
+    let i = ((py - MENU_PAD) / MENU_ROW).to_u64()
+    if i < n { .Some(i) } else { .None }
+}
+
+/// Opens the settings, or puts them away.
+pub fn State.shut_menu(mut s: State) {
+    s.menu = .Shut
+    s.pane = MenuPane {}
+}
+
+pub fn State.show_submenu(mut s: State, of: Menu) {
+    if s.menu is .Shut { return }
+    s.menu = of
+    s.pane.intent.reached()
+    s.pane.sub_over = .None
+}
+
+fn State.weigh(mut s: State, news: PointerNews) {
+    if news.sub {
+        if s.menu is .Rows { return }
+        if news.at is .Some((x, y)) {
+            s.pane.sub_over = row_under(x, y, s.sub_wide(), s.choices(s.menu).len())
+            s.pane.cursor = .None
+            s.pane.inside = false
+            s.pane.intent.reached()
+        } else { s.pane.sub_over = .None }
+        return
+    }
+    let .Some((x, y)) = news.at else {
+        s.pane.intent.left()
+        return
+    }
+    s.pane.cursor = .None
+    s.pane.inside = false
+    s.pane.sub_over = .None
+    let lines = s.menu_lines()
+    let under: Option<Under> = if row_under(x, y, s.menu_wide(), lines.len()) is .Some(row) {
+        .Some(Under { row, opens: !(lines[row].opens() is .Rows) })
+    } else { .None }
+    // Both windows are placed on the desktop, so the triangle is measured there.
+    let window = s.menu_window()
+    let k = window.w / s.menu_wide().to_f64()
+    let sub: Option<Spot> = if s.open_line() is .Some(_) { .Some(s.devices_window()) } else { .None }
+    s.pane.intent.moved(window.x + x * k, window.y + y * k, under, sub, s.time)
+}
+
+/// Weighs what the pointer did and lets time pass: opens, changes or closes the submenu.
+pub fn State.turn_menu(mut s: State) {
+    if s.menu is .Shut { return }
+    let news: Vec<PointerNews> = []
+    std.mem.swap(mut news, mut s.pane.news)
+    for n in news { s.weigh(n) }
+    let open = s.open_line()
+    let next = s.pane.intent.settle(open, s.time)
+    if next == open { return }
+    s.menu = if next is .Some(i) { s.menu_lines()[i].opens() } else { .Rows }
+    s.pane.sub_over = .None
+    s.pane.inside = false
+}
+
+/// Whether the submenu is waiting for time to pass.
+pub fn State.menu_waits(s: State) -> bool { !(s.menu is .Shut) && s.pane.intent.waits(s.open_line()) }
+
+/// Escape, or the left arrow: from the submenu to its row, and from the menu to nothing.
+pub fn State.menu_back(mut s: State) {
+    if s.open_line() is .Some(row) {
+        s.menu = .Rows
+        s.pane = MenuPane { cursor: .Some(row), drawn: s.pane.drawn.clone() }
+    } else { s.shut_menu() }
+}
+
+/// Goes into the submenu of `row` with the keys, if it has one, on the device in use.
+fn State.enter_submenu(mut s: State, row: u64) {
+    let lines = s.menu_lines()
+    if row >= lines.len() || lines[row].opens() is .Rows { return }
+    s.show_submenu(lines[row].opens())
+    s.pane.inside = true
+    s.pane.cursor = .Some(s.chosen(s.menu))
+}
+
+/// What a key other than Escape does in the menu. Says what to send, when it chooses something.
+pub fn State.menu_key(mut s: State, key: MenuKey) -> Option<Msg> {
+    if s.menu is .Shut { return .None }
+    // Keys pressed with the pointer on the submenu go on from there.
+    if s.pane.sub_over is .Some(i) {
+        s.pane.inside = true
+        s.pane.cursor = .Some(i)
+    }
+    let pointed: Option<u64> = if s.pane.intent.over is .Some(u) { .Some(u.row) } else { .None }
+    let at: Option<u64> = if s.pane.cursor is .Some(_) { s.pane.cursor } else if s.pane.inside { .None } else { pointed }
+    s.pane.intent.left()
+    s.pane.intent.held = false
+    s.pane.sub_over = .None
+    match key {
+        .Up | .Down => {
+            let n = if s.pane.inside { s.choices(s.menu).len() } else { s.menu_lines().len() }
+            let down = key is .Down
+            let next = if at is .Some(i) { (i + if down { 1 } else { n - 1 }) % n } else if down { 0 } else { n - 1 }
+            s.pane.cursor = .Some(next)
+            if !s.pane.inside && s.open_line() != .Some(next) { s.menu = .Rows }
+        }
+        .Right => if !s.pane.inside {
+            let to: Option<u64> = if at is .Some(_) { at } else { s.open_line() }
+            if to is .Some(row) { s.enter_submenu(row) }
+        }
+        .Enter => {
+            let .Some(i) = at else { return .None }
+            if s.pane.inside { return .Some(if s.menu is .Mics { .PickMic(i) } else { .PickCamera(i) }) }
+            let lines = s.menu_lines()
+            if i >= lines.len() { return .None }
+            match lines[i] {
+                .Folder => return .Some(.Folder)
+                .Countdown => return .Some(.Countdown)
+                .Microphone | .Camera => s.enter_submenu(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a message is a use of something outside the menu, which closes it.
+pub fn Msg.dismisses_menu(msg: Msg) -> bool {
+    match msg {
+        .Choose(_) | .Tray | .Camera | .Mic | .Sound | .Allow | .Update | .News => true
+        .Carry { touch, .. } => touch is .Down
+        .Bubble { touch, .. } => touch is .Down
+        _ => false
+    }
+}
+
+/// The bar's keys while the menu is open. Its windows never take the keyboard from the bar.
+fn menu_keys(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Enter, ui.Mods {}, .MenuKey(.Enter))
+    v.key(.Up, ui.Mods {}, .MenuKey(.Up))
+    v.key(.Down, ui.Mods {}, .MenuKey(.Down))
+    v.key(.Right, ui.Mods {}, .MenuKey(.Right))
+    if !(s.menu is .Rows) { v.key(.Left, ui.Mods {}, .Back) }
+}
+
+priv fn menu_pointer(mut v: ui.View<Msg>, sub: bool) {
+    v.on_input { move e =>
+        match e.kind {
+            .Move => .Send(.MenuPointer { sub, x: (e.rect.x + e.x).to_f64(), y: (e.rect.y + e.y).to_f64() })
+            .Leave => .Send(.MenuLeft { sub })
+            _ => .Pass
+        }
+    }
+}
+
+/// The mark of a row that opens a submenu.
+priv fn chevron(mut v: ui.View<Msg>) {
+    let (w, h): (f32, f32) = (CHEVRON_W, 10.0)
+    v.canvas_static("chevron", ui.Size { w, h }) { c =>
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(MUTED), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(w - 1.0, h / 2.0), st)
+        c.line(ui.canvas.Pt.new(w - 1.0, h / 2.0), ui.canvas.Pt.new(1.0, h - 1.0), st)
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, i: u64, label: str, value: str, lit: bool, more: bool, chosen: bool, move msg: Msg) {
+    let ground = if lit { rgb(HOVER) } else { ui.Color.clear() }
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(ground), hover_bg: .Some(ground), pressed_bg: .Some(ground) })
+    v.row_at("row", i, ui.Box { h: .Fixed(MENU_ROW), align: .Center, gap: ROW_GAP, pad: ui.Insets.xy(ROW_PAD, 0.0), style: st }) { v =>
+        v.on_click(move msg)
+        say_in(mut v, "l", label, MENU_TEXT, if lit || chosen { WHITE } else { SOFT })
+        v.space()
+        if value.len() > 0 { say_in(mut v, "v", value, MENU_TEXT, MUTED) }
+        if more { chevron(mut v) }
+        if chosen {
+            let red = v.style(ui.Style { bg: .Some(rgb(RED)), radius: CHOSEN_DOT / 2.0 })
+            v.rect("on", ui.Box { w: .Fixed(CHOSEN_DOT), h: .Fixed(CHOSEN_DOT), style: red })
+        }
+    }
+}
+
+/// The settings: where to save, how long to wait, and which microphone and camera.
+fn draw_menu(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets.all(MENU_PAD))
+    let lines = s.menu_lines()
+    let wide = s.menu_wide()
+    let open = s.open_line()
+    let pointed: Option<u64> = if s.pane.intent.over is .Some(u) && !s.pane.intent.held { .Some(u.row) } else { .None }
+    v.col("menu", ui.Box { h: .Fill, style: plate }) { v =>
+        for i in 0..lines.len() {
+            let l = lines[i]
+            let lit = open == .Some(i) || pointed == .Some(i) || !s.pane.inside && s.pane.cursor == .Some(i)
+            let msg: Msg = match l {
+                .Folder => .Folder
+                .Countdown => .Countdown
+                .Microphone => .Mics
+                .Camera => .Cameras
+            }
+            menu_row(mut v, i, l.label(), cut_middle(s.line_value(l), value_room(wide, l)), lit, !(l.opens() is .Rows), false, msg)
+        }
+    }
+    menu_pointer(mut v, false)
+    choosing_keys(s, mut v)
+}
+
+/// The submenu: the devices to choose among, the one in use marked.
+fn draw_devices(s: State, mut v: ui.View<Msg>) {
+    let plate = plate_style(mut v, ui.Insets.all(MENU_PAD))
+    let names = s.choices(s.menu)
+    let chosen = s.chosen(s.menu)
+    let room = name_room(s.sub_wide())
+    v.col("devices", ui.Box { h: .Fill, style: plate }) { v =>
+        for i in 0..names.len() {
+            let lit = s.pane.sub_over == .Some(i) || s.pane.inside && s.pane.cursor == .Some(i)
+            let msg: Msg = if s.menu is .Mics { .PickMic(i) } else { .PickCamera(i) }
+            menu_row(mut v, i, cut_middle(names[i], room), "", lit, false, i == chosen, msg)
+        }
+    }
+    menu_pointer(mut v, true)
+    choosing_keys(s, mut v)
+}
+
+/// The menu's window, and the submenu's beside it. Two windows, so that opening one moves nothing of the
+/// other and no unpainted part of a window takes the clicks meant for what is behind it.
+pub fn menu_windows(s: State, mut sh: ui.app.Shell<Win, Msg>, main: f64) {
+    sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+        size: ui.app.Size { w: s.menu_wide(), h: s.menu_height() }
+        origin: .Some(origin_of(s.menu_window(), main))
+    } })
+    if s.open_line() is .Some(_) {
+        sh.window_with(.Devices, "Bloodcast devices", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: s.sub_wide(), h: s.sub_height() }
+            origin: .Some(origin_of(s.devices_window(), main))
+        } })
+    }
+}
+
+/// Whether one of the windows a person can be using the app through has the keyboard. A click on the menu
+/// may give it to the menu's window, and that is not leaving the app.
+pub fn menu_in_front(has_keyboard: |Win| -> bool) -> bool {
+    let ours: [Win; 4] = [.Bar, .Menu, .Devices, .Bubble]
+    for w in ours { if has_keyboard(w) { return true } }
+    false
+}
+
+fn State.menu_look(s: State) -> str {
+    let over: Option<u64> = if s.pane.intent.over is .Some(u) { .Some(u.row) } else { .None }
+    "${s.menu} ${s.pane.cursor} ${s.pane.inside} $over ${s.pane.intent.held} ${s.pane.sub_over} ${s.settings.countdown} ${s.chosen(.Mics)} ${s.chosen(.Cameras)}"
+}
+
+/// One turn of the open menu: it closes when the app stops being in front, its submenu follows the pointer,
+/// and its windows are drawn again when what they show changed. A tour has no keyboard to lose.
+fn State.watch_menu(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Native, ui.WindowHost } {
+    if s.menu is .Shut {
+        s.app_in_front = false
+        return
+    }
+    if !s.touring {
+        s.menu_follows_app(menu_in_front { win =>
+            let has = false
+            let _ = r.with_window(win) { w => has = w.panel_has_key_focus() }
+            has
+        })
+        if s.menu is .Shut {
+            r.invalidate(.Bar)
+            return
+        }
+    }
+    s.turn_menu()
+    let look = s.menu_look()
+    if look == s.pane.drawn { return }
+    s.pane.drawn = look
+    r.invalidate(.Bar)
+    r.invalidate(.Menu)
+    r.invalidate(.Devices)
+}

@@ -4,6 +4,7 @@ namespace bloodcast
 pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { Native, std.sys.Env, std.sys.Fs } {
     if s.framing.held && msg.turns_away() { s.release_picture() }
+    if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
     match msg {
         .Tick => {}
         .Size(info) => { s.win = info; s.dirty = true }
@@ -15,17 +16,20 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if !s.allowed { cmds.send(.Allow) }
         }
         .Tray => s.toggle_tray()
-        .Back => if s.menu is .Mics || s.menu is .Cameras { s.menu = .Rows } else if !(s.menu is .Shut) { s.menu = .Shut } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else { s.tray = false }
+        .Back => if !(s.menu is .Shut) { s.menu_back() } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else { s.tray = false }
         .Camera => s.toggle_camera()
         .Mic => s.toggle_mic()
         .Sound => s.toggle_sound()
         .Settings => s.toggle_menu()
         .Folder => { s.menu = .Shut; s.asking_folder = true }
         .Countdown => { s.settings.countdown = s.settings.next_countdown(); s.keep() }
-        .Mics => { s.list_mics(); s.menu = .Mics }
+        .Mics => s.show_submenu(.Mics)
         .PickMic(i) => s.pick_mic(i)
-        .Cameras => { s.list_cameras(); s.menu = .Cameras }
+        .Cameras => s.show_submenu(.Cameras)
         .PickCamera(i) => s.pick_camera(i)
+        .MenuPointer { sub, x, y } => s.pane.news.push(PointerNews { sub, at: .Some((x, y)) })
+        .MenuLeft { sub } => s.pane.news.push(PointerNews { sub, at: .None })
+        .MenuKey(key) => if s.menu_key(key) is .Some(chosen) { cmds.send(chosen) }
         .Bubble { touch, x, y } => s.touch_bubble(touch, x, y)
         .Picture { touch, x, y } => s.touch_picture(touch, x, y)
         .Carry { touch, x, y, grip, twice } => s.touch_bar(touch, x, y, grip, twice)
