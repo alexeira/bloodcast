@@ -14,6 +14,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.Unsafe, ui.WindowHost } {
         provide { bloodcast.mac.Services } {
             if std.os.target() is .Windows {
+                bloodcast.win.tidy_install()
                 bloodcast.win.use_parent_console()
                 bloodcast.win.use_physical_pixels()
                 command_line()
@@ -335,26 +336,37 @@ pub fn Job.close(j: Job) needs { Native } {
     if std.os.target() is .Windows { j.win[0].close() } else { j.mac[0].close() }
 }
 
-/// Windows has no updates yet, and says nothing about them.
-pub struct Updates { priv mac: bloodcast.mac.Updates = bloodcast.mac.Updates.none() }
+/// The look for new releases and what is done about them, as each system does it.
+pub struct Updates { priv mac: bloodcast.mac.Updates = bloodcast.mac.Updates.none(), priv win: bloodcast.win.Updates = bloodcast.win.Updates.none() }
 
 /// What this copy of the app knows about itself. Only an official build names a feed.
 pub fn Updates.new() -> Updates needs { Native } {
-    if std.os.target() is .Windows { Updates {} } else { Updates { mac: bloodcast.mac.Updates.new() } }
+    if std.os.target() is .Windows { Updates { win: bloodcast.win.Updates.new() } } else { Updates { mac: bloodcast.mac.Updates.new() } }
 }
 /// Moves on with whatever is under way. `time` is the app's clock.
 pub fn Updates.turn(mut u: Updates, time: f64) needs { Native } {
-    if std.os.target() is .Windows {} else { u.mac.turn(time) }
+    if std.os.target() is .Windows { u.win.turn(time) } else { u.mac.turn(time) }
 }
 pub fn Updates.accept(mut u: Updates) needs { Native } {
-    if std.os.target() is .Windows {} else { u.mac.accept() }
+    if std.os.target() is .Windows { u.win.accept() } else { u.mac.accept() }
+}
+/// Call it as the app quits. Windows replaces files one by one and must not be cut short; the Mac does it in one step.
+pub fn Updates.settle(u: Updates) needs { Native } {
+    if std.os.target() is .Windows { u.win.settle() }
 }
 /// Call it as the app quits, after an installed update.
 pub fn Updates.leave(u: Updates) needs { Native } {
-    if std.os.target() is .Windows {} else { u.mac.leave() }
+    if std.os.target() is .Windows { u.win.leave() } else { u.mac.leave() }
 }
-pub fn Updates.phase(u: Updates) -> UpdatePhase { u.mac.phase.clone() }
-pub fn Updates.release(u: Updates) -> Option<Release> { u.mac.release.clone() }
+pub fn Updates.phase(u: Updates) -> UpdatePhase { if std.os.target() is .Windows { u.win.phase.clone() } else { u.mac.phase.clone() } }
+pub fn Updates.release(u: Updates) -> Option<Release> {
+    if std.os.target() is .Windows {
+        let r = u.win.release.clone() ?? return .None
+        .Some(Release { version: r.version.clone(), build: r.build, sha256: r.sha256.clone(), size: r.size, macos: 0 })
+    } else {
+        u.mac.release.clone()
+    }
+}
 
 /// Whether this is the first time anyone opens the app here. Says so once.
 pub fn first_launch() -> bool needs { Native } {

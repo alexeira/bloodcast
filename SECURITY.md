@@ -11,9 +11,8 @@ commit. Only the latest version gets fixes.
 - Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`, `Videos\Bloodcast` on Windows, or the
   folder you choose. They are not encrypted.
 - It does not read the keyboard: only its own shortcuts.
-- The Mac app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
-  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none, and neither
-  does the app for Windows.
+- The app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
+  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none.
 
 ## Updates
 
@@ -21,6 +20,10 @@ commit. Only the latest version gets fixes.
 key. The app holds the public half and checks, with Apple's Security framework, the signature, the size, the digest and
 the code signature of what arrived. Then it exchanges both versions in one step, so a failure leaves the old one whole.
 A version that is not newer is never installed.
+
+On Windows the description is `update-windows.json`, signed with the same key and checked with the system's own BCrypt. The
+files change places one by one, the program last. A failure puts back those already changed, and an exchange that was cut
+short is undone the next time the app opens.
 
 ## Known limits
 

@@ -1,0 +1,649 @@
+/// Fetches, checks and installs releases with WinHTTP and BCrypt. What a release is, and the order in which its
+/// files take the place of the old ones, stand in `src/update.blood`.
+namespace bloodcast.win
+
+const ONE_DAY: f64 = 86400.0
+const NOT_WHILE_STARTING: f64 = 3.0
+const DESCRIPTION_LIMIT: u64 = 4096
+const ZIP_LIMIT: u64 = 200 * 1024 * 1024
+const CHUNK: u64 = 65536
+const LONGEST_TRANSFER_NS: i64 = 600_000_000_000
+
+const ZIP: str = "Bloodcast-windows.zip"
+const LOCK: str = ".update.lock"
+const CANNOT_WRITE: str = "bloodcast cannot write here. move its folder"
+const NOT_REPLACED: str = "windows did not let it be replaced"
+
+const AUTOMATIC_PROXY: u32 = 4
+const SECURE: u32 = 0x0080_0000
+const REDIRECT_POLICY: u32 = 88
+/// Follows redirects, but never from `https` to `http`.
+const NEVER_TO_HTTP: u32 = 1
+const AUTOLOGON_POLICY: u32 = 77
+const NEVER_LOG_ON: u32 = 2
+const DISABLE_FEATURE: u32 = 63
+const COOKIES_AND_AUTHENTICATION: u32 = 1 | 4
+const STATUS_AS_NUMBER: u32 = 19 | 0x2000_0000
+
+const NO_ATTRIBUTES: u32 = 0xFFFF_FFFF
+const IS_DIRECTORY: u32 = 0x10
+const IS_LINK: u32 = 0x400
+
+@target(os: "windows")
+pub shareable extern service Web {
+    fn session(agent: u64, access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn time_limits(session: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
+    fn connection(session: u64, host: u64, port: u16, reserved: u32) -> u64 = "WinHttpConnect";
+    fn request(connection: u64, verb: u64, path: u64, version: u64, referrer: u64, accepted: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn set_option(handle: u64, option: u32, mut value: u32, length: u32) -> i32 = "WinHttpSetOption";
+    fn option(handle: u64, option: u32, mut value: u32, mut length: u32) -> i32 = "WinHttpQueryOption";
+    fn send(request: u64, headers: u64, headers_length: u32, body: u64, body_length: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    fn header(request: u64, what: u32, name: u64, mut value: u32, mut length: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn read(request: u64, @ptr mut out: [u8], length: u32, mut got: u32) -> i32 = "WinHttpReadData";
+    fn close_web(handle: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+@target(os: "windows")
+pub shareable extern service Crypt {
+    fn hash(algorithm: u64, secret: u64, secret_length: u32, @ptr data: [u8], length: u32, @ptr mut out: [u8], room: u32) -> i32 = "BCryptHash";
+    fn open_algorithm(mut algorithm: u64, name: u64, provider: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn import_key(algorithm: u64, wrapping: u64, kind: u64, mut key: u64, @ptr blob: [u8], length: u32, flags: u32) -> i32 = "BCryptImportKeyPair";
+    fn verify(key: u64, padding: u64, @ptr digest: [u8], digest_length: u32, @ptr signature: [u8], signature_length: u32, flags: u32) -> i32 = "BCryptVerifySignature";
+    fn destroy_key(key: u64) -> i32 = "BCryptDestroyKey";
+    fn close_algorithm(algorithm: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+}
+
+/// The files and processes an install needs beyond what `Kernel` has.
+@target(os: "windows")
+pub shareable extern service Files {
+    fn attributes(path: u64) -> u32 = "GetFileAttributesW";
+    fn first_entry(pattern: u64, found: u64) -> u64 = "FindFirstFileW";
+    fn next_entry(search: u64, found: u64) -> i32 = "FindNextFileW";
+    fn end_entries(search: u64) -> i32 = "FindClose";
+    fn move_entry(from: u64, to: u64, flags: u32) -> i32 = "MoveFileExW";
+    fn remove_directory(path: u64) -> i32 = "RemoveDirectoryW";
+    fn system_directory(out: u64, room: u32) -> u32 = "GetSystemDirectoryW";
+    fn create_process(program: u64, line: u64, process_security: u64, thread_security: u64, inherit: i32, flags: u32,
+        environment: u64, directory: u64, startup: u64, information: u64) -> i32 = "CreateProcessW";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn system_version(out: u64) -> i32 = "RtlGetVersion";
+}
+
+@target(os: "windows")
+pub shareable extern service Errands {
+    @c_symbol("bloodcast_win_visit") fn visit() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bloodcast_win_tidy") fn tidy() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+pub fn from_hex(text: str) -> Vec<u8> { [hex_value(text.byte(i * 2)) * 16 + hex_value(text.byte(i * 2 + 1)) for i in 0..text.len() / 2] }
+
+pub fn to_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let n = b.to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> needs { Crypt } {
+    let algorithm: u64 = 0x41
+    let out: Vec<u8> = [0u8 for _ in 0..32]
+    let _ = Crypt.hash(algorithm, 0, 0, data, data.len().to_u32(), mut out.items.slice_mut(0, 32), 32)
+    out
+}
+
+/// Whether `signature` over `message` was made with the private half of `key`, a P-256 point in hexadecimal.
+pub fn signed(key: str, message: [u8], signature: [u8]) -> bool needs { Crypt, Kernel } {
+    let raw = bloodcast.raw_signature(signature) ?? return false
+    let point = from_hex(key)
+    if point.len() != 65 || point[0] != 4 { return false }
+    // A BCRYPT_ECCKEY_BLOB: "ECS1", the width of a coordinate, and the two coordinates.
+    let blob: Vec<u8> = [0x45, 0x43, 0x53, 0x31, 32, 0, 0, 0]
+    for i in 1..65u64 { blob.push(point[i]) }
+    let name = wide("ECDSA_P256")
+    defer Kernel.free(name)
+    let kind = wide("ECCPUBLICBLOB")
+    defer Kernel.free(kind)
+    let algorithm: u64 = 0
+    if Crypt.open_algorithm(mut algorithm, name, 0, 0) != 0 { return false }
+    defer { let _ = Crypt.close_algorithm(algorithm, 0) }
+    let public_key: u64 = 0
+    if Crypt.import_key(algorithm, 0, kind, mut public_key, blob.view_of(), blob.len().to_u32(), 0) != 0 { return false }
+    defer { let _ = Crypt.destroy_key(public_key) }
+    let digest = sha256(message)
+    Crypt.verify(public_key, 0, digest.view_of(), 32, raw.view_of(), 64, 0) == 0
+}
+
+/// A session that follows the rules of every visit to the feed, or 0.
+pub fn open_session() -> u64 needs { Web, Kernel } {
+    let agent = wide("Bloodcast")
+    defer Kernel.free(agent)
+    let session = Web.session(agent, AUTOMATIC_PROXY, 0, 0, 0)
+    if session == 0 { return 0 }
+    let policy = NEVER_TO_HTTP
+    let logon = NEVER_LOG_ON
+    let kept_to = Web.time_limits(session, 10_000, 10_000, 15_000, 30_000) != 0
+        && Web.set_option(session, REDIRECT_POLICY, mut policy, 4) != 0
+        && Web.set_option(session, AUTOLOGON_POLICY, mut logon, 4) != 0
+    if !kept_to {
+        let _ = Web.close_web(session)
+        return 0
+    }
+    session
+}
+
+pub fn redirect_policy(session: u64) -> u32 needs { Web } {
+    let value: u32 = 99
+    let length: u32 = 4
+    let _ = Web.option(session, REDIRECT_POLICY, mut value, mut length)
+    value
+}
+
+fn body_of(request: u64, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = [0u8 for _ in 0..CHUNK]
+    let began = now_ns()
+    loop {
+        let got: u32 = 0
+        if Web.read(request, mut chunk.items.slice_mut(0, CHUNK), CHUNK.to_u32(), mut got) == 0 { return .None }
+        if got == 0 { break }
+        if out.len() + got.to_u64() > limit || now_ns() - began > LONGEST_TRANSFER_NS { return .None }
+        for i in 0..got.to_u64() { out.push(chunk[i]) }
+    }
+    .Some(out)
+}
+
+/// What `url` holds, when it answers 200 and holds no more than `limit` bytes.
+pub fn fetch(url: str, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
+    let at = bloodcast.parse_link(url) ?? return .None
+    let session = open_session()
+    if session == 0 { return .None }
+    defer { let _ = Web.close_web(session) }
+    let host = wide(at.host)
+    defer Kernel.free(host)
+    let path = wide(at.path)
+    defer Kernel.free(path)
+    let verb = wide("GET")
+    defer Kernel.free(verb)
+    let connection = Web.connection(session, host, at.port.to_u16(), 0)
+    if connection == 0 { return .None }
+    defer { let _ = Web.close_web(connection) }
+    let request = Web.request(connection, verb, path, 0, 0, 0, if at.secure { SECURE } else { 0 })
+    if request == 0 { return .None }
+    defer { let _ = Web.close_web(request) }
+    let off = COOKIES_AND_AUTHENTICATION
+    if Web.set_option(request, DISABLE_FEATURE, mut off, 4) == 0 { return .None }
+    if Web.send(request, 0, 0, 0, 0, 0, 0) == 0 || Web.receive(request, 0) == 0 { return .None }
+    let status: u32 = 0
+    let length: u32 = 4
+    if Web.header(request, STATUS_AS_NUMBER, 0, mut status, mut length, 0) == 0 || status != 200 { return .None }
+    body_of(request, limit)
+}
+
+/// The newest release at `feed`, if it can be reached and is genuine. Nothing is read before its signature holds.
+pub fn look_up(feed: str, key: str) -> Option<bloodcast.WindowsRelease> needs { Web, Crypt, Kernel } {
+    let message = fetch("$feed/update-windows.json", DESCRIPTION_LIMIT) ?? return .None
+    let signature = fetch("$feed/update-windows.json.sig", DESCRIPTION_LIMIT) ?? return .None
+    if !signed(key, message.view_of(), signature.view_of()) { return .None }
+    let words = std.text.from_utf8_slice(message.view_of()) catch { std.Malformed { .. } => return .None }
+    bloodcast.windows_release(words)
+}
+
+fn attributes_of(path: str) -> u32 needs { Files, Kernel } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    Files.attributes(name)
+}
+
+pub fn exists(path: str) -> bool needs { Files, Kernel } { attributes_of(path) != NO_ATTRIBUTES }
+
+fn is_folder(path: str) -> bool needs { Files, Kernel } {
+    let found = attributes_of(path)
+    found != NO_ATTRIBUTES && (found & IS_DIRECTORY) != 0
+}
+
+fn make_folder(path: str) -> bool needs { Kernel } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    Kernel.create_directory(name, 0) != 0
+}
+
+struct Listed { name: str, folder: bool, link: bool }
+
+fn listing(dir: str) -> Vec<Listed> needs { Files, Kernel, std.Unsafe } {
+    let out: Vec<Listed> = []
+    let pattern = wide("$dir/*")
+    defer Kernel.free(pattern)
+    let found = block(600)
+    defer Kernel.free(found)
+    let search = Files.first_entry(pattern, found)
+    if search == std.u64.MAX { return out }
+    loop {
+        let name = utf8_of(found + 44)
+        let attributes = peek32(found)
+        if name != "." && name != ".." && !name.is_empty() {
+            out.push(Listed { name: name.clone(), folder: (attributes & IS_DIRECTORY) != 0, link: (attributes & IS_LINK) != 0 })
+        }
+        if Files.next_entry(search, found) == 0 { break }
+    }
+    let _ = Files.end_entries(search)
+    out
+}
+
+/// Adds to `out` the path of every file in `under`, a folder of `root` or `root` itself when empty. Says whether
+/// it met no link and no junction, which it does not follow.
+pub fn files_in(root: str, under: str, mut out: Vec<str>) -> bool needs { Files, Kernel, std.Unsafe } {
+    let plain = true
+    for e in listing(if under.is_empty() { root.clone() } else { "$root/$under" }) {
+        let path = if under.is_empty() { e.name.clone() } else { "$under/${e.name}" }
+        if e.link { plain = false } else if !e.folder { out.push(path) } else if !files_in(root, path, mut out) { plain = false }
+    }
+    plain
+}
+
+/// Removes `path` and all in it. A link or a junction goes itself: what it points to is not touched.
+pub fn remove_tree(path: str) needs { Files, Kernel, std.Unsafe } {
+    let found = attributes_of(path)
+    if found == NO_ATTRIBUTES { return }
+    let name = wide(path)
+    defer Kernel.free(name)
+    if (found & IS_DIRECTORY) == 0 {
+        let _ = Kernel.delete_file(name)
+        return
+    }
+    if (found & IS_LINK) == 0 { for e in listing(path) { remove_tree("$path/${e.name}") } }
+    let _ = Files.remove_directory(name)
+}
+
+/// Renames without replacing, and keeps at it for two seconds, as antivirus programs hold new files.
+fn rename_patiently(from: str, to: str) -> bool needs { Files, Kernel } {
+    let a = wide(from)
+    defer Kernel.free(a)
+    let b = wide(to)
+    defer Kernel.free(b)
+    for _ in 0..8u64 {
+        if Files.move_entry(a, b, 0) != 0 { return true }
+        if Files.attributes(a) == NO_ATTRIBUTES || Files.attributes(b) != NO_ATTRIBUTES { return false }
+        Kernel.sleep(250)
+    }
+    Files.move_entry(a, b, 0) != 0
+}
+
+/// Makes the folders that `path` of `dir` stands in.
+fn make_parents(dir: str, path: str) needs { Kernel } {
+    let at = dir.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        at.push("/")
+        at.push(parts[i])
+        let _ = make_folder(at)
+    }
+}
+
+fn on_disk(dir: str, step: bloodcast.FolderStep) -> bool needs { Files, Kernel } {
+    match step {
+        .Has(path) => exists("$dir/$path")
+        .Rename(from, to) => {
+            make_parents(dir, to)
+            rename_patiently("$dir/$from", "$dir/$to")
+        }
+    }
+}
+
+/// Holds off every other install and clean in `dir` until the handle is closed. 0 when another holds it, or the
+/// folder cannot be written. The file goes with the handle, also when the process ends.
+fn take_lock(dir: str) -> u64 needs { Kernel } {
+    let name = wide("$dir/$LOCK")
+    defer Kernel.free(name)
+    let write: u32 = 0x4000_0000
+    let open_or_create: u32 = 4
+    let hidden_and_gone_on_close: u32 = 0x2 | 0x0400_0000
+    let handle = Kernel.create_file(name, write, 0, 0, open_or_create, hidden_and_gone_on_close, 0)
+    if handle == std.u64.MAX { 0 } else { handle }
+}
+
+fn leftovers(dir: str) -> Vec<Listed> needs { Files, Kernel, std.Unsafe } {
+    let out = listing(dir)
+    out.retain { e => e.folder && !e.link && (bloodcast.leftover_build(e.name, ".old-") is .Some(_) || bloodcast.leftover_build(e.name, ".update-") is .Some(_)) }
+    out
+}
+
+/// Puts right every install in `dir` that was cut short. Returns the builds that could not be, whose folders must stay.
+fn repair_in(dir: str) -> Vec<str> needs { Files, Kernel, std.Unsafe } {
+    let torn: Vec<str> = []
+    for e in leftovers(dir) {
+        let build = bloodcast.leftover_build(e.name, ".old-") ?? continue
+        let names: Vec<str> = []
+        let _ = files_in("$dir/${e.name}", "", mut names)
+        if !bloodcast.repair(names, e.name, ".update-$build/Bloodcast", { step => on_disk(dir, step) }) { torn.push(build) }
+    }
+    torn
+}
+
+/// Removes what installs left in `dir`. Says whether anything is left to try again.
+fn clean(dir: str) -> bool needs { Files, Kernel, std.Unsafe } {
+    let lock = take_lock(dir)
+    if lock == 0 { return true }
+    defer { let _ = Kernel.close(lock) }
+    let torn = repair_in(dir)
+    let left = false
+    for e in leftovers(dir) {
+        let build = bloodcast.leftover_build(e.name, ".old-") ?? bloodcast.leftover_build(e.name, ".update-") ?? ""
+        if torn.contains(build) { continue }
+        remove_tree("$dir/${e.name}")
+        if exists("$dir/${e.name}") { left = true }
+    }
+    left
+}
+
+/// The version that was replaced may still be on its way out, so the first try waits for it.
+@target(os: "windows")
+@c_fn("bloodcast_win_tidy")
+fn tidy_thread(_nothing: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let dir = program_dir()
+            for _ in 0..10u64 {
+                Kernel.sleep(1000)
+                if !clean(dir) { break }
+            }
+        }
+    }
+    0
+}
+
+/// Puts right an install that was cut short, before anything of the app is read. Says whether it left folders to clean.
+pub fn repair_install(dir: str) -> bool needs { Files, Kernel, std.Unsafe } {
+    if leftovers(dir).is_empty() { return false }
+    let lock = take_lock(dir)
+    if lock == 0 { return false }
+    let _ = repair_in(dir)
+    let _ = Kernel.close(lock)
+    true
+}
+
+/// Called as the program starts: repairs at once and cleans on a thread.
+pub fn tidy_install() needs { Services, std.Unsafe } {
+    let dir = program_dir()
+    if dir.is_empty() || !repair_install(dir) { return }
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Errands.tidy(), 0, 0, mut id)
+    if thread != 0 { let _ = Kernel.close(thread) }
+}
+
+/// What the file at `path` holds, when it holds no more than `limit` bytes.
+pub fn small_file(path: str, limit: u64) -> Option<Vec<u8>> needs { Kernel, std.Unsafe } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let read: u32 = 0x8000_0000
+    let shared: u32 = 1 | 4
+    let existing: u32 = 3
+    let file = Kernel.create_file(name, read, shared, 0, existing, 0x80, 0)
+    if file == std.u64.MAX { return .None }
+    defer { let _ = Kernel.close(file) }
+    let at = block(limit + 1)
+    defer Kernel.free(at)
+    let got: u32 = 0
+    if Kernel.read_file(file, at, (limit + 1).to_u32(), mut got, 0) == 0 || got.to_u64() > limit { return .None }
+    .Some([peek8(at + i) for i in 0..got.to_u64()])
+}
+
+fn write_new_file(path: str, bytes: [u8]) -> bool needs { Kernel } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let write: u32 = 0x4000_0000
+    let only_new: u32 = 1
+    let file = Kernel.create_file(name, write, 0, 0, only_new, 0x80, 0)
+    if file == std.u64.MAX { return false }
+    defer { let _ = Kernel.close(file) }
+    let written: u32 = 0
+    Kernel.write_file(file, bytes, bytes.len().to_u32(), mut written, 0) != 0 && written.to_u64() == bytes.len()
+}
+
+pub fn local_release_in(dir: str) -> Option<bloodcast.LocalRelease> needs { Kernel, std.Unsafe } {
+    let bytes = small_file("$dir/RELEASE.json", DESCRIPTION_LIMIT) ?? return .None
+    bloodcast.local_release(std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None })
+}
+
+/// Starts `program` with `line` in `folder`, inheriting nothing, and returns its process or 0.
+fn start_process(program: str, line: str, folder: str, flags: u32) -> u64 needs { Files, Kernel, std.Unsafe } {
+    let path = wide(program)
+    defer Kernel.free(path)
+    let arguments = wide(line)
+    defer Kernel.free(arguments)
+    let directory = wide(folder)
+    defer Kernel.free(directory)
+    let startup = block(104)
+    defer Kernel.free(startup)
+    poke32(startup, 104)
+    let information = block(24)
+    defer Kernel.free(information)
+    if Files.create_process(path, arguments, 0, 0, 0, flags, 0, directory, startup, information) == 0 { return 0 }
+    let _ = Kernel.close(peek64(information + 8))
+    peek64(information)
+}
+
+/// Extracts `ZIP` in `folder` with the `tar.exe` of the system, which is told no path but where it stands.
+pub fn extract(folder: str) -> bool needs { Files, Kernel, std.Unsafe } {
+    let at = block(2048)
+    defer Kernel.free(at)
+    let length = Files.system_directory(at, 1024)
+    if length == 0 || length >= 1024 { return false }
+    let no_window: u32 = 0x0800_0000
+    let process = start_process("${utf8_of(at)}\\tar.exe", "tar.exe -x -f $ZIP", folder, no_window)
+    if process == 0 { return false }
+    defer { let _ = Kernel.close(process) }
+    if Kernel.wait(process, 120_000) != 0 {
+        let _ = Files.terminate(process, 1)
+        let _ = Kernel.wait(process, 5000)
+        return false
+    }
+    let code: u32 = 1
+    Files.exit_code(process, mut code) != 0 && code == 0
+}
+
+/// Writes the zip into the new folder `staging`, extracts it, sees that it holds the promised release and
+/// returns the paths of its files.
+fn unpack(zip: [u8], staging: str, build: u64) -> Vec<str> needs { Files, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if !make_folder(staging) || !write_new_file("$staging/$ZIP", zip) || !extract(staging) {
+        fail bloodcast.Fault { why: "no room for the new version" }
+    }
+    staged_files(staging, build)?
+}
+
+/// The files of the release unpacked in `staging`, when it is the one of `build`, is whole, and holds nothing
+/// beside `Bloodcast` and no link or junction.
+pub fn staged_files(staging: str, build: u64) -> Vec<str> needs { Files, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let fresh = "$staging/Bloodcast"
+    let alone = true
+    for e in listing(staging) { if e.link || e.name != ZIP && (e.name != "Bloodcast" || !e.folder) { alone = false } }
+    let files: Vec<str> = []
+    let plain = alone && files_in(fresh, "", mut files)
+    let whole = plain && exists("$fresh/Bloodcast.exe") && exists("$fresh/vcruntime140.dll") && is_folder("$fresh/assets")
+    if !whole || !(local_release_in(fresh) is .Some(r) && r.build == build) { fail bloodcast.Fault { why: "the new version is not whole" } }
+    files
+}
+
+/// Puts release `r` in the place of the one in `dir`. Nothing there changes until the new version is whole and
+/// checked. `gate` is held while files change places, so that the app does not quit in the middle.
+pub fn install(feed: str, r: bloodcast.WindowsRelease, dir: str, gate: u64) needs { Web, Crypt, Files, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let lock = take_lock(dir)
+    if lock == 0 {
+        fail bloodcast.Fault { why: if exists("$dir/$LOCK") { "another bloodcast is updating" } else { CANNOT_WRITE } }
+    }
+    defer { let _ = Kernel.close(lock) }
+    let torn = repair_in(dir)
+    if local_release_in(dir) is .Some(here) && here.build >= r.build { return }
+    if !torn.is_empty() { fail bloodcast.Fault { why: NOT_REPLACED } }
+    if r.size == 0 || r.size > ZIP_LIMIT { fail bloodcast.Fault { why: "the new version arrived damaged" } }
+    let zip = fetch("$feed/$ZIP", r.size) ?? fail bloodcast.Fault { why: "the new version did not arrive" }
+    if zip.len() != r.size || to_hex(sha256(zip.view_of())) != r.sha256 { fail bloodcast.Fault { why: "the new version arrived damaged" } }
+
+    let old = ".old-${r.build}"
+    let staging = ".update-${r.build}"
+    // The old folder first: beside a new unpacked program it would pass for an exchange left half done.
+    remove_tree("$dir/$old")
+    remove_tree("$dir/$staging")
+    if exists("$dir/$old") || exists("$dir/$staging") || !make_folder("$dir/$old") { fail bloodcast.Fault { why: NOT_REPLACED } }
+    errdefer remove_tree("$dir/$old")
+    let entries = try { unpack(zip.view_of(), "$dir/$staging", r.build)? } catch {
+        bloodcast.Fault { why } => {
+            remove_tree("$dir/$staging")
+            fail bloodcast.Fault { why: why.clone() }
+        }
+    }
+    let shaders: Vec<str> = []
+    let _ = files_in(dir, "assets/shaders", mut shaders)
+    let dropped = bloodcast.dropped_shaders(shaders, entries)
+    Kernel.lock(gate)
+    let done = bloodcast.exchange(entries, dropped, old, "$staging/Bloodcast", { step => on_disk(dir, step) })
+    Kernel.unlock(gate)
+    if done == .Undone { remove_tree("$dir/$staging") }
+    if done != .Done { fail bloodcast.Fault { why: NOT_REPLACED } }
+}
+
+/// Starts the program in `dir` again, on its own.
+pub fn open_again(dir: str) needs { Files, Kernel, std.Unsafe } {
+    let program = "${dir.replace("/", "\\")}\\Bloodcast.exe"
+    let detached_in_its_own_group: u32 = 0x8 | 0x200
+    let process = start_process(program, "\"$program\"", dir, detached_in_its_own_group)
+    if process != 0 { let _ = Kernel.close(process) }
+}
+
+pub fn windows_build() -> u64 needs { Files, Kernel, std.Unsafe } {
+    let info = block(276)
+    defer Kernel.free(info)
+    poke32(info, 276)
+    if Files.system_version(info) == 0 { peek32(info + 12).to_u64() } else { 0 }
+}
+
+@derive(std.Json)
+struct VisitOrder { feed: str, dir: str, install: Option<bloodcast.WindowsRelease> }
+
+@derive(std.Json)
+struct VisitReport { found: Option<bloodcast.WindowsRelease> = .None, installed: bool = false, why: str = "" }
+
+/// Shared with the thread of a visit. `gate` is a lock, and the report is read only after the thread has ended.
+@derive(Copy) @repr(C)
+struct VisitDesk { order: u64, order_len: u64, report: u64, report_len: u64, gate: u64 }
+
+/// A visit to the feed, away from the interface.
+pub struct Visit { priv desk: std.ffi.MutPtr<VisitDesk>, priv gate: u64, priv thread: u64 }
+
+@target(os: "windows")
+@c_fn("bloodcast_win_visit")
+fn visit_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let desk = std.ffi.MutPtr.from_raw<VisitDesk>(at)
+            let d = desk.read()
+            let report = try {
+                let order = std.json.decode<VisitOrder>(kept(d.order, d.order_len))?
+                match order.install {
+                    .Some(r) => {
+                        install(order.feed, r, order.dir, d.gate)?
+                        VisitReport { installed: true }
+                    }
+                    .None => VisitReport { found: look_up(order.feed, bloodcast.UPDATE_KEY) }
+                }
+            } catch {
+                bloodcast.Fault { why } => VisitReport { why: why.clone() }
+                std.json.Bad { .. } => VisitReport { why: "the update could not be read" }
+            }
+            let done = desk.read()
+            let (out, length) = keep(std.json.encode(report))
+            done.report = out
+            done.report_len = length
+            desk.write(done)
+        }
+    }
+    0
+}
+
+fn Visit.start(q: VisitOrder) -> Visit needs { Services, std.Unsafe } {
+    let (order, order_len) = keep(std.json.encode(q))
+    let gate = block(8)
+    let desk = std.ffi.MutPtr.from_raw<VisitDesk>(block(std.mem.size_of<VisitDesk>()))
+    desk.write(VisitDesk { order, order_len, report: 0, report_len: 0, gate })
+    let id: u32 = 0
+    Visit { desk, gate, thread: Kernel.create_thread(0, 0, Errands.visit(), desk.raw(), 0, mut id) }
+}
+
+/// The report, once, when it has come. The visit is over after that.
+fn Visit.report(v: Visit) -> Option<VisitReport> needs { Kernel, std.Unsafe } {
+    if v.thread != 0 && Kernel.wait(v.thread, 0) != 0 { return .None }
+    let d = v.desk.read()
+    let words = if d.report == 0 { "" } else { kept(d.report, d.report_len) }
+    if v.thread != 0 { let _ = Kernel.close(v.thread) }
+    Kernel.free(d.order)
+    Kernel.free(d.report)
+    Kernel.free(v.gate)
+    Kernel.free(v.desk.raw())
+    .Some(std.json.decode<VisitReport>(words) catch { _ => VisitReport { why: "the update could not be read" } })
+}
+
+pub struct Updates {
+    priv feed: str = ""
+    priv dir: str = ""
+    priv build: u64 = 0
+    priv windows: u64 = 0
+    priv visit: Option<Visit> = .None
+    priv next: f64 = NOT_WHILE_STARTING
+    pub release: Option<bloodcast.WindowsRelease> = .None
+    pub phase: bloodcast.UpdatePhase = .Quiet
+}
+
+/// Before anything is known: no feed, so it never looks.
+pub fn Updates.none() -> Updates { Updates {} }
+
+/// The copy of the app in `dir`, of a user whose own settings are in `data`.
+pub fn Updates.of(dir: str, data: str) -> Updates needs { Files, Kernel, std.Unsafe } {
+    let here = local_release_in(dir) ?? return Updates {}
+    let feed = if !data.is_empty() && exists("$data/Bloodcast/skip-update-check") { "" } else { here.feed.clone() }
+    Updates { feed, dir: dir.clone(), build: here.build, windows: windows_build() }
+}
+
+/// What this copy of the app knows about itself. Only an official build names a feed.
+pub fn Updates.new() -> Updates needs { Files, Kernel, std.Unsafe } { Updates.of(program_dir(), environment("APPDATA")) }
+
+/// Moves on with whatever is under way. `time` is the app's clock.
+pub fn Updates.turn(mut u: Updates, time: f64) needs { Services, std.Unsafe } {
+    let answer: Option<VisitReport> = if u.visit is .Some(v) { v.report() } else { .None }
+    if move answer is .Some(a) {
+        u.visit = .None
+        if a.why.len() > 0 {
+            u.phase = .Failed(a.why.clone())
+        } else if a.installed {
+            u.phase = .Installed
+        } else if a.found is .Some(r) && r.suits(u.build, u.windows) {
+            u.release = .Some(r.clone())
+            u.phase = .Found
+        }
+    }
+    if u.feed.len() == 0 || u.visit is .Some(_) || !(u.phase is .Quiet) || time < u.next { return }
+    u.next = time + ONE_DAY
+    u.visit = .Some(Visit.start(VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), install: .None }))
+}
+
+pub fn Updates.accept(mut u: Updates) needs { Services, std.Unsafe } {
+    if u.visit is .Some(_) || !(u.phase is .Found | .Failed(_)) { return }
+    let .Some(r) = u.release else { return }
+    let q = VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), install: .Some(r.clone()) }
+    u.phase = .Installing
+    u.visit = .Some(Visit.start(q))
+}
+
+/// Call it as the app quits: waits while files are changing places, and keeps them from starting to.
+pub fn Updates.settle(u: Updates) needs { Kernel } {
+    if u.visit is .Some(v) { Kernel.lock(v.gate) }
+}
+
+/// Call it as the app quits, after an installed update.
+pub fn Updates.leave(u: Updates) needs { Files, Kernel, std.Unsafe } {
+    if u.phase is .Installed { open_again(u.dir) }
+}
