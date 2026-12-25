@@ -15,6 +15,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 
 - **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
 - **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
+- **Records you too.** Your camera, a microphone and the sound of the Mac, each in a file of its own, so all of it can
+  still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Stays on your Mac.** No account and no telemetry. The app you download asks GitHub once a day whether there is a
@@ -36,7 +38,8 @@ Or download [Bloodcast.dmg](https://github.com/alexeira/bloodcast/releases/lates
 Applications. The alpha is not notarized by Apple, so macOS blocks it the first time you open it this way: allow it in
 System Settings → Privacy & Security → Open Anyway.
 
-macOS asks for the screen recording permission the first time. Allow it, then open the app again.
+macOS asks for the screen recording permission the first time. Allow it, then open the app again. It asks for the
+camera and the microphone only when you turn them on.
 
 ### Updates
 
@@ -70,6 +73,9 @@ tccutil reset ScreenCapture dev.bloodcast.app
 | Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
 | Record | press the drop, or Return |
 | Stop | Shift Cmd 2 anywhere, or the timer |
+| Record your camera, a microphone, the Mac's sound | their switches on the bar. The settings beside them choose which, the countdown and the save folder |
+| Pause, start again, throw away | beside the timer. The last two ask first |
+| Move the bar | drag its six dots. A double click on them sends it back |
 | Open an earlier recording | RECORDINGS on the bar |
 | Play, step a frame, step a second | Space, arrows, Shift arrows |
 | Add a zoom | click the empty lane under the artery, or Z at the playhead |
@@ -102,7 +108,7 @@ second or more while it moves, the editor says when. macOS does not tell enough 
 ## How it is built
 
 Everything in this repository is Blood, with shaders in Metal's own language: it calls ScreenCaptureKit, AVFoundation
-and Metal directly. Windows and text come from Blood's `ui` package, which has Objective-C underneath.
+and Metal directly, and their counterparts on Windows. Windows and text come from Blood's `ui` package, which has Objective-C underneath.
 
 | Where | What |
 |---|---|
@@ -111,6 +117,8 @@ and Metal directly. Windows and text come from Blood's `ui` package, which has O
 | `src/recording.blood`, `src/stage.blood` | what a recording holds, and where it lands on the canvas |
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
+| `src/win/` | the same for Windows, unfinished |
+| `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
@@ -128,7 +136,8 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Sound, webcam, cuts in the middle, an app notarized by Apple.
+Cuts in the middle, captions, an app notarized by Apple. A Windows version is being written: `src/win/` already records
+and renders, and nothing of it is released yet.
 
 ## Contributing
 
