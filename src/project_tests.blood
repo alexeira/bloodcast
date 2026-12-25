@@ -33,3 +33,42 @@ test "a project with tracks comes back from disk as it was saved" {
         assert std.json.encode(q) == std.json.encode(p)
     }
 }
+
+test "only enabled sound is heard, placed by its offset and the cut" {
+    let p = Project.blank()
+    p.tracks = [
+        Track { kind: .SystemAudio, file: "sound.m4a", offset: 0.5 }
+        Track { kind: .Microphone, file: "mic.m4a", enabled: false }
+        Track { kind: .Camera, file: "camera.mp4" }
+    ]
+    let heard = p.sounds()
+    assert heard.len() == 1 && heard[0].file == "sound.m4a"
+    assert heard[0].shift(0.0) == 24_000 && heard[0].shift(2.0) == -72_000
+}
+
+/// Limits blocks with these peaks and returns the loudest sample that comes out, and the last gain.
+fn limited(peaks: [f64]) -> (f64, f64) {
+    let l = Limiter {}
+    let loudest = 0.0
+    for i in 0..peaks.len() {
+        let next = if i + 1 < peaks.len() { peaks[i + 1] } else { 0.0 }
+        let (a, b) = l.block(peaks[i], next)
+        loudest = std.num.max<f64>(loudest, peaks[i] * std.num.max<f64>(a, b))
+    }
+    (loudest, l.gain)
+}
+
+test "a mix never passes the ceiling, and a quiet one is left alone" {
+    let (loud, _) = limited([2.0, 2.0, 0.5, 3.0, 0.2])
+    assert loud <= CEILING + 0.000001
+    let (quiet, gain) = limited([0.5, 0.8, 0.1])
+    assert quiet == 0.8 && gain == 1.0
+}
+
+test "after a peak the gain comes back slowly" {
+    let l = Limiter {}
+    let _ = l.block(2.0, 0.1)
+    let low = l.gain
+    let (a, b) = l.block(0.1, 0.1)
+    assert a == low && b > a && b - a < 0.1
+}

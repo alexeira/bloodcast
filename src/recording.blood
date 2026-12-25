@@ -2,6 +2,8 @@
 namespace bloodcast
 
 pub const MOVIE: str = "screen.mp4"
+pub const SOUND_FILE: str = "sound.m4a"
+pub const MIC_FILE: str = "mic.m4a"
 const FRAME_NS: i64 = 16_666_667
 /// Seconds the picture has to stop for before anyone notices.
 const STOP_SEEN: f64 = 0.1
@@ -70,6 +72,85 @@ fn Pace.show(mut p: Pace, now: i64) {
 
 /// Notes that the screen has not changed, so what the movie shows is still right.
 fn Pace.rest(mut p: Pace, now: i64) { p.true_ns = now }
+
+/// Notes that the recording is held: what happens next is no stop and loses nothing.
+fn Pace.hold(mut p: Pace) {
+    p.moving = 0
+    p.true_ns = 0
+}
+
+/// A stretch of host time that is in none of the files. `to` is zero while it lasts.
+@derive(Copy) @repr(C)
+pub struct Span { pub from: i64 = 0, pub to: i64 = 0 }
+
+const HOLDS_KEPT: u64 = 8
+
+/// When a recording was held: the latest holds, and the sum of the older ones, which nothing still on its way can fall in.
+@derive(Copy) @repr(C)
+pub struct Holds {
+    past_ns: i64 = 0
+    count: u64 = 0
+    spans: [Span; 8] = [Span {}; 8]
+}
+
+pub fn Holds.hold(mut h: Holds, on: bool, now: i64) {
+    let holding = h.count > 0 && h.spans[h.count - 1].to == 0
+    if on == holding { return }
+    if !on {
+        h.spans[h.count - 1].to = now
+        return
+    }
+    if h.count == HOLDS_KEPT {
+        h.past_ns += h.spans[0].to - h.spans[0].from
+        for i in 1..HOLDS_KEPT { h.spans[i - 1] = h.spans[i] }
+        h.count -= 1
+    }
+    h.spans[h.count] = Span { from: now }
+    h.count += 1
+}
+
+/// The host time `t` with the held time before it taken out, and whether `t` itself was held.
+/// A held moment lands where its hold began.
+pub fn Holds.place(h: Holds, t: i64) -> (i64, bool) {
+    let gone = h.past_ns
+    for i in 0..h.count {
+        let s = h.spans[i]
+        if t < s.from { break }
+        if s.to == 0 || t < s.to { return (s.from - gone, true) }
+        gone += s.to - s.from
+    }
+    (t - gone, false)
+}
+
+/// The first stretch of `from..to` that was not held, for a buffer of sound that a hold cuts through.
+pub fn Holds.clip(h: Holds, from: i64, to: i64) -> Option<(i64, i64)> {
+    let lo = from
+    let hi = to
+    for i in 0..h.count {
+        let s = h.spans[i]
+        let end = if s.to == 0 { std.i64.MAX } else { s.to }
+        if s.from <= lo && lo < end { lo = end } else if s.from > lo && s.from < hi { hi = s.from }
+    }
+    if lo < hi { .Some((lo, hi)) } else { .None }
+}
+
+/// When the last hold ended, on the recording's clock. `.None` while held, and when it never was.
+pub fn Holds.resumed(h: Holds) -> Option<i64> {
+    if h.count == 0 || h.spans[h.count - 1].to == 0 { return .None }
+    .Some(h.place(h.spans[h.count - 1].to).0)
+}
+
+/// Fits a buffer of `frames` that belongs at frame `due` onto a track of `have` frames: the silence to put first,
+/// and the frames of the buffer to leave out. Up to `slack` frames of jitter are let be, so that it does not tick.
+pub fn splice(have: u64, due: i64, frames: u64, slack: u64) -> (u64, u64) {
+    let gap = due - have.to_i64()
+    if gap > slack.to_i64() { return (gap.to_u64(), 0) }
+    if gap < -slack.to_i64() { return (0, std.num.min<u64>((-gap).to_u64(), frames)) }
+    (0, 0)
+}
+
+/// How loud `db` below full scale looks on a meter, `0..1`. 60 dB down reads as silence.
+pub fn loudness(db: f64) -> f64 { clamp(1.0 + db / 60.0, 0.0, 1.0) }
 
 /// The longest time the picture stopped while the screen moved, in seconds of the recording.
 @derive(Copy, Eq, Show)

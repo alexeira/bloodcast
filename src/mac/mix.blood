@@ -1,0 +1,257 @@
+/// The sound tracks of a recording put together again: mixed for an export, and laid beside the movie for the preview.
+namespace bloodcast.mac
+
+/// Samples mixed at a time. The limiter sees one block ahead.
+const BLOCK: u64 = 1_024
+/// How far ahead of the picture the sound of an export is written, in samples.
+const SOUND_LEAD: u64 = 48_000
+
+@target(os: "macos")
+pub extern service Mixer {
+    @objc_class("AVAssetReaderAudioMixOutput") fn AVAssetReaderAudioMixOutput() -> Class
+    @objc("initWithAudioTracks:audioSettings:") fn sound_output(o: Obj, tracks: Obj, settings: Obj) -> Obj
+
+    @objc_class("AVMutableComposition") fn AVMutableComposition() -> Class
+    @objc("composition") fn composition(c: Class) -> Obj
+    @objc("addMutableTrackWithMediaType:preferredTrackID:") fn add_lane(c: Obj, media: Obj, id: i32) -> Obj
+    @objc("insertTimeRange:ofTrack:atTime:error:") fn insert(lane: Obj, move range: CMTimeRange, track: Obj, move at: CMTime, mut err: u64) -> bool
+    @objc("timeRange") fn time_range(track: Obj) -> CMTimeRange
+    @objc("playerItemWithAsset:") fn item_of(c: Class, asset: Obj) -> Obj
+    @objc_class("AVMutableAudioMix") fn AVMutableAudioMix() -> Class
+    @objc_class("AVMutableAudioMixInputParameters") fn AVMutableAudioMixInputParameters() -> Class
+    @objc("audioMix") fn audio_mix(c: Class) -> Obj
+    @objc("audioMixInputParametersWithTrack:") fn volume_of(c: Class, lane: Obj) -> Obj
+    @objc("setVolume:atTime:") fn set_volume(params: Obj, volume: f32, move at: CMTime)
+    @objc("setInputParameters:") fn set_volumes(mix: Obj, list: Obj)
+    @objc("setAudioMix:") fn set_mix(item: Obj, mix: Obj)
+    @objc("stringWithContentsOfFile:encoding:error:") fn read_text(c: Class, path: Obj, encoding: u64, mut err: u64) -> Option<Obj>
+}
+
+/// A moment counted in samples of the mix.
+fn samples(n: u64) -> CMTime { CMTime { value: n.to_i64(), timescale: bloodcast.MIX_RATE.to_i32(), flags: 1, epoch: 0 } }
+
+fn mix_samples(t: CMTime) -> i64 { std.f64.round(t.to_ns().to_f64() * bloodcast.MIX_RATE.to_f64() / 1_000_000_000.0).to_i64() }
+
+/// One track being decoded to stereo at the mix's rate. Places are in samples from the start of the video.
+struct Voice {
+    priv reader: Obj
+    priv output: Obj
+    priv gain: f64
+    priv shift: i64
+    priv data: u64 = 0
+    priv room: u64 = 0
+    priv at: i64 = 0
+    priv len: u64 = 0
+    priv ended: bool = false
+}
+
+/// Opens `track` for a video of `total` samples that begins at `from` seconds, or `.None` when it is not heard in it.
+fn Voice.open(dir: str, track: bloodcast.Track, from: f64, total: u64) -> Option<Voice> needs { Mac, Cinema, Mixer, std.Unsafe } fails { bloodcast.Fault } {
+    let shift = track.shift(from)
+    let start = std.num.max<i64>(0, -shift)
+    let length = total.to_i64() - shift - start
+    if length <= 0 { return .None }
+    let unreadable = "could not read ${track.file}"
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/${track.file}"), .None)
+    let source = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeAudio"))) ?? fail bloodcast.Fault { why: unreadable.clone() }
+    let err: u64 = 0
+    let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), asset, mut err) ?? fail fault(unreadable, .Some(Obj { raw: err }))
+    let settings = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(settings, int(LINEAR_PCM), constant(c"AVFormatIDKey"))
+    Mac.dict_set(settings, int(bloodcast.MIX_RATE), constant(c"AVSampleRateKey"))
+    Mac.dict_set(settings, int(2), constant(c"AVNumberOfChannelsKey"))
+    Mac.dict_set(settings, int(32), constant(c"AVLinearPCMBitDepthKey"))
+    Mac.dict_set(settings, yes(true), constant(c"AVLinearPCMIsFloatKey"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+    let list = Mac.array_new(Mac.NSMutableArray())
+    Mac.array_add(list, source)
+    let output = Mixer.sound_output(Mac.alloc(Mixer.AVAssetReaderAudioMixOutput()), list, settings)
+    Cinema.reader_add(reader, output)
+    Cinema.reader_range(reader, CMTimeRange { start: samples(start.to_u64()), duration: samples(length.to_u64()) })
+    if !Cinema.reader_start(reader) { fail fault(unreadable, Mac.error(reader)) }
+    .Some(Voice { reader, output, gain: std.num.max<f64>(0.0, track.gain), shift })
+}
+
+/// Decodes the next buffer, or notes that there is none.
+fn Voice.pull(mut v: Voice) needs { Mac, Cinema, Audio, std.Unsafe } {
+    v.len = 0
+    let .Some(sample) = Cinema.next(v.output) else { v.ended = true; return }
+    defer Mac.release(sample)
+    let count = Audio.frames(sample).to_u64()
+    if count == 0 { return }
+    let block = Audio.data_of(sample) ?? return
+    if count > v.room {
+        if v.data != 0 { Mac.free(v.data) }
+        v.data = Mac.calloc(count, 8)
+        v.room = count
+    }
+    if Audio.copy_out(block, 0, count * 8, v.data) != 0 { return }
+    v.at = mix_samples(Mac.sample_pts(sample)) + v.shift
+    v.len = count
+}
+
+/// Adds what this track has between `from` and `frames` later to the stereo block at `out`. Time only moves forward.
+fn Voice.add(mut v: Voice, out: u64, from: i64, frames: u64) needs { Mac, Cinema, Audio, std.Unsafe } {
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    let until = from + frames.to_i64()
+    loop {
+        if v.len == 0 {
+            if v.ended { return }
+            v.pull()
+            continue
+        }
+        if v.at >= until { return }
+        let data = std.ffi.MutPtr.from_raw<f32>(v.data)
+        let end = v.at + v.len.to_i64()
+        let lo = std.num.max<i64>(from, v.at)
+        let hi = std.num.min<i64>(until, end)
+        if hi > lo {
+            let into = (lo - from).to_u64() * 2
+            let read = (lo - v.at).to_u64() * 2
+            for i in 0..(hi - lo).to_u64() * 2 { to.write_at(into + i, to.read_at(into + i) + (data.read_at(read + i).to_f64() * v.gain).to_f32()) }
+        }
+        if end > until { return }
+        v.len = 0
+    }
+}
+
+fn Voice.close(v: Voice) needs { Mac, Cinema } {
+    Cinema.reader_cancel(v.reader)
+    if v.data != 0 { Mac.free(v.data) }
+    Mac.release(v.output)
+    Mac.release(v.reader)
+}
+
+/// The sound of an export. Without tracks it is empty, and every call does nothing.
+pub struct Mix {
+    priv voices: Vec<Voice> = []
+    priv input: Obj = NONE
+    priv form: Obj = NONE
+    /// Two blocks: the one to write next and the one after it.
+    priv blocks: [u64; 2] = [0u64; 2]
+    priv peaks: [f64; 2] = [0.0f64; 2]
+    priv turn: u64 = 0
+    priv done: u64 = 0
+    priv total: u64 = 0
+    priv limiter: bloodcast.Limiter = bloodcast.Limiter {}
+}
+
+/// Fills block `which` with the mix from sample `from`, and measures it.
+fn Mix.blend(mut m: Mix, which: u64, from: u64) needs { Mac, Cinema, Audio, std.Unsafe } {
+    let out = std.ffi.MutPtr.from_raw<f32>(m.blocks[which])
+    for i in 0..BLOCK * 2 { out.write_at(i, 0.0) }
+    for v in mut m.voices { v.add(m.blocks[which], from.to_i64(), BLOCK) }
+    let peak = 0.0
+    for i in 0..BLOCK * 2 { peak = std.num.max<f64>(peak, std.f64.abs(out.read_at(i).to_f64())) }
+    m.peaks[which] = peak
+}
+
+/// Gives `writer` an AAC track when `p` has sound to fill it with, for a video of `seconds`.
+pub fn Mix.open(p: bloodcast.Project, dir: str, writer: Obj, seconds: f64) -> Mix needs { Mac, Cinema, Audio, Mixer, std.Unsafe } fails { bloodcast.Fault } {
+    let m = Mix {}
+    let heard = p.sounds()
+    if heard.is_empty() { return m }
+    m.total = std.f64.round(seconds * bloodcast.MIX_RATE.to_f64()).to_u64()
+    for t in heard {
+        if Voice.open(dir, t, p.from, m.total)? is .Some(v) { m.voices.push(v) }
+    }
+    m.input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeAudio"), .Some(aac_settings(bloodcast.MIX_RATE, 2)))
+    Mac.input_live(m.input, false)
+    Mac.writer_add(writer, m.input)
+    m.form = pcm_form(bloodcast.MIX_RATE, 2)
+    for i in 0..2u64 {
+        m.blocks[i] = Mac.calloc(BLOCK * 2, 4)
+        m.blend(i, i * BLOCK)
+    }
+    m
+}
+
+/// Writes sound up to sample `until`, as far as the encoder has room.
+pub fn Mix.feed(mut m: Mix, until: u64) needs { Mac, Cinema, Audio, std.Unsafe } fails { bloodcast.Fault } {
+    while m.input != NONE && m.done < std.num.min<u64>(until, m.total) && Mac.input_ready(m.input) {
+        let now = m.turn
+        let count = std.num.min<u64>(BLOCK, m.total - m.done)
+        let (from, to) = m.limiter.block(m.peaks[now], m.peaks[1 - now])
+        let block = std.ffi.MutPtr.from_raw<f32>(m.blocks[now])
+        for i in 0..count {
+            let gain = from + (to - from) * i.to_f64() / BLOCK.to_f64()
+            block.write_at(i * 2, (block.read_at(i * 2).to_f64() * gain).to_f32())
+            block.write_at(i * 2 + 1, (block.read_at(i * 2 + 1).to_f64() * gain).to_f32())
+        }
+        let sample = pcm_sample(m.blocks[now], count, 2, m.form, samples(m.done)) ?? fail bloodcast.Fault { why: "no memory for the sound" }
+        let taken = Mac.input_append(m.input, sample)
+        Mac.release(sample)
+        if !taken { fail bloodcast.Fault { why: "the encoder refused the sound" } }
+        m.done += count
+        m.blend(now, m.done + BLOCK)
+        m.turn = 1 - now
+    }
+}
+
+/// Writes the sound that is left, after the last frame.
+pub fn Mix.finish(mut m: Mix, writer: Obj) needs { Mac, Cinema, Audio, std.Unsafe } fails { bloodcast.Fault } {
+    if m.input == NONE { return }
+    while m.done < m.total {
+        if Mac.status(writer) != 1 { fail fault("the encoder stopped", Mac.error(writer)) }
+        m.feed(m.total)?
+        let _ = Mac.usleep(150)
+    }
+    Mac.input_finish(m.input)
+}
+
+pub fn Mix.close(m: Mix) needs { Mac, Cinema } {
+    for v in m.voices { v.close() }
+    if m.form != NONE { Mac.release(m.form) }
+    for b in m.blocks {
+        if b != 0 { Mac.free(b) }
+    }
+}
+
+/// The sound tracks listed in the `cast.json` of `dir`.
+pub fn saved_sounds(dir: str) -> Vec<bloodcast.Track> needs { Mac, Mixer } {
+    let err: u64 = 0
+    let found = Mixer.read_text(Mac.NSString(), text("$dir/${bloodcast.PROJECT}"), 4, mut err) ?? return []
+    let p = try { std.json.decode<bloodcast.Project>(string_of(found))? } catch { std.json.Bad { .. } => bloodcast.Project.blank() }
+    [t.clone() for t in p.tracks if !(t.kind is .Camera)]
+}
+
+/// The movie in `dir` with `sounds` beside it, each at its offset, and the lane each one plays in.
+pub fn composed(dir: str, sounds: Vec<bloodcast.Track>) -> (Obj, Vec<Obj>) needs { Mac, Cinema, Mixer, std.Unsafe } {
+    let whole = Mixer.composition(Mixer.AVMutableComposition())
+    let lanes: Vec<Obj> = []
+    let video = constant(c"AVMediaTypeVideo")
+    let audio = constant(c"AVMediaTypeAudio")
+    let movie = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/${bloodcast.MOVIE}"), .None)
+    let picture = Mac.first(Cinema.tracks(movie, video)) ?? return (whole, lanes)
+    let length = Mixer.time_range(picture).duration.to_ns()
+    let err: u64 = 0
+    let _ = Mixer.insert(Mixer.add_lane(whole, video, 0), Mixer.time_range(picture), picture, CMTime.ns(0), mut err)
+    for t in sounds {
+        let lane = Mixer.add_lane(whole, audio, 0)
+        lanes.push(lane)
+        let asset = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/${t.file}"), .None)
+        let source = Mac.first(Cinema.tracks(asset, audio)) ?? continue
+        let skipped = CMTime.seconds(std.num.max<f64>(0.0, -t.offset)).to_ns()
+        let at = CMTime.seconds(std.num.max<f64>(0.0, t.offset)).to_ns()
+        let take = std.num.min<i64>(Mixer.time_range(source).duration.to_ns() - skipped, length - at)
+        if take <= 0 { continue }
+        let _ = Mixer.insert(lane, CMTimeRange { start: CMTime.ns(skipped), duration: CMTime.ns(take) }, source, CMTime.ns(at), mut err)
+    }
+    (whole, lanes)
+}
+
+/// Gives each lane of `item` the volume that the track of `files` at its place has in `sounds`.
+pub fn set_volumes(item: Obj, lanes: Vec<Obj>, files: Vec<str>, sounds: Vec<bloodcast.Track>) needs { Mac, Mixer } {
+    let list = Mac.array_new(Mac.NSMutableArray())
+    for i in 0..lanes.len() {
+        let params = Mixer.volume_of(Mixer.AVMutableAudioMixInputParameters(), lanes[i])
+        for t in sounds {
+            if t.file == files[i] { Mixer.set_volume(params, if t.enabled { t.gain.to_f32() } else { 0.0 }, CMTime.ns(0)) }
+        }
+        Mac.array_add(list, params)
+    }
+    let mix = Mixer.audio_mix(Mixer.AVMutableAudioMix())
+    Mixer.set_volumes(mix, list)
+    Mixer.set_mix(item, mix)
+}

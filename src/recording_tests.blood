@@ -66,3 +66,61 @@ test "many single losses spread over a recording are not told" {
     let (_, ms) = stopped(calls)
     assert ms < 40.0 && stutter(Stop { at: 1.0, lasts: ms / 1000.0 }) == ""
 }
+
+const S: i64 = 1_000_000_000
+
+test "held time is taken out of everything after it" {
+    let h = Holds {}
+    h.hold(true, 10 * S)
+    assert h.place(9 * S) == (9 * S, false)
+    assert h.place(12 * S) == (10 * S, true)
+    h.hold(true, 11 * S)
+    h.hold(false, 15 * S)
+    h.hold(false, 16 * S)
+    assert h.place(9 * S) == (9 * S, false)
+    assert h.place(12 * S) == (10 * S, true)
+    assert h.place(15 * S) == (10 * S, false)
+    assert h.place(20 * S) == (15 * S, false)
+    assert h.resumed() == .Some(10 * S)
+    h.hold(true, 21 * S)
+    assert h.place(30 * S) == (16 * S, true)
+    assert h.resumed() is .None
+}
+
+test "more holds than are kept still add up" {
+    let h = Holds {}
+    for i in 0..20u64 {
+        h.hold(true, (i * 10).to_i64() * S)
+        h.hold(false, (i * 10 + 3).to_i64() * S)
+    }
+    assert h.place(200 * S) == (140 * S, false)
+    assert h.place(192 * S) == (133 * S, true)
+    assert h.place(195 * S) == (135 * S, false)
+}
+
+test "a buffer of sound loses only what was held" {
+    let h = Holds {}
+    assert h.clip(5, 25) == .Some((5, 25))
+    h.hold(true, 100)
+    assert h.clip(90, 110) == .Some((90, 100))
+    assert h.clip(110, 130) is .None
+    h.hold(false, 200)
+    assert h.clip(90, 110) == .Some((90, 100))
+    assert h.clip(120, 140) is .None
+    assert h.clip(190, 210) == .Some((200, 210))
+    assert h.clip(210, 230) == .Some((210, 230))
+}
+
+test "sound stays in place on its track: gaps are filled, repeats are left out, jitter is let be" {
+    assert splice(48_000, 48_000, 960, 480) == (0, 0)
+    assert splice(48_000, 48_400, 960, 480) == (0, 0)
+    assert splice(48_000, 96_000, 960, 480) == (48_000, 0)
+    assert splice(48_000, 47_000, 960, 480) == (0, 960)
+    assert splice(48_000, 47_400, 960, 480) == (0, 600)
+    assert splice(0, -2_000, 960, 480) == (0, 960)
+}
+
+test "a meter reads nothing at silence and full at full scale" {
+    assert loudness(-90.0) == 0.0 && loudness(0.0) == 1.0 && loudness(3.0) == 1.0
+    assert loudness(-30.0) == 0.5
+}

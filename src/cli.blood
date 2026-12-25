@@ -1,4 +1,4 @@
-/// `bloodcast` opens the app. `bloodcast sources` and `bloodcast record` drive the same code from a terminal.
+/// `bloodcast` opens the app. `bloodcast sources`, `microphones` and `record` drive the same code from a terminal.
 namespace bloodcast
 
 fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
@@ -21,18 +21,31 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
             let dir = args[2]
             std.sys.Fs.make_dir_all(dir)?
             let _ = try std.sys.Fs.remove("$dir/$MOVIE")
-            let r = if args.len() > 3 && args[3].starts_with("area:") { Recorder.start(area_named(args[3])?, dir, Inputs {})? } else {
+            let inputs = Inputs {}
+            let named: Option<str> = .None
+            for i in 3..args.len() {
+                match args[i] {
+                    "sound" => inputs.sound = true
+                    "mic" => inputs.mic = .Some("")
+                    _ => named = .Some(args[i].clone())
+                }
+            }
+            let r = if named is .Some(word) && word.starts_with("area:") { Recorder.start(area_named(word)?, dir, inputs)? } else {
                 let list = sources()?
-                let pick = if args.len() > 3 { list.find_index { s => s.name.contains(args[3]) } ?? fail Fault { why: "no window of ${args[3]}" } } else { 0 }
-                Recorder.start(list[pick], dir, Inputs {})?
+                let pick = if named is .Some(word) { list.find_index { s => s.name.contains(word) } ?? fail Fault { why: "no window of $word" } } else { 0 }
+                Recorder.start(list[pick], dir, inputs)?
             }
             say("recording ${r.name}")
             sleep_secs(secs)
             let (take, stop, tracks) = r.stop()?
             say("${take.frames} frames, ${take.dropped} dropped, longest stop ${stop.lasts} s at ${stop.at}, ${take.duration} s, ${take.samples.len()} pointer samples, ${take.clicks.len()} clicks")
+            for t in tracks { say("${t.file} from ${t.offset} s") }
             let p = Project.new(move take)
             p.tracks = tracks
             p.save(dir)?
+        }
+        "microphones" => {
+            for d in microphones() { say("${d.id}\t${d.name}") }
         }
         "frame" => {
             let p = Project.load(args[1])?
@@ -59,7 +72,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
             let open: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
             let _ = run_app(open, .Some(args[1].clone()))?
         }
-        _ => say("usage: bloodcast [sources | record SECONDS DIR [NAME | area:X,Y,W,H] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] | tour SCRIPT [DIR]]")
+        _ => say("usage: bloodcast [sources | microphones | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] | tour SCRIPT [DIR]]")
     }
 }
 
