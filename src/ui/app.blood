@@ -183,14 +183,8 @@ pub struct State {
     pub job_state: Option<JobState> = .None
     pub job_out: str = ""
     pub job_length: f64 = 0.0
-    pub renderer: Renderer
-    pub living: Living
-    pub stage: Pane = Pane {}
-    pub vein: Pane = Pane {}
-    pub blob: Pane = Pane {}
+    pub painter: Painter
     pub swatches: bool = false
-    /// The app's icon, small, for the bar and the editor.
-    pub mark: Obj = NONE
     pub touring: bool = false
     pub update: Updates = Updates {}
     /// When the welcome began, on the app's clock.
@@ -201,13 +195,9 @@ pub struct State {
 @derive(Eq)
 pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
 
-pub bundle Native = { std.Unsafe, Mac, Gpu, Cinema, Plasma, Reel, Work, Vault, objc.BlockSys, objc.DarwinBlockRuntime }
-
-fn home_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Movies/Bloodcast") }
-
 /// The recordings on disk, newest first.
 fn casts() -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
-    let root = home_dir()
+    let root = library_dir()
     let names: Vec<str> = []
     let list = std.sys.Fs.list(root) ?? []
     for e in list { if e.name.ends_with(".cast") { names.push(e.name.clone()) } }
@@ -215,18 +205,17 @@ fn casts() -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
     [Cast { name: "${n[0..n.len() - 5]}", dir: std.path.join(root, n) } for n in names]
 }
 
-pub fn State.new() -> State needs { Mac, Vault, Gpu, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { Fault } {
-    let renderer = Renderer.new()?
-    let living = Living.new(renderer)?
-    let s = State { renderer: move renderer, living: move living, casts: casts(), update: Updates.new() }
-    s.allowed = Mac.screen_allowed()
+pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, casts: casts(), update: Updates.new() }
+    s.allowed = screen_allowed()
     s.screens = screens()
     s
 }
 
 /// Starts pointing at sources of one kind, or stops when it is already doing that.
-fn State.choose(mut s: State, kind: SourceKind) needs { Mac, std.Unsafe } {
-    s.allowed = Mac.screen_allowed()
+fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
+    s.allowed = screen_allowed()
     s.tray = false
     s.notice = ""
     s.target = .None
@@ -243,14 +232,12 @@ fn State.choose(mut s: State, kind: SourceKind) needs { Mac, std.Unsafe } {
         return
     }
     s.look_around()
-    let e = Mac.event_new(.None) ?? return
-    let p = Mac.event_point(e)
-    Mac.release(e)
-    s.point_at(p.x, p.y)
+    let (x, y) = pointer_now() ?? return
+    s.point_at(x, y)
 }
 
 /// Reads the desktop again. Windows come and go while the user is choosing.
-fn State.look_around(mut s: State) needs { Mac, std.Unsafe } {
+fn State.look_around(mut s: State) needs { Native } {
     s.windows = windows_now()
     s.seen_at = s.time
 }
@@ -379,7 +366,7 @@ pub fn State.point_at(mut s: State, x: f64, y: f64) {
 }
 
 /// Leaves the editor for the controls. A render keeps it open.
-pub fn State.leave(mut s: State) needs { Reel, std.sys.Env, std.sys.Fs } {
+pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if s.job is .Some(_) { return }
     s.play(false)
     s.save()
@@ -388,26 +375,12 @@ pub fn State.leave(mut s: State) needs { Reel, std.sys.Env, std.sys.Fs } {
     s.screen = .Home
 }
 
-/// Hands the keyboard to the app that is about to be recorded.
-fn bring_forward(pid: i32) needs { Mac } {
-    let other = Mac.running(Mac.NSRunningApplication(), pid) ?? return
-    Mac.yield_to(Mac.app(Mac.NSApplication()), other)
-    let _ = Mac.activate(other, 1)
-}
-
-fn stamp_now() -> str needs { Mac } {
-    let f = Mac.new(Mac.NSDateFormatter())
-    defer Mac.release(f)
-    Mac.set_format(f, text("yyyy-MM-dd HH.mm.ss"))
-    string_of(Mac.format_date(f, Mac.date_now(Mac.NSDate())))
-}
-
-fn State.begin(mut s: State) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
+fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.notice = ""
     try {
         let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
         let source = Source { kind: t.kind, id: t.id, name: t.name.clone(), detail: "", w: t.spot.w.to_u64(), h: t.spot.h.to_u64(), area: t.spot }
-        let dir = std.path.join(home_dir(), "${stamp_now()} ${source.name.replace("/", "-")}.cast")
+        let dir = std.path.join(library_dir(), "${stamp_now()} ${source.name.replace("/", "-")}.cast")
         std.sys.Fs.make_dir_all(dir)?
         s.recorder = .Some(Recorder.start(source, dir)?)
         s.dir = dir
@@ -421,14 +394,14 @@ fn State.begin(mut s: State) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, o
 }
 
 /// Counts down, then records. The app keeps this time itself: a timer would belong to the sheet, which is gone by now.
-fn State.count_down(mut s: State) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
+fn State.count_down(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !(s.screen is .Counting) || s.time < s.beat_at { return }
     s.beat_at = s.time + BEAT
     s.count -= 1
     if s.count == 0 { s.begin() }
 }
 
-fn State.end(mut s: State) needs { Mac, Gpu, Reel, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
+fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     let old: Option<Recorder> = .None
     std.mem.swap(mut old, mut s.recorder)
     let .Some(r) = old else { return }
@@ -451,9 +424,9 @@ fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.thumbs = 0
 }
 
-pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Mac, Gpu, Reel, std.Unsafe } {
+pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native } {
     s.player.close()
-    s.renderer.load_cursors(p.take, dir)
+    s.painter.load_cursors(p.take, dir)
     s.player = Player.open(dir)
     s.poses = p.poses()
     s.head = p.from
@@ -480,7 +453,7 @@ fn State.seek(mut s: State, t: f64) {
     s.dirty = true
 }
 
-fn State.play(mut s: State, on: bool) needs { Reel } {
+fn State.play(mut s: State, on: bool) needs { Native } {
     s.player.set_playing(on)
     s.dirty = true
 }
@@ -555,7 +528,7 @@ fn State.gap_at(s: State, t: f64) -> Option<(u64, f64, f64)> {
 
 /// The selected zoom when it is aimed by hand and the picture shows its frame.
 pub fn State.aiming(s: State) -> Option<u64> {
-    if s.player.playing || s.panel != 1 || s.job is .Some(_) { return .None }
+    if s.player.playing() || s.panel != 1 || s.job is .Some(_) { return .None }
     let .Some(i) = s.zoom else { return .None }
     if i < s.project.zooms.len() && s.project.zooms[i].manual { .Some(i) } else { .None }
 }
@@ -725,7 +698,7 @@ pub fn State.turn(mut s: State, k: Knob, share: f64) {
 }
 
 pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { Mac, Gpu, Cinema, Reel, Work, Vault, std.Unsafe, std.sys.Env, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } {
+    needs { Native, std.sys.Env, std.sys.Fs } {
     match msg {
         .Tick => {}
         .Size(info) => { s.win = info; s.dirty = true }
@@ -757,10 +730,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
         }
         .Allow => {
-            if !Mac.screen_request() {
-                let _ = Mac.open_url(Mac.workspace(Mac.NSWorkspace()), Mac.url(Mac.NSURL(), text("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")))
-            }
-            s.allowed = Mac.screen_allowed()
+            ask_for_screen()
+            s.allowed = screen_allowed()
         }
         .Toggle => if s.screen is .Recording { s.end() } else if s.screen is .Home { if s.pick is .Some(_) && s.target is .Some(_) { cmds.send(.Record) } else { cmds.send(.Choose(.Display)) } }
         .Record => if s.screen is .Home {
@@ -791,7 +762,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             cmds.quit()
         }
         .Play => {
-            let start = !s.player.playing
+            let start = !s.player.playing()
             if start && s.head >= s.project.to - 0.05 { s.seek(s.project.from) }
             s.play(start)
         }
@@ -801,7 +772,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             match touch {
                 .Down => {
                     if s.job is .Some(_) { return }
-                    s.was_playing = s.player.playing
+                    s.was_playing = s.player.playing()
                     s.play(false)
                     s.grip = s.grip_at(x, y)
                     match s.grip {
@@ -873,19 +844,15 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Cancel => if s.job is .Some(j) { j.cancel() }
         .Update => s.update.accept()
-        .News => if s.update.release is .Some(r) {
-            let _ = Mac.open_url(Mac.workspace(Mac.NSWorkspace()), Mac.url(Mac.NSURL(), text("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")))
+        .News => if s.update.release() is .Some(r) {
+            open_link("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")
         }
-        .Reveal => if s.job_out.len() > 0 {
-            let list = Mac.array_new(Mac.NSMutableArray())
-            Mac.array_add(list, file_url(s.job_out))
-            Mac.reveal(Mac.workspace(Mac.NSWorkspace()), list)
-        }
+        .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
     }
 }
 
 /// Follows a running export. A finished one leaves its result behind.
-fn State.watch_job(mut s: State) needs { Mac, std.Unsafe, std.sys.Fs } {
+fn State.watch_job(mut s: State) needs { Native, std.sys.Fs } {
     let over = false
     let done = false
     if s.job is .Some(j) {
@@ -908,9 +875,9 @@ fn State.watch_job(mut s: State) needs { Mac, std.Unsafe, std.sys.Fs } {
 }
 
 /// Whether anything on screen is moving, so the window should draw again right away.
-pub fn State.lively(s: State) -> bool needs { std.Unsafe } {
+pub fn State.lively(s: State) -> bool needs { Native } {
     match s.screen {
-        .Edit => s.player.playing || s.dirty || s.player.settling() || s.job is .Some(_)
+        .Edit => s.player.playing() || s.dirty || s.player.settling() || s.job is .Some(_)
         .Home => s.welcomed_for() is .Some(_) || s.pick is .Some(_) && (s.near_on || s.near > 0.02 || s.flowing()) || s.tray && s.thumbs < s.thumb_count()
         .Counting | .Recording => false
     }
@@ -935,7 +902,7 @@ fn State.flowing(s: State) -> bool {
 pub fn State.thumb_count(s: State) -> u64 { std.num.min<u64>(s.casts.len(), TRAY) }
 
 /// Whether an installed update can start now: nothing is being chosen, recorded, edited or rendered.
-pub fn State.free_to_restart(s: State) -> bool { s.update.phase is .Installed && s.screen is .Home && s.pick is .None && s.job is .None }
+pub fn State.free_to_restart(s: State) -> bool { s.update.phase() is .Installed && s.screen is .Home && s.pick is .None && s.job is .None }
 
 /// Seconds into the welcome, while it lasts.
 pub fn State.welcomed_for(s: State) -> Option<f64> {

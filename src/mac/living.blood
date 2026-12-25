@@ -1,5 +1,5 @@
 /// The two living things in the interface: the artery that is the timeline, and the drop you press to record.
-namespace bloodcast
+namespace bloodcast.mac
 
 const LIVING: str = r##"
 #include <metal_stdlib>
@@ -324,44 +324,15 @@ kernel void draw_fall(texture2d<float, access::write> out [[texture(0)]], consta
 }
 "##
 
-@derive(Copy) @repr(C)
-pub struct Vein {
-    pub w: f32 = 1.0, pub h: f32 = 1.0, pub scale: f32 = 1.0, pub time: f32 = 0.0
-    pub from: f32 = 0.0, pub to: f32 = 1.0, pub head: f32 = 0.0, pub duration: f32 = 1.0
-    pub beat: f32 = 0.0, pub fill: f32 = -1.0, pub hover: f32 = -1.0, pub margin: f32 = 22.0
-    pub zooms: f32 = 0.0, pub clicks: f32 = 0.0, pub flow: f32 = 0.0
-    /// The zoom under the pointer, or `-1`.
-    pub hot: f32 = -1.0
-    /// What the pointer would take: `1` and `2` a zoom's ends, `3` and `4` the trims, `5` the playhead.
-    pub edge: f32 = 0.0
-    /// Where a click would open a zoom.
-    pub ghost_from: f32 = 0.0, pub ghost_to: f32 = 0.0, pub unused: f32 = 0.0
-}
-@derive(Copy) @repr(C)
-pub struct Swell { pub start: f32 = 0.0, pub end: f32 = 0.0, pub scale: f32 = 1.0, pub lit: f32 = 0.0 }
-@derive(Copy) @repr(C)
-pub struct Drop {
-    pub w: f32 = 1.0, pub h: f32 = 1.0, pub scale: f32 = 1.0, pub time: f32 = 0.0
-    pub px: f32 = 0.0, pub py: f32 = 0.0, pub near: f32 = 0.0, pub press: f32 = 0.0
-    /// Above zero, only the drop is drawn, on nothing.
-    pub bare: f32 = 0.0
-}
-
-/// The splash `t` seconds after the drop lands. It settles into a panel of `bar_w` by `bar_h` around `middle`.
-@derive(Copy) @repr(C)
-pub struct Fall {
-    pub w: f32 = 1.0, pub h: f32 = 1.0, pub scale: f32 = 1.0, pub t: f32 = 0.0
-    pub bar_w: f32 = 1.0, pub bar_h: f32 = 1.0, pub middle: f32 = 0.0, pub unused: f32 = 0.0
-}
-
 /// The most zooms and clicks one artery shows; Metal takes at most 4 KB of inline data.
 const MAX_SWELLS: u64 = 64
 const MAX_DRIPS: u64 = 512
 
+@target(os: "macos")
 pub extern service Plasma {
-    @objc("setBytes:length:atIndex:") fn use_vein(e: Obj, v: Vein, len: u64, i: u64)
-    @objc("setBytes:length:atIndex:") fn use_drop(e: Obj, v: Drop, len: u64, i: u64)
-    @objc("setBytes:length:atIndex:") fn use_fall(e: Obj, v: Fall, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_vein(e: Obj, v: bloodcast.Vein, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_drop(e: Obj, v: bloodcast.Drop, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_fall(e: Obj, v: bloodcast.Fall, len: u64, i: u64)
     @objc("setBytes:length:atIndex:") fn use_raw(e: Obj, p: std.ffi.Ptr<u8>, len: u64, i: u64)
 }
 
@@ -374,7 +345,7 @@ pub struct Pane {
 }
 
 /// The next surface to draw into, `w` by `h` pixels.
-pub fn Pane.take(mut p: Pane, w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+pub fn Pane.take(mut p: Pane, w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     if p.w != w || p.h != h {
         for i in 0..3u64 {
             if p.buffers[i] != NONE { Mac.release(p.buffers[i]) }
@@ -391,21 +362,21 @@ pub struct Living {
     priv vein: Obj
     priv drop: Obj
     priv fall: Obj
-    priv swells: std.ffi.MutPtr<Swell>
+    priv swells: std.ffi.MutPtr<bloodcast.Swell>
     priv drips: std.ffi.MutPtr<f32>
 }
 
-pub fn Living.new(r: Renderer) -> Living needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+pub fn Living.new(r: Renderer) -> Living needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let err: u64 = 0
     let library = Gpu.library(r.device, text(LIVING), .None, mut err) ?? fail fault("the interface shader does not compile", .Some(Obj { raw: err }))
     defer Mac.release(library)
     Living {
         vein: pipeline(r.device, library, "draw_vein")?, drop: pipeline(r.device, library, "draw_drop")?, fall: pipeline(r.device, library, "draw_fall")?
-        swells: std.ffi.MutPtr.from_raw<Swell>(Mac.calloc(MAX_SWELLS, 16)), drips: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(MAX_DRIPS, 4))
+        swells: std.ffi.MutPtr.from_raw<bloodcast.Swell>(Mac.calloc(MAX_SWELLS, 16)), drips: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(MAX_DRIPS, 4))
     }
 }
 
-fn Living.paint(r: Renderer, target: Obj, pipe: Obj, bind: Obj -> ()) needs { Mac, Gpu, std.Unsafe } fails { Fault } {
+fn Living.paint(r: Renderer, target: Obj, pipe: Obj, bind: Obj -> ()) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let c = Mac.retain(Gpu.commands(r.queue))
     let e = Gpu.encoder(c)
     let t = r.wrap(target, BGRA8, 0, 1, true)?
@@ -419,7 +390,7 @@ fn Living.paint(r: Renderer, target: Obj, pipe: Obj, bind: Obj -> ()) needs { Ma
 }
 
 /// Draws a project's timeline: the artery, and its zooms on the lane below. `lit` is the selected zoom.
-pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: Vein, zooms: Vec<Zoom>, clicks: Vec<Sample>, lit: Option<u64>) needs { Mac, Gpu, Plasma, std.Unsafe } fails { Fault } {
+pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>) needs { Mac, Gpu, Plasma, std.Unsafe } fails { bloodcast.Fault } {
     let shown = v
     let zoom_count = std.num.min<u64>(zooms.len(), MAX_SWELLS)
     let click_count = std.num.min<u64>(clicks.len(), MAX_DRIPS)
@@ -427,20 +398,20 @@ pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: Vein, zooms: Vec<Zo
     shown.clicks = click_count.to_f32()
     for i in 0..zoom_count {
         let z = zooms[i]
-        l.swells.write_at(i, Swell { start: z.start.to_f32(), end: z.end.to_f32(), scale: z.scale.to_f32(), lit: if lit == .Some(i) { 1.0 } else { 0.0 } })
+        l.swells.write_at(i, bloodcast.Swell { start: z.start.to_f32(), end: z.end.to_f32(), scale: z.scale.to_f32(), lit: if lit == .Some(i) { 1.0 } else { 0.0 } })
     }
     for i in 0..click_count { l.drips.write_at(i, clicks[i].t.to_f32()) }
     Living.paint(r, target, l.vein) { e =>
-        Plasma.use_vein(e, shown, std.mem.size_of<Vein>(), 0)
+        Plasma.use_vein(e, shown, std.mem.size_of<bloodcast.Vein>(), 0)
         Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.swells.raw()), MAX_SWELLS * 16, 1)
         Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.drips.raw()), MAX_DRIPS * 4, 2)
     }?
 }
 
-pub fn Living.blob(l: Living, r: Renderer, target: Obj, d: Drop) needs { Mac, Gpu, Plasma, std.Unsafe } fails { Fault } {
-    Living.paint(r, target, l.drop) { e => Plasma.use_drop(e, d, std.mem.size_of<Drop>(), 0) }?
+pub fn Living.blob(l: Living, r: Renderer, target: Obj, d: bloodcast.Drop) needs { Mac, Gpu, Plasma, std.Unsafe } fails { bloodcast.Fault } {
+    Living.paint(r, target, l.drop) { e => Plasma.use_drop(e, d, std.mem.size_of<bloodcast.Drop>(), 0) }?
 }
 
-pub fn Living.splash(l: Living, r: Renderer, target: Obj, f: Fall) needs { Mac, Gpu, Plasma, std.Unsafe } fails { Fault } {
-    Living.paint(r, target, l.fall) { e => Plasma.use_fall(e, f, std.mem.size_of<Fall>(), 0) }?
+pub fn Living.splash(l: Living, r: Renderer, target: Obj, f: bloodcast.Fall) needs { Mac, Gpu, Plasma, std.Unsafe } fails { bloodcast.Fault } {
+    Living.paint(r, target, l.fall) { e => Plasma.use_fall(e, f, std.mem.size_of<bloodcast.Fall>(), 0) }?
 }

@@ -1,5 +1,5 @@
 /// Renders on a background queue while the editor stays live.
-namespace bloodcast
+namespace bloodcast.mac
 
 /// Written only by the render thread. `finished` is signalled after the last write.
 @derive(Copy) @repr(C)
@@ -18,22 +18,16 @@ struct JobCell {
 }
 
 @derive(std.Json)
-struct Order { project: Project, dir: str, out: str, how: Render }
+struct Order { project: bloodcast.Project, dir: str, out: str, how: bloodcast.Render }
 
+@target(os: "macos")
 pub extern service Work {
     fn global_queue(class: i64, flags: u64) -> Obj = "dispatch_get_global_queue"
     fn run(q: Obj, ctx: std.ffi.Ptr<u8>, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>) = "dispatch_async_f"
     @c_symbol("bloodcast_on_render") fn on_render_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
 }
 
-pub struct Job { priv cell: std.ffi.MutPtr<JobCell>, priv cancel: std.ffi.MutPtr<u64>, priv finished: Obj, pub out: str, pub length: f64 }
-
-@derive(Eq, Show)
-pub enum JobState {
-    Running { share: f64, seconds: f64 }
-    Done { seconds: f64, frames: u64 }
-    Failed { why: str }
-}
+pub struct Job { priv cell: std.ffi.MutPtr<JobCell>, priv cancel: std.ffi.MutPtr<u64>, priv finished: Obj }
 
 fn keep(s: str) -> (u64, u64) needs { Mac, std.Unsafe } {
     let at = Mac.calloc(s.len() + 1, 1)
@@ -49,6 +43,7 @@ fn kept(at: u64, len: u64) -> str needs { std.Unsafe } {
     bytes.to_str() ?? ""
 }
 
+@target(os: "macos")
 @c_fn("bloodcast_on_render")
 pub fn on_render(ctx: std.ffi.Ptr<u8>) {
     provide { std.Unsafe, Mac, Gpu, Cinema, objc.BlockSys, objc.DarwinBlockRuntime } {
@@ -70,7 +65,7 @@ pub fn on_render(ctx: std.ffi.Ptr<u8>) {
             cell.write(c)
             ""
         } catch {
-            Fault { why } => why.clone()
+            bloodcast.Fault { why } => why.clone()
             std.json.Bad { .. } => "the project could not be read"
         }
         let c = cell.read()
@@ -86,17 +81,17 @@ pub fn on_render(ctx: std.ffi.Ptr<u8>) {
     }
 }
 
-pub fn Job.start(p: Project, dir: str, out: str, how: Render) -> Job needs { Mac, Work, std.Unsafe } {
+pub fn Job.start(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render) -> Job needs { Mac, Work, std.Unsafe } {
     let (order, order_len) = keep(std.json.encode(Order { project: p.clone(), dir: dir.clone(), out: out.clone(), how }))
     let cell = std.ffi.MutPtr.from_raw<JobCell>(Mac.calloc(1, std.mem.size_of<JobCell>()))
     let cancel = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
     let finished = Mac.sema_new(0)
     cell.write(JobCell { order, order_len, share: 0.0, seconds: 0.0, frames: 0, written: 0, why: 0, why_len: 0, cancel: cancel.raw(), finished: finished.raw })
     Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Work.on_render_ptr())
-    Job { cell, cancel, finished, out: out.clone(), length: p.to - p.from }
+    Job { cell, cancel, finished }
 }
 
-pub fn Job.state(j: Job) -> JobState needs { Mac, std.Unsafe } {
+pub fn Job.state(j: Job) -> bloodcast.JobState needs { Mac, std.Unsafe } {
     let running = Mac.sema_wait(j.finished, 0) != 0
     let c = j.cell.read()
     if running { return .Running { share: c.share, seconds: c.seconds } }

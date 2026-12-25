@@ -1,0 +1,170 @@
+/// What the app asks of the system it runs on. Only this file names `bloodcast.mac`: another system
+/// provides the same, and each function here branches on `std.os.target()`.
+namespace bloodcast
+
+/// A native call that failed, with a message a person can act on.
+@derive(Eq, Show)
+pub struct Fault { pub why: str }
+
+pub bundle Native = { std.Unsafe, bloodcast.mac.Services }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, bloodcast.mac.Services, ui.WindowHost } {
+        // The compiler emits a callback only when something calls it.
+        if false {
+            bloodcast.mac.on_sample(bloodcast.mac.NONE, bloodcast.mac.Mac.sel(c"x"), bloodcast.mac.NONE, bloodcast.mac.NONE, 0)
+            bloodcast.mac.on_pointer(std.ffi.Ptr.null())
+            bloodcast.mac.nop(std.ffi.Ptr.null())
+            let _ = bloodcast.mac.should_close(bloodcast.mac.NONE, bloodcast.mac.Mac.sel(c"x"), bloodcast.mac.NONE)
+            bloodcast.mac.on_render(std.ffi.Ptr.null())
+            bloodcast.mac.on_errand(std.ffi.Ptr.null())
+        }
+        command_line()
+    }
+}
+
+pub fn library_dir() -> str needs { std.sys.Env } { bloodcast.mac.library_dir() }
+pub fn asset_dir() -> str needs { Native, std.sys.Fs } { bloodcast.mac.asset_dir() }
+
+/// The displays and ordinary app windows that can be recorded, displays first.
+pub fn sources() -> Vec<Source> needs { Native } fails { Fault } { bloodcast.mac.sources()? }
+/// The app windows on the desktop, frontmost first, without our own.
+pub fn windows_now() -> Vec<Seen> needs { Native } { bloodcast.mac.windows_now() }
+/// The displays in use, the main one first.
+pub fn screens() -> Vec<Screenful> needs { Native } { bloodcast.mac.screens() }
+pub fn main_display() -> Screenful needs { Native } { bloodcast.mac.main_display() }
+/// The pointer, in points from the top left of the main display.
+pub fn pointer_now() -> Option<(f64, f64)> needs { Native } { bloodcast.mac.pointer_now() }
+
+pub fn screen_allowed() -> bool needs { Native } { bloodcast.mac.screen_allowed() }
+/// Asks for the screen recording permission, or shows where to give it.
+pub fn ask_for_screen() needs { Native } { bloodcast.mac.ask_for_screen() }
+
+pub struct Recorder { priv mac: bloodcast.mac.Recorder, pub name: str }
+
+/// Starts recording `source` into the existing folder `dir`.
+pub fn Recorder.start(source: Source, dir: str) -> Recorder needs { Native } fails { Fault } {
+    Recorder { mac: bloodcast.mac.Recorder.start(source, dir)?, name: source.name.clone() }
+}
+/// Stops recording and finishes the movie.
+pub fn Recorder.stop(r: Recorder) -> (Take, Stop) needs { Native } fails { Fault } { r.mac.stop()? }
+/// Seconds since the recording started.
+pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } { (now_ns() - r.mac.started_ns).to_f64() / 1_000_000_000.0 }
+
+/// Plays a recording for the preview and keeps the frame to show.
+pub struct Player { priv mac: bloodcast.mac.Player = bloodcast.mac.Player.none() }
+
+pub fn Player.open(dir: str) -> Player needs { Native } { Player { mac: bloodcast.mac.Player.open(dir) } }
+pub fn Player.close(p: Player) needs { Native } { p.mac.close() }
+pub fn Player.playing(p: Player) -> bool { p.mac.playing }
+pub fn Player.set_playing(mut p: Player, on: bool) needs { Native } { p.mac.set_playing(on) }
+/// Moves to `t`. While dragging, a new target waits for the running seek instead of cancelling it.
+pub fn Player.seek(mut p: Player, t: f64) { p.mac.seek(t) }
+pub fn Player.time(p: Player) -> f64 needs { Native } { p.mac.time() }
+/// Takes the frame of the recording to show now. Says whether there is one, and whether it is new.
+pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Native } {
+    let (image, fresh) = p.mac.pump()
+    (image != bloodcast.mac.NONE, fresh)
+}
+/// Whether a frame is still on its way.
+pub fn Player.settling(p: Player) -> bool needs { Native } { p.mac.settling() }
+
+/// Every picture the interface shows. Each call draws one and binds it to an image slot of `w`,
+/// `wide` by `high` pixels.
+pub struct Painter { priv mac: bloodcast.mac.Painter }
+
+pub fn Painter.new() -> Painter needs { Native } fails { Fault } { Painter { mac: bloodcast.mac.Painter.new()? } }
+pub fn Painter.load_cursors(mut p: Painter, take: Take, dir: str) needs { Native } { p.mac.load_cursors(take, dir) }
+/// Reads the app's icon, which `show_mark` binds.
+pub fn Painter.load_mark(mut p: Painter, path: str) needs { Native } fails { Fault } { p.mac.load_mark(path)? }
+pub fn Painter.show_mark(p: Painter, mut w: ui.Window, slot: u32) needs { Native, ui.WindowHost } { p.mac.show_mark(mut w, slot) }
+pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: Uniforms)
+    needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.backdrop(mut w, slot, wide, high, u)?
+}
+/// The frame `player` last took, composed.
+pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: Uniforms, cursor: u64)
+    needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.preview(mut w, slot, player.mac, wide, high, u, cursor)?
+}
+/// The frame at `at` of the recording in `dir`, which ends at `to`. A movie that cannot be read draws nothing.
+pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, to: f64, u: Uniforms)
+    needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.still(mut w, slot, wide, high, dir, at, to, u)?
+}
+pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: Vein, zooms: Vec<Zoom>, clicks: Vec<Sample>, lit: Option<u64>)
+    needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.artery(mut w, slot, wide, high, v, zooms, clicks, lit)?
+}
+pub fn Painter.drop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, d: Drop) needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.drop(mut w, slot, wide, high, d)?
+}
+pub fn Painter.splash(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, f: Fall) needs { Native, ui.WindowHost } fails { Fault } {
+    p.mac.splash(mut w, slot, wide, high, f)?
+}
+
+/// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
+/// `tick` gets the share done and answers whether to carry on.
+pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) -> Rendered
+    needs { Native } fails { Fault } {
+    bloodcast.mac.render(p, dir, out, how, tick)?
+}
+/// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
+pub fn still_png(p: Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Native } fails { Fault } {
+    bloodcast.mac.still_png(p, dir, t, w, h, out)?
+}
+
+/// A render away from the interface.
+pub struct Job { priv mac: bloodcast.mac.Job, pub out: str, pub length: f64 }
+
+pub fn Job.start(p: Project, dir: str, out: str, how: Render) -> Job needs { Native } {
+    Job { mac: bloodcast.mac.Job.start(p, dir, out, how), out: out.clone(), length: p.to - p.from }
+}
+pub fn Job.state(j: Job) -> JobState needs { Native } { j.mac.state() }
+pub fn Job.cancel(j: Job) needs { Native } { j.mac.cancel() }
+/// Frees a job that has finished.
+pub fn Job.close(j: Job) needs { Native } { j.mac.close() }
+
+pub struct Updates { priv mac: bloodcast.mac.Updates = bloodcast.mac.Updates.none() }
+
+/// What this copy of the app knows about itself. Only an official build names a feed.
+pub fn Updates.new() -> Updates needs { Native } { Updates { mac: bloodcast.mac.Updates.new() } }
+/// Moves on with whatever is under way. `time` is the app's clock.
+pub fn Updates.turn(mut u: Updates, time: f64) needs { Native } { u.mac.turn(time) }
+pub fn Updates.accept(mut u: Updates) needs { Native } { u.mac.accept() }
+/// Call it as the app quits, after an installed update.
+pub fn Updates.leave(u: Updates) needs { Native } { u.mac.leave() }
+pub fn Updates.phase(u: Updates) -> UpdatePhase { u.mac.phase.clone() }
+pub fn Updates.release(u: Updates) -> Option<Release> { u.mac.release.clone() }
+
+/// Whether this is the first time anyone opens the app here. Says so once.
+pub fn first_launch() -> bool needs { Native } { bloodcast.mac.first_launch() }
+/// Whether the user asked the system for less motion.
+pub fn reduce_motion() -> bool needs { Native } { bloodcast.mac.reduce_motion() }
+/// Hands the keyboard to the app that is about to be recorded.
+pub fn bring_forward(pid: i32) needs { Native } { bloodcast.mac.bring_forward(pid) }
+pub fn open_link(url: str) needs { Native } { bloodcast.mac.open_link(url) }
+/// Shows a file in the system's file manager.
+pub fn reveal_file(path: str) needs { Native } { bloodcast.mac.reveal_file(path) }
+
+/// Now, in nanoseconds, on the clock that recordings are timed with.
+pub fn now_ns() -> i64 needs { Native } { bloodcast.mac.now_ns() }
+/// The local date and time as `2026-12-24 16.50.12`.
+pub fn stamp_now() -> str needs { Native } { bloodcast.mac.stamp_now() }
+pub fn sleep_secs(secs: u64) needs { Native } { bloodcast.mac.sleep_secs(secs) }
+
+/// What the system allocates during one turn of the loop is freed when the turn ends.
+pub struct Turn { priv mac: bloodcast.mac.Obj }
+
+pub fn Turn.begin() -> Turn needs { Native } { Turn { mac: bloodcast.mac.Mac.pool_push() } }
+pub fn Turn.end(t: Turn) needs { Native } { bloodcast.mac.Mac.pool_pop(t.mac) }
+
+/// Turns the system's own event loop for `secs`, for when no window does.
+pub fn turn_system_loop(secs: f64) needs { Native } { bloodcast.mac.turn_run_loop(secs) }
+/// The shortcut that stops a recording from any app.
+pub fn register_stop_hotkey(mut w: ui.Window) -> bool needs { ui.WindowHost } { bloodcast.mac.register_stop_hotkey(mut w) }
+/// Rounds one of our panels and sets how high it floats. False while it has no window yet.
+pub fn dress_panel(title: str, level: i64, radius: f64) -> bool needs { Native } { bloodcast.mac.dress_panel(title, level, radius) }
+/// Whether the close button of the window `title` was pressed since the last call.
+pub fn close_pressed(title: str) -> bool needs { Native } { bloodcast.mac.close_pressed(title) }
+pub fn show_pointer(shape: Shown) needs { Native } { bloodcast.mac.show_pointer(shape) }

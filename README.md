@@ -107,12 +107,13 @@ and Metal directly. Windows and text come from Blood's `ui` package, which has O
 | Where | What |
 |---|---|
 | `src/motion.blood` | zooms, camera and pointer springs; pure and property tested |
-| `src/capture.blood` | ScreenCaptureKit to the encoder without copies, and the pointer |
 | `src/project.blood` | a recording and its edits, on disk |
-| `src/render/` | the compositor, shared by preview and render, and the export with its background thread |
-| `src/ui/` | state, windows, widgets and loop; the artery and the drop in `living.blood` |
+| `src/recording.blood`, `src/stage.blood` | what a recording holds, and where it lands on the canvas |
+| `src/platform.blood` | everything the app asks of the system, and the entry point |
+| `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
+| `src/mac/living.blood` | the artery and the drop |
+| `src/ui/` | state, windows, widgets and loop |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
-| `src/mac.blood` | the macOS calls that several parts share |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
 | `install.sh`, `scripts/disk-image.sh` | the two ways to install it |
 

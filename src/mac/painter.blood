@@ -1,0 +1,87 @@
+/// Every picture the interface shows: it draws into surfaces and hands them to a window's image slots.
+namespace bloodcast.mac
+
+pub struct Painter {
+    priv renderer: Renderer
+    priv living: Living
+    priv stage: Pane = Pane {}
+    priv vein: Pane = Pane {}
+    priv blob: Pane = Pane {}
+    /// The app's icon, small, for the bar and the editor.
+    priv mark: Obj = NONE
+}
+
+pub fn Painter.new() -> Painter needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let renderer = Renderer.new()?
+    let living = Living.new(renderer)?
+    Painter { renderer: move renderer, living: move living }
+}
+
+pub fn Painter.load_cursors(mut p: Painter, take: bloodcast.Take, dir: str) needs { Mac, Gpu, std.Unsafe } {
+    p.renderer.load_cursors(take, dir)
+}
+
+pub fn Painter.load_mark(mut p: Painter, path: str) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    p.mark = read_png(path)?
+}
+
+fn bind(mut w: ui.Window, slot: u32, image: Obj) needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if ui.ExternalSlot.new(slot) is .Some(s) { let _ = w.bind_external(s, .PixelBuffer, image.raw, true) }
+}
+
+pub fn Painter.show_mark(p: Painter, mut w: ui.Window, slot: u32) needs { ui.WindowHost, ui.MacUnsafeHost } {
+    bind(mut w, slot, p.mark)
+}
+
+/// A backdrop alone, on a surface of its own.
+pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: bloodcast.Uniforms)
+    needs { Mac, Gpu, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let b = surface(wide, high)?
+    let _ = p.renderer.draw(NONE, b, u, 99, false)?.done()
+    bind(mut w, slot, b)
+}
+
+/// The frame the player last handed over, composed.
+pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: bloodcast.Uniforms, cursor: u64)
+    needs { Mac, Gpu, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let target = p.stage.take(wide, high)?
+    let _ = p.renderer.draw(player.frame, target, u, cursor, false)?.done()
+    bind(mut w, slot, target)
+}
+
+/// The frame at `at` of the recording in `dir`, composed, on a surface of its own.
+/// A movie that cannot be read draws nothing.
+pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, to: f64, u: bloodcast.Uniforms)
+    needs { Mac, Gpu, Cinema, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let b = surface(wide, high)?
+    try {
+        let movie = Reader.open(dir, at, to)?
+        defer movie.close()
+        let (image, _) = movie.at(at)
+        let _ = p.renderer.draw(image, b, u, 99, false)?.done()
+        bind(mut w, slot, b)
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>)
+    needs { Mac, Gpu, Plasma, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let target = p.vein.take(wide, high)?
+    p.living.artery(p.renderer, target, v, zooms, clicks, lit)?
+    bind(mut w, slot, target)
+}
+
+pub fn Painter.drop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, d: bloodcast.Drop)
+    needs { Mac, Gpu, Plasma, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let target = p.blob.take(wide, high)?
+    p.living.blob(p.renderer, target, d)?
+    bind(mut w, slot, target)
+}
+
+pub fn Painter.splash(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, f: bloodcast.Fall)
+    needs { Mac, Gpu, Plasma, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let target = p.stage.take(wide, high)?
+    p.living.splash(p.renderer, target, f)?
+    bind(mut w, slot, target)
+}
