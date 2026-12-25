@@ -139,7 +139,7 @@ fn State.pretend(mut s: State, fake: Fake) {
         .Notice(words) => { s.notice = words.clone() }
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
-        .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Air" }, Device { id: "usb", name: "Studio USB" }] }
+        .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: "Micrófono (Realtek High Definition Audio)" }, Device { id: "desk", name: "Studio USB" }] }
         .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
         .Pictured => { s.bubble.why = ""; s.bubble.pictured = true }
         .Refused => { s.bubble.why = "allow the camera in System Settings, under Privacy & Security" }
@@ -176,12 +176,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
                 origin: .Some(origin_of(s.strip_window(), main.h))
             } })
         }
-        if s.bar_shows() && !(s.menu is .Shut) {
-            sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
-                size: ui.app.Size { w: MENU_W, h: s.menu_height() }
-                origin: .Some(origin_of(s.menu_window(), main.h))
-            } })
-        }
+        if s.bar_shows() && !(s.menu is .Shut) { menu_windows(s, mut sh, main.h) }
     }
     if s.pick is .Some(_) && s.screen is .Home {
         for i in 0..s.screens.len() {
@@ -218,6 +213,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
     let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
+    if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
@@ -285,6 +281,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let strip_bound = ""
     let strip_dressed = false
     let menu_dressed = false
+    let devices_dressed = false
     let heard: f32 = 0.0
     let hotkey = false
     let broken = ""
@@ -328,12 +325,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             grew_down = !grew_down
             r.invalidate(.Bar)
         }
-        if !touring && !(s.menu is .Shut) {
-            let front = true
-            let _ = r.with_window(.Bar) { w => front = w.panel_has_key_focus() }
-            s.menu_follows_app(front)
-            if s.menu is .Shut { r.invalidate(.Bar) }
-        } else { s.app_in_front = false }
+        s.watch_menu(mut r)
         if (s.level - heard).abs() > 0.04 {
             heard = s.level
             r.invalidate(.Bar)
@@ -365,7 +357,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if !due { return }
             try {
                 match what {
-                    .Hud | .Strip | .Menu | .Bubble => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble => {}
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
@@ -398,6 +390,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 pin_window(r.window_handle(.Bar), s.bar_window())
                 if s.strip_shows() { pin_window(r.window_handle(.Strip), s.strip_window()) }
                 if !(s.menu is .Shut) { pin_window(r.window_handle(.Menu), s.menu_window()) }
+                if s.open_line() is .Some(_) { pin_window(r.window_handle(.Devices), s.devices_window()) }
             } else if busy {
                 pin_window(r.window_handle(.Hud), s.bar_window())
             }
@@ -407,6 +400,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))
             strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, BAR_ROUND.to_f64()))
             menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, BAR_ROUND.to_f64()))
             if s.bubble_shows() { s.dress_bubble() }
             if close_pressed("Bloodcast") && s.screen is .Edit { s.leave() }
         }
