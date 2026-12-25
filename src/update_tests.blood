@@ -13,3 +13,290 @@ test "only a later release that this macOS can run is offered" {
     assert !r.suits(19, 14)
 }
 
+
+const DESCRIPTION: str = r##"{"system":"windows","version":"0.4.0","build":202701011200,"sha256":"ab","size":3,"windows":22000}"##
+
+test "a description for Windows is read, and one for another system is not" {
+    let r = windows_release(DESCRIPTION) ?? no_release()
+    assert r.version == "0.4.0" && r.build == 202701011200 && r.sha256 == "ab" && r.size == 3 && r.windows == 22000
+    assert windows_release(DESCRIPTION.replace("\"windows\",", "\"macos\",")) is .None
+    assert windows_release(DESCRIPTION.replace("\"system\":\"windows\",", "")) is .None
+    assert windows_release(r##"{"version":"0.4.0","build":1,"sha256":"ab","size":3,"macos":15}"##) is .None
+    assert windows_release("") is .None
+}
+
+priv fn no_release() -> WindowsRelease { WindowsRelease { system: "", version: "", build: 0, sha256: "", size: 0, windows: 0 } }
+
+test "only a later release that this Windows can run is offered" {
+    let r = WindowsRelease { system: "windows", version: "0.4.0", build: 20, sha256: "", size: 0, windows: 22000 }
+    assert r.suits(19, 22000) && r.suits(19, 26300)
+    assert !r.suits(20, 26300) && !r.suits(21, 26300)
+    assert !r.suits(19, 19045)
+}
+
+test "a copy says its build and where it looks, and one without a feed looks nowhere" {
+    let said = local_release(r##"{"build":202612251943,"commit":"9dc21ce","feed":"https://example.invalid/d"}"##)
+    assert said == .Some(LocalRelease { build: 202612251943, commit: "9dc21ce", feed: "https://example.invalid/d" })
+    assert local_release(r##"{"build":1}"##) == .Some(LocalRelease { build: 1 })
+    assert local_release("not json") is .None
+}
+
+test "an address is taken apart, and what is not http or https is refused" {
+    assert parse_link("https://github.com/a/b?c=d") == .Some(Link { secure: true, host: "github.com", port: 443, path: "/a/b?c=d" })
+    assert parse_link("http://127.0.0.1:8123") == .Some(Link { secure: false, host: "127.0.0.1", port: 8123, path: "/" })
+    for bad in ["ftp://a/b", "github.com/a", "https://", "https:///a", "http://user@host/", "http://host:0/", "http://host:65536/", "http://host:x/"] {
+        assert parse_link(bad) is .None
+    }
+}
+
+priv fn der_of(r: Vec<u8>, s: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x30, (r.len() + s.len() + 4).to_u8(), 0x02, r.len().to_u8()]
+    for b in r { out.push(b) }
+    out.push(0x02)
+    out.push(s.len().to_u8())
+    for b in s { out.push(b) }
+    out
+}
+
+priv fn filled(n: u64, first: u8) -> Vec<u8> {
+    let out = [1u8 for _ in 0..n]
+    out[0] = first
+    out
+}
+
+priv fn refused(der: Vec<u8>) -> bool { raw_signature(der.view_of()) is .None }
+
+test "a signature in DER becomes its two numbers of 32 bytes" {
+    let high = filled(33, 0)
+    high[1] = 0x90
+    let got = raw_signature(der_of(high.clone(), [5]).view_of()) ?? []
+    assert got.len() == 64
+    assert got[0] == 0x90 && got[31] == 1 && got[32] == 0 && got[63] == 5
+}
+
+test "a malformed DER signature is refused" {
+    let good = der_of(filled(32, 1), filled(32, 1))
+    assert !refused(good.clone())
+    assert refused([])
+    assert refused([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01])
+    // Another tag, a wrong or long form length, and bytes after the end.
+    let other = good.clone()
+    other[0] = 0x31
+    assert refused(other)
+    let short = good.clone()
+    short[1] -= 1
+    assert refused(short)
+    let long: Vec<u8> = [0x30, 0x81]
+    for i in 1..good.len() { long.push(good[i]) }
+    assert refused(long)
+    let trailing = good.clone()
+    trailing.push(0)
+    assert refused(trailing.clone())
+    trailing[1] += 1
+    assert refused(trailing)
+    // Numbers that are empty, negative, padded without need, too wide, zero, or longer than what is there.
+    assert refused(der_of([], [5, 5, 5, 5]))
+    assert refused(der_of(filled(32, 0x80), [5]))
+    let padded = filled(32, 0)
+    assert refused(der_of(padded, [5]))
+    assert refused(der_of(filled(33, 1), [5]))
+    assert refused(der_of(filled(34, 0), [5]))
+    assert refused(der_of([0], [5]))
+    let overrun = good.clone()
+    overrun[3] = 33
+    assert refused(overrun)
+    let untagged = good.clone()
+    untagged[2] = 0x03
+    assert refused(untagged)
+    for n in 0..good.len() { assert raw_signature(good.view_of()[0..n]) is .None }
+}
+
+/// The program's folder as paths and what is in them, where one step, or every step from one on, fails.
+priv struct Pretend {
+    paths: Vec<str>
+    words: Vec<str>
+    renames: u64 = 0
+    fails_at: u64 = 999
+    /// A power cut: nothing works from the failure on.
+    dead: bool = false
+}
+
+priv fn Pretend.under(d: Pretend, path: str) -> bool {
+    for p in d.paths { if p == path || p.starts_with("$path/") { return true } }
+    false
+}
+
+priv fn Pretend.answer(mut d: Pretend, step: FolderStep) -> bool {
+    match step {
+        .Has(path) => d.under(path)
+        .Rename(from, to) => {
+            let now = d.renames
+            d.renames += 1
+            if now == d.fails_at || d.dead && now > d.fails_at || !d.under(from) || d.under(to) { return false }
+            for i in 0..d.paths.len() {
+                let p = d.paths[i].clone()
+                if p == from { d.paths[i] = to.clone() } else if p.starts_with("$from/") { d.paths[i] = "$to/${p[from.len() + 1..p.len()]}" }
+            }
+            true
+        }
+    }
+}
+
+priv fn Pretend.read(d: Pretend, path: str) -> str {
+    for i in 0..d.paths.len() { if d.paths[i] == path { return d.words[i].clone() } }
+    ""
+}
+
+/// An installed folder with files of the user's, and a new version unpacked beside it that brings one new file
+/// in a new folder and no longer has one of the old shaders.
+priv fn installed() -> Pretend {
+    let paths: Vec<str> = []
+    let words: Vec<str> = []
+    for p in ["Bloodcast.exe", "vcruntime140.dll", "assets/mark.png", "assets/shaders/b-2.cso", "RELEASE.json", "assets/shaders/a-1.cso"] {
+        paths.push(p.clone())
+        words.push("old")
+    }
+    for p in ["my notes.txt", "assets/mine.png", "assets/shaders/mine.txt"] {
+        paths.push(p.clone())
+        words.push("mine")
+    }
+    for p in entries() {
+        paths.push(".update-2/Bloodcast/$p")
+        words.push("new")
+    }
+    Pretend { paths, words }
+}
+
+priv fn entries() -> Vec<str> { ["Bloodcast.exe", "RELEASE.json", "assets/mark.png", "assets/shaders/b-2.cso", "more/new.txt", "vcruntime140.dll"] }
+
+priv fn dropped() -> Vec<str> {
+    dropped_shaders(["assets/shaders/a-1.cso", "assets/shaders/b-2.cso", "assets/shaders/mine.txt", "assets/mine.png", "assets/shaders/deeper/c.cso", "d.cso"], entries())
+}
+
+/// Whether the folder holds one whole version, old or new, beside the user's files.
+priv fn all_are(d: Pretend, words: str) -> bool {
+    for p in ["Bloodcast.exe", "vcruntime140.dll", "assets/mark.png", "assets/shaders/b-2.cso", "RELEASE.json"] { if d.read(p) != words { return false } }
+    let gone = if words == "old" { "old" } else { "" }
+    d.read("assets/shaders/a-1.cso") == gone
+        && d.read("my notes.txt") == "mine" && d.read("assets/mine.png") == "mine" && d.read("assets/shaders/mine.txt") == "mine"
+}
+
+priv fn run_exchange(mut d: Pretend) -> Exchanged { exchange(entries(), dropped(), ".old-2", ".update-2/Bloodcast", { step => d.answer(step) }) }
+
+priv fn run_repair(mut d: Pretend) -> bool {
+    let names: Vec<str> = []
+    for i in 0..d.paths.len() {
+        let p = d.paths[i].clone()
+        if p.starts_with(".old-2/") { names.push("${p[7..p.len()]}") }
+    }
+    repair(names, ".old-2", ".update-2/Bloodcast", { step => d.answer(step) })
+}
+
+/// Five files have an old one to move out, one does not, and one only moves out.
+const RENAMES: u64 = 12
+
+test "only the shaders that the new version does not bring are moved out" {
+    assert dropped() == ["assets/shaders/a-1.cso"]
+}
+
+test "an exchange puts every new file in place, the program last, and leaves the user's files" {
+    let d = installed()
+    assert run_exchange(mut d) == .Done
+    assert d.renames == RENAMES
+    assert all_are(d, "new") && d.read("more/new.txt") == "new"
+    assert d.read(".old-2/Bloodcast.exe") == "old" && d.read(".old-2/assets/mark.png") == "old" && d.read(".old-2/assets/shaders/a-1.cso") == "old"
+    for stop in 0..RENAMES - 1 {
+        let cut = installed()
+        cut.fails_at = stop
+        cut.dead = true
+        let _ = run_exchange(mut cut)
+        assert cut.read(".update-2/Bloodcast/Bloodcast.exe") == "new"
+    }
+}
+
+test "a failure at any step of an exchange puts everything back" {
+    for stop in 0..RENAMES {
+        let d = installed()
+        d.fails_at = stop
+        assert run_exchange(mut d) == .Undone
+        assert all_are(d, "old") && d.read("more/new.txt") == ""
+        assert d.read(".update-2/Bloodcast/Bloodcast.exe") == "new"
+    }
+}
+
+test "a path that could leave the folder is refused before anything moves" {
+    for bad in ["../x", "a/../../x", "/x", "C:/x", "a\\x", "", "a//x", "./x"] {
+        assert !plain_path(bad)
+        let d = installed()
+        assert exchange(["Bloodcast.exe", bad.clone()], [], ".old-2", ".update-2/Bloodcast", { step => d.answer(step) }) == .Undone
+        let e = installed()
+        assert exchange(["Bloodcast.exe"], [bad.clone()], ".old-2", ".update-2/Bloodcast", { step => e.answer(step) }) == .Undone
+        assert d.renames == 0 && e.renames == 0
+    }
+    assert plain_path("assets/fonts/anton.ttf") && plain_path("my notes..txt")
+}
+
+test "an undo that cannot finish says so, and a repair finishes it" {
+    for stop in 1..RENAMES {
+        let d = installed()
+        d.fails_at = stop
+        d.dead = true
+        assert run_exchange(mut d) == .Torn
+        d.fails_at = 999
+        assert run_repair(mut d)
+        assert all_are(d, "old")
+    }
+}
+
+// A file that only the new version has may stay behind: nothing tells it from the user's.
+test "a power cut at any step leaves a folder that a repair makes whole, old or new, even if cut again" {
+    for stop in 0..=RENAMES {
+        for again in 0..RENAMES {
+            let d = installed()
+            d.fails_at = stop
+            d.dead = true
+            let _ = run_exchange(mut d)
+            d.renames = 0
+            d.fails_at = again
+            let _ = run_repair(mut d)
+            d.fails_at = 999
+            assert run_repair(mut d)
+            assert all_are(d, if stop == RENAMES { "new" } else { "old" })
+        }
+    }
+}
+
+test "a repair after a finished exchange never goes back" {
+    let d = installed()
+    assert run_exchange(mut d) == .Done
+    d.renames = 0
+    assert run_repair(mut d)
+    assert d.renames == 0 && all_are(d, "new")
+}
+
+test "a repair puts back what is missing even without the unpacked folder" {
+    let d = installed()
+    d.fails_at = RENAMES - 1
+    d.dead = true
+    let _ = run_exchange(mut d)
+    let paths: Vec<str> = []
+    let words: Vec<str> = []
+    for i in 0..d.paths.len() {
+        if !d.paths[i].starts_with(".update-2/") {
+            paths.push(d.paths[i].clone())
+            words.push(d.words[i].clone())
+        }
+    }
+    let left = Pretend { paths, words }
+    assert left.read("Bloodcast.exe") == ""
+    assert run_repair(mut left)
+    assert left.read("Bloodcast.exe") == "old"
+}
+
+test "only the two folders an install leaves are known by their names" {
+    assert leftover_build(".old-202612251943", ".old-") == .Some("202612251943")
+    assert leftover_build(".update-7", ".update-") == .Some("7")
+    for name in [".old-", ".old-x", ".old-1x", ".old-1.bak", "old-1", ".older-1", ".update-1 ", "x.old-1", "assets"] {
+        assert leftover_build(name, ".old-") is .None && leftover_build(name, ".update-") is .None
+    }
+}
