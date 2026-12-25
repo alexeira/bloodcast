@@ -1,4 +1,4 @@
-param([string]$Out = "dist\windows")
+param([string]$Out = "dist\windows", [string]$Commit = "")
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 Add-Type -AssemblyName System.Drawing
@@ -77,5 +77,7 @@ New-Item -ItemType Directory "$app\assets\shaders" | Out-Null
 $baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
 Stop-Unless ($baking.ExitCode -eq 0 -and (Get-ChildItem "$app\assets\shaders\*.cso").Count -eq 10) "the shaders were not compiled"
 Copy-Item LICENSE "$app\LICENSE.txt"
-Compress-Archive -Path $app -DestinationPath "$Out\Bloodcast-$version-windows.zip"
+if ($Commit) { Set-Content "$app\COMMIT.txt" $Commit }
+& "$env:SystemRoot\System32\tar.exe" -a -c -f "$Out\Bloodcast-$version-windows.zip" -C $Out Bloodcast
+Stop-Unless ($LASTEXITCODE -eq 0) "could not zip the app"
 Write-Output "built $Out\Bloodcast-$version-windows.zip"

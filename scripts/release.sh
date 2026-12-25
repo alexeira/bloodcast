@@ -8,6 +8,7 @@ feed=${BLOODCAST_FEED:-https://github.com/$repo/releases/latest/download}
 version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
 build=${BLOODCAST_BUILD:-$(date +%Y%m%d.%H%M)}
 out=dist/$version
+windows_zip=dist/windows.zip
 publish=false
 [ "${1:-}" = --publish ] && publish=true
 
@@ -50,6 +51,22 @@ notes_of_this_version() {
   awk -v heading="## $version" '$0 == heading { inside = 1; next } /^## / { inside = 0 } inside' CHANGELOG.md
 }
 
+notes_of_versions_nobody_received() {
+  awk -v this="## $version" 'past && /^## / { print $2 } $0 == this { past = 1 }' CHANGELOG.md | while read -r older; do
+    git rev-parse -q --verify "refs/tags/v$older" >/dev/null && break
+    printf '\n### From %s, which was never published\n' "$older"
+    awk -v heading="## $older" '$0 == heading { inside = 1; next } /^## / { inside = 0 } inside' CHANGELOG.md
+  done
+}
+
+add_the_app_for_windows() {
+  [ -f "$windows_zip" ] || stop "build the app for Windows with scripts/windows-app.ps1 and leave its zip in $windows_zip"
+  built_from=$(unzip -p "$windows_zip" Bloodcast/COMMIT.txt | tr -d '\r\n') || stop "the app for Windows does not say what it was built from"
+  git diff --quiet "$built_from" HEAD -- src assets package.blood package.lock scripts/windows-app.ps1 ||
+    stop "the app for Windows was built from other code"
+  cp "$windows_zip" "$out/Bloodcast-windows.zip"
+}
+
 [ -f "$keys/update-key.pem" ] || stop "the keys are not in $keys"
 [ -n "$(notes_of_this_version)" ] || stop "write what is new in CHANGELOG.md, under \"## $version\""
 $publish && refuse_to_publish_half_done_work
@@ -62,7 +79,8 @@ ditto -c -k --keepParent Bloodcast.app "$out/Bloodcast.zip"
 scripts/disk-image.sh Bloodcast.app "$out/Bloodcast.dmg"
 describe_and_sign_the_release
 check_that_every_copy_of_the_key_is_the_same
-notes_of_this_version >"$out/notes.md"
+{ notes_of_this_version && notes_of_versions_nobody_received; } >"$out/notes.md"
+add_the_app_for_windows
 
 if ! $publish; then
   echo "rehearsed in $out. Nothing was published; add --publish for that"
@@ -72,5 +90,5 @@ fi
 git tag -a "v$version" -m "Bloodcast $version"
 git push origin main "v$version"
 gh release create "v$version" -R "$repo" --title "Bloodcast $version" --notes-file "$out/notes.md" --latest \
-  "$out/Bloodcast.dmg" "$out/Bloodcast.zip" "$out/update.json" "$out/update.json.sig"
+  "$out/Bloodcast.dmg" "$out/Bloodcast.zip" "$out/Bloodcast-windows.zip" "$out/update.json" "$out/update.json.sig"
 echo "published: https://github.com/$repo/releases/tag/v$version"
