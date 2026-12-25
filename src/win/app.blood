@@ -21,6 +21,9 @@ const CLOSE_PRESSED: std.ffi.CStr = c"bloodcast.closed"
 
 /// The title of the sheets over the displays.
 const SHEET: str = "Bloodcast sheet"
+/// The levels `dress_panel` is asked for are the Mac's: the sheets are at this one, our plates above the picture's.
+const SHEET_LEVEL: i64 = 25
+const PICTURE_LEVEL: i64 = 26
 
 /// The points of a window on a display of `scale` pixels a point for one point of the main display,
 /// which has `main`. Spots are in the main display's points everywhere.
@@ -162,9 +165,65 @@ fn sheet_above(window: u64) -> bool needs { User, Kernel, std.Unsafe } {
     false
 }
 
-/// Keeps one of our panels above the sheets. The panel rounds itself and the toolkit already keeps
-/// it out of captures.
-pub fn dress_panel(title: str) needs { Services, std.Unsafe } {
+/// Our windows that stack with the floating picture.
+@derive(Copy, Eq, Show)
+pub enum Stacked { Sheet, Plate, Picture }
+
+/// Where the picture's window has to go: nowhere, to the front, or just behind the window `at` of the list.
+@derive(Copy, Eq, Show)
+pub enum Restack { Stay, Front, Behind { at: u64 } }
+
+/// What to do with the picture in `stack`, which lists our windows front to back. It goes behind every sheet
+/// while `under`, and otherwise in front of them and behind every plate.
+pub fn restack(stack: Vec<Stacked>, under: bool) -> Restack {
+    let at = stack.find_index { s => s == .Picture } ?? return .Stay
+    let sheet: Option<u64> = .None
+    let low_sheet: u64 = 0
+    let low_plate: u64 = 0
+    for i in 0..stack.len() {
+        if stack[i] == .Sheet {
+            if sheet is .None { sheet = .Some(i) }
+            low_sheet = i
+        }
+        if stack[i] == .Plate { low_plate = i }
+    }
+    if under { return if low_sheet > at { .Behind { at: low_sheet } } else { .Stay } }
+    if low_plate > at { return .Behind { at: low_plate } }
+    let front = sheet ?? return .Stay
+    if front > at { .Stay } else if front == 0 { .Front } else { .Behind { at: front - 1 } }
+}
+
+fn restack_picture(window: u64, under: bool) needs { User, Kernel, std.Unsafe } {
+    let ours: Vec<u64> = []
+    let stack: Vec<Stacked> = []
+    // `FindWindowEx` walks the windows from the front.
+    for other in own_windows(.None) {
+        let kind: Option<Stacked> = if other == window { .Some(.Picture) } else if User.is_visible(other) == 0 { .None } else { stacked_as(text_of(other, false)) }
+        if kind is .Some(k) {
+            stack.push(k)
+            ours.push(other)
+        }
+    }
+    let after: i64 = match restack(stack, under) {
+        .Stay => return
+        .Front => TOPMOST
+        .Behind { at } => ours[at].cast_signed()
+    }
+    let _ = User.set_window_position(window, after, 0, 0, 0, 0, KEEP_PLACE)
+}
+
+/// The plates are the bar, what it opens and the recording's panel.
+fn stacked_as(title: str) -> Option<Stacked> {
+    match title {
+        "Bloodcast sheet" => .Some(.Sheet)
+        "Bloodcast controls" | "Bloodcast windows" | "Bloodcast settings" | "Recording" => .Some(.Plate)
+        _ => .None
+    }
+}
+
+/// Keeps one of our panels where its `level` says among the sheets. The panel rounds itself and the toolkit
+/// already keeps it out of captures.
+pub fn dress_panel(title: str, level: i64 = 27) needs { Services, std.Unsafe } {
     let list = own_windows(.Some(title.clone()))
     if list.len() == 0 { return }
     let window = list[0]
@@ -172,9 +231,44 @@ pub fn dress_panel(title: str) needs { Services, std.Unsafe } {
     let none = words([1])
     let _ = User.set_window_attribute(window, backdrop_type, none, 4)
     Kernel.free(none)
-    if sheet_above(window) {
+    if level <= PICTURE_LEVEL {
+        restack_picture(window, level < SHEET_LEVEL)
+    } else if sheet_above(window) {
         let _ = User.set_window_position(window, TOPMOST, 0, 0, 0, 0, KEEP_PLACE)
     }
+}
+
+/// The pixels of the floating picture, `side` of the main display's points wide with its top left at `x`, `y`.
+/// Its window is as large as its own `display` scales it, `own` pixels a point against the main one's `main`:
+/// where they differ it is kept centred on the picture and inside that display.
+pub fn picture_place(x: f64, y: f64, side: f64, main: f64, own: f64, display: Rect) -> Rect {
+    let wide = std.f64.round(side * own).to_i64()
+    if own == main { return Rect { x: whole(x, main), y: whole(y, main), w: wide, h: wide } }
+    Rect {
+        x: inside(whole(x + side / 2.0, main) - wide / 2, display.x, display.x + display.w - wide)
+        y: inside(whole(y + side / 2.0, main) - wide / 2, display.y, display.y + display.h - wide)
+        w: wide, h: wide
+    }
+}
+
+fn inside(at: i64, low: i64, high: i64) -> i64 { std.num.max<i64>(low, std.num.min<i64>(at, high)) }
+
+/// The origin to give the toolkit for that picture: it multiplies it by the window's own scale.
+pub fn picture_seat(x: f64, y: f64, side: f64) -> ui.app.Point needs { Services, std.Unsafe } {
+    let list = monitors()
+    let main = main_scale(list)
+    let (cx, cy) = (whole(x + side / 2.0, main), whole(y + side / 2.0, main))
+    let own = main
+    let display = Rect { x: 0, y: 0, w: 0, h: 0 }
+    for m in list {
+        let b = m.bounds
+        if cx >= b.x && cy >= b.y && cx < b.x + b.w && cy < b.y + b.h {
+            own = m.scale
+            display = b
+        }
+    }
+    let at = picture_place(x, y, side, main, own, display)
+    ui.app.Point { x: (at.x.to_f64() / own).to_f32(), y: (at.y.to_f64() / own).to_f32() }
 }
 
 /// Hands the keyboard to the app that is about to be recorded.

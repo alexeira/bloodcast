@@ -18,6 +18,8 @@ struct Order {
     system: bool, mic: bool, mic_id: str
     /// Where the holds and the levels are.
     gate: u64, meter: u64
+    /// The open camera to record, or 0.
+    camera: u64
 }
 
 @derive(std.Json)
@@ -42,7 +44,14 @@ struct Cell {
     running: u64
 }
 
-pub struct Recorder { priv cell: std.ffi.MutPtr<Cell>, priv thread: u64, priv gate: u64, priv meter: u64, pub started_ns: i64 }
+pub struct Recorder {
+    priv cell: std.ffi.MutPtr<Cell>
+    priv thread: u64
+    priv gate: u64
+    priv meter: u64
+    priv camera: u64
+    pub started_ns: i64
+}
 
 /// Whether a frame `at` ticks into the recording is due, keeping 60 a second from a faster
 /// source; `due` is the next slot and moves on when the answer is yes.
@@ -246,6 +255,14 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             let _ = booth.close(0)
         }
     }
+    let reel = Reel.open(o.camera, o.dir, o.gate)
+    let filmed = false
+    defer {
+        if !filmed {
+            reel.stop(now_ns())
+            let _ = reel.close(0)
+        }
+    }
 
     let pointer = Pointer { on: aim.on }
     defer { for i in 0..pointer.shapes.len() { Kernel.free(pointer.shapes[i].pixels) } }
@@ -277,6 +294,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         if end == 0 && Kernel.wait(c.stop, 0) == 0 {
             end = now_ticks()
             booth.stop(end * 100)
+            reel.stop(end * 100)
         }
         let holds = holds_at(o.gate)
         let (here, held_now) = recorded_ticks(holds, now_ticks())
@@ -348,6 +366,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     }
     let tracks = booth.close(start * 100)
     heard = true
+    if reel.close(start * 100) is .Some(t) { tracks.push(t) }
+    filmed = true
     Outcome { take: .Some(take), stop_at: holes.at.to_f64() / 10_000_000.0, stop_lasts: holes.lasts.to_f64() / 10_000_000.0, tracks }
 }
 
@@ -405,14 +425,20 @@ fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Kernel
 
 /// Starts recording `source` into the existing folder `dir`.
 pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    if inputs.camera != .None { fail bloodcast.Fault { why: "cameras cannot be recorded on Windows yet" } }
+    // Not waited for: a camera that is slow or refused only leaves its own track short or out.
+    let camera = if inputs.camera is .Some(id) { camera_for(id) } else { 0 }
+    Recorder.filming(source, dir, inputs, camera)?
+}
+
+/// The same with the camera already taken: `camera` is from `glass_take`, or 0, and the recorder drops it.
+pub fn Recorder.filming(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs, camera: u64) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let area = source.area
     let gate = new_gate()
     let meter = new_meter()
     let mic_id = if inputs.mic is .Some(id) { id.clone() } else { "" }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), kind: source.kind, id: source.id, x: area.x, y: area.y, w: area.w, h: area.h
-        system: inputs.sound, mic: inputs.mic != .None, mic_id, gate, meter
+        system: inputs.sound, mic: inputs.mic != .None, mic_id, gate, meter, camera
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(Kernel.calloc(1, std.mem.size_of<Cell>()))
     let manual: i32 = 1
@@ -421,17 +447,21 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0 })
     let id: u32 = 0
     let thread = Kernel.create_thread(0, 0, Callbacks.record(), cell.raw(), 0, mut id)
-    if thread == 0 { fail bloodcast.Fault { why: "could not start recording" } }
+    if thread == 0 {
+        glass_drop(camera)
+        fail bloodcast.Fault { why: "could not start recording" }
+    }
     let forever: u32 = 0xFFFF_FFFF
     let _ = Kernel.wait(ready, forever)
     let c = cell.read()
     if c.running == 0 {
         Kernel.free(gate)
         Kernel.free(meter)
+        defer glass_drop(camera)
         let outcome = end_thread(cell, thread)?
         fail bloodcast.Fault { why: outcome.failed.clone() }
     }
-    Recorder { cell, thread, gate, meter, started_ns: c.started_ns }
+    Recorder { cell, thread, gate, meter, camera, started_ns: c.started_ns }
 }
 
 /// Holds the recording, or goes on with it.
@@ -448,6 +478,8 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Kernel, std.Unsafe } {
 /// Stops recording and finishes the files.
 pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let _ = Kernel.set_event(r.cell.read().stop)
+    // Let go of once the recording thread, and so its reel, is done with it.
+    defer glass_drop(r.camera)
     let outcome = end_thread(r.cell, r.thread)?
     Kernel.free(r.gate)
     Kernel.free(r.meter)

@@ -1,0 +1,227 @@
+namespace bloodcast.win
+
+const RED_PATCH: [u64; 3] = [220, 31, 58]
+const BLUE_PATCH: [u64; 3] = [40, 160, 200]
+
+fn offer(w: u64, h: u64, fps: f64, letters: u32) -> Offer { Offer { format: bloodcast.CameraFormat { w, h, fps }, rank: subtype_rank(letters) } }
+
+test "of a camera's formats the one best recorded is asked for, in the cheapest form" {
+    let nv12: u32 = 0x3231_564E
+    let yuy2: u32 = 0x3259_5559
+    let mjpg: u32 = 0x4750_4A4D
+    // The usual webcam: smooth 1080p only compressed, and uncompressed only small or slow.
+    let webcam: Vec<Offer> = [offer(1920, 1080, 30.0, mjpg), offer(1920, 1080, 5.0, yuy2), offer(1280, 720, 30.0, yuy2), offer(640, 480, 30.0, yuy2)]
+    assert choose_offer(webcam) == .Some(0)
+    assert choose_offer([offer(1280, 720, 30.0, mjpg), offer(1280, 720, 30.0, yuy2), offer(1280, 720, 30.0, nv12)]) == .Some(2)
+    assert choose_offer([offer(1280, 720, 60.0, nv12), offer(1280, 720, 30.0, nv12)]) == .Some(1)
+    assert choose_offer([offer(3840, 2160, 30.0, nv12), offer(1920, 1080, 30.0, mjpg)]) == .Some(1)
+    assert choose_offer([]) is .None
+}
+
+test "a camera of the machine comes first, and the order does not depend on the listing" {
+    let desk = bloodcast.Device { id: "\\\\?\\usb#vid_046d&pid_085e#1", name: "Desk camera" }
+    let twin = bloodcast.Device { id: "\\\\?\\usb#vid_046d&pid_085e#2", name: "Desk camera" }
+    let lid = bloodcast.Device { id: "\\\\?\\usb#vid_0bda&pid_5634#1", name: "Built-in" }
+    let program = bloodcast.Device { id: "\\\\?\\swd#vcamdevapi#1", name: "A virtual camera" }
+    let want = [lid.clone(), desk.clone(), twin.clone(), program.clone()]
+    assert camera_order([program.clone(), twin.clone(), desk.clone(), lid.clone()]) == want
+    assert camera_order([desk, program, lid, twin]) == want
+    assert camera_order([]).len() == 0
+}
+
+test "a refused camera is said in the words of Windows" {
+    assert camera_refusal(0x8007_0005) == "allow the camera in Settings, under Privacy & security, Camera"
+    assert camera_refusal(0xC00D_3704) == "another app is using the camera"
+    assert camera_refusal(0xC00D_3EA3) == "another app is using the camera"
+    assert camera_refusal(0xC00D_3EA2) == "the camera is gone"
+    assert camera_refusal(0x8000_4005) == "could not open the camera (0x80004005)"
+}
+
+test "a picture is timed by the device unless its clock is another one" {
+    assert taken_ticks(995_000_000, 1_000_000_000) == 995_000_000
+    assert taken_ticks(0, 1_000_000_000) == 1_000_000_000
+    assert taken_ticks(2_000_000_000, 1_000_000_000) == 1_000_000_000
+}
+
+fn code(v: f64) -> u8 { std.f64.round(v).to_u64().to_u8() }
+
+/// The NV12 value of `rgb` in BT.601 video range.
+fn yuv(rgb: [u64; 3]) -> (u8, u8, u8) {
+    let (r, g, b) = (rgb[0].to_f64() / 255.0, rgb[1].to_f64() / 255.0, rgb[2].to_f64() / 255.0)
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    (code(16.0 + 219.0 * y), code(128.0 + 224.0 * (b - y) / 1.772), code(128.0 + 224.0 * (r - y) / 1.402))
+}
+
+/// An NV12 picture, red on the left half and blue on the right one.
+fn halves(w: u64, h: u64) -> u64 needs { Kernel, std.Unsafe } {
+    let out = block(w * h * 3 / 2)
+    for x in 0..w {
+        let (luma, u, v) = yuv(if x < w / 2 { RED_PATCH } else { BLUE_PATCH })
+        for y in 0..h { poke8(out + y * w + x, luma) }
+        for y in 0..h / 2 { poke8(out + w * h + y * w + x, if x % 2 == 0 { u } else { v }) }
+    }
+    out
+}
+
+fn made(pixels: u64, lasts: u64) -> Wanted { .Made { pixels, w: 640, h: 360, lasts, matrix: 2, range: 2 } }
+
+/// The times, in seconds, of the frames in the movie at `path`.
+fn frame_times(path: str) -> Vec<f64> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let url = wide(path)
+    defer Kernel.free(url)
+    let reader: u64 = 0
+    check(Mf.source_reader(url, 0, mut reader), "open the camera's file")?
+    defer release(reader)
+    let out: Vec<f64> = []
+    loop {
+        let (sample, stamp, flags) = read_sample(reader)?
+        if sample != 0 { out.push(stamp.to_f64() / 10_000_000.0) }
+        release(sample)
+        if flags & END_OF_STREAM != 0 { break }
+    }
+    out
+}
+
+test "a camera's file is tagged with the camera's own colours and has no held time in it" {
+    // Needs the graphics card's encoder, so it says something only on Windows. No camera is opened.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                for (matrix, range) in [(1u32, 1u32), (2, 2)] {
+                    let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-camera-$matrix-$range"
+                    std.sys.Fs.make_dir_all(dir)?
+                    let pixels = halves(640, 360)
+                    let eye = Eye.look_through(.Made { pixels, w: 640, h: 360, lasts: 100_000, matrix, range })?
+                    let gate = new_gate()
+                    let reel = Reel.open(eye.glass(), dir, gate)
+                    let began = now_ns()
+                    Kernel.sleep(1_500)
+                    hold_at(gate, true, now_ns())
+                    Kernel.sleep(1_000)
+                    hold_at(gate, false, now_ns())
+                    Kernel.sleep(1_000)
+                    let end = now_ns()
+                    reel.stop(end)
+                    let track = reel.close(began) ?? fail bloodcast.Fault { why: "no track" }
+                    eye.close()
+                    assert track.kind == .Camera && track.file == bloodcast.CAMERA_FILE
+                    assert std.f64.abs(track.offset) < 0.6
+                    let path = "$dir/${track.file}"
+                    let shape = shape_of(path)?
+                    assert shape.w == 640 && shape.h == 360
+                    assert shape.matrix == matrix && shape.range == range
+                    let recorded = (holds_at(gate).place(end).0 - began).to_f64() / 1_000_000_000.0
+                    assert std.f64.abs(track.offset + shape.length - recorded) < 0.07
+                    let times = frame_times(path)?
+                    assert std.f64.abs(times.len().to_f64() - (shape.length * 30.0)) < 5.0
+                    // Nothing of the hold is left as a gap.
+                    for i in 1..times.len() { assert times[i] - times[i - 1] < 0.1 }
+                    Kernel.free(gate)
+                    Kernel.free(pixels)
+                    std.sys.Fs.remove_tree(dir)?
+                }
+            }
+        }
+    }
+}
+
+test "a camera that goes away half way keeps what it gave, and one that gives nothing leaves no track" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-camera-gone"
+                std.sys.Fs.make_dir_all(dir)?
+                let pixels = halves(640, 360)
+                let eye = Eye.look_through(made(pixels, 30))?
+                assert !eye.gone()
+                let gate = new_gate()
+                let reel = Reel.open(eye.glass(), dir, gate)
+                // Where the screen would start.
+                let began = now_ns()
+                Kernel.sleep(2_000)
+                assert eye.gone()
+                reel.stop(now_ns())
+                let track = reel.close(began) ?? fail bloodcast.Fault { why: "no track" }
+                let times = frame_times("$dir/${track.file}")?
+                assert times.len() > 10 && times.len() <= 30
+                // The last picture is held until the recording ends.
+                assert std.f64.abs(track.offset + shape_of("$dir/${track.file}")?.length - 2.0) < 0.15
+                eye.close()
+
+                let why: str = ""
+                try { let _ = Eye.look_through(made(pixels, 0))? } catch { bloodcast.Fault { why: said } => why = said.clone() }
+                assert why == "the camera is gone"
+                let glass = glass_take(made(pixels, 0))
+                let second = Reel.open(glass, dir, gate)
+                Kernel.sleep(300)
+                second.stop(now_ns())
+                assert second.close(began) is .None
+                glass_drop(glass)
+                assert !std.sys.Fs.exists("$dir/${bloodcast.CAMERA_FILE}")?
+                Kernel.free(gate)
+                Kernel.free(pixels)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}
+
+test "those who look share one camera, which is let go of with the last of them" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let pixels = halves(640, 360)
+                let first = Eye.look_through(made(pixels, 100_000))?
+                let second = Eye.look_through(made(pixels, 100_000))?
+                assert first.glass() == second.glass()
+                first.close()
+                let seen = Sight {}
+                assert second.newest(mut seen) && seen.w == 640 && seen.h == 360
+                Kernel.sleep(100)
+                assert second.newest(mut seen)
+                let title = wide("bloodcast camera ${std.json.encode(made(pixels, 100_000))}")
+                assert glass_window(title) != 0
+                second.close()
+                assert glass_window(title) == 0
+                Kernel.free(title)
+                Kernel.free(seen.pixels)
+                Kernel.free(pixels)
+            }
+        }
+    }
+}
+
+test "the live picture is the camera's, cut square, mirrored on request and clear around" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let gpu = open_gpu()?
+                let r = Renderer.new(gpu)?
+                let pixels = halves(640, 360)
+                let source = planes(gpu, 640, 360)?
+                update(gpu, source.texture, pixels, 640)
+                let target = image(gpu, 64, 64, RGBA8, true)?
+                let copy = readable(gpu, 64, 64, RGBA8)?
+                let eye = Eyeful { planes: source, w: 640, h: 360, kr: 0.299, kb: 0.114, full: false }
+                let mapped = block(16)
+                for (mirror, left) in [(false, RED_PATCH), (true, BLUE_PATCH)] {
+                    r.portrait(eye, target, mirror, 1.0)?
+                    let _ = Com.i2(method(gpu.context, 47), gpu.context, copy, target.texture)
+                    check(Com.i5(method(gpu.context, 14), gpu.context, copy, 0, 1, 0, mapped), "read the picture")?
+                    let at = peek64(mapped) + 16 * peek32(mapped + 8).to_u64() + 16 * 4
+                    for i in 0..3u64 { assert std.f64.abs(peek8(at + i).to_f64() - left[i].to_f64()) <= 3.0 }
+                    assert peek8(at + 3) == 255
+                    assert peek32(peek64(mapped)) >> 24 == 0
+                    let _ = Com.i2(method(gpu.context, 15), gpu.context, copy, 0)
+                }
+                Kernel.free(mapped)
+                release(copy)
+                release_image(target)
+                release_planes(source)
+                r.close()
+                close_gpu(gpu)
+                Kernel.free(pixels)
+            }
+        }
+    }
+}
