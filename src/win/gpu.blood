@@ -176,6 +176,21 @@ pub fn sampler(g: Gpu, clear: bool) -> u64 needs { Com, Kernel, std.Unsafe } fai
 
 /// The compute shader `entry` of `source`.
 pub fn shader(g: Gpu, source: str, entry: std.ffi.CStr) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let out: u64 = 0
+    if baked(source, entry) is .Some(code) {
+        let at = block(code.len())
+        defer Kernel.free(at)
+        for i in 0..code.len() { poke8(at + i, code.view_of()[i]) }
+        if Com.o3(method(g.device, 18), g.device, at, code.len(), 0, mut out) >= 0 { return out }
+    }
+    let code = compiled(source, entry)?
+    let made = Com.o3(method(g.device, 18), g.device, blob_at(code), blob_length(code), 0, mut out)
+    release(code)
+    check(made, "set up the compositor")?
+    out
+}
+
+fn compiled(source: str, entry: std.ffi.CStr) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let text = block(source.len())
     for i in 0..source.len() { poke8(text + i, source.byte(i)) }
     let code: u64 = 0
@@ -189,11 +204,7 @@ pub fn shader(g: Gpu, source: str, entry: std.ffi.CStr) -> u64 needs { Dx, Com, 
         fail bloodcast.Fault { why: "the shader does not compile: $why" }
     }
     release(errors)
-    let out: u64 = 0
-    let made = Com.o3(method(g.device, 18), g.device, blob_at(code), blob_length(code), 0, mut out)
-    release(code)
-    check(made, "set up the compositor")?
-    out
+    code
 }
 
 fn blob_at(blob: u64) -> u64 needs { Com, std.Unsafe } { Com.p0(method(blob, 3), blob) }

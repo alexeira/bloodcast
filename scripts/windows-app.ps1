@@ -73,6 +73,9 @@ Stop-Unless ($LASTEXITCODE -eq 0) "the build failed"
 Set-AppIcon (Resolve-Path "$app\Bloodcast.exe").Path "assets\icon.png"
 Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png "$app\assets"
 Copy-Item (Get-Runtime) $app
+New-Item -ItemType Directory "$app\assets\shaders" | Out-Null
+$baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
+Stop-Unless ($baking.ExitCode -eq 0 -and (Get-ChildItem "$app\assets\shaders\*.cso").Count -eq 10) "the shaders were not compiled"
 Copy-Item LICENSE "$app\LICENSE.txt"
 Compress-Archive -Path $app -DestinationPath "$Out\Bloodcast-$version-windows.zip"
 Write-Output "built $Out\Bloodcast-$version-windows.zip"
