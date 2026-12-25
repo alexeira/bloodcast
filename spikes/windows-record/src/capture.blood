@@ -1,0 +1,134 @@
+namespace winrec
+
+/// What Windows.Graphics.Capture records: a window handle or a monitor handle.
+@derive(Copy)
+pub enum Target {
+    Window { handle: u64 },
+    Display { monitor: u64 },
+}
+
+@derive(Copy)
+pub struct Item {
+    pub handle: u64
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Copy)
+pub struct Capture {
+    pub item: u64
+    pub pool: u64
+    pub session: u64
+}
+
+/// One frame the pool delivered; `close_frame` returns its surface to the pool.
+@derive(Copy)
+pub struct Frame {
+    pub handle: u64
+    pub texture: u64
+    /// SystemRelativeTime: 100 ns units on the QueryPerformanceCounter timeline.
+    pub ticks: i64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn open_item(target: Target) -> Item needs { Graphics, Call, Kernel, std.Unsafe } fails { Refused } {
+    let interop = factory("Windows.Graphics.Capture.GraphicsCaptureItem", "3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")?
+    let item_iid = guid("79C3F95B-31F7-4EC2-A464-632EF5D30760")
+    let item: u64 = 0
+    let result = match target {
+        Target.Window { handle } => Call.o2(method(interop, 3), interop, handle, item_iid, mut item),
+        Target.Display { monitor } => Call.o2(method(interop, 4), interop, monitor, item_iid, mut item),
+    }
+    Kernel.free(item_iid)
+    release(interop)
+    check(result, "create the capture item")?
+    let size: u64 = 0
+    check(Call.o0(method(item, 7), item, mut size), "read the item size")?
+    Item { handle: item, width: size & 0xFFFF_FFFF, height: size >> 32 }
+}
+
+/// Frames start arriving as soon as this returns, and the pool holds only three.
+pub fn start_capture(gpu: Gpu, item: Item) -> Capture needs { Graphics, Call, Kernel, std.Unsafe } fails { Refused } {
+    let size = (item.height << 32) | item.width
+    let dxgi = query(gpu.device, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")?
+    let device: u64 = 0
+    check(Graphics.wrap_device(dxgi, mut device), "CreateDirect3D11DeviceFromDXGIDevice")?
+    release(dxgi)
+    let pools = factory("Windows.Graphics.Capture.Direct3D11CaptureFramePool", "589b103f-6bbc-5df5-a991-02e28b3b66d5")?
+    let pool: u64 = 0
+    let bgra8: u64 = 87
+    check(Call.o4(method(pools, 6), pools, device, bgra8, 3, size, mut pool), "CreateFreeThreaded")?
+    release(pools)
+    let session: u64 = 0
+    check(Call.o1(method(pool, 10), pool, item.handle, mut session), "CreateCaptureSession")?
+
+    let cursor = query(session, "2c39ae40-7d2e-5044-804e-8b6799d4cf9e")?
+    check(Call.i1(method(cursor, 7), cursor, 0), "hide the pointer")?
+    release(cursor)
+    ask_for_no_border(session)?
+
+    deliver_every_change(session)?
+    check(Call.i0(method(session, 6), session), "StartCapture")?
+    Capture { item: item.handle, pool, session }
+}
+
+/// Windows may keep the yellow frame around the source anyway; the video never shows it.
+fn ask_for_no_border(session: u64) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let border = query(session, "f2cdd966-22ae-5ea1-9596-3a289344c3be")?
+    let _ = Call.i1(method(border, 7), border, 0)
+    release(border)
+}
+
+/// By default a session delivers at most one frame each 16.7 ms, which on a 165 Hz display
+/// rounds up to 55 a second. Windows before 11 24H2 has no such setting.
+fn deliver_every_change(session: u64) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let id = guid("67c0ea62-1f85-5061-925a-239be0ac09cb")
+    let settings: u64 = 0
+    let found = Call.o1(method(session, 0), session, id, mut settings)
+    Kernel.free(id)
+    if found < 0 { return }
+    let one_millisecond: u64 = 10_000
+    check(Call.i1(method(settings, 7), settings, one_millisecond), "MinUpdateInterval")?
+    release(settings)
+}
+
+/// The oldest frame waiting in the pool, if any.
+pub fn next_frame(capture: Capture) -> Option<Frame> needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let handle: u64 = 0
+    check(Call.o0(method(capture.pool, 7), capture.pool, mut handle), "TryGetNextFrame")?
+    if handle == 0 { return .None }
+    let ticks: u64 = 0
+    check(Call.o0(method(handle, 7), handle, mut ticks), "SystemRelativeTime")?
+    let size: u64 = 0
+    check(Call.o0(method(handle, 8), handle, mut size), "ContentSize")?
+    let surface: u64 = 0
+    check(Call.o0(method(handle, 6), handle, mut surface), "Surface")?
+    let access = query(surface, "A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")?
+    let iid = guid(IID_TEXTURE)
+    let texture: u64 = 0
+    let result = Call.o1(method(access, 3), access, iid, mut texture)
+    Kernel.free(iid)
+    release(access)
+    release(surface)
+    check(result, "GetInterface texture")?
+    .Some(Frame { handle, texture, ticks: ticks.cast_signed(), width: size & 0xFFFF_FFFF, height: size >> 32 })
+}
+
+fn close_object(this: u64) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let closable = query(this, "30d5a829-7fa4-4026-83bb-d75bae4ea99e")?
+    let _ = Call.i0(method(closable, 6), closable)
+    release(closable)
+    release(this)
+}
+
+pub fn close_frame(frame: Frame) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    release(frame.texture)
+    close_object(frame.handle)?
+}
+
+pub fn close_capture(capture: Capture) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    close_object(capture.session)?
+    close_object(capture.pool)?
+    release(capture.item)
+}

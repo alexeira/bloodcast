@@ -1,0 +1,223 @@
+namespace winrec
+
+@derive(Copy, std.Json)
+pub struct Mark {
+    pub t: f64
+    pub x: f64
+    pub y: f64
+}
+
+/// The JSON beside the video. `t` is seconds from the first frame; `x` and `y` are points
+/// from the top left of the video, as in the Mac app's recordings.
+@derive(std.Json)
+pub struct Take {
+    pub w: u64
+    pub h: u64
+    pub scale: f64
+    pub duration: f64
+    pub frames: u64
+    pub dropped: u64
+    pub samples: Vec<Mark>
+    pub clicks: Vec<Mark>
+    pub start_ticks: i64
+    pub delivered: u64
+    pub skipped: u64
+    pub long_gaps: u64
+    pub longest_gap_ms: f64
+    pub first_frame_delay_ms: f64
+    pub cpu_percent_of_one_core: f64
+    pub encoder: str
+}
+
+/// A screen position and its time, before the recording's start is known.
+@derive(Copy)
+struct Point {
+    ticks: i64
+    x: i64
+    y: i64
+}
+
+const TICKS_PER_SECOND: f64 = 10_000_000.0
+/// How long past the end to wait for frames drawn before it.
+const LATE_FRAME_MARGIN: i64 = 1_000_000
+
+fn packed_point(at: u64, ticks: i64, origin: Rect) -> Point {
+    let x = (at & 0xFFFF_FFFF).to_u32().to_i32().to_i64()
+    let y = (at >> 32).to_u32().to_i32().to_i64()
+    Point { ticks, x: x - origin.x, y: y - origin.y }
+}
+
+fn marks(points: Vec<Point>, start: i64, duration: f64, scale: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for p in points {
+        let t = (p.ticks - start).to_f64() / TICKS_PER_SECOND
+        if t >= 0.0 && t <= duration {
+            out.push(Mark { t, x: p.x.to_f64() / scale, y: p.y.to_f64() / scale })
+        }
+    }
+    out
+}
+
+fn origin_of(target: Target) -> Rect needs { User, Kernel, std.Unsafe } {
+    match target {
+        Target.Window { handle } => window_bounds(handle),
+        Target.Display { monitor } => monitor_bounds(monitor).0,
+    }
+}
+
+fn even_for_h264(pixels: u64) -> u64 { pixels / 2 * 2 }
+
+fn inside_video(point: Point, width: u64, height: u64) -> bool {
+    point.x >= 0 && point.y >= 0 && point.x < width.to_i64() && point.y < height.to_i64()
+}
+
+fn cpu_ticks() -> u64 needs { Kernel } {
+    let created: u64 = 0
+    let exited: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    let _ = Kernel.process_times(Kernel.current_process(), mut created, mut exited, mut kernel, mut user)
+    kernel + user
+}
+
+/// Made-up mouse events for testing without touching the mouse: two presses inside the video,
+/// then a move and a press outside it, which must both be left out.
+fn simulate_presses(origin: Rect) -> str needs { User, Kernel, std.Unsafe } {
+    let event = block(32)
+    let report: str = ""
+    let presses: [(u64, i64, i64); 4] = [(WM_LBUTTONDOWN, 480, 130), (WM_RBUTTONDOWN, 330, 140), (WM_MOUSEMOVE, 200, 150), (WM_LBUTTONDOWN, -50, 150)]
+    for i in 0..4u64 {
+        let (message, x, y) = presses[i]
+        poke_i32(event, (origin.x + x).to_i32())
+        poke_i32(event + 4, (origin.y + y).to_i32())
+        report.push("sent ${now_ticks()} $message $x $y\n")
+        forward_press(message, event)
+    }
+    Kernel.free(event)
+    report
+}
+
+/// With `simulate_at` (seconds into the recording) the mouse hook is not installed and made-up
+/// presses stand in for real ones.
+pub fn record(target: Target, seconds: f64, path: str, simulate_at: Vec<u64>) -> (Take, str) needs { User, Kernel, MouseCallbacks, Graphics, Mf, Call, std.Unsafe } fails { Refused, std.Malformed } {
+    check(Graphics.initialize_runtime(1), "RoInitialize")?
+    check(Mf.startup(0x0002_0070, 0), "MFStartup")?
+    let gpu = open_gpu()?
+    let monitor = match target {
+        Target.Window { handle } => User.monitor_from_window(handle, 2),
+        Target.Display { monitor } => monitor,
+    }
+    let scale = monitor_scale(monitor)
+
+    let message = block(48)
+    let position = block(8)
+    create_message_queue(message)
+    let watch: Option<MouseWatch> = if simulate_at.len() == 0 { .Some(watch_mouse()?) } else { .None }
+    let simulated: u64 = 0
+    let simulation: str = ""
+    let high_resolution: u32 = 2
+    let timer = Kernel.create_timer(0, 0, high_resolution, 0x1F0003)
+
+    let item = open_item(target)?
+    let width = even_for_h264(item.width)
+    let height = even_for_h264(item.height)
+    let encoder = open_encoder(gpu, path, width, height)?
+    let asked = now_ticks()
+    let capture = start_capture(gpu, item)?
+
+    let length = (seconds * TICKS_PER_SECOND).to_i64()
+    let start: i64 = 0
+    let first_delay: i64 = 0
+    let due: i64 = 0
+    let last_written: i64 = 0
+    let delivered: u64 = 0
+    let skipped: u64 = 0
+    let dropped: u64 = 0
+    let long_gaps: u64 = 0
+    let longest_gap: i64 = 0
+    let samples: Vec<Point> = []
+    let clicks: Vec<Point> = []
+    let next_sample: i64 = 0
+    let names: str = ""
+    let cpu_before = cpu_ticks()
+    let wall_before = now_ticks()
+    let opened = wall_before
+
+    loop {
+        let origin = origin_of(target)
+        while User.peek_message(message, 0, 0, 0, 1) != 0 {
+            if peek32(message + 8) == CLICK_MESSAGE {
+                let click = packed_point(peek64(message + 16), peek64(message + 24).cast_signed(), origin)
+                if inside_video(click, width, height) { clicks.push(click) }
+            } else {
+                let _ = User.dispatch_message(message)
+            }
+        }
+        while next_frame(capture)? is .Some(frame) {
+            delivered += 1
+            if start == 0 {
+                start = frame.ticks
+                first_delay = frame.ticks - asked
+            }
+            let at = frame.ticks - start
+            if at < length {
+                if !take_frame(mut due, at) {
+                    skipped += 1
+                } else if copy_to_sample(encoder, gpu, frame)? is .Some(sample) {
+                    if encoder.written > 0 || encoder.pending != 0 {
+                        let gap = at - last_written
+                        longest_gap = std.num.max(longest_gap, gap)
+                        if gap > TICKS_PER_FRAME * 3 / 2 { long_gaps += 1 }
+                    }
+                    last_written = at
+                    submit(mut encoder, sample, at)?
+                } else {
+                    dropped += 1
+                }
+            }
+            close_frame(frame)?
+        }
+        let now = now_ticks()
+        if simulated < simulate_at.len() && start != 0 && now - start >= simulate_at[simulated].to_i64() * 10_000_000 {
+            simulation.push(simulate_presses(origin))
+            simulated += 1
+        }
+        if now >= next_sample {
+            if User.cursor(position) != 0 {
+                samples.push(packed_point(peek64(position), now, origin))
+            }
+            next_sample = now + 80_000
+        }
+        if names.len() == 0 && encoder.written > 30 { names = transforms(encoder)? }
+        if start != 0 && now - start >= length + LATE_FRAME_MARGIN { break }
+        if start == 0 && now - opened > 50_000_000 { fail Refused { step: "no frame arrived in 5 s", code: 0 } }
+        let two_milliseconds: i64 = -20_000
+        let _ = Kernel.set_timer(timer, mut two_milliseconds, 0, 0, 0, 0)
+        let _ = Kernel.wait(timer, 100)
+    }
+    let cpu = (cpu_ticks() - cpu_before).to_f64() / (now_ticks() - wall_before).to_f64() * 100.0
+
+    if names.len() == 0 { names = transforms(encoder)? }
+    finish(mut encoder, length)?
+    close_capture(capture)?
+    if watch is .Some(running) { stop_watching(running)? }
+    let _ = Kernel.close(timer)
+    release(gpu.context)
+    release(gpu.device)
+    Kernel.free(position)
+    Kernel.free(message)
+    let _ = Mf.shutdown()
+
+    let take = Take {
+        w: width, h: height, scale, duration: seconds
+        frames: encoder.written, dropped
+        samples: marks(samples, start, seconds, scale)
+        clicks: marks(clicks, start, seconds, scale)
+        start_ticks: start, delivered, skipped, long_gaps
+        longest_gap_ms: longest_gap.to_f64() / 10_000.0
+        first_frame_delay_ms: first_delay.to_f64() / 10_000.0
+        cpu_percent_of_one_core: cpu
+        encoder: names
+    }
+    (take, simulation)
+}

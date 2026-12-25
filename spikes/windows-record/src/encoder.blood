@@ -1,0 +1,239 @@
+namespace winrec
+
+pub shareable extern service Mf {
+    fn startup(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn shutdown() -> i32 = "MFShutdown";
+    fn device_manager(mut token: u32, mut out: u64) -> i32 = "MFCreateDXGIDeviceManager";
+    fn attributes(mut out: u64, size: u32) -> i32 = "MFCreateAttributes";
+    fn media_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    fn sample_allocator(iid: u64, mut out: u64) -> i32 = "MFCreateVideoSampleAllocatorEx";
+    fn sink_writer(url: u64, stream: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSinkWriterFromURL";
+}
+
+pub const FRAMES_PER_SECOND: u64 = 60
+pub const TICKS_PER_FRAME: i64 = 166_667
+
+const VIDEO: str = "73646976-0000-0010-8000-00AA00389B71"
+const H264: str = "34363248-0000-0010-8000-00AA00389B71"
+const ARGB32: str = "00000015-0000-0010-8000-00AA00389B71"
+const MAJOR_TYPE: str = "48EBA18E-F8C9-4687-BF11-0A74C9F96A8F"
+const SUBTYPE: str = "F7E34C9A-42E8-4714-B74B-CB29D72C35E5"
+const BITRATE: str = "20332624-FB0D-4D9E-BD0D-CBF6786C102E"
+const INTERLACE: str = "E2724BB8-E676-4806-B4B2-A8D6EFB44CCD"
+const FRAME_SIZE: str = "1652C33D-D6B2-4012-B834-72030849A37D"
+const FRAME_RATE: str = "C459A2E8-3D2C-4E44-B132-FEE5156C7BB0"
+const PIXEL_ASPECT: str = "C6376A1E-8D0A-4027-BE45-6D9A0AD39BB6"
+const DEFAULT_STRIDE: str = "644B4E48-1E02-4516-B0EB-C01CA9D49AC6"
+const YUV_MATRIX: str = "3E23D450-2C75-4D25-A00E-B91670D12327"
+const NOMINAL_RANGE: str = "C21B8EE5-B956-4071-8DAF-325EDF5CAB11"
+const PRIMARIES: str = "DBFBE4D7-0740-4EE0-8192-850AB0E21935"
+const TRANSFER: str = "5FB0FCE9-BE5C-4935-A811-EC838F8EED93"
+const PROFILE: str = "AD76A80B-2D5C-4E0B-B375-64E520137036"
+
+pub struct Encoder {
+    pub writer: u64
+    pub stream: u64
+    pub allocator: u64
+    pub manager: u64
+    pub width: u64
+    pub height: u64
+    /// The sample held back until the next one says how long it lasts, or 0.
+    pub pending: u64
+    pub pending_at: i64
+    pub written: u64
+}
+
+fn video_type(subtype: str, width: u64, height: u64) -> u64 needs { Mf, Call, Kernel, std.Unsafe } fails { Refused } {
+    let kind: u64 = 0
+    check(Mf.media_type(mut kind), "MFCreateMediaType")?
+    set_guid(kind, MAJOR_TYPE, VIDEO)?
+    set_guid(kind, SUBTYPE, subtype)?
+    set_u32(kind, INTERLACE, 2)?
+    set_u64(kind, FRAME_SIZE, (width << 32) | height)?
+    set_u64(kind, FRAME_RATE, (FRAMES_PER_SECOND << 32) | 1)?
+    set_u64(kind, PIXEL_ASPECT, (1u64 << 32) | 1)?
+    kind
+}
+
+/// An H.264 MP4 writer fed with BGRA textures; Media Foundation picks the hardware encoder.
+pub fn open_encoder(gpu: Gpu, path: str, width: u64, height: u64) -> Encoder needs { Mf, Call, Kernel, std.Unsafe } fails { Refused } {
+    let token: u32 = 0
+    let manager: u64 = 0
+    check(Mf.device_manager(mut token, mut manager), "MFCreateDXGIDeviceManager")?
+    check(Call.i2(method(manager, 7), manager, gpu.device, token.to_u64()), "ResetDevice")?
+
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 3), "MFCreateAttributes")?
+    set_u32(options, "A634A91C-822B-41B9-A494-4DE4643612B0", 1)?
+    set_unknown(options, "EC822DA2-E1E9-4B29-A0D8-563C719F5269", manager)?
+    set_u32(options, "08B845D8-2B74-4AFE-9D53-BE16D2D5AE4F", 1)?
+    let url = wide(path)
+    let writer: u64 = 0
+    check(Mf.sink_writer(url, 0, options, mut writer), "MFCreateSinkWriterFromURL")?
+    Kernel.free(url)
+    release(options)
+
+    let output = video_type(H264, width, height)?
+    set_u32(output, BITRATE, width * height * FRAMES_PER_SECOND / 8)?
+    set_u32(output, PROFILE, 100)?
+    set_u32(output, YUV_MATRIX, converter_matrix(height))?
+    set_u32(output, NOMINAL_RANGE, 2)?
+    set_u32(output, PRIMARIES, 2)?
+    set_u32(output, TRANSFER, 5)?
+    let stream: u64 = 0
+    check(Call.o1(method(writer, 3), writer, output, mut stream), "AddStream")?
+
+    let input = video_type(ARGB32, width, height)?
+    set_u32(input, DEFAULT_STRIDE, width * 4)?
+    set_u32(input, NOMINAL_RANGE, 1)?
+    check(Call.i3(method(writer, 4), writer, stream, input, 0), "SetInputMediaType")?
+    keep_frame_times(writer, stream)?
+    check(Call.i0(method(writer, 5), writer), "BeginWriting")?
+
+    let allocator_iid = guid("545b3a48-3283-4f62-866f-a62d8f598f9f")
+    let allocator: u64 = 0
+    check(Mf.sample_allocator(allocator_iid, mut allocator), "MFCreateVideoSampleAllocatorEx")?
+    Kernel.free(allocator_iid)
+    check(Call.i1(method(allocator, 3), allocator, manager), "SetDirectXManager")?
+    let surface: u64 = 0
+    check(Mf.attributes(mut surface, 1), "MFCreateAttributes")?
+    let render_target_and_shader_resource: u64 = 0x28
+    set_u32(surface, "EACF97AD-065C-4408-BEE3-FDCBFD128BE2", render_target_and_shader_resource)?
+    check(Call.i4(method(allocator, 7), allocator, 4, 12, surface, input), "InitializeSampleAllocatorEx")?
+    release(surface)
+    release(input)
+    release(output)
+    Encoder { writer, stream, allocator, manager, width, height, pending: 0, pending_at: 0, written: 0 }
+}
+
+/// Copies `frame` into a free encoder sample, or nothing when the encoder holds them all.
+pub fn copy_to_sample(encoder: Encoder, gpu: Gpu, frame: Frame) -> Option<u64> needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let sample: u64 = 0
+    let allocated = Call.o0(method(encoder.allocator, 6), encoder.allocator, mut sample)
+    let no_free_sample: u32 = 0xC00D4A3E
+    if allocated.cast_unsigned() == no_free_sample { return .None }
+    check(allocated, "AllocateSample")?
+
+    let buffer: u64 = 0
+    check(Call.o1(method(sample, 40), sample, 0, mut buffer), "GetBufferByIndex")?
+    let dxgi = query(buffer, "e7174cfa-1c9e-48b1-8866-626226bfc258")?
+    let iid = guid(IID_TEXTURE)
+    let texture: u64 = 0
+    check(Call.o1(method(dxgi, 3), dxgi, iid, mut texture), "GetResource")?
+    Kernel.free(iid)
+    let slice: u64 = 0
+    check(Call.o0(method(dxgi, 4), dxgi, mut slice), "GetSubresourceIndex")?
+
+    let d3d11_box = block(24)
+    poke32(d3d11_box + 12, std.num.min(frame.width, encoder.width).to_u32())
+    poke32(d3d11_box + 16, std.num.min(frame.height, encoder.height).to_u32())
+    poke32(d3d11_box + 20, 1)
+    Call.copy(method(gpu.context, 46), gpu.context, texture, slice, 0, 0, 0, frame.texture, 0, d3d11_box)
+    Kernel.free(d3d11_box)
+
+    let flat = query(buffer, "7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB")?
+    let length: u64 = 0
+    check(Call.o0(method(flat, 7), flat, mut length), "GetContiguousLength")?
+    check(Call.i1(method(buffer, 6), buffer, length), "SetCurrentLength")?
+    release(flat)
+    release(texture)
+    release(dxgi)
+    release(buffer)
+    .Some(sample)
+}
+
+fn write_pending(mut encoder: Encoder, until: i64) needs { Call, std.Unsafe } fails { Refused } {
+    if encoder.pending == 0 { return }
+    let sample = encoder.pending
+    check(Call.i1(method(sample, 36), sample, encoder.pending_at.cast_unsigned()), "SetSampleTime")?
+    check(Call.i1(method(sample, 38), sample, (until - encoder.pending_at).cast_unsigned()), "SetSampleDuration")?
+    check(Call.i2(method(encoder.writer, 6), encoder.writer, encoder.stream, sample), "WriteSample")?
+    release(sample)
+    encoder.pending = 0
+    encoder.written += 1
+}
+
+pub fn submit(mut encoder: Encoder, sample: u64, at: i64) needs { Call, std.Unsafe } fails { Refused } {
+    write_pending(mut encoder, at)?
+    encoder.pending = sample
+    encoder.pending_at = at
+}
+
+pub fn finish(mut encoder: Encoder, end: i64) needs { Call, std.Unsafe } fails { Refused } {
+    write_pending(mut encoder, end)?
+    check(Call.i0(method(encoder.writer, 11), encoder.writer), "Finalize")?
+    release(encoder.writer)
+    release(encoder.allocator)
+    release(encoder.manager)
+}
+
+/// The `index`th transform of a stream, the colour converter first and the encoder last.
+fn transform_at(writer: u64, stream: u64, index: u64) -> Option<u64> needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let extended = query(writer, "588d72ab-5bc1-496a-8714-b70617141b25")?
+    let category = block(16)
+    let transform: u64 = 0
+    let found = Call.o3(method(extended, 14), extended, stream, index, category, mut transform)
+    Kernel.free(category)
+    release(extended)
+    if found < 0 { return .None }
+    .Some(transform)
+}
+
+/// A transform's attribute store, or 0 for one that has none.
+fn attributes_of(transform: u64) -> u64 needs { Call, std.Unsafe } {
+    let attributes: u64 = 0
+    if Call.o0(method(transform, 8), transform, mut attributes) >= 0 { attributes } else { 0 }
+}
+
+/// The RGB to YUV matrix (`MFVideoTransferMatrix`) the sink writer's colour converter uses:
+/// BT.601 up to 576 lines and BT.709 above, whatever the media types ask for.
+pub fn converter_matrix(height: u64) -> u64 {
+    if height <= 576 { 2 } else { 1 }
+}
+
+/// Left alone, the colour converter resamples to a constant 60 fps, dropping and repeating
+/// frames whose times jitter around the composition rate of a faster display.
+fn keep_frame_times(writer: u64, stream: u64) needs { Call, Kernel, std.Unsafe } fails { Refused } {
+    let .Some(converter) = transform_at(writer, stream, 0)? else { fail Refused { step: "no colour converter", code: 0 } }
+    let attributes = attributes_of(converter)
+    set_u32(attributes, "2C0AFA19-7A97-4D5A-9EE8-16D4FC518D8C", 1)?
+    release(attributes)
+    release(converter)
+}
+
+/// The transforms the sink writer put between the textures and the file, with their names.
+pub fn transforms(encoder: Encoder) -> str needs { Graphics, Call, Kernel, std.Unsafe } fails { Refused, std.Malformed } {
+    let names: Vec<str> = []
+    for index in 0..8u64 {
+        let .Some(transform) = transform_at(encoder.writer, encoder.stream, index)? else { break }
+        let described = attributes_of(transform)
+        release(transform)
+        if described == 0 {
+            names.push("transform without attributes")
+            continue
+        }
+        let name = attribute_text(described, "314FFBAE-5B41-4C95-9C19-4E7D586FACE3")?
+        let hardware = attribute_text(described, "2FB866AC-B078-4942-AB6C-003D05CDA674")?
+        let label = if name.len() > 0 { name.clone() } else { "video processor" }
+        names.push(if hardware.len() > 0 { "$label (hardware)" } else { label.clone() })
+        release(described)
+    }
+    std.text.join(names, ", ")
+}
+
+fn attribute_text(attributes: u64, key: str) -> str needs { Graphics, Call, Kernel, std.Unsafe } fails { std.Malformed } {
+    let id = guid(key)
+    let cells = block(16)
+    let result = Call.i3(method(attributes, 13), attributes, id, cells, cells + 8)
+    let text = if result >= 0 {
+        let at = peek64(cells)
+        let text = utf16_text(at)?
+        Graphics.task_free(at)
+        text
+    } else {
+        ""
+    }
+    Kernel.free(cells)
+    Kernel.free(id)
+    text
+}

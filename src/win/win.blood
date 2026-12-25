@@ -1,0 +1,155 @@
+/// Win32 calls, the raw memory their structures live in, and the clock.
+namespace bloodcast.win
+
+/// What the app holds on the caller's side: plain calls only, so that one `provide` wires them.
+pub bundle Services = { Kernel, User, Callbacks }
+/// What a thread of our own wires for itself: COM calls need `std.Unsafe` from an outer `provide`.
+pub bundle Graphics = { Gdi, Com, Dx, Mf }
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn counter(mut ticks: i64) -> i32 = "QueryPerformanceCounter";
+    fn counter_frequency(mut ticks: i64) -> i32 = "QueryPerformanceFrequency";
+    fn local_time(out: u64) = "GetLocalTime";
+    fn sleep(milliseconds: u32) = "Sleep";
+    fn current_process_id() -> u32 = "GetCurrentProcessId";
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn process_path(process: u64, flags: u32, out: u64, mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn create_thread(security: u64, stack: u64, entry: std.ffi.CFn<fn(u64) -> u32>, argument: u64, flags: u32, mut id: u32) -> u64 = "CreateThread";
+    fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn set_event(event: u64) -> i32 = "SetEvent";
+    fn create_timer(security: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn set_timer(timer: u64, mut due: i64, period: i32, routine: u64, argument: u64, resume: i32) -> i32 = "SetWaitableTimer";
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn delete_file(path: u64) -> i32 = "DeleteFileW";
+    fn std_handle(which: u32) -> u64 = "GetStdHandle";
+    fn write_file(handle: u64, @ptr bytes: [u8], length: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn to_utf16(page: u32, flags: u32, @ptr text: [u8], length: i32, out: u64, room: i32) -> i32 = "MultiByteToWideChar";
+    fn to_utf8(page: u32, flags: u32, wide: u64, length: i32, @ptr mut out: [u8], room: i32, fallback: u64, used: u64) -> i32 = "WideCharToMultiByte";
+}
+
+@target(os: "windows")
+pub shareable extern service User {
+    fn set_dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn enum_monitors(dc: u64, clip: u64, callback: std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>, data: u64) -> i32 = "EnumDisplayMonitors";
+    fn monitor_info(monitor: u64, info: u64) -> i32 = "GetMonitorInfoW";
+    fn monitor_from_window(window: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    fn monitor_dpi(monitor: u64, kind: i32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor";
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn is_minimized(window: u64) -> i32 = "IsIconic";
+    fn window_style(window: u64, index: i32) -> i64 = "GetWindowLongPtrW";
+    fn window_text(window: u64, out: u64, room: i32) -> i32 = "GetWindowTextW";
+    fn class_name(window: u64, out: u64, room: i32) -> i32 = "GetClassNameW";
+    fn window_process(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn window_attribute(window: u64, attribute: u32, out: u64, size: u32) -> i32 = "DwmGetWindowAttribute";
+    fn cursor_position(out: u64) -> i32 = "GetCursorPos";
+    fn cursor_info(info: u64) -> i32 = "GetCursorInfo";
+    fn icon_info(icon: u64, info: u64) -> i32 = "GetIconInfo";
+    fn copy_image(image: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "CopyImage";
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx";
+    fn destroy_cursor(cursor: u64) -> i32 = "DestroyCursor";
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState";
+}
+
+@target(os: "windows")
+pub shareable extern service Gdi {
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC";
+    fn dib(dc: u64, info: u64, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn object_info(object: u64, size: i32, out: u64) -> i32 = "GetObjectW";
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject";
+    fn delete(object: u64) -> i32 = "DeleteObject";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+}
+
+/// Addresses of the functions Windows calls back.
+@target(os: "windows")
+pub shareable extern service Callbacks {
+    @c_symbol("bloodcast_win_monitor") fn monitor() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("bloodcast_win_record") fn record() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bloodcast_win_render") fn render() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+pub fn peek16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).read() }
+pub fn peek32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).read() }
+pub fn peek64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+pub fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).read() }
+pub fn peek_i32(at: u64) -> i32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(at).read() }
+pub fn poke8(at: u64, value: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(value) }
+pub fn poke32(at: u64, value: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(value) }
+pub fn poke64(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// Zeroed memory for a C structure, which the caller frees.
+pub fn block(size: u64) -> u64 needs { Kernel } { Kernel.calloc(1, size) }
+
+/// A C structure of 32-bit fields.
+pub fn words(values: Vec<u32>) -> u64 needs { Kernel, std.Unsafe } {
+    let out = block(values.len() * 4)
+    for i in 0..values.len() { poke32(out + i * 4, values[i]) }
+    out
+}
+
+/// A NUL-terminated UTF-16 copy of `text`.
+pub fn wide(text: str) -> u64 needs { Kernel } {
+    let room = text.len() + 1
+    let out = Kernel.calloc(room, 2)
+    if text.len() > 0 {
+        let _ = Kernel.to_utf16(65001, 0, std.bytes.of_str(text).view_of(), text.len().to_u32().to_i32(), out, room.to_u32().to_i32())
+    }
+    out
+}
+
+/// The NUL-terminated UTF-16 text at `at`, or nothing when it is not text.
+pub fn utf8_of(at: u64) -> str needs { Kernel } {
+    let out: Vec<u8> = Vec.with_capacity(1024)
+    for _ in 0..1024u64 { out.push(0) }
+    let length = Kernel.to_utf8(65001, 0, at, -1, mut out.items.slice_mut(0, 1024), 1024, 0, 0)
+    if length <= 1 { return "" }
+    std.text.from_utf8_slice(out.view_of()[0..length.to_u64() - 1]) catch { std.Malformed { .. } => "" }
+}
+
+/// Turns a counter into units of a `second`th, without overflowing after weeks of uptime.
+pub fn scaled(counter: i64, per_second: i64, second: i64) -> i64 {
+    counter / per_second * second + counter % per_second * second / per_second
+}
+
+fn clock(second: i64) -> i64 needs { Kernel } {
+    let at: i64 = 0
+    let per_second: i64 = 0
+    let _ = Kernel.counter(mut at)
+    let _ = Kernel.counter_frequency(mut per_second)
+    scaled(at, per_second, second)
+}
+
+/// QueryPerformanceCounter in 100 ns units, the timeline of a captured frame.
+pub fn now_ticks() -> i64 needs { Kernel } { clock(10_000_000) }
+
+pub fn now_ns() -> i64 needs { Kernel } { clock(1_000_000_000) }
+
+pub fn sleep_secs(secs: u64) needs { Kernel } { Kernel.sleep((secs * 1000).to_u32()) }
+
+pub fn stamp(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> str {
+    "$year-${two(month)}-${two(day)} ${two(hour)}.${two(minute)}.${two(second)}"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn stamp_now() -> str needs { Kernel, std.Unsafe } {
+    let t = block(16)
+    Kernel.local_time(t)
+    let out = stamp(field(t, 0), field(t, 1), field(t, 3), field(t, 4), field(t, 5), field(t, 6))
+    Kernel.free(t)
+    out
+}
+
+fn field(system_time: u64, i: u64) -> u64 needs { std.Unsafe } { peek16(system_time + i * 2).to_u64() }
+
+/// Writes to the error stream from code that only has the system.
+pub fn say_error(text: str) needs { Kernel } {
+    let standard_error: u32 = 0xFFFF_FFF4
+    let written: u32 = 0
+    let _ = Kernel.write_file(Kernel.std_handle(standard_error), std.bytes.of_str(text).view_of(), text.len().to_u32(), mut written, 0)
+}

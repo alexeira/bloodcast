@@ -1,0 +1,149 @@
+/// Windows.Graphics.Capture: the pictures of a window or a display, as textures, without the pointer.
+namespace bloodcast.win
+
+/// What is captured: a window handle or a monitor handle.
+@derive(Copy)
+pub enum Grab {
+    Window { handle: u64 }
+    Display { monitor: u64 }
+}
+
+@derive(Copy)
+pub struct Item {
+    pub handle: u64
+    pub w: u64
+    pub h: u64
+}
+
+@derive(Copy)
+pub struct Capture {
+    priv item: u64
+    priv pool: u64
+    priv session: u64
+}
+
+/// One frame the pool delivered; `close_frame` returns its surface to the pool.
+@derive(Copy)
+pub struct ScreenFrame {
+    priv handle: u64
+    pub texture: u64
+    /// SystemRelativeTime: 100 ns units on the QueryPerformanceCounter timeline.
+    pub ticks: i64
+    /// How much of the texture the source covers now.
+    pub w: u64
+    pub h: u64
+}
+
+fn factory(class: str, iid: str) -> u64 needs { Dx, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let text = wide(class)
+    let name: u64 = 0
+    check(Dx.create_string(text, class.len().to_u32(), mut name), "record the screen")?
+    let id = guid(iid)
+    let out: u64 = 0
+    let result = Dx.activation_factory(name, id, mut out)
+    let _ = Dx.delete_string(name)
+    Kernel.free(id)
+    Kernel.free(text)
+    check(result, "record the screen")?
+    out
+}
+
+pub fn open_item(grab: Grab) -> Item needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let interop = factory("Windows.Graphics.Capture.GraphicsCaptureItem", "3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")?
+    let item_iid = guid("79C3F95B-31F7-4EC2-A464-632EF5D30760")
+    let item: u64 = 0
+    let result = match grab {
+        .Window { handle } => Com.o2(method(interop, 3), interop, handle, item_iid, mut item)
+        .Display { monitor } => Com.o2(method(interop, 4), interop, monitor, item_iid, mut item)
+    }
+    Kernel.free(item_iid)
+    release(interop)
+    check(result, "record it; is it still on screen?")?
+    let size: u64 = 0
+    check(Com.o0(method(item, 7), item, mut size), "read its size")?
+    Item { handle: item, w: size & 0xFFFF_FFFF, h: size >> 32 }
+}
+
+/// Frames start arriving as soon as this returns, and the pool holds only three.
+pub fn start_capture(gpu: Gpu, item: Item) -> Capture needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let size = (item.h << 32) | item.w
+    let dxgi = query(gpu.device, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")?
+    let device: u64 = 0
+    check(Dx.wrap_device(dxgi, mut device), "record the screen")?
+    release(dxgi)
+    let pools = factory("Windows.Graphics.Capture.Direct3D11CaptureFramePool", "589b103f-6bbc-5df5-a991-02e28b3b66d5")?
+    let pool: u64 = 0
+    check(Com.o4(method(pools, 6), pools, device, BGRA8.to_u64(), 3, size, mut pool), "record the screen")?
+    release(pools)
+    release(device)
+    let session: u64 = 0
+    check(Com.o1(method(pool, 10), pool, item.handle, mut session), "record the screen")?
+
+    let cursor = query(session, "2c39ae40-7d2e-5044-804e-8b6799d4cf9e")?
+    check(Com.i1(method(cursor, 7), cursor, 0), "leave the pointer out of the picture")?
+    release(cursor)
+    ask_for_no_border(session)
+    deliver_every_change(session)?
+    check(Com.i0(method(session, 6), session), "start recording")?
+    Capture { item: item.handle, pool, session }
+}
+
+/// Windows may keep the yellow frame around the source anyway; the video never shows it.
+fn ask_for_no_border(session: u64) needs { Com, Kernel, std.Unsafe } {
+    let border = query(session, "f2cdd966-22ae-5ea1-9596-3a289344c3be") catch { bloodcast.Fault { .. } => 0 }
+    if border == 0 { return }
+    let _ = Com.i1(method(border, 7), border, 0)
+    release(border)
+}
+
+/// By default a session delivers at most one frame each 16.7 ms, which on a 165 Hz display
+/// rounds up to 55 a second. Windows before 11 24H2 has no such setting.
+fn deliver_every_change(session: u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let settings = query(session, "67c0ea62-1f85-5061-925a-239be0ac09cb") catch { bloodcast.Fault { .. } => 0 }
+    if settings == 0 { return }
+    let one_millisecond: u64 = 10_000
+    check(Com.i1(method(settings, 7), settings, one_millisecond), "record every change")?
+    release(settings)
+}
+
+/// The oldest frame waiting in the pool, if any.
+pub fn next_frame(capture: Capture) -> Option<ScreenFrame> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let handle: u64 = 0
+    check(Com.o0(method(capture.pool, 7), capture.pool, mut handle), "read the screen")?
+    if handle == 0 { return .None }
+    let ticks: u64 = 0
+    check(Com.o0(method(handle, 7), handle, mut ticks), "read the screen")?
+    let size: u64 = 0
+    check(Com.o0(method(handle, 8), handle, mut size), "read the screen")?
+    let surface: u64 = 0
+    check(Com.o0(method(handle, 6), handle, mut surface), "read the screen")?
+    let access = query(surface, "A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")?
+    let iid = guid(IID_TEXTURE)
+    let texture: u64 = 0
+    let result = Com.o1(method(access, 3), access, iid, mut texture)
+    Kernel.free(iid)
+    release(access)
+    release(surface)
+    check(result, "read the screen")?
+    .Some(ScreenFrame { handle, texture, ticks: ticks.cast_signed(), w: size & 0xFFFF_FFFF, h: size >> 32 })
+}
+
+fn close_object(this: u64) needs { Com, Kernel, std.Unsafe } {
+    let closable = query(this, "30d5a829-7fa4-4026-83bb-d75bae4ea99e") catch { bloodcast.Fault { .. } => 0 }
+    if closable != 0 {
+        let _ = Com.i0(method(closable, 6), closable)
+        release(closable)
+    }
+    release(this)
+}
+
+pub fn close_frame(frame: ScreenFrame) needs { Com, Kernel, std.Unsafe } {
+    release(frame.texture)
+    close_object(frame.handle)
+}
+
+pub fn close_capture(capture: Capture) needs { Com, Kernel, std.Unsafe } {
+    close_object(capture.session)
+    close_object(capture.pool)
+    release(capture.item)
+}

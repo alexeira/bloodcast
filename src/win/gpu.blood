@@ -1,0 +1,301 @@
+/// The Direct3D 11 device that capture, decoder, compositor and encoder share, and what the compositor needs of it.
+namespace bloodcast.win
+
+@target(os: "windows")
+pub shareable extern service Dx {
+    fn create_device(adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, level_count: u32, sdk: u32, mut device: u64, mut level: u32, mut context: u64) -> i32 = "D3D11CreateDevice";
+    fn compile(source: u64, length: u64, name: u64, defines: u64, include: u64, entry: std.ffi.CStr, profile: std.ffi.CStr, flags: u32, effect: u32, mut code: u64, mut errors: u64) -> i32 = "D3DCompile";
+    fn wrap_device(dxgi: u64, mut out: u64) -> i32 = "CreateDirect3D11DeviceFromDXGIDevice";
+    fn initialize_runtime(kind: u32) -> i32 = "RoInitialize";
+    fn create_string(text: u64, length: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn delete_string(string: u64) -> i32 = "WindowsDeleteString";
+    fn activation_factory(class: u64, iid: u64, mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn create_instance(clsid: u64, outer: u64, context: u32, iid: u64, mut out: u64) -> i32 = "CoCreateInstance";
+    fn task_free(at: u64) = "CoTaskMemFree";
+}
+
+pub const IID_TEXTURE: str = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
+
+pub const R8: u32 = 61
+pub const RG8: u32 = 49
+pub const RGBA8: u32 = 28
+pub const BGRA8: u32 = 87
+pub const RGBA16F: u32 = 10
+pub const NV12: u32 = 103
+
+pub const BIND_SHADER: u32 = 0x8
+pub const BIND_TARGET: u32 = 0x20
+pub const BIND_UNORDERED: u32 = 0x80
+
+const BIND_CONSTANTS: u32 = 0x4
+const STAGING: u32 = 3
+const CPU_READ: u32 = 0x20000
+
+@derive(Copy)
+pub struct Gpu {
+    pub device: u64
+    pub context: u64
+    /// Shares the device with Media Foundation.
+    pub manager: u64
+}
+
+/// A texture and the views of it that are wanted. A view that was not asked for is 0.
+@derive(Copy)
+pub struct Image {
+    pub texture: u64 = 0
+    pub read: u64 = 0
+    pub write: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+pub fn open_gpu() -> Gpu needs { Dx, Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    // Fails harmlessly on a thread that already has an apartment.
+    let _ = Dx.initialize_runtime(1)
+    check(Mf.startup(0x0002_0070, 0), "start Media Foundation")?
+    let device: u64 = 0
+    let context: u64 = 0
+    let level: u32 = 0
+    let bgra_and_video: u32 = 0x820
+    check(Dx.create_device(0, 1, 0, bgra_and_video, 0, 0, 7, mut device, mut level, mut context), "open the graphics card")?
+    let threads = query(device, "9B7E4E00-342C-4106-A19F-4F2704F689F0")?
+    let _ = Com.i1(method(threads, 5), threads, 1)
+    release(threads)
+    let token: u32 = 0
+    let manager: u64 = 0
+    check(Mf.device_manager(mut token, mut manager), "share the graphics card with the video system")?
+    check(Com.i2(method(manager, 7), manager, device, token.to_u64()), "share the graphics card with the video system")?
+    Gpu { device, context, manager }
+}
+
+pub fn close_gpu(g: Gpu) needs { Com, std.Unsafe } {
+    release(g.manager)
+    release(g.context)
+    release(g.device)
+}
+
+fn texture(g: Gpu, w: u64, h: u64, mips: u32, format: u32, usage: u32, bind: u32, access: u32, misc: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let d = words([w.to_u32(), h.to_u32(), mips, 1, format, 1, 0, usage, bind, access, misc])
+    let out: u64 = 0
+    let result = Com.o2(method(g.device, 5), g.device, d, 0, mut out)
+    Kernel.free(d)
+    check(result, "make a ${w}×${h} picture")?
+    out
+}
+
+/// A view of `resource` in `format`, which for one plane of an NV12 texture picks the plane.
+pub fn read_view(g: Gpu, resource: u64, format: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let two_dimensions: u32 = 4
+    let every_mip: u32 = 0xFFFF_FFFF
+    let d = words([format, two_dimensions, 0, every_mip, 0, 0])
+    let out: u64 = 0
+    let result = Com.o2(method(g.device, 7), g.device, resource, d, mut out)
+    Kernel.free(d)
+    check(result, "read a picture")?
+    out
+}
+
+pub fn write_view(g: Gpu, resource: u64, format: u32, slice: u32, slices: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let d = if slices > 1 { words([format, 5, 0, slice, 1]) } else { words([format, 4, 0, 0, 0]) }
+    let out: u64 = 0
+    let result = Com.o2(method(g.device, 8), g.device, resource, d, mut out)
+    Kernel.free(d)
+    check(result, "write a picture")?
+    out
+}
+
+/// A picture the compositor reads and writes.
+pub fn image(g: Gpu, w: u64, h: u64, format: u32, writes: bool) -> Image needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let bind = if writes { BIND_SHADER | BIND_UNORDERED } else { BIND_SHADER }
+    let t = texture(g, w, h, 1, format, 0, bind, 0, 0)?
+    let read = read_view(g, t, format)?
+    let write = if writes { write_view(g, t, format, 0, 1)? } else { 0 }
+    Image { texture: t, read, write, w, h }
+}
+
+/// The two planes of an NV12 texture of our own, for the recording's frames.
+@derive(Copy)
+pub struct Planes {
+    pub texture: u64
+    pub luma: u64
+    pub chroma: u64
+}
+
+pub fn planes(g: Gpu, w: u64, h: u64) -> Planes needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let t = texture(g, w, h, 1, NV12, 0, BIND_SHADER, 0, 0)?
+    Planes { texture: t, luma: read_view(g, t, R8)?, chroma: read_view(g, t, RG8)? }
+}
+
+pub fn release_planes(p: Planes) needs { Com, std.Unsafe } {
+    release(p.luma)
+    release(p.chroma)
+    release(p.texture)
+}
+
+pub fn release_image(i: Image) needs { Com, std.Unsafe } {
+    release(i.read)
+    release(i.write)
+    release(i.texture)
+}
+
+/// An RGBA picture with all its smaller copies, from `pixels` in memory.
+pub fn mipmapped(g: Gpu, pixels: u64, w: u64, h: u64) -> Image needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let generate_mips: u32 = 1
+    let t = texture(g, w, h, 0, RGBA8, 0, BIND_SHADER | BIND_TARGET, 0, generate_mips)?
+    update(g, t, pixels, w * 4)
+    let read = read_view(g, t, RGBA8)?
+    let _ = Com.i1(method(g.context, 54), g.context, read)
+    Image { texture: t, read, write: 0, w, h }
+}
+
+pub fn update(g: Gpu, resource: u64, data: u64, row: u64) needs { Com, std.Unsafe } {
+    let _ = Com.i5(method(g.context, 48), g.context, resource, 0, 0, data, row)
+}
+
+pub fn constants(g: Gpu, size: u64) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let d = words([((size + 15) / 16 * 16).to_u32(), 0, BIND_CONSTANTS, 0, 0, 0])
+    let out: u64 = 0
+    let result = Com.o2(method(g.device, 3), g.device, d, 0, mut out)
+    Kernel.free(d)
+    check(result, "set up the compositor")?
+    out
+}
+
+/// Bilinear between texels and between mips; outside the picture it repeats the edge, or is clear when `clear`.
+pub fn sampler(g: Gpu, clear: bool) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let address: u32 = if clear { 4 } else { 3 }
+    let never: u32 = 1
+    let highest: u32 = 0x7F7F_FFFF
+    let d = words([0x15, address, address, address, 0, 1, never, 0, 0, 0, 0, 0, highest])
+    let out: u64 = 0
+    let result = Com.o1(method(g.device, 23), g.device, d, mut out)
+    Kernel.free(d)
+    check(result, "set up the compositor")?
+    out
+}
+
+/// The compute shader `entry` of `source`.
+pub fn shader(g: Gpu, source: str, entry: std.ffi.CStr) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let text = block(source.len())
+    for i in 0..source.len() { poke8(text + i, source.byte(i)) }
+    let code: u64 = 0
+    let errors: u64 = 0
+    let optimize_fully: u32 = 0x8000
+    let result = Dx.compile(text, source.len(), 0, 0, 0, entry, c"cs_5_0", optimize_fully, 0, mut code, mut errors)
+    Kernel.free(text)
+    if result < 0 {
+        let why = if errors != 0 { ascii_at(blob_at(errors), blob_length(errors)) } else { hex(result.cast_unsigned()) }
+        release(errors)
+        fail bloodcast.Fault { why: "the shader does not compile: $why" }
+    }
+    release(errors)
+    let out: u64 = 0
+    let made = Com.o3(method(g.device, 18), g.device, blob_at(code), blob_length(code), 0, mut out)
+    release(code)
+    check(made, "set up the compositor")?
+    out
+}
+
+fn blob_at(blob: u64) -> u64 needs { Com, std.Unsafe } { Com.p0(method(blob, 3), blob) }
+fn blob_length(blob: u64) -> u64 needs { Com, std.Unsafe } { Com.p0(method(blob, 4), blob) }
+
+fn ascii_at(at: u64, length: u64) -> str needs { std.Unsafe } {
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    for i in 0..std.num.min<u64>(length, 2000) {
+        let c = peek8(at + i)
+        if c != 0 && c < 128 { bytes.push_byte(c) }
+    }
+    bytes.to_str() ?? ""
+}
+
+/// A texture the processor can read, to copy a picture back into.
+pub fn readable(g: Gpu, w: u64, h: u64, format: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    texture(g, w, h, 1, format, STAGING, 0, CPU_READ, 0)?
+}
+
+/// Adds up the time the graphics card spends between `start` and `stop`, without stalling it.
+pub struct Stopwatch {
+    priv gpu: Gpu
+    priv whole: Vec<u64>
+    priv starts: Vec<u64>
+    priv ends: Vec<u64>
+    priv next: u64 = 0
+    priv seconds: f64 = 0.0
+}
+
+/// Queries in flight; more frames than this cannot be waiting on the encoder.
+const WATCHES: u64 = 16
+
+fn query_of(g: Gpu, kind: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let d = words([kind, 0])
+    let out: u64 = 0
+    let result = Com.o1(method(g.device, 24), g.device, d, mut out)
+    Kernel.free(d)
+    check(result, "time the graphics card")?
+    out
+}
+
+pub fn Stopwatch.new(gpu: Gpu) -> Stopwatch needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let timestamp: u32 = 2
+    let disjoint: u32 = 3
+    let s = Stopwatch { gpu, whole: [], starts: [], ends: [] }
+    for _ in 0..WATCHES {
+        s.whole.push(query_of(gpu, disjoint)?)
+        s.starts.push(query_of(gpu, timestamp)?)
+        s.ends.push(query_of(gpu, timestamp)?)
+    }
+    s
+}
+
+fn Stopwatch.answer(s: Stopwatch, query: u64, size: u64, out: u64) -> bool needs { Com, Kernel, std.Unsafe } {
+    let context = s.gpu.context
+    for _ in 0..2000u64 {
+        let result = Com.i4(method(context, 29), context, query, out, size, 0)
+        if result == 0 { return true }
+        if result < 0 { return false }
+        Kernel.sleep(1)
+    }
+    false
+}
+
+fn Stopwatch.collect(mut s: Stopwatch, i: u64) needs { Com, Kernel, std.Unsafe } {
+    let out = block(16)
+    defer Kernel.free(out)
+    if !s.answer(s.whole[i], 16, out) { return }
+    let frequency = peek64(out)
+    let broken = peek32(out + 8) != 0
+    if !s.answer(s.starts[i], 8, out) { return }
+    let from = peek64(out)
+    if !s.answer(s.ends[i], 8, out) { return }
+    let to = peek64(out)
+    if !broken && frequency > 0 && to >= from { s.seconds += (to - from).to_f64() / frequency.to_f64() }
+}
+
+pub fn Stopwatch.start(mut s: Stopwatch) needs { Com, Kernel, std.Unsafe } {
+    let i = s.next % WATCHES
+    if s.next >= WATCHES { s.collect(i) }
+    let context = s.gpu.context
+    let _ = Com.i1(method(context, 27), context, s.whole[i])
+    let _ = Com.i1(method(context, 28), context, s.starts[i])
+}
+
+pub fn Stopwatch.stop(mut s: Stopwatch) needs { Com, std.Unsafe } {
+    let i = s.next % WATCHES
+    let context = s.gpu.context
+    let _ = Com.i1(method(context, 28), context, s.ends[i])
+    let _ = Com.i1(method(context, 28), context, s.whole[i])
+    s.next += 1
+}
+
+/// The seconds of every interval timed. Call it once, after the last `stop`.
+pub fn Stopwatch.total(mut s: Stopwatch) -> f64 needs { Com, Kernel, std.Unsafe } {
+    let waiting = std.num.min<u64>(s.next, WATCHES)
+    for k in 0..waiting { s.collect((s.next - waiting + k) % WATCHES) }
+    s.seconds
+}
+
+pub fn Stopwatch.close(s: Stopwatch) needs { Com, std.Unsafe } {
+    for q in s.whole { release(q) }
+    for q in s.starts { release(q) }
+    for q in s.ends { release(q) }
+}

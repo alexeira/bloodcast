@@ -1,0 +1,90 @@
+/// PNG files, read and written by the Windows Imaging Component.
+namespace bloodcast.win
+
+const PNG: str = "1b7cfaf4-713f-473c-bbcd-6137425faeaf"
+const PREMULTIPLIED_RGBA: str = "3cc4a650-a527-4d37-a916-3142c7ebedba"
+/// Straight alpha, as a PNG stores it.
+pub const BGRA_PIXELS: str = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
+pub const BGR_PIXELS: str = "6fddc324-4e03-4bfe-b185-3d77768dc90c"
+
+fn imaging() -> u64 needs { Dx, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = Dx.initialize_runtime(1)
+    let class = guid("cacaf262-9370-4615-a13b-9f5539da4c0a")
+    let interface = guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70")
+    let factory: u64 = 0
+    let result = Dx.create_instance(class, 0, 1, interface, mut factory)
+    Kernel.free(class)
+    Kernel.free(interface)
+    check(result, "start the imaging system")?
+    factory
+}
+
+/// The picture at `path` as premultiplied RGBA, which the caller frees, with its width and height.
+pub fn read_png(path: str) -> (u64, u64, u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let factory = imaging()?
+    defer release(factory)
+    let file = wide(path)
+    defer Kernel.free(file)
+    let decoder: u64 = 0
+    let read_access: u64 = 0x8000_0000
+    check(Com.o4(method(factory, 3), factory, file, 0, read_access, 0, mut decoder), "read $path")?
+    defer release(decoder)
+    let frame: u64 = 0
+    check(Com.o1(method(decoder, 13), decoder, 0, mut frame), "read $path")?
+    defer release(frame)
+    let converter: u64 = 0
+    check(Com.o0(method(factory, 10), factory, mut converter), "read $path")?
+    defer release(converter)
+    let format = guid(PREMULTIPLIED_RGBA)
+    let converting = Com.i5(method(converter, 8), converter, frame, format, 0, 0, 0)
+    Kernel.free(format)
+    check(converting, "read $path")?
+    let size = block(8)
+    let sized = Com.i2(method(converter, 3), converter, size, size + 4)
+    let w = peek32(size).to_u64()
+    let h = peek32(size + 4).to_u64()
+    Kernel.free(size)
+    check(sized, "read $path")?
+    let pixels = Kernel.calloc(w * h, 4)
+    let copied = Com.i4(method(converter, 7), converter, 0, w * 4, w * h * 4, pixels)
+    if copied < 0 { Kernel.free(pixels) }
+    check(copied, "read $path")?
+    (pixels, w, h)
+}
+
+/// Writes `pixels`, rows of `w` pixels in `format`, as a PNG.
+pub fn write_png(path: str, pixels: u64, w: u64, h: u64, format: str, bytes: u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let factory = imaging()?
+    defer release(factory)
+    let stream: u64 = 0
+    check(Com.o0(method(factory, 14), factory, mut stream), "write $path")?
+    defer release(stream)
+    let file = wide(path)
+    defer Kernel.free(file)
+    let write_access: u64 = 0x4000_0000
+    check(Com.i2(method(stream, 15), stream, file, write_access), "write $path")?
+    let container = guid(PNG)
+    let encoder: u64 = 0
+    let made = Com.o2(method(factory, 8), factory, container, 0, mut encoder)
+    Kernel.free(container)
+    check(made, "write $path")?
+    defer release(encoder)
+    let no_cache: u64 = 2
+    check(Com.i2(method(encoder, 3), encoder, stream, no_cache), "write $path")?
+    let out = block(16)
+    defer Kernel.free(out)
+    check(Com.i2(method(encoder, 10), encoder, out, out + 8), "write $path")?
+    let frame = peek64(out)
+    let options = peek64(out + 8)
+    defer release(frame)
+    defer release(options)
+    check(Com.i1(method(frame, 3), frame, options), "write $path")?
+    check(Com.i2(method(frame, 4), frame, w, h), "write $path")?
+    let wanted = guid(format)
+    let chosen = Com.i1(method(frame, 6), frame, wanted)
+    Kernel.free(wanted)
+    check(chosen, "write $path")?
+    check(Com.i4(method(frame, 10), frame, h, w * bytes, w * h * bytes, pixels), "write $path")?
+    check(Com.i0(method(frame, 12), frame), "write $path")?
+    check(Com.i0(method(encoder, 11), encoder), "write $path")?
+}

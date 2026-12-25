@@ -1,0 +1,124 @@
+/// Reads decoded frames of a recording in order, from any starting point. They never leave the graphics card.
+namespace bloodcast.win
+
+const FIRST_VIDEO: u64 = 0xFFFF_FFFC
+const END_OF_STREAM: u32 = 0x2
+const D3D_MANAGER: str = "EC822DA2-E1E9-4B29-A0D8-563C719F5269"
+const HARDWARE_TRANSFORMS: str = "A634A91C-822B-41B9-A494-4DE4643612B0"
+
+@derive(Copy)
+struct Shot { sample: u64, t: f64 }
+
+pub struct Reader {
+    priv gpu: Gpu
+    priv reader: u64
+    /// The frame on screen, copied out of the decoder's pool.
+    priv own: Planes
+    priv w: u64
+    priv h: u64
+    priv shown: bool = false
+    priv ahead: Option<Shot> = .None
+}
+
+/// Opens the movie in `dir`, whose picture is `w` by `h`, to be read from `from` seconds on.
+pub fn Reader.open(gpu: Gpu, dir: str, w: u64, h: u64, from: f64) -> Reader needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let path = "$dir/${bloodcast.MOVIE}"
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 2), "read the recording")?
+    defer release(options)
+    set_unknown(options, D3D_MANAGER, gpu.manager)?
+    set_u32(options, HARDWARE_TRANSFORMS, 1)?
+    let url = wide(path)
+    defer Kernel.free(url)
+    let reader: u64 = 0
+    check(Mf.source_reader(url, options, mut reader), "open $path")?
+    let kind = video_type(NV12_VIDEO)?
+    let result = Com.i3(method(reader, 7), reader, FIRST_VIDEO, 0, kind)
+    release(kind)
+    check(result, "decode $path (an HEVC recording needs the HEVC Video Extensions)")?
+    if from > 0.0 {
+        let format = block(16)
+        let position = block(24)
+        let whole_number: u8 = 20
+        poke8(position, whole_number)
+        poke64(position + 8, (from * 10_000_000.0).to_u64())
+        let sought = Com.i2(method(reader, 8), reader, format, position)
+        Kernel.free(format)
+        Kernel.free(position)
+        check(sought, "seek in $path")?
+    }
+    let r = Reader { gpu, reader, own: planes(gpu, w, h)?, w, h }
+    r.ahead = r.pull()?
+    r
+}
+
+fn Reader.pull(r: Reader) -> Option<Shot> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    loop {
+        let out = block(32)
+        let result = Com.i6(method(r.reader, 9), r.reader, FIRST_VIDEO, 0, out, out + 8, out + 16, out + 24)
+        let flags = peek32(out + 8)
+        let at = peek64(out + 16).cast_signed()
+        let sample = peek64(out + 24)
+        Kernel.free(out)
+        check(result, "decode the recording")?
+        if (flags & END_OF_STREAM) != 0 {
+            release(sample)
+            return .None
+        }
+        if sample != 0 { return .Some(Shot { sample, t: at.to_f64() / 10_000_000.0 }) }
+    }
+}
+
+/// Copies the picture of a decoded sample into our own planes.
+fn Reader.keep(r: Reader, sample: u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let (buffer, texture, slice) = texture_of(sample)?
+    let area = words([0, 0, 0, r.w.to_u32(), r.h.to_u32(), 1])
+    Com.copy(method(r.gpu.context, 46), r.gpu.context, r.own.texture, 0, 0, 0, 0, texture, slice, area)
+    Kernel.free(area)
+    release(texture)
+    release(buffer)
+}
+
+/// The frame on screen at `t`, and whether it differs from the last one returned. Time only moves forward.
+pub fn Reader.at(mut r: Reader, t: f64) -> (Option<Planes>, bool) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let newest: u64 = 0
+    while r.ahead is .Some(next) && (next.t <= t + 0.0005 || (!r.shown && newest == 0)) {
+        release(newest)
+        newest = next.sample
+        r.ahead = r.pull()?
+    }
+    let fresh = newest != 0
+    if fresh {
+        r.keep(newest)?
+        release(newest)
+        r.shown = true
+    }
+    let image: Option<Planes> = if r.shown { .Some(r.own) } else { .None }
+    (image, fresh)
+}
+
+pub fn Reader.close(r: Reader) needs { Com, std.Unsafe } {
+    if r.ahead is .Some(s) { release(s.sample) }
+    release_planes(r.own)
+    release(r.reader)
+}
+
+/// The first buffer of a sample as the texture and slice behind it. The caller releases both objects.
+pub fn texture_of(sample: u64) -> (u64, u64, u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let buffer: u64 = 0
+    check(Com.o1(method(sample, 40), sample, 0, mut buffer), "read a frame")?
+    let dxgi = query(buffer, "e7174cfa-1c9e-48b1-8866-626226bfc258")?
+    defer release(dxgi)
+    let interface = guid(IID_TEXTURE)
+    let texture: u64 = 0
+    let result = Com.o1(method(dxgi, 3), dxgi, interface, mut texture)
+    Kernel.free(interface)
+    check(result, "read a frame")?
+    let slice: u64 = 0
+    let out = block(4)
+    let indexed = Com.i1(method(dxgi, 4), dxgi, out)
+    slice = peek32(out).to_u64()
+    Kernel.free(out)
+    check(indexed, "read a frame")?
+    (buffer, texture, slice)
+}

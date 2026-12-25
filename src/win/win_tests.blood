@@ -1,0 +1,160 @@
+namespace bloodcast.win
+
+test "a GUID is laid out as Windows reads it" {
+    let bytes = guid_bytes("00112233-4455-6677-8899-aAbBcCdDeEfF")
+    let expected: [u8; 16] = [0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    assert bytes.len() == 16
+    for i in 0..16u64 { assert bytes[i] == expected[i] }
+}
+
+test "the counter turns into its units without overflowing after weeks of uptime" {
+    assert scaled(10_000_000, 10_000_000, 10_000_000) == 10_000_000
+    assert scaled(3_000_000 * 3_000_000 + 1_500_000, 3_000_000, 10_000_000) == 30_000_005_000_000
+    assert scaled(10_000_000 * 3_000_000 + 1, 10_000_000, 1_000_000_000) == 3_000_000_000_000_100
+}
+
+test "a recording is named after the local time, padded" {
+    assert stamp(2026, 3, 4, 5, 6, 7) == "2026-03-04 05.06.07"
+    assert stamp(2026, 12, 24, 16, 50, 12) == "2026-12-24 16.50.12"
+}
+
+test "a window is called after its program" {
+    assert program_name("C:\\Program Files\\Google\\Chrome\\chrome.exe") == "chrome"
+    assert program_name("D:\\Tools\\RENDER.EXE") == "RENDER"
+    assert program_name("") == ""
+}
+
+test "only the windows a person would name are offered" {
+    assert ordinary(0, "Chrome_WidgetWin_1", "Inbox")
+    assert !ordinary(0, "Chrome_WidgetWin_1", "")
+    assert !ordinary(0x80, "Overlay", "Overlay")
+    assert ordinary(0x0004_0080, "Palette", "Tools")
+    assert !ordinary(0, "Progman", "Program Manager")
+    assert !ordinary(0, "Shell_TrayWnd", "Taskbar")
+}
+
+test "a source's id gives back the handle it came from" {
+    for handle in [0x10001u64, 0x7FFF_FFF0, 0xFFFF_FFFF_8001_0004] { assert handle_of(id_of(handle)) == handle }
+}
+
+test "a 60 fps source jittering on a 165 Hz display loses no frame" {
+    let due: i64 = 0
+    let refresh: i64 = 60_606
+    for n in 0..600i64 {
+        let first_composition_after_paint = (n * 166_667 + refresh - 1) / refresh * refresh
+        assert take_frame(mut due, first_composition_after_paint)
+    }
+}
+
+test "a 165 Hz source is cut to 60 a second" {
+    let due: i64 = 0
+    let taken: u64 = 0
+    for n in 0..1650i64 {
+        if take_frame(mut due, n * 60_606) { taken += 1 }
+    }
+    assert taken >= 599 && taken <= 601
+}
+
+test "a frame after a long pause is taken once, not as a burst" {
+    let due: i64 = 0
+    assert take_frame(mut due, 0)
+    assert take_frame(mut due, 50_000_000)
+    assert !take_frame(mut due, 50_010_000)
+}
+
+test "a picture that stops is one the encoder had no room for, not one at rest" {
+    let h = Holes {}
+    h.show(0)
+    h.show(50_000_000)
+    assert h.lasts == 0
+    h.miss()
+    h.miss()
+    h.show(53_000_000)
+    h.show(90_000_000)
+    assert h.at == 50_000_000 && h.lasts == 3_000_000
+    h.miss()
+    h.show(91_000_000)
+    assert h.at == 50_000_000 && h.lasts == 3_000_000
+}
+
+test "a held button clicks once, and a click shorter than a poll still counts" {
+    let b = Button {}
+    let up: i16 = 0
+    let down: i16 = -32768
+    let clicked_since: i16 = 1
+    assert !b.pressed(up)
+    assert b.pressed(down)
+    assert !b.pressed(down)
+    assert !b.pressed(up)
+    assert b.pressed(clicked_since)
+    assert !b.pressed(up)
+    assert b.pressed(-32767i16)
+    assert !b.pressed(clicked_since)
+}
+
+test "a pause in the pointer's movement is kept as its two ends" {
+    let points: Vec<Point> = []
+    note_point(mut points, 0, 0.5, 0.5)
+    note_point(mut points, 83_333, 0.5, 0.5)
+    note_point(mut points, 166_666, 0.6, 0.5)
+    assert points.len() == 2
+    note_point(mut points, 10_000_000, 0.7, 0.5)
+    assert points.len() == 4
+    assert points[2] == Point { ticks: 9_920_000, x: 0.6, y: 0.5 }
+    assert points[3] == Point { ticks: 10_000_000, x: 0.7, y: 0.5 }
+}
+
+test "pointer times are counted from the first frame and end with the movie" {
+    let at: Vec<Point> = [Point { ticks: 5_000_000, x: 0.1, y: 0.2 }, Point { ticks: 25_000_000, x: 0.3, y: 0.4 }, Point { ticks: 200_000_000, x: 0.5, y: 0.6 }]
+    let out = samples(at, 15_000_000, 10.0)
+    assert out == [bloodcast.Sample { t: -1.0, x: 0.1, y: 0.2 }, bloodcast.Sample { t: 1.0, x: 0.3, y: 0.4 }]
+}
+
+test "a pointer's transparency is what shows through it" {
+    assert straight_alpha(0x0000_0000, 0x00FF_FFFF) == 0
+    assert straight_alpha(0x0010_2030, 0x0010_2030) == 0xFF10_2030
+    assert straight_alpha(0x0000_0000, 0x007F_7F7F) == 0x8000_0000
+    assert straight_alpha(0x0080_8080, 0x00FF_FFFF) == 0x80FF_FFFF
+    // Inverting pixels, as in an old text cursor, are white over black and black over white.
+    assert straight_alpha(0x00FF_FFFF, 0x0000_0000) == 0xFF00_0000
+}
+
+test "rendered frames are timed without drift" {
+    assert frame_ticks(0, 60) == 0
+    assert frame_ticks(60, 60) == 10_000_000
+    assert frame_ticks(216_000, 60) == 36_000_000_000
+}
+
+test "a loop that comes back too late says what the capture's pool dropped" {
+    let frame: i64 = 166_667
+    let h = Holes {}
+    h.look(frame)
+    assert h.show(frame) == 0
+    h.look(2 * frame)
+    h.look(33 * frame)
+    // Three frames waited in the pool, then the next one is fresh.
+    assert h.show(2 * frame) == 0 && h.show(3 * frame) == 0 && h.show(4 * frame) == 0
+    assert h.lasts == 0
+    assert h.show(33 * frame) == 28
+    assert h.at == 4 * frame && h.lasts == 29 * frame
+    h.look(34 * frame)
+    assert h.show(90 * frame) == 0
+}
+
+test "a late loop over a picture at rest counts no more than the time it was away" {
+    let frame: i64 = 166_667
+    let h = Holes {}
+    h.look(frame)
+    assert h.show(frame) == 0
+    h.look(7 * frame)
+    assert h.show(600 * frame) == 5
+    assert h.lasts == 6 * frame
+}
+
+test "a larger pointer image that only repeats pixels is told from a sharper one" {
+    let blocks: Vec<u32> = [1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]
+    assert only_enlarged(blocks, 4, 2)
+    let detail = blocks.clone()
+    detail[5] = 9
+    assert !only_enlarged(detail, 4, 2)
+}

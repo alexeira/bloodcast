@@ -1,0 +1,166 @@
+/// The pointer while recording: where it is, what it looks like and when a button goes down.
+///
+/// Everything is polled, as on the Mac. A low-level mouse hook would hold up every pointer event
+/// of the system until it answered.
+namespace bloodcast.win
+
+const MAX_SHAPES: u64 = 24
+const SHOWING: u32 = 1
+
+/// A pointer image: its handle, its size and hot spot in points, and its straight-alpha BGRA pixels.
+@derive(Copy)
+pub struct Picture {
+    pub handle: u64
+    pub look: bloodcast.Cursor
+    pub pixels: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// A place the pointer was, as fractions of what is recorded.
+@derive(Copy, Eq, Show)
+pub struct Point { pub ticks: i64, pub x: f64, pub y: f64 }
+
+pub struct Button { pub down: bool = false }
+
+/// Whether one read of `GetAsyncKeyState` brings a new press. The high bit says the button is down,
+/// the low one that it was pressed since the last read, which is all a click shorter than a poll leaves.
+pub fn Button.pressed(mut b: Button, state: i16) -> bool {
+    let down = state < 0
+    let since = (state & 1) != 0
+    let pressed = !b.down && (down || since)
+    b.down = down
+    pressed
+}
+
+/// Adds where the pointer is when that changed. A pause is stored as its two ends, or playback would drift through it.
+pub fn note_point(mut points: Vec<Point>, ticks: i64, x: f64, y: f64) {
+    if points.len() > 0 {
+        let last = points[points.len() - 1]
+        if x == last.x && y == last.y { return }
+        if ticks - last.ticks > 200_000 { points.push(Point { ticks: ticks - 80_000, x: last.x, y: last.y }) }
+    }
+    points.push(Point { ticks, x, y })
+}
+
+/// The points up to `duration` seconds, timed from `start`.
+pub fn samples(points: Vec<Point>, start: i64, duration: f64) -> Vec<bloodcast.Sample> {
+    let out: Vec<bloodcast.Sample> = []
+    for p in points {
+        let t = (p.ticks - start).to_f64() / 10_000_000.0
+        if t <= duration { out.push(bloodcast.Sample { t, x: p.x, y: p.y }) }
+    }
+    out
+}
+
+/// What a pixel is, from how it came out over black and over white. A pixel that inverts
+/// what is under it becomes black.
+pub fn straight_alpha(on_black: u32, on_white: u32) -> u32 {
+    let black_green = (on_black >> 8) & 255
+    let white_green = (on_white >> 8) & 255
+    if white_green < black_green { return 0xFF00_0000 }
+    let alpha = 255 - (white_green - black_green)
+    if alpha == 0 { return 0 }
+    let out = alpha << 24
+    for shift in [0u32, 8, 16] {
+        out |= std.num.min<u32>(255, (((on_black >> shift) & 255) * 255 + alpha / 2) / alpha) << shift
+    }
+    out
+}
+
+/// The size and hot spot of a cursor, in its own pixels.
+fn measure(cursor: u64) -> Option<(u64, u64, u64, u64)> needs { User, Gdi, Kernel, std.Unsafe } {
+    let info = block(32)
+    defer Kernel.free(info)
+    if User.icon_info(cursor, info) == 0 { return .None }
+    let hot_x = peek32(info + 4).to_u64()
+    let hot_y = peek32(info + 8).to_u64()
+    let mask = peek64(info + 16)
+    let color = peek64(info + 24)
+    let bitmap = block(32)
+    defer Kernel.free(bitmap)
+    let read = Gdi.object_info(if color != 0 { color } else { mask }, 32, bitmap)
+    let w = peek32(bitmap + 4).to_u64()
+    // Without colours the mask holds two images, one above the other.
+    let h = peek32(bitmap + 8).to_u64() / if color != 0 { 1 } else { 2 }
+    let _ = Gdi.delete(mask)
+    if color != 0 {
+        let _ = Gdi.delete(color)
+    }
+    if read == 0 || w == 0 || h == 0 || w > 512 || h > 512 { return .None }
+    .Some((w, h, hot_x, hot_y))
+}
+
+/// Draws a cursor as straight-alpha BGRA pixels.
+fn draw(cursor: u64, w: u64, h: u64) -> Option<Vec<u32>> needs { User, Gdi, Kernel, std.Unsafe } {
+    let dc = Gdi.memory_dc(0)
+    defer { let _ = Gdi.delete_dc(dc) }
+    let header = words([40, w.to_u32(), 0u32.wrapping_sub(h.to_u32()), 0x0020_0001, 0, 0, 0, 0, 0, 0])
+    defer Kernel.free(header)
+    let bits: u64 = 0
+    let bitmap = Gdi.dib(dc, header, 0, mut bits, 0, 0)
+    if bitmap == 0 { return .None }
+    let previous = Gdi.select(dc, bitmap)
+    defer {
+        let _ = Gdi.select(dc, previous)
+        let _ = Gdi.delete(bitmap)
+    }
+    let normal: u32 = 3
+    for i in 0..w * h { poke32(bits + i * 4, 0) }
+    if User.draw_icon(dc, 0, 0, cursor, w.to_u32().cast_signed(), h.to_u32().cast_signed(), 0, 0, normal) == 0 { return .None }
+    let over_black: Vec<u32> = [peek32(bits + i * 4) for i in 0..w * h]
+    for i in 0..w * h { poke32(bits + i * 4, 0x00FF_FFFF) }
+    if User.draw_icon(dc, 0, 0, cursor, w.to_u32().cast_signed(), h.to_u32().cast_signed(), 0, 0, normal) == 0 { return .None }
+    .Some([straight_alpha(over_black[i], peek32(bits + i * 4)) for i in 0..w * h])
+}
+
+/// Whether every `k` by `k` square of a picture `w` wide is one colour: an enlargement that added
+/// nothing, which would look blockier in the movie than the small image drawn smoothly.
+pub fn only_enlarged(pixels: Vec<u32>, w: u64, k: u64) -> bool {
+    for i in 0..pixels.len() {
+        let (x, y) = (i % w, i / w)
+        if pixels[i] != pixels[(y - y % k) * w + (x - x % k)] { return false }
+    }
+    true
+}
+
+/// The sharpest picture there is of `cursor`, on a display of `scale` pixels per point.
+fn picture_of(cursor: u64, scale: f64) -> Option<Picture> needs { User, Gdi, Kernel, std.Unsafe } {
+    let (w, h, hot_x, hot_y) = measure(cursor) ?? return .None
+    let pixels = draw(cursor, w, h) ?? return .None
+    let (pw, ph) = (w, h)
+    let image_cursor: u32 = 2
+    let from_resource: u32 = 0x4000
+    let larger = User.copy_image(cursor, image_cursor, (w * 4).to_u32().cast_signed(), (h * 4).to_u32().cast_signed(), from_resource)
+    if larger != 0 {
+        if measure(larger) is .Some(big) && big.0 == w * 4 && big.1 == h * 4 {
+            if draw(larger, big.0, big.1) is .Some(sharper) && !only_enlarged(sharper, big.0, 4) {
+                pixels = sharper.clone()
+                pw = big.0
+                ph = big.1
+            }
+        }
+        let _ = User.destroy_cursor(larger)
+    }
+    let kept = Kernel.calloc(pw * ph, 4)
+    for i in 0..pw * ph { poke32(kept + i * 4, pixels[i]) }
+    let look = bloodcast.Cursor { w: w.to_f64() / scale, h: h.to_f64() / scale, hot_x: hot_x.to_f64() / scale, hot_y: hot_y.to_f64() / scale }
+    .Some(Picture { handle: cursor, look, pixels: kept, w: pw, h: ph })
+}
+
+/// Notes which pointer image is showing, taking its picture when it is new.
+pub fn note_shape(mut shapes: Vec<Picture>, mut looks: Vec<bloodcast.CursorChange>, at: f64, scale: f64) needs { User, Gdi, Kernel, std.Unsafe } {
+    let info = block(24)
+    defer Kernel.free(info)
+    poke32(info, 24)
+    if User.cursor_info(info) == 0 || (peek32(info + 4) & SHOWING) == 0 { return }
+    let cursor = peek64(info + 8)
+    let found = shapes.len()
+    for i in 0..shapes.len() { if shapes[i].handle == cursor { found = i } }
+    if found == shapes.len() {
+        if found == MAX_SHAPES { return }
+        shapes.push(picture_of(cursor, scale) ?? return)
+    }
+    if looks.len() > 0 && looks[looks.len() - 1].cursor == found { return }
+    looks.push(bloodcast.CursorChange { t: at, cursor: found })
+}
