@@ -1,0 +1,35 @@
+namespace bloodcast
+
+/// A `cast.json` as it was written before it stated its format and could list tracks.
+const WITHOUT_TRACKS: str = r##"{"take":{"name":"Safari","w":946,"h":1028,"scale":2.0,"duration":16.5,"frames":923,"dropped":1,"samples":[{"t":0.5,"x":0.25,"y":0.75}],"clicks":[{"t":1.5,"x":0.5,"y":0.25}],"cursors":[{"w":28.0,"h":40.0,"hot_x":5.0,"hot_y":5.0}],"looks":[{"t":0.01,"cursor":0}]},"zooms":[{"start":1.0,"end":4.5,"scale":2.0,"manual":true,"x":0.25,"y":0.75}],"look":{"background":2,"shape":"Tall","padding":0.07,"radius":0.016,"shadow":0.8,"cursor":1.7,"blur":1.0,"splash":false},"from":0.5,"to":15.0}"##
+
+test "a cast saved before tracks still loads, with everything it had" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/a.cast")?
+        assert p.version == 1 && p.tracks.len() == 0
+        assert p.take.name == "Safari" && p.take.frames == 923 && p.take.dropped == 1
+        assert p.take.samples == [Sample { t: 0.5, x: 0.25, y: 0.75 }] && p.take.clicks == [Sample { t: 1.5, x: 0.5, y: 0.25 }]
+        assert p.take.cursors.len() == 1 && p.take.looks.len() == 1
+        assert p.zooms == [Zoom { start: 1.0, end: 4.5, scale: 2.0, manual: true, x: 0.25, y: 0.75 }]
+        assert p.look.shape == .Tall && p.look.background == 2 && !p.look.splash
+        assert p.from == 0.5 && p.to == 15.0
+    }
+}
+
+test "a project with tracks comes back from disk as it was saved" {
+    let p = Project.blank()
+    p.tracks = [
+        Track { kind: .SystemAudio, file: "system.m4a" }
+        Track { kind: .Microphone, file: "mic.m4a", offset: 0.125, gain: 1.5 }
+        Track { kind: .Camera, file: "camera.mp4", offset: -0.25, enabled: false }
+    ]
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        p.save("/a.cast")?
+        let q = Project.load("/a.cast")?
+        assert q.version == 1 && q.tracks == p.tracks
+        assert std.json.encode(q) == std.json.encode(p)
+    }
+}
