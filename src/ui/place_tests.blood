@@ -1,0 +1,293 @@
+namespace bloodcast
+
+fn main_screen() -> Spot { Spot { w: 1440.0, h: 900.0 } }
+fn side_screen() -> Spot { Spot { x: 1440.0, y: -200.0, w: 1920.0, h: 1080.0 } }
+fn two_screens() -> Vec<Screenful> { [Screenful { id: 1, spot: main_screen() }, Screenful { id: 2, spot: side_screen() }] }
+
+fn standing() -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, touring: true }
+    s.screens = two_screens()
+    s.carry.displays = two_screens()
+    s.carry.zooms = [1.0, 1.0]
+    s
+}
+
+fn close_to(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+fn middle_x(a: Spot) -> f64 { a.x + a.w / 2.0 }
+/// The middle of the resting row, which is at the foot of a bar that grew upwards and at the head of one that grew down.
+fn row_middle(s: State) -> f64 {
+    let w = s.bar_window()
+    if s.bar_grows_down() { w.y + 30.0 } else { w.y + w.h - 30.0 }
+}
+
+fn whole_on(a: Spot, d: Spot) -> bool { a.x >= d.x - 0.001 && a.x + a.w <= d.x + d.w + 0.001 && a.y >= d.y + MENU_ROOM - 0.001 && a.y + a.h <= d.y + d.h + 0.001 }
+
+fn overlap(a: Spot, b: Spot) -> bool { a.x < b.x + b.w - 0.001 && b.x < a.x + a.w - 0.001 && a.y < b.y + b.h - 0.001 && b.y < a.y + a.h - 0.001 }
+
+test "the bar and what opens from it are whole on every display, wherever they are wanted" (seed: u64, mut random: std.Tape) {
+    let d = Spot { x: random.pick(8000).to_f64() - 4000.0, y: random.pick(4000).to_f64() - 2000.0, w: 1024.0 + random.pick(4000).to_f64(), h: 700.0 + random.pick(1600).to_f64() }
+    let wide = 300.0 + random.pick(600).to_f64()
+    let high = 60.0 + random.pick(560).to_f64()
+    let x = d.x - 500.0 + random.pick((d.w + 1000.0).to_u64()).to_f64()
+    let y = d.y - 500.0 + random.pick((d.h + 1000.0).to_u64()).to_f64()
+    let bar = bar_spot(d, wide, high, 60.0, x, y)
+    assert whole_on(bar, d) && bar.w == wide && bar.h == high
+    let low = 60.0 + random.pick(160).to_f64()
+    let rest = bar_spot(d, wide, low, 60.0, x, y)
+    let strip = opened_from(d, rest, 882.0, 153.0, middle_x(rest) - 441.0, 12.0)
+    let menu = opened_from(d, rest, 270.0, 166.0, rest.x + 200.0, 2.0)
+    assert whole_on(strip, d) && whole_on(menu, d)
+    assert !overlap(strip, rest) && !overlap(menu, rest)
+}
+
+test "a resting bar is where it always was" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        let w = s.bar_window()
+        assert w == Spot { x: 720.0 - s.bar_width().to_f64() / 2.0, y: 900.0 - 96.0 - 60.0, w: s.bar_width().to_f64(), h: 60.0 }
+        s.tray = true
+        let tall = s.bar_window()
+        assert tall.y + tall.h == 900.0 - 96.0 && tall.h == s.bar_height().to_f64()
+    } }
+}
+
+test "the bar grows upwards from the lower half of its display and downwards from the upper one, its row staying" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        for (y, down) in [(0.8f64, false), (0.2, true)] {
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y })
+            s.tray = false
+            let resting = s.bar_window()
+            s.tray = true
+            let open = s.bar_window()
+            assert s.bar_grows_down() == down && open.h > resting.h && close_to(row_middle(s), y * 900.0)
+            assert if down { open.y == resting.y } else { close_to(open.y + open.h, resting.y + resting.h) }
+        }
+    } }
+}
+
+test "the window pictures and the settings open above the bar, and below it where there is no room above" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        s.menu = .Rows
+        for i in 0..6u32 { s.windows.push(Seen { id: i, pid: 0, name: "App", spot: main_screen() }) }
+        let bar = s.bar_window()
+        let strip = s.strip_window()
+        let menu = s.menu_window()
+        assert close_to(strip.y + strip.h + 12.0, bar.y) && close_to(menu.y + menu.h + 2.0, bar.y)
+        assert close_to(menu.x + menu.w, bar.x + s.gear_right().to_f64())
+        s.settings.bar = .Some(BarPlace { display: 1, x: 0.0, y: 0.0 })
+        let top = s.bar_window()
+        assert top.x == 0.0 && top.y == MENU_ROOM
+        assert close_to(s.strip_window().y, top.y + top.h + 12.0) && close_to(s.menu_window().y, top.y + top.h + 2.0)
+        assert s.strip_window().x == 0.0 && s.menu_window().x >= 0.0
+    } }
+}
+
+test "a drag near the middle of a display is drawn to it, and no further out" {
+    let d = side_screen()
+    let middle = d.x + d.w / 2.0
+    for off in [-12.0f64, -5.0, 0.0, 11.9, 12.0] { assert dragged_bar(d, 600.0, 60.0, middle + off, 400.0).0 == middle }
+    for off in [-40.0f64, -12.5, 12.5, 200.0] { assert dragged_bar(d, 600.0, 60.0, middle + off, 400.0).0 == middle + off }
+    assert dragged_bar(d, 600.0, 60.0, 100.0, d.y).1 == d.y + MENU_ROOM + 30.0
+    assert dragged_bar(d, 600.0, 60.0, 100.0, d.y + d.h / 2.0 + 3.0).1 == d.y + d.h / 2.0 + 3.0
+}
+
+test "a held bar follows the pointer one to one onto any display, and is written down when let go" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = standing()?
+            s.settings_file = "/h/settings.json"
+            let from = s.bar_window()
+            s.grab_bar(from.x + 16.0, from.y + 30.0)
+            assert s.carry.hand is .Some(_) && s.shown(true, false) == .Closed && s.lively()
+            s.carry_bar(from.x + 16.0 - 100.0, from.y + 30.0 - 200.0)
+            let moved = s.bar_window()
+            assert close_to(moved.x, from.x - 100.0) && close_to(moved.y, from.y - 200.0)
+            assert Settings.load("/h/settings.json").bar is .None
+            s.carry_bar(2500.0 - s.bar_width().to_f64() / 2.0 + 16.0, 100.0)
+            let over = s.bar_window()
+            assert close_to(middle_x(over), 2500.0) && close_to(over.y + 30.0, 100.0)
+            assert (if s.settings.bar is .Some(p) { p.display } else { 0 }) == 2
+            s.drop_bar()
+            assert s.carry.hand is .None && !s.lively()
+            assert Settings.load("/h/settings.json").bar == s.settings.bar
+            s.carry_bar(0.0, 0.0)
+            assert s.bar_window() == over
+        }
+    } }
+}
+
+test "a bar dragged off a display stays whole on it" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        let from = s.bar_window()
+        s.grab_bar(from.x + 16.0, from.y + 30.0)
+        for (x, y) in [(-9000.0f64, -9000.0f64), (-9000.0, 9000.0), (600.0, 9000.0), (9000.0, -9000.0), (9000.0, 9000.0), (600.0, -9000.0)] {
+            s.carry_bar(x, y)
+            let w = s.bar_window()
+            assert whole_on(w, main_screen()) || whole_on(w, side_screen())
+        }
+    } }
+}
+
+test "dragging either bar moves both, centred on the same point" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        s.screen = .Recording
+        let from = s.bar_window()
+        assert from.w == hud_width().to_f64() && middle_x(from) == 720.0 && from.y == 900.0 - 96.0 - 60.0
+        s.grab_bar(from.x + 16.0, from.y + 30.0)
+        s.carry_bar(from.x + 16.0 - 150.0, from.y + 30.0 - 500.0)
+        let hud = s.bar_window()
+        s.screen = .Home
+        let bar = s.bar_window()
+        assert close_to(middle_x(bar), middle_x(hud)) && close_to(bar.y, hud.y) && close_to(middle_x(hud), 570.0)
+    } }
+}
+
+test "a double click on the grip sends the bar back, and a press soon after a drag does not" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = standing()?
+            s.settings_file = "/h/settings.json"
+            let from = s.bar_window()
+            s.touch_bar(.Down, 16.0, 30.0, true, false)
+            s.touch_bar(.Move, -84.0, -270.0, true, false)
+            s.touch_bar(.Up, -84.0, -270.0, true, false)
+            let left = s.settings.bar
+            assert left is .Some(_) && s.bar_window() != from
+            s.touch_bar(.Down, 16.0, 30.0, true, true)
+            assert s.settings.bar == left && s.carry.hand is .Some(_)
+            s.touch_bar(.Up, 16.0, 30.0, true, false)
+            s.touch_bar(.Down, 16.0, 30.0, false, true)
+            assert s.settings.bar == left
+            s.touch_bar(.Up, 16.0, 30.0, false, false)
+            s.touch_bar(.Down, 16.0, 30.0, true, true)
+            assert s.settings.bar is .None && s.carry.hand is .None && s.bar_window() == from
+            assert Settings.load("/h/settings.json").bar is .None
+        }
+    } }
+}
+
+test "a click on the grip moves nothing, and the pointer is an open hand over it" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = standing()?
+            s.touch_bar(.Move, 16.0, 30.0, true, false)
+            assert s.shown(true, false) == .Open
+            s.touch_bar(.Down, 16.0, 30.0, true, false)
+            assert s.shown(true, false) == .Closed
+            s.touch_bar(.Up, 16.0, 30.0, true, false)
+            assert s.settings.bar is .None
+            s.touch_bar(.Leave, 0.0, 0.0, true, false)
+            assert s.shown(false, false) == .Arrow
+        }
+    } }
+}
+
+test "a place on a display that is gone gives way to the default one, and comes back with it" {
+    let kept: Option<BarPlace> = .Some(BarPlace { display: 2, x: 0.25, y: 0.5 })
+    assert kept_bar(kept, two_screens()) == (1, 1920.0, 340.0)
+    assert kept_bar(kept, [Screenful { id: 1, spot: main_screen() }]) == (0, 720.0, 774.0)
+    assert kept_bar(.None, two_screens()) == (0, 720.0, 774.0)
+}
+
+test "a place keeps its share of a display that changed size, and stays on it" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        s.settings.bar = .Some(BarPlace { display: 2, x: 0.95, y: 0.9 })
+        s.carry.displays = [Screenful { id: 1, spot: main_screen() }, Screenful { id: 2, spot: Spot { x: 1440.0, w: 1280.0, h: 720.0 } }]
+        let w = s.bar_window()
+        assert whole_on(w, s.carry.displays[1].spot) && close_to(w.x + w.w, 1440.0 + 1280.0) && close_to(w.y + 30.0, 648.0)
+    } }
+}
+
+test "a display with its own scaling takes the bar at its own size" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        s.carry.zooms = [1.0, 0.8]
+        s.settings.bar = .Some(BarPlace { display: 2, x: 0.5, y: 0.9 })
+        let w = s.bar_window()
+        assert close_to(w.w, s.bar_width().to_f64() / 0.8) && close_to(w.h, 75.0) && whole_on(w, side_screen())
+    } }
+}
+
+test "the place is saved and loaded, and settings written before it existed still load" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/old.json", std.bytes.of_str("{\"countdown\": 5, \"camera_on\": true}"))?
+        assert Settings.load("/h/old.json") == Settings { countdown: 5, camera_on: true }
+        let s = Settings { bar: .Some(BarPlace { display: 69732928, x: 0.125, y: 0.75 }) }
+        s.save("/h/new.json")?
+        assert Settings.load("/h/new.json") == s
+    }
+}
+
+test "the bar cannot be moved while the welcome runs, which ends at the default place" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = standing()?
+            let from = s.bar_window()
+            s.settings.bar = .Some(BarPlace { display: 2, x: 0.5, y: 0.2 })
+            let kept = s.bar_window()
+            s.welcome = .Some(0.0)
+            s.time = BAR_COMES
+            assert s.bar_window() == from
+            s.touch_bar(.Down, 16.0, 30.0, true, false)
+            s.touch_bar(.Move, -200.0, -300.0, true, false)
+            s.touch_bar(.Down, 16.0, 30.0, true, true)
+            assert s.carry.hand is .None && s.settings.bar is .Some(_) && s.bar_window() == from
+            s.time = WELCOME_ENDS
+            assert s.bar_window() == kept
+        }
+    } }
+}
+
+test "a hand on the bar lets go when the recording bar takes its place" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = standing()?
+            s.grab_bar(100.0, 800.0)
+            s.turn_bar()
+            assert s.carry.hand is .Some(_)
+            s.screen = .Counting
+            s.turn_bar()
+            assert s.carry.hand is .None
+        }
+    } }
+}
+
+/// What the drop and its words cover around where the drop rests.
+fn words_at(x: f64, y: f64) -> Spot { Spot { x: x - DROP_WORDS, y: y - DROP.to_f64() / 2.0, w: 2.0 * DROP_WORDS, h: DROP.to_f64() / 2.0 + DROP_FOOT } }
+
+test "the drop and its words are never under a bar that was moved onto them, and rest as before otherwise" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = standing()?
+        s.pick = .Some(.Display)
+        let spot = main_screen()
+        let (x, y) = s.drop_home(spot)
+        assert (x, y) == (720.0, 424.0)
+        for at in [0.1f64, 0.35, 0.45, 0.5, 0.6, 0.7] {
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y: at })
+            let (x, y) = s.drop_home(spot)
+            assert !overlap(words_at(x, y), s.bar_window())
+            assert y - DROP.to_f64() / 2.0 >= 0.0 && y + DROP_FOOT <= 900.0
+        }
+        s.pick = .Some(.Window)
+        s.windows = [Seen { id: 1, pid: 1, name: "App", spot }]
+        for at in [0.1f64, 0.5, 0.8] {
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y: at })
+            let (x, y) = s.drop_home(spot)
+            assert !overlap(words_at(x, y), s.bar_window()) && !overlap(words_at(x, y), s.strip_window())
+        }
+    } }
+}
+
+test "a window is placed from the top on Windows and from the foot on a Mac" {
+    assert seat_from(false, 10.0, 96.0, 60.0, 900.0) == ui.app.Point { x: 10.0, y: 96.0 }
+    assert seat_from(true, 10.0, 96.0, 60.0, 900.0) == ui.app.Point { x: 10.0, y: 744.0 }
+    let spot = Spot { x: 40.0, y: 744.0, w: 500.0, h: 60.0 }
+    assert origin_of(spot, 900.0) == seat(40.0, 96.0 + 60.0 / 4096.0, 60.0, 900.0)
+}

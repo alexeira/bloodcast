@@ -1,0 +1,266 @@
+/// Where the bar and the recording bar are, what opens from them, and the hand that moves them.
+/// Places are measured as displays are: from the top left of the main one, down.
+namespace bloodcast
+
+/// The room floating things keep under the top of a display, for the menu bar.
+const MENU_ROOM: f64 = 48.0
+/// How near the middle of its display the bar is drawn to it.
+const BAR_SNAP: f64 = 12.0
+const DISPLAY_PATIENCE: f64 = 1.0
+
+/// Where the bar was left: its display, and the middle of its resting row as fractions of it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BarPlace { pub display: u32 = 0, pub x: f64 = 0.5, pub y: f64 = 0.5 }
+
+/// Where the pointer holds a floating thing, from the place of that thing, and where its window was when it took hold.
+@derive(Copy)
+pub struct Hand { pub dx: f64, pub dy: f64, pub from_x: f64, pub from_y: f64 }
+
+pub struct BarCarry {
+    pub displays: Vec<Screenful> = []
+    /// The points of each display's windows for one of the main display.
+    pub zooms: Vec<f64> = []
+    pub read_at: f64 = 0.0
+    pub hand: Option<Hand> = .None
+    /// Whether the hand is on the bar, and not on the recording bar.
+    pub at_home: bool = true
+    /// The last press moved the bar, so another soon after it is no double click.
+    pub moved: bool = false
+    /// The pointer is on the grip.
+    pub over: bool = false
+}
+
+/// The pointer's place on the desktop for a hand: the system's, or in a tour, which has none, what the window saw.
+fn Hand.point(h: Hand, pointer: Option<(f64, f64)>, x: f64, y: f64) -> (f64, f64) { pointer ?? (h.from_x + x, h.from_y + y) }
+
+fn State.pointer_on_desktop(s: State) -> Option<(f64, f64)> needs { Native } { if s.touring { .None } else { pointer_now() } }
+
+/// `v` in `lo..hi`, and `lo` where there is no room.
+fn within(v: f64, lo: f64, hi: f64) -> f64 { std.num.max<f64>(lo, std.num.min<f64>(v, hi)) }
+
+/// The middle of the bar where nobody has moved it.
+pub fn bar_default(main: Spot) -> (f64, f64) {
+    (main.x + main.w / 2.0, main.y + main.h - (BAR_FOOT + BAR_H / 2.0).to_f64())
+}
+
+/// The middle of a resting bar `wide` by `high` wanted at `x`, `y`, held whole on `d` under its menu bar.
+pub fn held_bar(d: Spot, wide: f64, high: f64, x: f64, y: f64) -> (f64, f64) {
+    (within(x, d.x + wide / 2.0, d.x + d.w - wide / 2.0), within(y, d.y + MENU_ROOM + high / 2.0, d.y + d.h - high / 2.0))
+}
+
+/// The middle a bar dragged to `x`, `y` takes.
+pub fn dragged_bar(d: Spot, wide: f64, high: f64, x: f64, y: f64) -> (f64, f64) {
+    let middle = d.x + d.w / 2.0
+    held_bar(d, wide, high, if std.f64.abs(x - middle) <= BAR_SNAP { middle } else { x }, y)
+}
+
+pub fn nearest_display(all: Vec<Screenful>, x: f64, y: f64) -> u64 {
+    let best: u64 = 0
+    let least = std.f64.MAX
+    for i in 0..all.len() {
+        let d = all[i].spot
+        let off = std.f64.hypot(x - within(x, d.x, d.x + d.w), y - within(y, d.y, d.y + d.h))
+        if off < least {
+            least = off
+            best = i
+        }
+    }
+    best
+}
+
+/// The display and the middle of the resting bar: where it was left, or its default place on the main display
+/// when it never was or that display is gone.
+pub fn kept_bar(kept: Option<BarPlace>, all: Vec<Screenful>) -> (u64, f64, f64) {
+    if all.len() == 0 { return (0, 0.0, 0.0) }
+    if kept is .Some(p) {
+        for i in 0..all.len() {
+            let d = all[i].spot
+            if all[i].id == p.display { return (i, d.x + p.x * d.w, d.y + p.y * d.h) }
+        }
+    }
+    let (x, y) = bar_default(all[0].spot)
+    (0, x, y)
+}
+
+pub fn grows_down(d: Spot, y: f64) -> bool { y < d.y + d.h / 2.0 }
+
+/// The window of a bar `high` tall whose resting row, `row` tall, has its middle at `x`, `y`. It grows upwards,
+/// and downwards in the upper half of its display.
+pub fn bar_spot(d: Spot, wide: f64, high: f64, row: f64, x: f64, y: f64) -> Spot {
+    let (cx, cy) = held_bar(d, wide, row, x, y)
+    let top = if grows_down(d, cy) { cy - row / 2.0 } else { cy + row / 2.0 - high }
+    Spot { x: cx - wide / 2.0, y: within(top, d.y + MENU_ROOM, d.y + d.h - high), w: wide, h: high }
+}
+
+/// The window `wide` by `high` that opens from `bar` with its left edge wanted at `x`: `gap` above it,
+/// or below where there is no room above.
+pub fn opened_from(d: Spot, bar: Spot, wide: f64, high: f64, x: f64, gap: f64) -> Spot {
+    let above = bar.y - gap - high
+    let y = if above >= d.y + MENU_ROOM { above } else { bar.y + bar.h + gap }
+    Spot { x: within(x, d.x, d.x + d.w - wide), y: within(y, d.y + MENU_ROOM, d.y + d.h - high), w: wide, h: high }
+}
+
+/// `x`, `y` moved so that what reaches `half` to each side of it, `up` above and `down` below is clear of `cover`.
+pub fn clear_of(d: Spot, cover: Spot, x: f64, y: f64, half: f64, up: f64, down: f64) -> (f64, f64) {
+    if x + half <= cover.x || x - half >= cover.x + cover.w || y + down <= cover.y || y - up >= cover.y + cover.h { return (x, y) }
+    let above = cover.y - down
+    let below = cover.y + cover.h + up
+    let fits_above = above - up >= d.y
+    let fits_below = below + down <= d.y + d.h
+    if fits_above && (!fits_below || y - above <= below - y) { return (x, above) }
+    if fits_below { return (x, below) }
+    let beside = if cover.x - d.x > d.x + d.w - cover.x - cover.w { cover.x - half } else { cover.x + cover.w + half }
+    (within(beside, d.x + half, d.x + d.w - half), y)
+}
+
+fn joined(a: Spot, b: Spot) -> Spot {
+    let (x, y) = (std.num.min<f64>(a.x, b.x), std.num.min<f64>(a.y, b.y))
+    Spot { x, y, w: std.num.max<f64>(a.x + a.w, b.x + b.w) - x, h: std.num.max<f64>(a.y + a.h, b.y + b.h) - y }
+}
+
+/// The origin of one of our windows at `spot`, under a main display `main` high.
+fn origin_of(spot: Spot, main: f64) -> ui.app.Point {
+    // A new height moves the window's foot, so the origin has to differ to be applied again.
+    seat(spot.x.to_f32(), (main - spot.y - spot.h).to_f32() + spot.h.to_f32() / 4096.0, spot.h.to_f32(), main.to_f32())
+}
+
+fn State.read_displays(mut s: State) needs { Native } {
+    s.carry.displays = screens()
+    s.carry.zooms = [display_zoom(d.id) for d in s.carry.displays]
+    s.carry.read_at = s.time
+}
+
+/// Where the bar was left, except during the welcome, whose splash lands on the default place.
+fn State.bar_kept(s: State) -> Option<BarPlace> { if s.welcomed_for() is .Some(_) { .None } else { s.settings.bar } }
+
+/// The display of the bar, its zoom, and the point the bar was left at.
+fn State.bar_point(s: State) -> (Spot, f64, f64, f64) {
+    let (i, x, y) = kept_bar(s.bar_kept(), s.carry.displays)
+    let d = if i < s.carry.displays.len() { s.carry.displays[i].spot } else { Spot {} }
+    (d, s.carry.zooms.get(i) ?? 1.0, x, y)
+}
+
+/// The size of the bar that shows, in its own points.
+fn State.bar_size(s: State) -> (f32, f32) {
+    if s.screen is .Home { (s.bar_width(), s.bar_height()) } else { (hud_width(), HUD_H) }
+}
+
+/// The window of the bar or of the recording bar, in the main display's points.
+pub fn State.bar_window(s: State) -> Spot {
+    let (d, k, x, y) = s.bar_point()
+    let (w, h) = s.bar_size()
+    bar_spot(d, w.to_f64() / k, h.to_f64() / k, BAR_H.to_f64() / k, x, y)
+}
+
+pub fn State.bar_grows_down(s: State) -> bool {
+    let (d, _, _, y) = s.bar_point()
+    grows_down(d, y)
+}
+
+pub fn State.strip_window(s: State) -> Spot {
+    let bar = s.bar_window()
+    let (d, k, _, _) = s.bar_point()
+    let wide = s.strip_width().to_f64() / k
+    opened_from(d, bar, wide, STRIP_H.to_f64() / k, bar.x + (bar.w - wide) / 2.0, 12.0 / k)
+}
+
+pub fn State.menu_window(s: State) -> Spot {
+    let bar = s.bar_window()
+    let (d, k, _, _) = s.bar_point()
+    opened_from(d, bar, MENU_W.to_f64() / k, s.menu_height().to_f64() / k, bar.x + (s.gear_right() - MENU_W).to_f64() / k, 2.0 / k)
+}
+
+/// What a bar that was moved, and the window pictures with it, cover of the desktop.
+fn State.bar_cover(s: State) -> Option<Spot> {
+    if s.bar_kept() is .None || !s.bar_shows() { return .None }
+    let bar = s.bar_window()
+    .Some(if s.strip_shows() { joined(bar, s.strip_window()) } else { bar })
+}
+
+/// The middle of the resting row as it shows.
+fn State.bar_held(s: State) -> (f64, f64) {
+    let (d, k, x, y) = s.bar_point()
+    let (w, _) = s.bar_size()
+    held_bar(d, w.to_f64() / k, BAR_H.to_f64() / k, x, y)
+}
+
+/// Takes hold of the bar that shows with the pointer at `px`, `py` on the desktop.
+pub fn State.grab_bar(mut s: State, px: f64, py: f64) {
+    if s.welcomed_for() is .Some(_) { return }
+    let (x, y) = s.bar_held()
+    let window = s.bar_window()
+    s.carry.hand = .Some(Hand { dx: px - x, dy: py - y, from_x: window.x, from_y: window.y })
+    s.carry.at_home = s.screen is .Home
+    s.carry.moved = false
+}
+
+/// Takes the bar after the pointer, onto whichever display its middle is on.
+pub fn State.carry_bar(mut s: State, px: f64, py: f64) {
+    let .Some(h) = s.carry.hand else { return }
+    let (x, y) = (px - h.dx, py - h.dy)
+    let (at_x, at_y) = s.bar_held()
+    if !s.carry.moved && std.f64.hypot(x - at_x, y - at_y) < 1.0 { return }
+    if s.carry.displays.len() == 0 { return }
+    s.carry.moved = true
+    let i = nearest_display(s.carry.displays, x, y)
+    let d = s.carry.displays[i].spot
+    let k = s.carry.zooms.get(i) ?? 1.0
+    let (wide, _) = s.bar_size()
+    let (cx, cy) = dragged_bar(d, wide.to_f64() / k, BAR_H.to_f64() / k, x, y)
+    s.settings.bar = .Some(BarPlace { display: s.carry.displays[i].id, x: (cx - d.x) / d.w, y: (cy - d.y) / d.h })
+}
+
+pub fn State.drop_bar(mut s: State) needs { std.sys.Fs } {
+    if s.carry.hand is .None { return }
+    s.carry.hand = .None
+    if s.carry.moved { s.keep() }
+}
+
+/// Sends the bar back to its default place, which then follows the main display.
+pub fn State.reset_bar(mut s: State) needs { std.sys.Fs } {
+    if s.welcomed_for() is .Some(_) { return }
+    s.carry.hand = .None
+    s.carry.over = false
+    s.settings.bar = .None
+    s.keep()
+}
+
+/// The pointer touched the grip or an empty part of a bar, at this point of its window.
+pub fn State.touch_bar(mut s: State, touch: Touch, x: f64, y: f64, grip: bool, twice: bool) needs { Native, std.sys.Fs } {
+    match touch {
+        .Down => {
+            if grip && twice && !s.carry.moved {
+                s.reset_bar()
+                return
+            }
+            let window = s.bar_window()
+            let (px, py) = s.pointer_on_desktop() ?? (window.x + x, window.y + y)
+            s.grab_bar(px, py)
+        }
+        .Move => {
+            if grip { s.carry.over = true }
+            if s.carry.hand is .Some(h) {
+                let (px, py) = h.point(s.pointer_on_desktop(), x, y)
+                s.carry_bar(px, py)
+            }
+        }
+        .Up => s.drop_bar()
+        .Leave => {
+            s.drop_bar()
+            s.carry.over = false
+        }
+    }
+}
+
+/// One turn of the bar: the displays are read again now and then, and a held bar follows the hand.
+fn State.turn_bar(mut s: State) needs { Native, std.sys.Fs } {
+    // A hand does not pass from the bar to the recording bar.
+    if s.carry.at_home != (s.screen is .Home) || s.screen is .Edit {
+        s.drop_bar()
+        s.carry.over = false
+        s.carry.at_home = s.screen is .Home
+    }
+    if s.screen is .Edit { return }
+    if !s.touring && s.carry.hand is .None && s.time - s.carry.read_at >= DISPLAY_PATIENCE { s.read_displays() }
+    if s.carry.hand is .Some(_) && s.pointer_on_desktop() is .Some((px, py)) { s.carry_bar(px, py) }
+}
