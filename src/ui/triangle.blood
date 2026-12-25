@@ -1,0 +1,94 @@
+/// The safe triangle of a submenu: it stays open while the pointer travels towards it across other rows.
+/// The triangle's tip is where the pointer was and its base the near edge of the submenu, from top to foot.
+/// Places are in any one measure, down from the top.
+namespace bloodcast
+
+/// How long the pointer rests on a row before the first submenu opens.
+const OPEN_AFTER: f64 = 0.1
+/// How long the pointer may stop or turn away before the row under it takes over.
+const GIVE_UP: f64 = 0.3
+/// The travel that shows a direction: a single step of a mouse has none worth reading.
+const HEADING: f64 = 4.0
+/// What still counts as towards the submenu above its top and below its foot.
+const AIM_SLACK: f64 = 4.0
+
+/// The row of the menu under the pointer, and whether it has a submenu.
+@derive(Copy, Eq, Show)
+pub struct Under { pub row: u64, pub opens: bool }
+
+/// Whether going from `tx`, `ty` to `x`, `y` stays in the triangle that has its tip at the first.
+pub fn towards(tx: f64, ty: f64, x: f64, y: f64, sub: Spot) -> bool {
+    if tx >= sub.x && tx <= sub.x + sub.w { return false }
+    let edge = if tx < sub.x { sub.x } else { sub.x + sub.w }
+    let along = (x - tx) / (edge - tx)
+    if along <= 0.0 || along > 1.0 { return false }
+    y >= ty + (sub.y - AIM_SLACK - ty) * along && y <= ty + (sub.y + sub.h + AIM_SLACK - ty) * along
+}
+
+/// What the pointer on a menu means to do. Which submenu is open belongs to the caller, as a row.
+pub struct Intent {
+    priv tx: f64 = 0.0,
+    priv ty: f64 = 0.0,
+    priv x: f64 = 0.0,
+    priv y: f64 = 0.0,
+    pub over: Option<Under> = .None,
+    priv over_since: f64 = 0.0,
+    /// The pointer is on its way to the submenu, so the rows it crosses wait.
+    pub held: bool = false,
+    priv since: f64 = 0.0,
+}
+
+fn row_of(u: Option<Under>) -> Option<u64> { if u is .Some(u) { .Some(u.row) } else { .None } }
+
+/// The pointer is at `x`, `y` of the menu, over `under`, while `sub` shows.
+pub fn Intent.moved(mut i: Intent, x: f64, y: f64, under: Option<Under>, sub: Option<Spot>, now: f64) {
+    if sub is .Some(sub) {
+        // The tip follows the pointer, except while it holds the triangle and the pointer turns away.
+        if std.f64.hypot(x - i.tx, y - i.ty) >= HEADING {
+            let nearer = towards(i.tx, i.ty, x, y, sub)
+            if nearer {
+                i.held = true
+                i.since = now
+            }
+            if nearer || !i.held {
+                i.tx = x
+                i.ty = y
+            }
+        }
+    } else {
+        i.held = false
+        i.tx = x
+        i.ty = y
+    }
+    if row_of(under) != row_of(i.over) { i.over_since = now }
+    i.over = under
+    i.x = x
+    i.y = y
+}
+
+/// The pointer arrived on the submenu.
+pub fn Intent.reached(mut i: Intent) {
+    i.held = false
+    i.over = .None
+}
+
+/// The pointer is on no row and no submenu.
+pub fn Intent.left(mut i: Intent) { i.over = .None }
+
+/// The row whose submenu shows now, given that `open` did.
+pub fn Intent.settle(mut i: Intent, open: Option<u64>, now: f64) -> Option<u64> {
+    if i.held && now - i.since < GIVE_UP { return open }
+    if i.held {
+        i.held = false
+        i.tx = i.x
+        i.ty = i.y
+    }
+    let .Some(u) = i.over else { return open }
+    if open == .Some(u.row) || open is .None && !(u.opens && now - i.over_since >= OPEN_AFTER) { return open }
+    i.tx = i.x
+    i.ty = i.y
+    if u.opens { .Some(u.row) } else { .None }
+}
+
+/// Whether time alone can still change what shows.
+pub fn Intent.waits(i: Intent, open: Option<u64>) -> bool { i.held || open is .None && i.over is .Some(u) && u.opens }
