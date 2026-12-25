@@ -1,0 +1,274 @@
+/// Every picture the interface shows: drawn on the graphics card at the size shown, read back and
+/// handed to a window as pixels, which is all the toolkit takes on Windows.
+namespace bloodcast.win
+
+const COPIES: u64 = 3
+const DO_NOT_WAIT: u64 = 0x0010_0000
+const STILL_DRAWING: u32 = 0x887A_000A
+/// More zooms and clicks than this do not fit the artery's constants, as on the Mac.
+const MAX_SWELLS: u64 = 64
+const MAX_DRIPS: u64 = 512
+
+/// A picture being drawn and the copies of it on their way to the processor.
+struct Pane {
+    priv target: Image = Image {}
+    priv copies: [u64; 3] = [0; 3]
+    /// The number of the picture each copy holds, or 0 once it has been shown.
+    priv waiting: [u64; 3] = [0; 3]
+    priv sent: u64 = 0
+    priv shown: bool = false
+    priv pixels: buf<u8> = std.buf.new<u8>()
+}
+
+fn Pane.fit(mut p: Pane, gpu: Gpu, w: u64, h: u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if p.target.w == w && p.target.h == h { return }
+    release_image(p.target)
+    for i in 0..COPIES { release(p.copies[i]) }
+    p.target = image(gpu, w, h, RGBA8, true)?
+    for i in 0..COPIES { p.copies[i] = readable(gpu, w, h, RGBA8)? }
+    p.waiting = [0; 3]
+    p.shown = false
+    p.pixels = std.buf.filled<u8>(w * h * 4, 0)
+}
+
+/// Starts the copy of what was just drawn, without waiting for it.
+fn Pane.send(mut p: Pane, gpu: Gpu) needs { Com, std.Unsafe } {
+    p.sent += 1
+    let i = p.sent % COPIES
+    let _ = Com.i2(method(gpu.context, 47), gpu.context, p.copies[i], p.target.texture)
+    let _ = Com.i0(method(gpu.context, 111), gpu.context)
+    p.waiting[i] = p.sent
+}
+
+/// Binds the newest picture that has arrived to `slot` of `w`. While `moving` it may be the one
+/// before the last; otherwise, and the first time, it waits for the last.
+fn Pane.show(mut p: Pane, gpu: Gpu, mut w: ui.Window, slot: u32, moving: bool)
+    needs { Com, Kernel, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    let patient = !moving || !p.shown
+    for age in 0..COPIES {
+        if age >= p.sent { return }
+        let number = p.sent - age
+        let i = number % COPIES
+        if p.waiting[i] != number { continue }
+        let mapped = block(16)
+        defer Kernel.free(mapped)
+        let reading: u64 = 1
+        let result = Com.i5(method(gpu.context, 14), gpu.context, p.copies[i], 0, reading, if patient { 0 } else { DO_NOT_WAIT }, mapped)
+        if result.cast_unsigned() == STILL_DRAWING { continue }
+        check(result, "read a picture back")?
+        let rows = peek64(mapped)
+        let pitch = peek32(mapped + 8).to_u64()
+        let (wide, high) = (p.target.w, p.target.h)
+        for y in 0..high {
+            Kernel.copy_memory(mut std.buf.slice_u8_mut(mut p.pixels, y * wide * 4, (y + 1) * wide * 4), rows + y * pitch, wide * 4)
+        }
+        let _ = Com.i2(method(gpu.context, 15), gpu.context, p.copies[i], 0)
+        for j in 0..COPIES { if p.waiting[j] <= number { p.waiting[j] = 0 } }
+        p.shown = true
+        if ui.ExternalSlot.new(slot) is .Some(s) {
+            let _ = w.upload_external(s, std.buf.slice_u8_mut(mut p.pixels, 0, wide * high * 4), wide, high, .Rgba8)
+        }
+        return
+    }
+}
+
+fn Pane.close(p: Pane) needs { Com, std.Unsafe } {
+    release_image(p.target)
+    for i in 0..COPIES { release(p.copies[i]) }
+}
+
+/// The shaders of the living pictures and the constants they are given.
+@derive(Copy)
+struct Living {
+    vein: u64
+    drop: u64
+    fall: u64
+    vein_values: u64
+    swells: u64
+    drips: u64
+    drop_values: u64
+    fall_values: u64
+}
+
+fn living(gpu: Gpu) -> Living needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    Living {
+        vein: shader(gpu, LIVING, c"draw_vein")?, drop: shader(gpu, LIVING, c"draw_drop")?, fall: shader(gpu, LIVING, c"draw_fall")?
+        vein_values: constants(gpu, std.mem.size_of<bloodcast.Vein>())?
+        swells: constants(gpu, MAX_SWELLS * 16)?, drips: constants(gpu, MAX_DRIPS * 4)?
+        drop_values: constants(gpu, std.mem.size_of<bloodcast.Drop>())?, fall_values: constants(gpu, std.mem.size_of<bloodcast.Fall>())?
+    }
+}
+
+fn set_vein(gpu: Gpu, buffer: u64, v: bloodcast.Vein) needs { Com, Kernel, std.Unsafe } {
+    let at = block(std.mem.size_of<bloodcast.Vein>() + 12)
+    defer Kernel.free(at)
+    std.ffi.MutPtr.from_raw<bloodcast.Vein>(at).write(v)
+    update(gpu, buffer, at, 0)
+}
+
+fn set_drop(gpu: Gpu, buffer: u64, d: bloodcast.Drop) needs { Com, Kernel, std.Unsafe } {
+    let at = block(48)
+    defer Kernel.free(at)
+    std.ffi.MutPtr.from_raw<bloodcast.Drop>(at).write(d)
+    update(gpu, buffer, at, 0)
+}
+
+fn set_fall(gpu: Gpu, buffer: u64, f: bloodcast.Fall) needs { Com, Kernel, std.Unsafe } {
+    let at = block(std.mem.size_of<bloodcast.Fall>())
+    defer Kernel.free(at)
+    std.ffi.MutPtr.from_raw<bloodcast.Fall>(at).write(f)
+    update(gpu, buffer, at, 0)
+}
+
+fn paint(gpu: Gpu, pipe: u64, values: u64, slot: u64, target: Image) needs { Com, Kernel, std.Unsafe } {
+    bind(gpu.context, 71, slot, [values, 0, 0, 0], 1)
+    bind(gpu.context, 68, 0, [target.write, 0, 0, 0], 1)
+    dispatch(gpu.context, pipe, target.w, target.h)
+    bind(gpu.context, 68, 0, [0; 4], 1)
+}
+
+fn linear(c: f64) -> f64 { if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) } }
+fn encoded(l: f64) -> f64 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f64.pow(l, 1.0 / 2.4) - 0.055 } }
+
+/// A premultiplied pixel, alpha in the top byte, as the straight one the toolkit blends to the same light.
+pub fn straight_pixel(pixel: u32) -> u32 {
+    let a = pixel >> 24
+    if a == 0 { return 0 }
+    if a == 255 { return pixel }
+    let alpha = a.to_f64() / 255.0
+    let out = a << 24
+    for shift in [0u32, 8, 16] {
+        let shown = ((pixel >> shift) & 255).to_f64() / 255.0
+        let value = encoded(std.num.min<f64>(1.0, linear(shown) / alpha))
+        out |= std.f64.round(value * 255.0).to_u64().to_u32() << shift
+    }
+    out
+}
+
+pub struct Painter {
+    pub gpu: Gpu
+    priv renderer: Renderer
+    priv living: Living
+    priv stage: Pane = Pane {}
+    priv vein: Pane = Pane {}
+    priv blob: Pane = Pane {}
+    /// Pictures drawn once: backdrops and the frames of recordings.
+    priv once: Pane = Pane {}
+    /// The app's icon, for the bar and the editor.
+    priv mark: buf<u8> = std.buf.new<u8>()
+    priv mark_w: u64 = 0
+    priv mark_h: u64 = 0
+    /// Whether the recording plays, so a picture may come a frame late.
+    priv moving: bool = false
+}
+
+pub fn Painter.new() -> Painter needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    // The system's dialogs need a single-threaded apartment, and this thread gets one only once.
+    let single_threaded: u32 = 0
+    let _ = Dx.initialize_runtime(single_threaded)
+    let gpu = open_gpu()?
+    Painter { gpu, renderer: Renderer.new(gpu)?, living: living(gpu)? }
+}
+
+pub fn Painter.load_cursors(mut p: Painter, take: bloodcast.Take, dir: str) needs { Services, std.Unsafe } {
+    p.renderer.load_cursors(take, dir)
+}
+
+/// Reads the app's icon, which `show_mark` binds.
+pub fn Painter.load_mark(mut p: Painter, path: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (pixels, w, h) = read_png(path)?
+    defer Kernel.free(pixels)
+    let straight = block(w * h * 4)
+    defer Kernel.free(straight)
+    for i in 0..w * h { poke32(straight + i * 4, straight_pixel(peek32(pixels + i * 4))) }
+    p.mark = std.buf.filled<u8>(w * h * 4, 0)
+    Kernel.copy_memory(mut std.buf.slice_u8_mut(mut p.mark, 0, w * h * 4), straight, w * h * 4)
+    p.mark_w = w
+    p.mark_h = h
+}
+
+pub fn Painter.show_mark(mut p: Painter, mut w: ui.Window, slot: u32) needs { ui.WindowHost } {
+    if p.mark_w == 0 { return }
+    if ui.ExternalSlot.new(slot) is .Some(s) {
+        let _ = w.upload_external(s, std.buf.slice_u8_mut(mut p.mark, 0, p.mark_w * p.mark_h * 4), p.mark_w, p.mark_h, .Rgba8)
+    }
+}
+
+/// A backdrop alone.
+pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: bloodcast.Uniforms)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    p.once.fit(p.gpu, wide, high)?
+    p.renderer.draw(.None, .Rgb { write: p.once.target.write }, wide, high, u, 99)?
+    p.once.send(p.gpu)
+    p.once.show(p.gpu, mut w, slot, false)?
+}
+
+/// The frame the player last took, composed.
+pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: bloodcast.Uniforms, cursor: u64)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    p.moving = player.playing
+    p.stage.fit(p.gpu, wide, high)?
+    p.renderer.draw(player.frame(), .Rgb { write: p.stage.target.write }, wide, high, u, cursor)?
+    p.stage.send(p.gpu)
+    p.stage.show(p.gpu, mut w, slot, p.moving)?
+}
+
+/// The frame at `at` of the recording in `dir`, composed. A movie that cannot be read draws nothing.
+pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, u: bloodcast.Uniforms)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    try {
+        let reader = Reader.open(p.gpu, dir, u.src_w.to_u64(), u.src_h.to_u64(), at)?
+        defer reader.close()
+        let (shot, _) = reader.at(at)?
+        p.once.fit(p.gpu, wide, high)?
+        p.renderer.draw(shot, .Rgb { write: p.once.target.write }, wide, high, u, 99)?
+        p.once.send(p.gpu)
+        p.once.show(p.gpu, mut w, slot, false)?
+    } catch { bloodcast.Fault { .. } => {} }
+}
+
+/// Draws a project's timeline: the artery, and its zooms on the lane below. `lit` is the selected zoom.
+pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    let shown = v
+    let zoom_count = std.num.min<u64>(zooms.len(), MAX_SWELLS)
+    let click_count = std.num.min<u64>(clicks.len(), MAX_DRIPS)
+    shown.zooms = zoom_count.to_f32()
+    shown.clicks = click_count.to_f32()
+    let swells = block(MAX_SWELLS * 16)
+    defer Kernel.free(swells)
+    for i in 0..zoom_count {
+        let z = zooms[i]
+        let swell = bloodcast.Swell { start: z.start.to_f32(), end: z.end.to_f32(), scale: z.scale.to_f32(), lit: if lit == .Some(i) { 1.0 } else { 0.0 } }
+        std.ffi.MutPtr.from_raw<bloodcast.Swell>(swells).write_at(i, swell)
+    }
+    let drips = block(MAX_DRIPS * 4)
+    defer Kernel.free(drips)
+    for i in 0..click_count { std.ffi.MutPtr.from_raw<f32>(drips).write_at(i, clicks[i].t.to_f32()) }
+    p.vein.fit(p.gpu, wide, high)?
+    set_vein(p.gpu, p.living.vein_values, shown)
+    update(p.gpu, p.living.swells, swells, 0)
+    update(p.gpu, p.living.drips, drips, 0)
+    bind(p.gpu.context, 71, 1, [p.living.swells, p.living.drips, 0, 0], 2)
+    paint(p.gpu, p.living.vein, p.living.vein_values, 0, p.vein.target)
+    p.vein.send(p.gpu)
+    p.vein.show(p.gpu, mut w, slot, p.moving)?
+}
+
+pub fn Painter.drop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, d: bloodcast.Drop)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    p.blob.fit(p.gpu, wide, high)?
+    set_drop(p.gpu, p.living.drop_values, d)
+    paint(p.gpu, p.living.drop, p.living.drop_values, 3, p.blob.target)
+    p.blob.send(p.gpu)
+    p.blob.show(p.gpu, mut w, slot, true)?
+}
+
+pub fn Painter.splash(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, f: bloodcast.Fall)
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    p.stage.fit(p.gpu, wide, high)?
+    set_fall(p.gpu, p.living.fall_values, f)
+    paint(p.gpu, p.living.fall, p.living.fall_values, 4, p.stage.target)
+    p.stage.send(p.gpu)
+    p.stage.show(p.gpu, mut w, slot, true)?
+}

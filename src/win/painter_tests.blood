@@ -1,0 +1,104 @@
+namespace bloodcast.win
+
+test "a PNG written here reads back with its colours, premultiplied" {
+    // Needs the imaging component, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let temp = std.sys.Env.var("TEMP") ?? "."
+                let path = "$temp/bloodcast-pointer-test.png"
+                let pixels = words([0xFF10_2030, 0x8000_00FF, 0x0000_0000, 0xFFFF_FFFF])
+                write_png(path, pixels, 2, 2, BGRA_PIXELS, 4)?
+                for _ in 0..20u64 {
+                    let (read, w, h) = read_png(path)?
+                    assert w == 2 && h == 2
+                    assert peek32(read) == 0xFF30_2010
+                    assert peek32(read + 4) == 0x8080_0000
+                    Kernel.free(read)
+                }
+                Kernel.free(pixels)
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+}
+
+test "a premultiplied pixel is turned into the straight one that blends to the same light" {
+    assert straight_pixel(0xFF12_3456) == 0xFF12_3456
+    assert straight_pixel(0x0012_3456) == 0
+    // Half clear and half of full light is full colour.
+    let half = straight_pixel(0x8000_00BC)
+    assert (half >> 24) == 0x80 && (half & 255) == 255
+    assert (straight_pixel(0x8000_0040) & 255) > 0x40
+}
+
+test "a display scaled apart from the main one gets its own points, and clicks come back right" {
+    for main in [1.0f64, 1.25, 1.5] {
+        for other in [1.0f64, 1.25, 1.5] {
+            let k = sheet_zoom(main, other)
+            // A display of 2560 by 1440 pixels to the right of the main one, in the main one's points.
+            let display = bloodcast.Spot { x: 1920.0 / main, y: 0.0, w: 2560.0 / main, h: 1440.0 / main }
+            let at = pixels_of(display, main)
+            assert at.x == 1920 && at.w == 2560 && at.h == 1440
+            // The sheet's own points times its display's scale are exactly its pixels.
+            assert std.f64.abs(display.w * k * other - 2560.0) < 0.000001
+            // A press 300 of the sheet's points in lands 300 of its pixels times its scale in.
+            let x = 300.0 / k + display.x
+            assert std.f64.abs(x * main - (1920.0 + 300.0 * other)) < 0.000001
+        }
+    }
+}
+
+test "the decoder reads on to what is near and ahead, and jumps to the rest" {
+    assert reads_on(2.0, 1.9, .Some(1.95))
+    assert reads_on(1.9, 1.9, .Some(1.95))
+    assert !reads_on(1.0, 1.9, .Some(1.95))
+    assert !reads_on(9.0, 1.9, .Some(1.95))
+    // A still screen leaves a long gap with no frames in it: nothing to jump over.
+    assert reads_on(9.0, 1.9, .Some(12.0))
+}
+
+test "a window's still keeps its shape and even sides" {
+    assert fitted(1600.0, 900.0, 264, 160) == (264, 148)
+    assert fitted(400.0, 1200.0, 264, 160) == (52, 160)
+    assert fitted(4000.0, 2.0, 264, 160) == (264, 2)
+}
+
+test "Explorer is asked for a file with its own separators" {
+    assert reveal_arguments("C:/Users/a b/Videos/x 1080p.mp4") == "/select,\"C:\\Users\\a b\\Videos\\x 1080p.mp4\""
+}
+
+test "the preview of a movie with an odd size is cut to its picture, without the decoder's padding" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-odd-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                let movie = Movie.open(gpu, "$dir/${bloodcast.MOVIE}", Format { w: 946, h: 1028, fps: 60, codec: .Hevc, bits: 4_000_000, keyframes: 30 })?
+                for i in 0..10u64 {
+                    let .Some(blank) = movie.frame()? else { break }
+                    movie.submit(blank, frame_ticks(i, 60))?
+                }
+                movie.finish(frame_ticks(10, 60))?
+                movie.close()
+                let player = Player.open(gpu, dir, 946, 1028)
+                for _ in 0..200u64 {
+                    if player.pump().0 { break }
+                }
+                let .Some(frame) = player.frame() else {
+                    assert false
+                    return
+                }
+                let description = block(44)
+                let _ = Com.i1(method(frame.texture, 10), frame.texture, description)
+                assert peek32(description) == 946 && peek32(description + 4) == 1028
+                Kernel.free(description)
+                player.close()
+                close_gpu(gpu)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

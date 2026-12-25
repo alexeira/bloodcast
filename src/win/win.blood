@@ -1,10 +1,8 @@
 /// Win32 calls, the raw memory their structures live in, and the clock.
 namespace bloodcast.win
 
-/// What the app holds on the caller's side: plain calls only, so that one `provide` wires them.
-pub bundle Services = { Kernel, User, Callbacks }
-/// What a thread of our own wires for itself: COM calls need `std.Unsafe` from an outer `provide`.
-pub bundle Graphics = { Gdi, Com, Dx, Mf }
+/// Every call into Windows. A thread of our own wires them inside a `provide` of `std.Unsafe`.
+pub bundle Services = { Kernel, User, Callbacks, Shell, Toolkit, Gdi, Com, Dx, Mf }
 
 @target(os: "windows")
 pub shareable extern service Kernel {
@@ -29,6 +27,23 @@ pub shareable extern service Kernel {
     fn write_file(handle: u64, @ptr bytes: [u8], length: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile";
     fn to_utf16(page: u32, flags: u32, @ptr text: [u8], length: i32, out: u64, room: i32) -> i32 = "MultiByteToWideChar";
     fn to_utf8(page: u32, flags: u32, wide: u64, length: i32, @ptr mut out: [u8], room: i32, fallback: u64, used: u64) -> i32 = "WideCharToMultiByte";
+    fn copy_memory(@ptr mut into: [u8], from: u64, length: u64) = "memcpy";
+    fn environment(name: u64, out: u64, room: u32) -> u32 = "GetEnvironmentVariableW";
+    fn module_path(module: u64, out: u64, room: u32) -> u32 = "GetModuleFileNameW";
+    fn create_directory(path: u64, security: u64) -> i32 = "CreateDirectoryW";
+    fn create_file(path: u64, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+}
+
+@target(os: "windows")
+pub shareable extern service Shell {
+    fn execute(window: u64, verb: u64, file: u64, arguments: u64, directory: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn item_of_path(path: u64, context: u64, iid: u64, mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+}
+
+/// What only the interface toolkit knows about its windows.
+@target(os: "windows")
+pub shareable extern service Toolkit {
+    fn window_of_host(host: u64) -> u64 = "ui_win_hwnd_for_host";
 }
 
 @target(os: "windows")
@@ -53,6 +68,23 @@ pub shareable extern service User {
     fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx";
     fn destroy_cursor(cursor: u64) -> i32 = "DestroyCursor";
     fn key_state(key: i32) -> i16 = "GetAsyncKeyState";
+    fn window_rect(window: u64, out: u64) -> i32 = "GetWindowRect";
+    fn set_window_position(window: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn neighbour(window: u64, which: u32) -> u64 = "GetWindow";
+    fn property(window: u64, name: u64) -> u64 = "GetPropW";
+    fn set_property(window: u64, name: u64, value: u64) -> i32 = "SetPropW";
+    fn remove_property(window: u64, name: u64) -> u64 = "RemovePropW";
+    fn set_window_long(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn call_procedure(procedure: u64, window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "CallWindowProcW";
+    fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorW";
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor";
+    fn window_at(point: u64) -> u64 = "WindowFromPoint";
+    fn active_window() -> u64 = "GetActiveWindow";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn is_hung(window: u64) -> i32 = "IsHungAppWindow";
+    fn print_window(window: u64, dc: u64, flags: u32) -> i32 = "PrintWindow";
+    fn system_parameter(action: u32, param: u32, value: u64, change: u32) -> i32 = "SystemParametersInfoW";
+    fn set_window_attribute(window: u64, attribute: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute";
 }
 
 @target(os: "windows")
@@ -63,6 +95,8 @@ pub shareable extern service Gdi {
     fn select(dc: u64, object: u64) -> u64 = "SelectObject";
     fn delete(object: u64) -> i32 = "DeleteObject";
     fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn stretch_mode(dc: u64, mode: i32) -> i32 = "SetStretchBltMode";
+    fn stretch(into: u64, x: i32, y: i32, w: i32, h: i32, from: u64, from_x: i32, from_y: i32, from_w: i32, from_h: i32, operation: u32) -> i32 = "StretchBlt";
 }
 
 /// Addresses of the functions Windows calls back.
@@ -71,6 +105,8 @@ pub shareable extern service Callbacks {
     @c_symbol("bloodcast_win_monitor") fn monitor() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
     @c_symbol("bloodcast_win_record") fn record() -> std.ffi.CFn<fn(u64) -> u32>;
     @c_symbol("bloodcast_win_render") fn render() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bloodcast_win_still") fn still() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bloodcast_win_window") fn window() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
 
 pub fn peek16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).read() }

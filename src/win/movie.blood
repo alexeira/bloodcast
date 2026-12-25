@@ -16,8 +16,15 @@ pub struct Reader {
     priv own: Planes
     priv w: u64
     priv h: u64
-    priv shown: bool = false
+    /// `own` holds a picture.
+    pub shown: bool = false
     priv ahead: Option<Shot> = .None
+    /// Decoded and not yet copied out, while a long way is covered in several turns.
+    priv held: Option<Shot> = .None
+    /// Since opening or jumping no frame was taken, so the first one counts even when it comes late.
+    priv starting: bool = true
+    /// The time of the last frame taken.
+    priv upto: f64 = 0.0
 }
 
 /// Opens the movie in `dir`, whose picture is `w` by `h`, to be read from `from` seconds on.
@@ -36,20 +43,23 @@ pub fn Reader.open(gpu: Gpu, dir: str, w: u64, h: u64, from: f64) -> Reader need
     let result = Com.i3(method(reader, 7), reader, FIRST_VIDEO, 0, kind)
     release(kind)
     check(result, "decode $path (an HEVC recording needs the HEVC Video Extensions)")?
-    if from > 0.0 {
-        let format = block(16)
-        let position = block(24)
-        let whole_number: u8 = 20
-        poke8(position, whole_number)
-        poke64(position + 8, (from * 10_000_000.0).to_u64())
-        let sought = Com.i2(method(reader, 8), reader, format, position)
-        Kernel.free(format)
-        Kernel.free(position)
-        check(sought, "seek in $path")?
-    }
+    if from > 0.0 { set_position(reader, from)? }
     let r = Reader { gpu, reader, own: planes(gpu, w, h)?, w, h }
     r.ahead = r.pull()?
     r
+}
+
+/// Moves the decoder to the key frame at or before `t`.
+fn set_position(reader: u64, t: f64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let format = block(16)
+    let position = block(24)
+    let whole_number: u8 = 20
+    poke8(position, whole_number)
+    poke64(position + 8, (t * 10_000_000.0).to_u64())
+    let sought = Com.i2(method(reader, 8), reader, format, position)
+    Kernel.free(format)
+    Kernel.free(position)
+    check(sought, "seek in the recording")?
 }
 
 fn Reader.pull(r: Reader) -> Option<Shot> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
@@ -79,25 +89,53 @@ fn Reader.keep(r: Reader, sample: u64) needs { Com, Kernel, std.Unsafe } fails {
     release(buffer)
 }
 
+/// Whether the frame at `t` is reached by reading on from a decoder that has read up to `upto`,
+/// with `next` the time of the frame it holds ready. Far ahead or behind, a jump is shorter.
+pub fn reads_on(t: f64, upto: f64, next: Option<f64>) -> bool {
+    t >= upto - 0.0005 && (t <= upto + 1.0 || !(next is .Some(n) && n <= t))
+}
+
+/// Makes `t` readable from any side.
+pub fn Reader.jump(mut r: Reader, t: f64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let next: Option<f64> = if r.ahead is .Some(s) { .Some(s.t) } else { .None }
+    if reads_on(t, r.upto, next) { return }
+    set_position(r.reader, t)?
+    if r.ahead is .Some(s) { release(s.sample) }
+    if r.held is .Some(s) { release(s.sample) }
+    r.held = .None
+    r.starting = true
+    r.upto = 0.0
+    r.ahead = r.pull()?
+}
+
+/// Reads on towards `t` until the clock reads `until` ticks. Says whether it got there, and if so
+/// whether the picture changed. Time only moves forward; `jump` moves it back.
+pub fn Reader.reach(mut r: Reader, t: f64, until: i64) -> (bool, bool) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    while r.ahead is .Some(next) && (next.t <= t + 0.0005 || r.starting) {
+        if r.held is .Some(old) { release(old.sample) }
+        r.held = .Some(next)
+        r.starting = false
+        r.upto = next.t
+        r.ahead = r.pull()?
+        if now_ticks() > until { return (false, false) }
+    }
+    let .Some(newest) = r.held else { return (true, false) }
+    r.keep(newest.sample)?
+    release(newest.sample)
+    r.held = .None
+    r.shown = true
+    (true, true)
+}
+
 /// The frame on screen at `t`, and whether it differs from the last one returned. Time only moves forward.
 pub fn Reader.at(mut r: Reader, t: f64) -> (Option<Planes>, bool) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
-    let newest: u64 = 0
-    while r.ahead is .Some(next) && (next.t <= t + 0.0005 || (!r.shown && newest == 0)) {
-        release(newest)
-        newest = next.sample
-        r.ahead = r.pull()?
-    }
-    let fresh = newest != 0
-    if fresh {
-        r.keep(newest)?
-        release(newest)
-        r.shown = true
-    }
+    let (_, fresh) = r.reach(t, std.i64.MAX)?
     let image: Option<Planes> = if r.shown { .Some(r.own) } else { .None }
     (image, fresh)
 }
 
 pub fn Reader.close(r: Reader) needs { Com, std.Unsafe } {
+    if r.held is .Some(s) { release(s.sample) }
     if r.ahead is .Some(s) { release(s.sample) }
     release_planes(r.own)
     release(r.reader)

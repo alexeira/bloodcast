@@ -159,7 +159,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if s.welcomed_for() is .Some(_) && s.screen is .Home {
         sh.window_with(.Welcome, "Bloodcast welcome", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
             size: ui.app.Size { w: WELCOME_W, h: main.h.to_f32() }
-            origin: .Some(ui.app.Point { x: (main.w.to_f32() - WELCOME_W) / 2.0, y: 0.0 })
+            origin: .Some(seat((main.w.to_f32() - WELCOME_W) / 2.0, 0.0, main.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
         } })
     }
@@ -169,7 +169,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: wide, h: tall }
             // A new height moves the window's foot, so the origin has to differ to be applied again.
-            origin: .Some(ui.app.Point { x: left, y: BAR_FOOT + tall / 4096.0 })
+            origin: .Some(seat(left, BAR_FOOT + tall / 4096.0, tall, main.h.to_f32()))
             focus: .Activating, visible: s.bar_shows()
         } })
         sh.on_close(.Quit)
@@ -177,50 +177,62 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             let wide = s.strip_width()
             sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
                 size: ui.app.Size { w: wide, h: STRIP_H }
-                origin: .Some(ui.app.Point { x: (main.w.to_f32() - wide) / 2.0, y: BAR_FOOT + tall + 12.0 })
+                origin: .Some(seat((main.w.to_f32() - wide) / 2.0, BAR_FOOT + tall + 12.0, STRIP_H, main.h.to_f32()))
             } })
         }
         if s.bar_shows() && !(s.menu is .Shut) {
             let high = s.menu_height()
             sh.window_with(.Menu, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
                 size: ui.app.Size { w: MENU_W, h: high }
-                origin: .Some(ui.app.Point { x: left + s.gear_right() - MENU_W, y: BAR_FOOT + tall + 2.0 + high / 4096.0 })
+                origin: .Some(seat(left + s.gear_right() - MENU_W, BAR_FOOT + tall + 2.0 + high / 4096.0, high, main.h.to_f32()))
             } })
         }
     }
     if s.pick is .Some(_) && s.screen is .Home {
         for i in 0..s.screens.len() {
             let d = s.screens[i].spot
+            let k = s.sheet_zoom(i)
             sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
-                size: ui.app.Size { w: d.w.to_f32(), h: d.h.to_f32() }
-                origin: .Some(ui.app.Point { x: d.x.to_f32(), y: (main.h - d.y - d.h).to_f32() })
+                size: ui.app.Size { w: (d.w * k).to_f32(), h: (d.h * k).to_f32() }
+                origin: .Some(seat(d.x.to_f32(), (main.h - d.y - d.h).to_f32(), d.h.to_f32(), main.h.to_f32()))
             } })
         }
     }
-    if busy && (if s.target is .Some(t) { t.kind is .Area } else { false }) {
+    if s.ringed() {
+        let ring = s.ring_spot()
+        let k = s.sheet_zoom(s.display_of(s.area))
         sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
-            size: ui.app.Size { w: s.area.w.to_f32() + 2.0 * RING, h: s.area.h.to_f32() + 2.0 * RING }
-            origin: .Some(ui.app.Point { x: s.area.x.to_f32() - RING, y: (main.h - s.area.y - s.area.h).to_f32() - RING })
+            size: ui.app.Size { w: (ring.w * k).to_f32(), h: (ring.h * k).to_f32() }
+            origin: .Some(seat(ring.x.to_f32(), (main.h - ring.y - ring.h).to_f32(), ring.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
         } })
     }
     if busy {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
-            size: ui.app.Size { w: HUD_W, h: HUD_H }
-            origin: .Some(ui.app.Point { x: (main.w.to_f32() - HUD_W) / 2.0, y: BAR_FOOT })
+            size: ui.app.Size { w: hud_width(), h: HUD_H }
+            origin: .Some(seat((main.w.to_f32() - hud_width()) / 2.0, BAR_FOOT, HUD_H, main.h.to_f32()))
         } })
     }
     if s.bubble_shows() && s.bubble.placed {
         let side = BUBBLE.to_f32()
         sh.window_with(.Bubble, "Bloodcast camera", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: side, h: side }
-            origin: .Some(ui.app.Point { x: s.bubble.x.x.to_f32(), y: (main.h - s.bubble.y.x - BUBBLE).to_f32() })
+            origin: .Some(seat(s.bubble.x.x.to_f32(), (main.h - s.bubble.y.x - BUBBLE).to_f32(), side, main.h.to_f32()))
             focus: .NoKey
         } })
     }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
     let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
+}
+
+/// Whether an area being recorded has its marks around it.
+fn State.ringed(s: State) -> bool { s.screen is .Counting | .Recording && (if s.target is .Some(t) { t.kind is .Area } else { false }) }
+
+/// The area and the room for its marks around it, in the main display's points.
+fn State.ring_spot(s: State) -> Spot {
+    let room = RING.to_f64() / s.sheet_zoom(s.display_of(s.area))
+    Spot { x: s.area.x - room, y: s.area.y - room, w: s.area.w + 2.0 * room, h: s.area.h + 2.0 * room }
 }
 
 /// Whether the pointer is over a control, and whether that is one to drag.
@@ -372,6 +384,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             r.invalidate(.Bubble)
         }
         if broken.len() > 0 { fail Fault { why: broken } }
+        if s.pick is .Some(_) && s.screen is .Home { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }
+        if s.ringed() { pin_window(r.window_handle(.Ring), s.ring_spot()) }
         if !touring {
             bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, BAR_ROUND.to_f64()))
             hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))

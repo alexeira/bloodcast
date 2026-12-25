@@ -1,0 +1,63 @@
+namespace bloodcast.win
+
+/// A window of this test's own, of a class the system has, that is never shown.
+@target(os: "windows")
+shareable extern service Unseen {
+    fn create(extended: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, data: u64) -> u64 = "CreateWindowExW";
+    fn send(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+}
+
+test "a close button that only asks is told once, and the window stays" {
+    // Needs real windows, so it says something only on Windows. None of them is ever shown.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services, Unseen } {
+                let class = wide("STATIC")
+                let title = wide("Bloodcast close test")
+                let popup: u32 = 0x8000_0000
+                let window = Unseen.create(0, class, title, popup, 0, 0, 1, 1, 0, 0, 0, 0)
+                assert window != 0 && User.is_visible(window) == 0
+                assert !close_pressed("Bloodcast close test")
+                assert Unseen.send(window, 0x10, 0, 0) == 0
+                assert User.window_style(window, -16) != 0
+                assert close_pressed("Bloodcast close test")
+                assert !close_pressed("Bloodcast close test")
+                dress_panel("Bloodcast close test")
+                assert Unseen.destroy(window) != 0
+                Kernel.free(class)
+                Kernel.free(title)
+            }
+        }
+    }
+}
+
+test "the folder dialog takes its start and its options without being shown" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let _ = Dx.initialize_runtime(0)
+                let dialog = folder_dialog("C:/Windows")?
+                let options: u64 = 0
+                check(Com.o0(method(dialog, 10), dialog, mut options), "read the options")?
+                assert (options & 0x60) == 0x60
+                release(dialog)
+                let _ = reduce_motion()
+            }
+        }
+    }
+}
+
+test "the first launch is told once" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-first-test"
+                let _ = try std.sys.Fs.remove_tree(dir)
+                assert first_launch_in(dir)
+                assert !first_launch_in(dir)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

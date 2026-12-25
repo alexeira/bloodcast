@@ -20,6 +20,7 @@ fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
     if !s.allowed || s.pick == .Some(kind) { s.pick = .None; return }
     s.pick = .Some(kind)
     s.screens = screens()
+    s.sheet_zooms = [display_zoom(d.id) for d in s.screens]
     s.reach = .None
     s.over_area = .None
     if kind is .Area {
@@ -117,27 +118,36 @@ pub fn State.display_of(s: State, spot: Spot) -> u64 {
     best
 }
 
+/// The points of display `i`'s sheet for one of the main display.
+pub fn State.sheet_zoom(s: State, i: u64) -> f64 { s.sheet_zooms.get(i) ?? 1.0 }
+
 /// Where the drop rests for a target: the middle of the part of it that is on its display.
 pub fn State.drop_home(s: State, spot: Spot) -> (f64, f64) {
     if s.screens.len() == 0 { return (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0) }
-    let d = s.screens[s.display_of(spot)].spot
+    let n = s.display_of(spot)
+    let d = s.screens[n].spot
+    // The drop is as large as its own display draws it.
+    let k = s.sheet_zoom(n)
+    let (wide, tall) = (DROP_WIDE / k, DROP_TALL / k)
     let left = std.num.max<f64>(d.x, spot.x)
     let top = std.num.max<f64>(d.y, spot.y)
     let right = std.num.min<f64>(d.x + d.w, spot.x + spot.w)
     let foot = std.num.min<f64>(d.y + d.h, spot.y + spot.h)
-    let x = clamp((left + right) / 2.0, d.x + DROP_WIDE / 2.0, d.x + d.w - DROP_WIDE / 2.0)
+    let x = clamp((left + right) / 2.0, d.x + wide / 2.0, d.x + d.w - wide / 2.0)
     // Too small to hold the drop: it waits under the source, or over it where there is no floor left.
-    if right - left < DROP_WIDE || foot - top < DROP_TALL {
-        if d.y + d.h - foot > DROP_TALL { return (x, foot + 100.0) }
-        if top - d.y > DROP_TALL { return (x, top - 170.0) }
+    if right - left < wide || foot - top < tall {
+        if d.y + d.h - foot > tall { return (x, foot + 100.0 / k) }
+        if top - d.y > tall { return (x, top - 170.0 / k) }
     }
-    ((left + right) / 2.0, (top + foot) / 2.0 - 26.0)
+    ((left + right) / 2.0, (top + foot) / 2.0 - 26.0 / k)
 }
 
 fn State.on_drop(s: State, x: f64, y: f64) -> bool {
+    let .Some(t) = s.target else { return false }
+    let reach = DROP_REACH / s.sheet_zoom(s.display_of(t.spot))
     let dx = x - s.drop_x.x
     let dy = y - s.drop_y.x
-    s.target is .Some(_) && dx * dx + dy * dy < DROP_REACH * DROP_REACH
+    dx * dx + dy * dy < reach * reach
 }
 
 fn State.aim_drop(mut s: State, move t: Target) {
