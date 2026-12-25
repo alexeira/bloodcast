@@ -1,0 +1,389 @@
+/// Where the camera picture sits, and how big it is, at every moment of the finished video.
+///
+/// Lengths here are in short sides of the canvas, so one path serves every output size.
+namespace bloodcast
+
+/// What the picture does when the pointer would go under it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum NearPointer { Aside, Fade, Stay }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Camera {
+    pub on: bool = true
+    /// The wanted center, as fractions of the canvas. The picture is kept whole inside it.
+    pub x: f64 = 1.0
+    pub y: f64 = 1.0
+    /// Diameter as a fraction of the canvas's short side, `0.12` to `0.6`.
+    pub size: f64 = 0.27
+    /// `0` square to `1` circle.
+    pub round: f64 = 1.0
+    pub mirror: bool = true
+    /// Share of the size kept while zoomed in, `0.4` to `1`.
+    pub in_zoom: f64 = 0.64
+    pub near: NearPointer = .Aside
+    pub shadow: f64 = 0.8
+}
+
+/// The picture on a canvas, in its pixels. `radius` is that of the corners.
+@derive(Copy, Eq, Show)
+pub struct CameraFrame { pub x: f64, pub y: f64, pub size: f64, pub radius: f64, pub opacity: f64 }
+
+/// Baked instants per second.
+pub const CAMERA_HZ: f64 = 60.0
+/// Opacity of a picture with the pointer under it.
+pub const CAMERA_FADED: f64 = 0.15
+/// A move over a distance `d` never goes faster than `d * CAMERA_MOVE_RATE / e` per second.
+pub const CAMERA_MOVE_RATE: f64 = 7.5
+/// The least room between the picture and the canvas's edge.
+pub const CAMERA_MARGIN: f64 = 0.05
+
+const FADE_RATE: f64 = 16.0
+/// How near the pointer counts as under: its image reaches past the point it marks.
+const REACH: f64 = 0.04
+/// How long before the pointer arrives a move starts, and a fade.
+const LEAD: f64 = 0.75
+const FADE_LEAD: f64 = 0.35
+/// Time under the picture that is worth a move when no click comes with it.
+const LINGER: f64 = 0.5
+/// How long the pointer must have left the wanted place before the picture returns. Shorter absences are one visit.
+const REST: f64 = 1.5
+/// The same for a fade.
+const HOLD: f64 = 0.6
+/// The least time between the starts of two moves.
+const MIN_STAY: f64 = 2.0
+/// How far ahead a new place is asked to stay free, at most.
+const FORESIGHT: f64 = 6.0
+/// From this zoom on, the picture has its zoomed size.
+const ZOOMED_IN: f64 = 1.8
+
+/// The canvas in short sides, and the settings held to their ranges.
+@derive(Copy)
+struct CameraBoard { wide: f64, high: f64, camera: Camera }
+
+/// A place for the picture, as shares of its free travel, so that a smaller picture stays in its corner.
+/// `dislike` multiplies the length of a move there.
+@derive(Copy)
+struct CameraPlace { u: f64, v: f64, dislike: f64 = 1.0 }
+
+/// The pointer and the picture's size at one baked instant.
+@derive(Copy)
+struct CameraGlance { x: f64, y: f64, seen: bool, size: f64, zoomed: bool }
+
+@derive(Copy)
+struct CameraTap { at: u64, x: f64, y: f64 }
+
+/// The picture sets off for `to` at the instant `at`.
+@derive(Copy)
+struct CameraMove { at: u64, to: CameraPlace }
+
+@derive(Copy)
+struct CameraShot { x: f64, y: f64, size: f64, opacity: f64 }
+
+/// The picture's whole course, baked.
+pub struct CameraPath { priv round: f64, priv shots: Vec<CameraShot> }
+
+fn camera_board(camera: Camera, w: f64, h: f64) -> CameraBoard {
+    let short = std.num.min<f64>(w, h)
+    let held = camera
+    held.x = clamp(camera.x, 0.0, 1.0)
+    held.y = clamp(camera.y, 0.0, 1.0)
+    held.size = clamp(camera.size, 0.12, 0.6)
+    held.round = clamp(camera.round, 0.0, 1.0)
+    held.in_zoom = clamp(camera.in_zoom, 0.4, 1.0)
+    CameraBoard { wide: w / short, high: h / short, camera: held }
+}
+
+fn camera_center(b: CameraBoard, p: CameraPlace, size: f64) -> (f64, f64) {
+    let low = CAMERA_MARGIN + size / 2.0
+    (low + p.u * (b.wide - 2.0 * low), low + p.v * (b.high - 2.0 * low))
+}
+
+/// The wanted place, moved as little as keeps the picture inside.
+fn camera_home(b: CameraBoard) -> CameraPlace {
+    let low = CAMERA_MARGIN + b.camera.size / 2.0
+    CameraPlace {
+        u: clamp((b.camera.x * b.wide - low) / (b.wide - 2.0 * low), 0.0, 1.0)
+        v: clamp((b.camera.y * b.high - low) / (b.high - 2.0 * low), 0.0, 1.0)
+    }
+}
+
+/// Where the picture rests, for a canvas of `w` by `h` pixels.
+pub fn Camera.home(c: Camera, w: f64, h: f64) -> CameraFrame {
+    let b = camera_board(c, w, h)
+    let (x, y) = camera_center(b, camera_home(b), b.camera.size)
+    camera_frame(CameraShot { x, y, size: b.camera.size, opacity: 1.0 }, b.camera.round, std.num.min<f64>(w, h))
+}
+
+fn camera_frame(s: CameraShot, round: f64, short: f64) -> CameraFrame {
+    let size = s.size * short
+    CameraFrame { x: s.x * short - size / 2.0, y: s.y * short - size / 2.0, size, radius: round * size / 2.0, opacity: s.opacity }
+}
+
+/// Whether the point `px`, `py` is within `reach` of a rounded square centered on `cx`, `cy`.
+fn camera_covers(cx: f64, cy: f64, size: f64, round: f64, px: f64, py: f64, reach: f64) -> bool {
+    let radius = round * size / 2.0
+    let qx = std.f64.abs(px - cx) - (size / 2.0 - radius)
+    let qy = std.f64.abs(py - cy) - (size / 2.0 - radius)
+    let ox = std.num.max<f64>(qx, 0.0)
+    let oy = std.num.max<f64>(qy, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + std.num.min<f64>(std.num.max<f64>(qx, qy), 0.0) - radius <= reach
+}
+
+/// The places to choose from: the wanted one, its mirror images, which are preferred in that order, and then
+/// the corners and the middles of the sides.
+fn camera_places(home: CameraPlace) -> Vec<CameraPlace> {
+    let out: Vec<CameraPlace> = [home]
+    let wanted: Vec<CameraPlace> = [
+        CameraPlace { u: 1.0 - home.u, v: home.v }
+        CameraPlace { u: home.u, v: 1.0 - home.v, dislike: 2.6 }
+        CameraPlace { u: 1.0 - home.u, v: 1.0 - home.v, dislike: 1.6 }
+    ]
+    for u in [0.0f64, 0.5, 1.0] {
+        for v in [0.0f64, 0.5, 1.0] { wanted.push(CameraPlace { u, v, dislike: 8.0 }) }
+    }
+    for p in wanted {
+        let new = true
+        for q in out { new = new && (std.f64.abs(p.u - q.u) > 0.15 || std.f64.abs(p.v - q.v) > 0.15) }
+        if new { out.push(p) }
+    }
+    out
+}
+
+/// The visits of the pointer that matter: first and last instant of each. Absences up to `gap` instants do not
+/// end a visit, and one matters if it has a click or `linger` instants under the picture.
+fn camera_visits(under: Vec<bool>, clicked: Vec<bool>, gap: u64, linger: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    let last: u64 = 0
+    let held: u64 = 0
+    let click = false
+    for i in 0..under.len() {
+        if !under[i] { continue }
+        if held > 0 && i - last > gap {
+            if click || held >= linger { out.push((first, last)) }
+            held = 0
+            click = false
+        }
+        if held == 0 { first = i }
+        last = i
+        held += 1
+        click = click || clicked[i]
+    }
+    if held > 0 && (click || held >= linger) { out.push((first, last)) }
+    out
+}
+
+/// Each visit, opened `lead` instants early and closed `tail` instants late.
+fn camera_mask(visits: Vec<(u64, u64)>, n: u64, lead: u64, tail: u64) -> Vec<bool> {
+    let out = [false for _ in 0..n]
+    for (first, last) in visits {
+        let from = if first > lead { first - lead } else { 0 }
+        for i in from..std.num.min<u64>(last + tail + 1, n) { out[i] = true }
+    }
+    out
+}
+
+fn camera_instants(seconds: f64) -> u64 { std.f64.round(seconds * CAMERA_HZ).to_u64() }
+
+/// For each instant, the next one at which the pointer needs `place`, which is that instant itself while it does.
+fn camera_next_need(b: CameraBoard, place: CameraPlace, glances: Vec<CameraGlance>, taps: Vec<CameraTap>, clicked: Vec<bool>) -> Vec<u64> {
+    let n = glances.len()
+    let under = [false for _ in 0..n]
+    for i in 0..n {
+        let g = glances[i]
+        let (cx, cy) = camera_center(b, place, g.size)
+        under[i] = g.seen && camera_covers(cx, cy, g.size, b.camera.round, g.x, g.y, REACH)
+    }
+    for tap in taps {
+        let size = glances[tap.at].size
+        let (cx, cy) = camera_center(b, place, size)
+        if camera_covers(cx, cy, size, b.camera.round, tap.x, tap.y, REACH) { under[tap.at] = true }
+    }
+    let need = camera_mask(camera_visits(under, clicked, camera_instants(REST), camera_instants(LINGER)), n, camera_instants(LEAD), 0)
+    let out = [std.u64.MAX for _ in 0..n]
+    let next = std.u64.MAX
+    for k in 0..n {
+        let i = n - 1 - k
+        if need[i] { next = i }
+        out[i] = next
+    }
+    out
+}
+
+/// Whether a move setting off at `at` would pass over the pointer.
+fn camera_crosses(b: CameraBoard, glances: Vec<CameraGlance>, at: u64, from: CameraPlace, to: CameraPlace) -> bool {
+    for step in 0..camera_instants(LEAD) / 3 {
+        let k = step * 3
+        let g = glances[std.num.min<u64>(at + k, glances.len() - 1)]
+        if !g.seen { continue }
+        let rt = CAMERA_MOVE_RATE * k.to_f64() / CAMERA_HZ
+        let gone = 1.0 - (1.0 + rt) * std.f64.exp(-rt)
+        let (x0, y0) = camera_center(b, from, g.size)
+        let (x1, y1) = camera_center(b, to, g.size)
+        if camera_covers(mix(x0, x1, gone), mix(y0, y1, gone), g.size, b.camera.round, g.x, g.y, 0.0) { return true }
+    }
+    false
+}
+
+/// The place that asks for the shortest and calmest move from `here`, among those that stay free until `until`,
+/// or failing that for long enough to be worth going to.
+fn camera_refuge(b: CameraBoard, places: Vec<CameraPlace>, needs: Vec<Vec<u64>>, glances: Vec<CameraGlance>, at: u64, here: u64, until: u64) -> Option<u64> {
+    let (x0, y0) = camera_center(b, places[here], glances[at].size)
+    for end in [until, at + camera_instants(MIN_STAY)] {
+        let best: Option<u64> = .None
+        let least = 0.0
+        for q in 0..places.len() {
+            if q == here || needs[q][at] < end { continue }
+            let (x1, y1) = camera_center(b, places[q], glances[at].size)
+            let cost = std.f64.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)) * places[q].dislike
+                + (if camera_crosses(b, glances, at, places[here], places[q]) { 100.0 } else { 0.0 })
+            if best is .None || cost < least {
+                best = .Some(q)
+                least = cost
+            }
+        }
+        if best is .Some(q) { return .Some(q) }
+    }
+    .None
+}
+
+/// The moves of a picture that stands aside. The first one says where it starts.
+fn camera_plan(b: CameraBoard, glances: Vec<CameraGlance>, taps: Vec<CameraTap>, clicked: Vec<bool>) -> Vec<CameraMove> {
+    let n = glances.len()
+    let places = camera_places(camera_home(b))
+    let needs: Vec<Vec<u64>> = []
+    for place in places { needs.push(camera_next_need(b, place, glances, taps, clicked)) }
+    let stay = camera_instants(MIN_STAY)
+    let here: u64 = 0
+    if needs[0][0] == 0 && camera_refuge(b, places, needs, glances, 0, 0, stay) is .Some(q) { here = q }
+    let out: Vec<CameraMove> = [CameraMove { at: 0, to: places[here] }]
+    let may_move: u64 = 0
+    let may_return: u64 = 0
+    for i in 0..n {
+        if needs[0][i] == i { may_return = i + camera_instants(REST) }
+        if i < may_move { continue }
+        let next: Option<u64> = .None
+        // Leaving is pointless when the pointer will be gone before the picture could.
+        let soon = std.num.min<u64>(i + camera_instants(LEAD) / 2, n - 1)
+        if needs[here][i] == i && needs[here][soon] == soon {
+            let until = i + stay
+            while until < std.num.min<u64>(i + camera_instants(FORESIGHT), n) && needs[here][until] == until { until += 1 }
+            next = camera_refuge(b, places, needs, glances, i, here, until)
+        } else if here != 0 && !glances[i].zoomed && i >= may_return && needs[0][i] >= i + stay
+            && !camera_crosses(b, glances, i, places[here], places[0]) {
+            next = .Some(0)
+        }
+        if next is .Some(q) {
+            here = q
+            may_move = i + stay
+            out.push(CameraMove { at: i, to: places[q] })
+        }
+    }
+    out
+}
+
+/// What the camera plan looks at: the pointer at every instant, and the clicks on the canvas.
+fn camera_watch(b: CameraBoard, stage: Stage, poses: Vec<Pose>, clicks: Vec<Sample>) -> (Vec<CameraGlance>, Vec<CameraTap>, Vec<bool>) {
+    let short = std.num.min<f64>(stage.w, stage.h)
+    let duration = (poses.len() - 1).to_f64() / BAKE_HZ
+    let n = std.f64.ceil(duration * CAMERA_HZ).to_u64() + 1
+    let glances: Vec<CameraGlance> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = pose_at(poses, i.to_f64() / CAMERA_HZ)
+        let (x, y, w, h) = stage.card(p)
+        let deep = clamp((p.zoom - 1.0) / (ZOOMED_IN - 1.0), 0.0, 1.0)
+        glances.push(CameraGlance {
+            x: (x + p.x * w) / short
+            y: (y + p.y * h) / short
+            seen: p.x > -0.02 && p.x < 1.02 && p.y > -0.02 && p.y < 1.02
+            size: b.camera.size * mix(1.0, b.camera.in_zoom, deep)
+            zoomed: p.zoom > 1.05
+        })
+    }
+    let taps: Vec<CameraTap> = []
+    let clicked = [false for _ in 0..n]
+    for c in clicks {
+        if c.t < 0.0 || c.t > duration { continue }
+        let (x, y, w, h) = stage.card(pose_at(poses, c.t))
+        let before = (c.t * CAMERA_HZ).to_u64()
+        for at in before..std.num.min<u64>(before + 2, n) {
+            taps.push(CameraTap { at, x: (x + c.x * w) / short, y: (y + c.y * h) / short })
+            clicked[at] = true
+        }
+    }
+    (glances, taps, clicked)
+}
+
+/// Fades the picture while the pointer is under where it really is.
+fn camera_fade(b: CameraBoard, mut shots: Vec<CameraShot>, glances: Vec<CameraGlance>, taps: Vec<CameraTap>, clicked: Vec<bool>) {
+    let n = shots.len()
+    let under = [false for _ in 0..n]
+    for i in 0..n {
+        let s = shots[i]
+        let g = glances[i]
+        under[i] = g.seen && camera_covers(s.x, s.y, s.size, b.camera.round, g.x, g.y, REACH)
+    }
+    for tap in taps {
+        let s = shots[tap.at]
+        if camera_covers(s.x, s.y, s.size, b.camera.round, tap.x, tap.y, REACH) { under[tap.at] = true }
+    }
+    // A picture that could have moved away ignores what would not have been worth the move.
+    let gap = if b.camera.near == .Aside { REST } else { HOLD }
+    let linger = if b.camera.near == .Aside { LINGER } else { 0.0 }
+    let visits = camera_visits(under, clicked, camera_instants(gap), camera_instants(linger))
+    let hidden = camera_mask(visits, n, camera_instants(FADE_LEAD), camera_instants(HOLD))
+    let opacity = Spring { x: if hidden[0] { CAMERA_FADED } else { 1.0 } }
+    for i in 0..n {
+        if i > 0 { opacity.step(if hidden[i] { CAMERA_FADED } else { 1.0 }, FADE_RATE, 1.0 / CAMERA_HZ) }
+        shots[i].opacity = clamp(opacity.x, CAMERA_FADED, 1.0)
+    }
+}
+
+/// The picture's course over the recording that `poses` was baked from, on the canvas of `stage`.
+pub fn bake_camera(camera: Camera, stage: Stage, poses: Vec<Pose>, clicks: Vec<Sample>) -> CameraPath {
+    let b = camera_board(camera, stage.w, stage.h)
+    if !camera.on || poses.len() == 0 { return CameraPath { round: b.camera.round, shots: [] } }
+    let (glances, taps, clicked) = camera_watch(b, stage, poses, clicks)
+    let moves: Vec<CameraMove> = if b.camera.near == .Aside { camera_plan(b, glances, taps, clicked) } else { [CameraMove { at: 0, to: camera_home(b) }] }
+    let n = glances.len()
+    let shots: Vec<CameraShot> = Vec.with_capacity(n)
+    let target = moves[0].to
+    let u = Spring { x: target.u }
+    let v = Spring { x: target.v }
+    let next: u64 = 1
+    for i in 0..n {
+        if next < moves.len() && moves[next].at == i {
+            target = moves[next].to
+            next += 1
+        }
+        if i > 0 {
+            u.step(target.u, CAMERA_MOVE_RATE, 1.0 / CAMERA_HZ)
+            v.step(target.v, CAMERA_MOVE_RATE, 1.0 / CAMERA_HZ)
+        }
+        let size = glances[i].size
+        let (x, y) = camera_center(b, CameraPlace { u: clamp(u.x, 0.0, 1.0), v: clamp(v.x, 0.0, 1.0) }, size)
+        shots.push(CameraShot { x, y, size, opacity: 1.0 })
+    }
+    if b.camera.near != .Stay { camera_fade(b, mut shots, glances, taps, clicked) }
+    CameraPath { round: b.camera.round, shots }
+}
+
+/// `poses` are those of `p.poses()`. Bake again whenever they, or the camera settings, change.
+pub fn Project.camera_path(p: Project, poses: Vec<Pose>) -> CameraPath {
+    let (w, h) = canvas(p.look, p.take, 1080)
+    let stage = Stage.new(p.look, w.to_f64(), h.to_f64(), p.take.w.to_f64(), p.take.h.to_f64())
+    bake_camera(p.look.camera, stage, poses, p.take.clicks)
+}
+
+/// The picture at `t` on a `w` by `h` canvas of the baked shape, or nothing when the camera is off.
+pub fn CameraPath.at(path: CameraPath, t: f64, w: f64, h: f64) -> Option<CameraFrame> {
+    let n = path.shots.len()
+    if n == 0 { return .None }
+    let at = clamp(t * CAMERA_HZ, 0.0, (n - 1).to_f64())
+    let i = at.to_u64()
+    let a = path.shots[i]
+    let b = path.shots[std.num.min<u64>(i + 1, n - 1)]
+    let k = at - i.to_f64()
+    let now = CameraShot { x: mix(a.x, b.x, k), y: mix(a.y, b.y, k), size: mix(a.size, b.size, k), opacity: mix(a.opacity, b.opacity, k) }
+    .Some(camera_frame(now, path.round, std.num.min<f64>(w, h)))
+}

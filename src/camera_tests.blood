@@ -1,0 +1,282 @@
+namespace bloodcast
+
+/// A recording of the canvas's own shape with no padding, so that a pose's pointer is in canvas fractions.
+fn bare_stage(w: f64, h: f64) -> Stage { Stage.new(Look { padding: 0.0 }, w, h, w, h) }
+
+/// Poses of a pointer that glides in a straight line from each stop to the next, at rest at both ends.
+fn glide(stops: Vec<Sample>, duration: f64) -> Vec<Pose> {
+    let out: Vec<Pose> = []
+    for i in 0..(duration * BAKE_HZ).to_u64() + 1 {
+        let t = i.to_f64() / BAKE_HZ
+        let x = stops[0].x
+        let y = stops[0].y
+        for k in 1..stops.len() {
+            if t <= stops[k - 1].t { break }
+            let share = clamp((t - stops[k - 1].t) / (stops[k].t - stops[k - 1].t), 0.0, 1.0)
+            x = mix(stops[k - 1].x, stops[k].x, share)
+            y = mix(stops[k - 1].y, stops[k].y, share)
+        }
+        out.push(Pose { x, y })
+    }
+    out
+}
+
+fn camera_shown(path: CameraPath, t: f64) -> CameraFrame {
+    let f = path.at(t, 1920.0, 1080.0)
+    assert f is .Some(_)
+    f ?? CameraFrame { x: 0.0, y: 0.0, size: 0.0, radius: 0.0, opacity: 0.0 }
+}
+
+fn camera_holds(f: CameraFrame, round: f64, x: f64, y: f64) -> bool {
+    camera_covers(f.x + f.size / 2.0, f.y + f.size / 2.0, f.size, round, x, y, 0.0)
+}
+
+fn camera_quadrant(f: CameraFrame) -> (bool, bool) { (f.x + f.size / 2.0 > 960.0, f.y + f.size / 2.0 > 540.0) }
+
+/// Rests in the middle, goes to the bottom right where the picture is, stays there, and leaves.
+fn visit_the_picture() -> Vec<Sample> {
+    [Sample { t: 0.0, x: 0.5, y: 0.5 }, Sample { t: 4.0, x: 0.5, y: 0.5 }, Sample { t: 4.5, x: 0.91, y: 0.83 }, Sample { t: 7.0, x: 0.91, y: 0.83 }, Sample { t: 7.5, x: 0.5, y: 0.4 }]
+}
+
+test "a cast saved before the camera loads with its settings at their defaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/a.cast")?
+        assert p.look.camera == Camera {}
+        assert p.look.camera.on && p.look.camera.size == 0.27 && p.look.camera.in_zoom == 0.64 && p.look.camera.near == .Aside
+        p.look.camera = Camera { on: false, x: 0.25, y: 0.5, size: 0.4, round: 0.2, mirror: false, in_zoom: 1.0, near: .Fade, shadow: 0.1 }
+        p.save("/a.cast")?
+        assert Project.load("/a.cast")?.look.camera == p.look.camera
+    }
+}
+
+test "the picture rests bottom right by default, whole inside every canvas shape" {
+    for (w, h) in [(1920.0f64, 1080.0f64), (1080.0, 1080.0), (1080.0, 1920.0)] {
+        let f = Camera {}.home(w, h)
+        assert std.f64.abs(f.size - 0.27 * 1080.0) < 0.001 && std.f64.abs(f.radius - f.size / 2.0) < 0.001
+        assert std.f64.abs(w - f.x - f.size - 54.0) < 0.001 && std.f64.abs(h - f.y - f.size - 54.0) < 0.001
+    }
+    let middle = Camera { x: 0.5, y: 0.0, size: 9.0, round: 0.0 }.home(1920.0, 1080.0)
+    assert std.f64.abs(middle.size - 648.0) < 0.001 && middle.radius == 0.0
+    assert std.f64.abs(middle.x + middle.size / 2.0 - 960.0) < 0.001 && std.f64.abs(middle.y - 54.0) < 0.001
+}
+
+test "it leaves for the mirrored side before the pointer arrives, and returns after it has been gone a while" {
+    let path = bake_camera(Camera {}, bare_stage(1920.0, 1080.0), glide(visit_the_picture(), 14.0), [Sample { t: 5.0, x: 0.91, y: 0.83 }])
+    assert camera_quadrant(camera_shown(path, 3.0)) == (true, true)
+    for i in 240..440 {
+        let t = i.to_f64() / 60.0
+        let pointer = glide(visit_the_picture(), 14.0)
+        let p = pose_at(pointer, t)
+        assert !camera_holds(camera_shown(path, t), 1.0, p.x * 1920.0, p.y * 1080.0)
+        assert camera_shown(path, t).opacity == 1.0
+    }
+    assert camera_quadrant(camera_shown(path, 5.0)) == (false, true)
+    assert camera_quadrant(camera_shown(path, 7.6)) == (false, true)
+    assert camera_quadrant(camera_shown(path, 11.0)) == (true, true)
+    assert std.f64.abs(camera_shown(path, 14.0).x - Camera {}.home(1920.0, 1080.0).x) < 0.5
+}
+
+test "a crossing too short to matter is ignored unless it ends in a click" {
+    let stops: Vec<Sample> = [Sample { t: 0.0, x: 0.5, y: 0.5 }, Sample { t: 3.0, x: 0.5, y: 0.83 }, Sample { t: 3.6, x: 1.0, y: 0.83 }, Sample { t: 4.2, x: 0.5, y: 0.83 }]
+    let poses = glide(stops, 8.0)
+    let calm = bake_camera(Camera {}, bare_stage(1920.0, 1080.0), poses, [])
+    let home = Camera {}.home(1920.0, 1080.0)
+    for i in 0..480 {
+        let f = camera_shown(calm, i.to_f64() / 60.0)
+        assert f.x == home.x && f.y == home.y && f.opacity == 1.0
+    }
+    let p = pose_at(poses, 3.45)
+    let clicked = bake_camera(Camera {}, bare_stage(1920.0, 1080.0), poses, [Sample { t: 3.45, x: p.x, y: p.y }])
+    assert !camera_holds(camera_shown(clicked, 3.45), 1.0, p.x * 1920.0, p.y * 1080.0)
+    assert camera_shown(clicked, 3.45).opacity == 1.0
+}
+
+test "during a zoom it stays aside, and goes home only once the view is whole again" {
+    let poses = glide(visit_the_picture(), 16.0)
+    for i in 0..poses.len() {
+        let t = i.to_f64() / BAKE_HZ
+        if t >= 3.0 && t < 12.0 { poses[i].zoom = 1.06 }
+    }
+    let path = bake_camera(Camera { in_zoom: 1.0 }, bare_stage(1920.0, 1080.0), poses, [])
+    assert camera_quadrant(camera_shown(path, 11.9)) == (false, true)
+    assert camera_quadrant(camera_shown(path, 14.0)) == (true, true)
+}
+
+test "the picture shrinks while zoomed in, by as much as is asked, and keeps its corner" {
+    let poses = glide([Sample { t: 0.0, x: 0.2, y: 0.2 }], 4.0)
+    for i in 0..poses.len() { poses[i].zoom = if i < 240 { 1.0 } else { 2.0 } }
+    for share in [0.4f64, 0.64, 1.0] {
+        let path = bake_camera(Camera { in_zoom: share }, bare_stage(1920.0, 1080.0), poses, [])
+        let was = camera_shown(path, 1.0)
+        let now = camera_shown(path, 3.0)
+        assert std.f64.abs(now.size - share * was.size) < 0.001
+        assert std.f64.abs(now.x + now.size - was.x - was.size) < 0.001 && std.f64.abs(now.y + now.size - was.y - was.size) < 0.001
+    }
+}
+
+test "when nowhere is free it stays and fades" {
+    let stops: Vec<Sample> = [Sample { t: 0.0, x: 0.2, y: 0.5 }, Sample { t: 3.0, x: 0.5, y: 0.5 }]
+    let path = bake_camera(Camera { size: 0.6, x: 0.5, y: 0.5 }, bare_stage(1080.0, 1080.0), glide(stops, 8.0), [Sample { t: 5.0, x: 0.5, y: 0.5 }])
+    let home = Camera { size: 0.6, x: 0.5, y: 0.5 }.home(1920.0, 1080.0)
+    let at = path.at(5.0, 1080.0, 1080.0) ?? home
+    assert at.opacity < 0.2
+    assert std.f64.abs(at.x + at.size / 2.0 - 540.0) < 0.001 && std.f64.abs(at.y + at.size / 2.0 - 540.0) < 0.001
+}
+
+test "Fade keeps the place and is nearly transparent only while the pointer is under it" {
+    let poses = glide(visit_the_picture(), 12.0)
+    let path = bake_camera(Camera { near: .Fade }, bare_stage(1920.0, 1080.0), poses, [])
+    let home = Camera {}.home(1920.0, 1080.0)
+    for i in 0..720 {
+        let f = camera_shown(path, i.to_f64() / 60.0)
+        assert f.x == home.x && f.y == home.y
+    }
+    assert camera_shown(path, 3.0).opacity == 1.0
+    for i in 270..420 { assert camera_shown(path, i.to_f64() / 60.0).opacity < 0.2 }
+    assert camera_shown(path, 10.0).opacity > 0.99
+}
+
+test "Stay neither moves nor fades, and a camera that is off shows nothing" {
+    let poses = glide(visit_the_picture(), 12.0)
+    let path = bake_camera(Camera { near: .Stay }, bare_stage(1920.0, 1080.0), poses, [Sample { t: 5.0, x: 0.91, y: 0.83 }])
+    let home = Camera {}.home(1920.0, 1080.0)
+    for i in 0..720 { assert camera_shown(path, i.to_f64() / 60.0) == home }
+    assert bake_camera(Camera { on: false }, bare_stage(1920.0, 1080.0), poses, []).at(1.0, 1920.0, 1080.0) is .None
+}
+
+fn trembling_at_the_border(edge: f64, swing: f64, every: u64) -> Vec<Pose> {
+    let out: Vec<Pose> = []
+    for i in 0..1441 {
+        let side = if (i / every) % 2 == 0 { swing } else { -swing }
+        out.push(Pose { x: (edge + side) / 1920.0, y: 0.82 })
+    }
+    out
+}
+
+test "a pointer trembling at the border moves the picture at most once" (seed: u64, mut random: std.Tape) {
+    let home = Camera {}.home(1920.0, 1080.0)
+    let edge = home.x - 0.04 * 1080.0 + random.pick(81).to_f64() - 40.0
+    let poses = trembling_at_the_border(edge, 2.0 + random.pick(60).to_f64(), 1 + random.pick(200))
+    let stage = bare_stage(1920.0, 1080.0)
+    let b = camera_board(Camera {}, 1920.0, 1080.0)
+    let (glances, taps, clicked) = camera_watch(b, stage, poses, [])
+    assert camera_plan(b, glances, taps, clicked).len() <= 2
+}
+
+/// A pointer that wanders between random stops, clicking at some of them.
+fn wander(mut random: std.Tape, at_least: u64) -> (Vec<Sample>, Vec<Sample>, f64) {
+    let stops: Vec<Sample> = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    let clicks: Vec<Sample> = []
+    let t = 0.0
+    for _ in 0..2 + random.pick(8) {
+        let x = random.pick(101).to_f64() / 100.0
+        let y = random.pick(101).to_f64() / 100.0
+        t += 0.1 + (at_least + random.pick(200)).to_f64() / 100.0
+        stops.push(Sample { t, x, y })
+        if random.pick(3) > 0 { clicks.push(Sample { t, x, y }) }
+        t += 0.1 + random.pick(150).to_f64() / 100.0
+        stops.push(Sample { t, x, y })
+    }
+    (stops, clicks, t + 4.0)
+}
+
+fn any_camera(mut random: std.Tape) -> Camera {
+    let near: NearPointer = match random.pick(4) {
+        0 => .Fade
+        1 => .Stay
+        _ => .Aside
+    }
+    Camera {
+        x: random.pick(101).to_f64() / 100.0
+        y: random.pick(101).to_f64() / 100.0
+        size: 0.12 + random.pick(49).to_f64() / 100.0
+        round: random.pick(101).to_f64() / 100.0
+        in_zoom: 0.4 + random.pick(61).to_f64() / 100.0
+        near
+    }
+}
+
+test "the picture stays inside every canvas and never jumps from one frame to the next" (seed: u64, mut random: std.Tape) {
+    let shapes: Vec<(f64, f64)> = [(1920.0, 1080.0), (1080.0, 1080.0), (1080.0, 1920.0), (1308.0, 1080.0), (5400.0, 1080.0)]
+    let (w, h) = shapes[random.pick(shapes.len())]
+    let camera = any_camera(mut random)
+    let (stops, clicks, duration) = wander(mut random, 0)
+    let stage = Stage.new(Look {}, w, h, 1600.0, 1000.0)
+    let drawn = glide(stops, duration)
+    let samples = [Sample { t: i.to_f64() / BAKE_HZ, x: drawn[i].x, y: drawn[i].y } for i in 0..drawn.len()]
+    let poses = bake(duration, samples, clicks, auto_zooms(clicks, duration, 2.4), Feel {}, stage.room())
+    let path = bake_camera(camera, stage, poses, clicks)
+    let low = 0.05 * 1080.0
+    // The longest move on this canvas at its top speed, plus the fastest a zoom resizes the picture.
+    let reach = std.f64.sqrt((w - 2.0 * low) * (w - 2.0 * low) + (h - 2.0 * low) * (h - 2.0 * low))
+    let fastest = reach * CAMERA_MOVE_RATE / 2.718 / 60.0 + 40.0
+    let last = path.at(0.0, w, h) ?? camera.home(w, h)
+    for i in 0..(duration * 60.0).to_u64() + 1 {
+        let f = path.at(i.to_f64() / 60.0, w, h) ?? camera.home(w, h)
+        assert f.x >= low - 0.001 && f.y >= low - 0.001 && f.x + f.size <= w - low + 0.001 && f.y + f.size <= h - low + 0.001
+        assert std.f64.abs(f.x - last.x) <= fastest && std.f64.abs(f.y - last.y) <= fastest
+        assert std.f64.abs(f.size - last.size) <= 40.0 && std.f64.abs(f.opacity - last.opacity) <= 0.1
+        assert f.opacity >= CAMERA_FADED && f.opacity <= 1.0
+        last = f
+    }
+}
+
+test "standing aside, no click ever lands under a solid picture" (seed: u64, mut random: std.Tape) {
+    let camera = any_camera(mut random)
+    camera.near = .Aside
+    let (stops, clicks, duration) = wander(mut random, 0)
+    let path = bake_camera(camera, bare_stage(1920.0, 1080.0), glide(stops, duration), clicks)
+    for c in clicks {
+        let f = camera_shown(path, c.t)
+        assert f.opacity < 0.25 || !camera_holds(f, camera.round, c.x * 1920.0, c.y * 1080.0)
+    }
+}
+
+test "with room to go, every click is clear of a picture that has not faded at all" (seed: u64, mut random: std.Tape) {
+    let camera = any_camera(mut random)
+    camera.near = .Aside
+    camera.size = 0.12 + random.pick(25).to_f64() / 100.0
+    let (stops, clicks, duration) = wander(mut random, 250)
+    let path = bake_camera(camera, bare_stage(1920.0, 1080.0), glide(stops, duration), clicks)
+    for c in clicks {
+        let f = camera_shown(path, c.t)
+        assert !camera_holds(f, camera.round, c.x * 1920.0, c.y * 1080.0)
+        assert f.opacity > 0.99
+    }
+}
+
+test "moves never start within two seconds of each other" (seed: u64, mut random: std.Tape) {
+    let (stops, clicks, duration) = wander(mut random, 0)
+    let b = camera_board(any_camera(mut random), 1920.0, 1080.0)
+    let (glances, taps, clicked) = camera_watch(b, bare_stage(1920.0, 1080.0), glide(stops, duration), clicks)
+    let moves = camera_plan(b, glances, taps, clicked)
+    for i in 2..moves.len() { assert moves[i].at - moves[i - 1].at >= 120 }
+}
+
+test "a frame is the same whenever it is asked for" (seed: u64, mut random: std.Tape) {
+    let camera = any_camera(mut random)
+    let (stops, clicks, duration) = wander(mut random, 0)
+    let poses = glide(stops, duration)
+    let one = bake_camera(camera, bare_stage(1920.0, 1080.0), poses, clicks)
+    let two = bake_camera(camera, bare_stage(1920.0, 1080.0), poses, clicks)
+    let asked = [random.pick((duration * 1000.0).to_u64()).to_f64() / 1000.0 for _ in 0..50]
+    let first = [camera_shown(one, t) for t in asked]
+    for k in 0..asked.len() {
+        let i = asked.len() - 1 - k
+        assert camera_shown(one, asked[i]) == first[i]
+        assert camera_shown(two, asked[i]) == first[i]
+    }
+}
+
+test "it does not set off from a place that the pointer is already leaving" {
+    // The pointer takes the wanted corner and then the opposite one, and with this size no other place is ever free.
+    let stops: Vec<Sample> = [Sample { t: 0.0, x: 0.1, y: 0.1 }, Sample { t: 2.0, x: 0.1, y: 0.1 }, Sample { t: 3.0, x: 0.85, y: 0.85 }, Sample { t: 6.0, x: 0.85, y: 0.85 }, Sample { t: 7.0, x: 0.5, y: 0.5 }, Sample { t: 10.0, x: 0.5, y: 0.5 }, Sample { t: 11.0, x: 0.12, y: 0.9 }, Sample { t: 13.0, x: 0.12, y: 0.9 }]
+    let b = camera_board(Camera { size: 0.6 }, 1080.0, 1080.0)
+    let (glances, taps, clicked) = camera_watch(b, bare_stage(1080.0, 1080.0), glide(stops, 18.0), [])
+    let moves = camera_plan(b, glances, taps, clicked)
+    assert moves.len() == 3
+    assert moves[1].to.u == 0.0 && moves[1].to.v == 0.0
+    assert moves[2].to.u == 1.0 && moves[2].to.v == 1.0
+}
