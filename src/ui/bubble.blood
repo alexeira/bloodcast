@@ -36,6 +36,10 @@ pub struct Bubble {
     pub pictured: bool = false
     /// Why there is no picture, when there is a reason. It stays while the camera is tried again.
     pub trouble: Option<CameraTrouble> = .None
+    /// The cameras that have given a picture since the app was opened. `quiet` is whether the one waited for is
+    /// among them, and then it comes without the blood.
+    pub known: Vec<str> = []
+    pub quiet: bool = false
     /// When the wait for a picture and the trouble began.
     pub since: f64 = 0.0
     pub troubled_at: f64 = 0.0
@@ -188,14 +192,20 @@ pub fn State.await_picture(mut s: State) {
 pub fn State.see_picture(mut s: State) {
     s.bubble.pictured = true
     s.bubble.trouble = .None
-    s.bubble.pictured_at = reveal_from(s.bubble.since, s.time, s.calm)
+    let quick = s.bubble_quiet()
+    s.bubble.pictured_at = if quick { s.time - REVEAL } else { reveal_from(s.bubble.since, s.time, s.calm) }
+    if s.bubble.asked is .Some(camera) && !s.bubble.known.contains(camera) { s.bubble.known.push(camera.clone()) }
 }
+
+/// Whether the camera is one seen before that has had no time to answer yet.
+fn State.bubble_quiet(s: State) -> bool { s.bubble.quiet && s.time - s.bubble.since < QUIET }
 
 /// Says why there is no picture. A trouble that follows another does not drain the blood again.
 pub fn State.fail_camera(mut s: State, trouble: CameraTrouble) {
     if s.bubble.trouble is .None { s.bubble.troubled_at = s.time }
     s.bubble.trouble = .Some(trouble)
     s.bubble.pictured = false
+    s.bubble.quiet = false
 }
 
 /// Opens the camera. Whether it gives a picture is found out in later turns.
@@ -218,6 +228,7 @@ fn State.watch_eye(mut s: State) needs { Native } {
     if s.bubble.asked != .Some(camera.clone()) {
         s.close_eye()
         s.bubble.asked = .Some(camera.clone())
+        s.bubble.quiet = s.bubble.known.contains(camera)
         s.await_picture()
         s.look_through(camera)
         return
@@ -236,7 +247,17 @@ fn State.watch_eye(mut s: State) needs { Native } {
         if may_open && (s.bubble.trouble is .None || s.time - s.bubble.asked_at >= RETRY) { s.look_through(camera) }
         return
     }
-    if s.bubble.pictured { return }
+    let still = false
+    if s.bubble.eye is .Some(e) { still = e.still() }
+    if still {
+        // It stays open: the picture comes by itself once something is connected.
+        if s.bubble.trouble != .Some(.Waiting) {
+            if s.bubble.trouble is .Some(_) { s.bubble.troubled_at = s.time }
+            s.fail_camera(.Waiting)
+        }
+        return
+    }
+    if s.bubble.pictured || s.bubble.trouble == .Some(.Waiting) { return }
     let began = if s.bubble.trouble is .None { s.bubble.since } else { s.bubble.asked_at }
     if s.time - began < SILENT_AFTER { return }
     if s.bubble.trouble != .Some(.Silent) {
@@ -252,6 +273,7 @@ fn State.watch_eye(mut s: State) needs { Native } {
 /// What a press on the picture does about its trouble.
 fn State.mend(mut s: State) needs { Native } {
     let .Some(trouble) = s.bubble.trouble else { return }
+    if trouble == .Waiting { return }
     if trouble == .Denied {
         if !s.touring { open_camera_settings() }
     } else {
@@ -266,7 +288,7 @@ fn State.paint_bubble(mut s: State, mut w: ui.Window) needs { Native, ui.WindowH
     let side = px(BUBBLE.to_f32(), 2.0)
     let look = s.settings.camera_look
     if s.painter.eye(mut w, S_BUBBLE, eye, side, look.mirror, look.round)? {
-        if !s.bubble.pictured { s.see_picture() }
+        if !s.bubble.pictured && eye.alive() { s.see_picture() }
     } else if s.bubble.pictured {
         // It gave pictures and gives none: it was unplugged.
         s.release_eye()
@@ -278,6 +300,7 @@ fn State.paint_bubble(mut s: State, mut w: ui.Window) needs { Native, ui.WindowH
 /// Whether the picture's window has something moving of its own.
 pub fn State.bubble_animating(s: State) -> bool {
     if !s.bubble_shows() || !s.bubble.placed || s.calm { return false }
+    if s.bubble.trouble == .Some(.Waiting) { return s.time - s.bubble.troubled_at < SETTLE }
     if s.bubble.trouble is .Some(_) { return s.time - s.bubble.troubled_at < DRAIN }
     !s.bubble.pictured || s.time - s.bubble.pictured_at < REVEAL
 }
@@ -416,7 +439,7 @@ fn draw_bubble(s: State, mut v: ui.View<Msg>) {
         if showing {
             if s.touring { invented(mut v, side) } else { picture(mut v, "picture", S_BUBBLE, side, side) }
         }
-        if !pictured || revealing {
+        if (!pictured || revealing) && !(s.bubble.trouble is .None && !pictured && s.bubble_quiet()) {
             let (size, round, still) = (BUBBLE, radius.to_f64(), s.calm)
             let trouble = s.bubble.trouble
             let (waited, gone) = (s.time - s.bubble.since, s.time - s.bubble.troubled_at)
@@ -425,6 +448,8 @@ fn draw_bubble(s: State, mut v: ui.View<Msg>) {
             v.canvas_static("liquid", ui.Size { w: side, h: side }) { c =>
                 if pictured && shown >= 0.0 {
                     draw_reveal(mut c, size, round, from, waited, shown / REVEAL)
+                } else if trouble == .Some(.Waiting) {
+                    draw_amber(mut c, size, round, stood, if still { SETTLE } else { gone })
                 } else if trouble is .Some(_) {
                     draw_drained(mut c, size, round, stood, if still { DRAIN } else { gone })
                 } else {
@@ -432,13 +457,15 @@ fn draw_bubble(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if s.bubble.trouble is .Some(t) {
+        if s.bubble.trouble == .Some(.Waiting) {
+            draw_still_waiting(mut v, side, "${cut(s.camera_name(), 7)} is waiting", "for its camera")
+        } else if s.bubble.trouble is .Some(t) {
             let (reason, action) = trouble_words(t, s.camera_name())
             draw_trouble(mut v, side, reason, action)
         } else if !s.bubble.pictured && s.time - s.bubble.since >= WAITING_AFTER {
-            draw_still_waiting(mut v, side)
+            draw_still_waiting(mut v, side, "still waiting", "for the camera")
         }
-        let ring = v.style(ui.Style { radius, border_w: 3.0, border: .Some(rgb(RED)) })
+        let ring = v.style(ui.Style { radius, border_w: 3.0, border: .Some(rgb(if s.bubble.trouble == .Some(.Waiting) { AMBER } else { RED })) })
         v.rect("ring", ui.Box { w: .Fixed(side), h: .Fixed(side), style: ring })
     }
 }

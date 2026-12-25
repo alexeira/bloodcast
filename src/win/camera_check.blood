@@ -39,6 +39,7 @@ pub fn camera_check(id: str, reads: u64) needs { Services, std.Unsafe } fails { 
         say_error("delivers: ${told_type(now)}\n")
         release(now)
     }
+    let (last, changes): (u64, u64) = (0, 0)
     for i in 0..reads {
         let (sample, stamp, flags) = read_sample(o.reader)?
         let length: u32 = 0
@@ -48,6 +49,9 @@ pub fn camera_check(id: str, reads: u64) needs { Services, std.Unsafe } fails { 
             let out = block(16)
             if Com.i3(method(buffer, 3), buffer, out, out + 8, out + 12) >= 0 {
                 length = peek32(out + 12)
+                let now = fingerprint(peek64(out), length.to_u64())
+                if now != last { changes += 1 }
+                last = now
                 let _ = Com.i0(method(buffer, 4), buffer)
             }
             Kernel.free(out)
@@ -56,9 +60,17 @@ pub fn camera_check(id: str, reads: u64) needs { Services, std.Unsafe } fails { 
         }
         if i < 20 || i + 1 == reads { say_error("read $i at ${(now_ns() - began) / 1_000_000} ms: flags ${hex(flags)} time $stamp sample ${sample != 0} bytes $length of ${o.shape.w * o.shape.h * 3 / 2}\n") }
     }
+    say_error("$changes of $reads differ from the one before\n")
     release(o.reader)
     if o.media != 0 {
         let _ = Com.i0(method(o.media, 12), o.media)
         release(o.media)
     }
+}
+
+/// A number that changes with the bytes at `at`, eight at a time.
+fn fingerprint(at: u64, length: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..length / 8 { h = (h ^ peek64(at + i * 8)).wrapping_mul(0x100_0000_01b3) }
+    h
 }

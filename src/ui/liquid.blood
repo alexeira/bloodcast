@@ -29,10 +29,20 @@ const COLUMNS: u64 = 84
 const FACE_GROUND: u32 = 0x120a0b
 const BLOOD_DEEP: u32 = 0x6e0f1e
 const BLOOD_HOT: u32 = 0xf4475f
+const AMBER_DEEP: u32 = 0x6b4510
+const AMBER_LIGHT: u32 = 0xffc46b
+/// Seconds the amber takes to come to rest.
+const SETTLE: f64 = 9.0
+/// Seconds a camera seen before may take to answer without any blood: turning it off and on again is no wait.
+const QUIET: f64 = 0.5
 
 /// Why the floating picture has none to show.
 @derive(Copy, Eq, Show)
-pub enum CameraTrouble { Denied, Busy, Unplugged, Silent, Failed }
+pub enum CameraTrouble {
+    Denied, Busy, Unplugged, Silent, Failed
+    /// It is there and open, and nothing is connected to it yet.
+    Waiting
+}
 
 /// The trouble a system's words for a refused camera speak of.
 pub fn camera_trouble(why: str) -> CameraTrouble {
@@ -55,6 +65,7 @@ pub fn trouble_words(trouble: CameraTrouble, name: str) -> (str, str) {
         .Unplugged => ("the camera was unplugged", "try again")
         .Silent => ("${cut(name, 16)} sends no picture. is its app open?", "try again")
         .Failed => ("could not open the camera", "try again")
+        .Waiting => ("${cut(name, 7)} is waiting for its camera", "")
     }
 }
 
@@ -107,6 +118,24 @@ fn Pool.surface(p: Pool, x: f64, behind: bool) -> f64 {
     calm + p.wave * waves
 }
 
+/// The colours of the blood: the back wave, the front one and the light on it.
+@derive(Copy)
+pub struct Tones { pub deep: u32, pub front: u32, pub light: u32 }
+
+/// Red, or `k` of the way to the amber of a camera that waits.
+pub fn tones(k: f64) -> Tones {
+    Tones { deep: blend(BLOOD_DEEP, AMBER_DEEP, k), front: blend(RED, AMBER, k), light: blend(BLOOD_HOT, AMBER_LIGHT, k) }
+}
+
+fn blend(a: u32, b: u32, k: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let (from, to) = (((a >> shift) & 255).to_f64(), ((b >> shift) & 255).to_f64())
+        out |= std.f64.round(mix(from, to, clamp(k, 0.0, 1.0))).to_u64().to_u32() << shift
+    }
+    out
+}
+
 /// Fills the shape from the surface down, in columns that overlap so that no seam shows.
 fn Pool.pour(p: Pool, mut c: ui.canvas.Ctx, behind: bool, color: u32) {
     let step = p.side / COLUMNS.to_f64()
@@ -134,17 +163,24 @@ fn Pool.edge(p: Pool, mut c: ui.canvas.Ctx, behind: bool, color: u32) {
     }
 }
 
-fn Pool.draw(p: Pool, mut c: ui.canvas.Ctx) {
-    p.pour(mut c, true, BLOOD_DEEP)
-    p.edge(mut c, true, BLOOD_DEEP)
-    p.pour(mut c, false, RED)
-    p.edge(mut c, false, BLOOD_HOT)
+fn Pool.draw(p: Pool, mut c: ui.canvas.Ctx, ink: Tones) {
+    p.pour(mut c, true, ink.deep)
+    p.edge(mut c, true, ink.deep)
+    p.pour(mut c, false, ink.front)
+    p.edge(mut c, false, ink.light)
+}
+
+/// The blood `gone` seconds after a camera was found to be waiting: it turns to amber and comes to rest.
+fn draw_amber(mut c: ui.canvas.Ctx, side: f64, radius: f64, from: f64, gone: f64) {
+    let level = mix(from, LEVEL_FULL * 0.9, eased(gone / 1.2))
+    let t = 3.0 * (1.0 - std.f64.exp(-gone / 2.5))
+    Pool { side, radius, level, t, wave: 1.4 + (WAVE - 1.4) * std.f64.exp(-gone / 2.0) }.draw(mut c, tones(gone / 0.5))
 }
 
 /// The blood rising `waited` seconds in, breathing like a pulse. `still` holds it where it would rest.
 fn draw_waiting(mut c: ui.canvas.Ctx, side: f64, radius: f64, waited: f64, still: bool) {
     let level = if still { LEVEL_FULL * 0.9 } else { liquid_level(waited) + 0.014 * heartbeat(waited) }
-    Pool { side, radius, level, t: if still { 0.0 } else { waited }, wave: WAVE }.draw(mut c)
+    Pool { side, radius, level, t: if still { 0.0 } else { waited }, wave: WAVE }.draw(mut c, tones(0.0))
 }
 
 /// When the reveal starts for a picture that came at `now`, the wait for it having begun at `since`.
@@ -163,7 +199,7 @@ pub fn reveal_level(from: f64, p: f64) -> (f64, f64) {
 /// The blood `p` of the way through the reveal of the first picture: it fills the shape, then sinks.
 fn draw_reveal(mut c: ui.canvas.Ctx, side: f64, radius: f64, from: f64, t: f64, p: f64) {
     let (level, wave) = reveal_level(from, p)
-    Pool { side, radius, level, t, wave }.draw(mut c)
+    Pool { side, radius, level, t, wave }.draw(mut c, tones(0.0))
 }
 
 /// What is left `gone` seconds after something went wrong, when the blood stood at `from`.
@@ -193,11 +229,11 @@ fn draw_trouble<M>(mut v: ui.View<M>, side: f32, reason: str, action: str) {
     }
 }
 
-/// Small words over the blood once the wait is long.
-fn draw_still_waiting<M>(mut v: ui.View<M>, side: f32) {
+/// Small words over the blood, in two lines.
+fn draw_still_waiting<M>(mut v: ui.View<M>, side: f32, first: str, second: str) {
     v.col("waiting", ui.Box { w: .Fixed(side), h: .Fixed(side * 0.58), align: .Center, justify: .Center, gap: 2.0 }) { v =>
         for i in 0..2u64 {
-            v.row_at("line", i, ui.Box { h: .Hug, w: .Hug }) { v => say_in(mut v, "t", if i == 0 { "still waiting" } else { "for the camera" }, 11.0, WHITE) }
+            v.row_at("line", i, ui.Box { h: .Hug, w: .Hug }) { v => say_in(mut v, "t", if i == 0 { first } else { second }, 11.0, WHITE) }
         }
     }
 }

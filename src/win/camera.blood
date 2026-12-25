@@ -23,6 +23,7 @@ const MESSAGES_ONLY: u64 = 0xFFFF_FFFF_FFFF_FFFD
 /// How long a recording waits for the encoder of a camera that is already live.
 const READYING_MS: u32 = 2000
 const MADE_FRAME_NS: i64 = 33_333_333
+const STILL_AFTER_NS: i64 = 1_200_000_000
 
 /// What to look through. Only a device is asked for outside the tests.
 @derive(Eq, Show, std.Json)
@@ -180,6 +181,9 @@ struct Glass {
     range: u32
     at_ns: i64
     seq: u64
+    /// How many of the pictures differed from the one before, and when the last of those came.
+    moves: u64
+    moved_ns: i64
     /// The thread has ended, or nobody is left while it has not: whichever comes second frees the glass.
     done: u64
     left: u64
@@ -235,6 +239,11 @@ fn publish(at: u64, data: u64, shape: Shape, at_ns: i64) needs { Kernel, std.Uns
     let length = shape.w * shape.h * 3 / 2
     let cell = lock(at)
     let g = cell.read()
+    let same = g.seq > 0 && g.w == shape.w && g.h == shape.h && Kernel.compare_memory(g.pixels, data, length) == 0
+    if !same {
+        g.moves += 1
+        g.moved_ns = now_ns()
+    }
     if g.room < length {
         Kernel.free(g.pixels)
         g.pixels = block(length)
@@ -551,7 +560,7 @@ pub fn glass_take(wanted: Wanted) -> u64 needs { Services, std.Unsafe } {
         lock: block(8), order, order_len, thread: 0
         ready: Kernel.create_event(0, manual, 0, 0), fresh: Kernel.create_event(0, 0, 0, 0), quit: Kernel.create_event(0, manual, 0, 0)
         users: 1, window: 0, media: 0, dead: 0, why: 0, why_len: 0
-        pixels: 0, room: 0, w: 0, h: 0, matrix: 0, range: 0, at_ns: 0, seq: 0, done: 0, left: 0
+        pixels: 0, room: 0, w: 0, h: 0, matrix: 0, range: 0, at_ns: 0, seq: 0, moves: 0, moved_ns: 0, done: 0, left: 0
     })
     let class = wide("STATIC")
     let window = User.create_window(0, class, title, 0, 0, 0, 0, 0, MESSAGES_ONLY, 0, 0, 0)
@@ -642,6 +651,18 @@ pub fn Eye.open(id: str) -> Eye needs { Services, std.Unsafe } fails { bloodcast
 }
 
 pub fn Eye.gone(e: Eye) -> bool needs { Kernel, std.Unsafe } { hold_glass(e.glass, 0, .None).dead != 0 }
+
+/// Whether its pictures change, as those of a lens always do a little.
+pub fn Eye.alive(e: Eye) -> bool needs { Kernel, std.Unsafe } {
+    let g = hold_glass(e.glass, 0, .None)
+    g.moves > 1 && now_ns() - g.moved_ns < STILL_AFTER_NS
+}
+
+/// Whether it has sent the very same picture for a while: a program's camera with nothing connected to it.
+pub fn Eye.still(e: Eye) -> bool needs { Kernel, std.Unsafe } {
+    let g = hold_glass(e.glass, 0, .None)
+    g.seq > 0 && now_ns() - g.moved_ns >= STILL_AFTER_NS
+}
 
 /// Why the camera gives no picture and will not, once that is known.
 pub fn Eye.failure(e: Eye) -> Option<str> needs { Kernel, std.Unsafe } {
