@@ -14,10 +14,10 @@ const DESTROYED: u32 = 0x82
 const CLIENT_AREA: i64 = 1
 
 /// The names our windows keep things under.
-const OLD_PROCEDURE: str = "bloodcast.procedure"
-const POINTER_SHAPE: str = "bloodcast.pointer"
-const STAYS: str = "bloodcast.stays"
-const CLOSE_PRESSED: str = "bloodcast.closed"
+const OLD_PROCEDURE: std.ffi.CStr = c"bloodcast.procedure"
+const POINTER_SHAPE: std.ffi.CStr = c"bloodcast.pointer"
+const STAYS: std.ffi.CStr = c"bloodcast.stays"
+const CLOSE_PRESSED: std.ffi.CStr = c"bloodcast.closed"
 
 /// The title of the sheets over the displays.
 const SHEET: str = "Bloodcast sheet"
@@ -57,24 +57,6 @@ pub fn pin_window(host: u64, spot: bloodcast.Spot) needs { Services, std.Unsafe 
     let _ = User.set_window_position(window, 0, low32(want.x), low32(want.y), low32(want.w), low32(want.h), KEEP_ORDER)
 }
 
-fn property(window: u64, name: str) -> u64 needs { User, Kernel } {
-    let at = wide(name)
-    defer Kernel.free(at)
-    User.property(window, at)
-}
-
-fn set_property(window: u64, name: str, value: u64) needs { User, Kernel } {
-    let at = wide(name)
-    defer Kernel.free(at)
-    let _ = User.set_property(window, at, value)
-}
-
-fn drop_property(window: u64, name: str) needs { User, Kernel } {
-    let at = wide(name)
-    defer Kernel.free(at)
-    let _ = User.remove_property(window, at)
-}
-
 /// Our own windows, or the ones titled `title`.
 fn own_windows(title: Option<str>) -> Vec<u64> needs { User, Kernel } {
     let name = if title is .Some(words) { wide(words) } else { 0 }
@@ -93,26 +75,29 @@ fn own_windows(title: Option<str>) -> Vec<u64> needs { User, Kernel } {
 }
 
 /// Answers a window of ours before the toolkit does: the pointer's shape, and a close button that
-/// only asks.
+/// only asks. It must not allocate: the toolkit closes its windows where Blood forbids that.
 @target(os: "windows")
 @c_fn("bloodcast_win_window")
 fn window_procedure(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
     provide { std.Unsafe } {
         provide { Services } {
-            let old = property(window, OLD_PROCEDURE)
+            let old = User.property(window, OLD_PROCEDURE)
             if message == SET_CURSOR && (lparam & 0xFFFF) == CLIENT_AREA {
-                let shape = property(window, POINTER_SHAPE)
+                let shape = User.property(window, POINTER_SHAPE)
                 if shape != 0 {
                     let _ = User.set_cursor(shape)
                     return 1
                 }
             }
-            if message == CLOSE && property(window, STAYS) != 0 {
-                set_property(window, CLOSE_PRESSED, 1)
+            if message == CLOSE && User.property(window, STAYS) != 0 {
+                let _ = User.set_property(window, CLOSE_PRESSED, 1)
                 return 0
             }
             if message == DESTROYED {
-                for name in [OLD_PROCEDURE, POINTER_SHAPE, STAYS, CLOSE_PRESSED] { drop_property(window, name) }
+                let _ = User.remove_property(window, OLD_PROCEDURE)
+                let _ = User.remove_property(window, POINTER_SHAPE)
+                let _ = User.remove_property(window, STAYS)
+                let _ = User.remove_property(window, CLOSE_PRESSED)
                 let _ = User.set_window_long(window, WINDOW_PROCEDURE, old)
             }
             User.call_procedure(old, window, message, wparam, lparam)
@@ -121,9 +106,9 @@ fn window_procedure(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 
 }
 
 fn answer_for(window: u64) needs { User, Kernel, Callbacks, std.Unsafe } {
-    if property(window, OLD_PROCEDURE) != 0 { return }
+    if User.property(window, OLD_PROCEDURE) != 0 { return }
     let old = User.set_window_long(window, WINDOW_PROCEDURE, std.ffi.CFn.raw(Callbacks.window()))
-    set_property(window, OLD_PROCEDURE, old)
+    let _ = User.set_property(window, OLD_PROCEDURE, old)
 }
 
 /// Whether the close button of the window `title` was pressed since the last call.
@@ -133,9 +118,9 @@ pub fn close_pressed(title: str) -> bool needs { Services, std.Unsafe } {
     if list.len() == 0 { return false }
     let window = list[0]
     answer_for(window)
-    set_property(window, STAYS, 1)
-    if property(window, CLOSE_PRESSED) == 0 { return false }
-    drop_property(window, CLOSE_PRESSED)
+    let _ = User.set_property(window, STAYS, 1)
+    if User.property(window, CLOSE_PRESSED) == 0 { return false }
+    let _ = User.remove_property(window, CLOSE_PRESSED)
     true
 }
 
@@ -161,7 +146,7 @@ pub fn show_pointer(shape: bloodcast.Shown) needs { Services, std.Unsafe } {
     for window in own_windows(.None) {
         if User.is_visible(window) == 0 { continue }
         answer_for(window)
-        set_property(window, POINTER_SHAPE, cursor)
+        let _ = User.set_property(window, POINTER_SHAPE, cursor)
         if window == under {
             let _ = User.set_cursor(cursor)
         }
