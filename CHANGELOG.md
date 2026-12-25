@@ -4,6 +4,7 @@
 
 - Records a camera beside the screen, the Mac's own or an iPhone, in a file of its own. You see yourself in a round
   picture on the desktop that you can drag from corner to corner, and that is not in the recording.
+- Blood fills the picture while the camera starts. When it gives none, it says why and what to do about it.
 - The picture steps aside before the pointer reaches it, and gets smaller while the view is zoomed in.
 - A CAMERA panel in the editor: show or hide it, size, roundness, shadow, mirror, size in zooms, and what it does near
   the pointer. Drag it anywhere on the preview. Keep it all as your default.
