@@ -1,0 +1,34 @@
+namespace bloodcast.win
+
+/// Records the off-screen test window of `spikes/windows-record` and nothing else, so it needs that
+/// window open (`winrec pattern`) and `BLOODCAST_PATTERN_DIR` saying where the movie goes.
+test "held time is not in the movie of the off-screen test window" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("BLOODCAST_PATTERN_DIR") is .Some(dir) {
+                    use_physical_pixels()
+                    let list = sources()?
+                    let found = list.find_index { s => s.kind is .Window && s.name == "winrec" && s.detail == "winrec-test-pattern" }
+                    let pick = found ?? fail bloodcast.Fault { why: "the test window is not open" }
+                    let r = Recorder.start(list[pick], dir, bloodcast.Inputs {})?
+                    let began = now_ns()
+                    sleep_secs(2)
+                    r.hold(true)
+                    let at_hold = r.elapsed()
+                    Kernel.sleep(1_500)
+                    let after_hold = r.elapsed()
+                    r.hold(false)
+                    sleep_secs(2)
+                    let span = (now_ns() - began).to_f64() / 1_000_000_000.0
+                    let (take, stop, tracks) = r.stop()?
+                    let line = "span $span s, movie ${take.duration} s, held at $at_hold s and still $after_hold s, frames ${take.frames}, dropped ${take.dropped}, longest stop ${stop.lasts} s"
+                    dbg(line)
+                    assert tracks.is_empty()
+                    assert std.f64.abs(after_hold - at_hold) < 0.001
+                    assert std.f64.abs(take.duration - (span - 1.5)) < 0.15
+                }
+            }
+        }
+    }
+}
