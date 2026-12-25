@@ -20,9 +20,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
-- **Stays on your computer.** No account and no telemetry. On the Mac the app you download asks GitHub once a day
-  whether there is a newer version, and you can [turn that off](#updates). The one for Windows, and the one you build,
-  never connect to anything.
+- **Stays on your computer.** No account and no telemetry. The app you download asks GitHub once a day whether
+  there is a newer version, and you can [turn that off](#updates). The one you build never connects to anything.
 
 ## Try it
 
@@ -52,17 +51,23 @@ The first version for Windows, and the least tried: so far on one PC with Window
 
 Download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
 extract all of it and open `Bloodcast.exe`. It is not signed, so Windows may warn about an unknown publisher: More info →
-Run anyway. It does not update itself yet.
+Run anyway. Keep the folder somewhere of yours, as Documents: the app writes there when it updates.
 
 If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/issues) which graphics card it has.
 
 ### Updates
 
-On the Mac, when there is a newer version the bar says so, and one click installs it. Every update is checked against a
-key inside the app before anything is replaced. To stop looking for them:
+When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
+the app before anything is replaced. To stop looking for them on the Mac:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
+```
+
+And on Windows, in PowerShell:
+
+```powershell
+New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 ```
 
 ### Build it yourself
@@ -157,7 +162,7 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Cuts in the middle, captions, an app notarized by Apple, a signed one for Windows that updates itself, Linux.
+Cuts in the middle, captions, an app notarized by Apple, a signed one for Windows, Linux.
 
 ## Contributing
 

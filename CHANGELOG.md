@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1-alpha
+
+- Bloodcast for Windows updates itself: the bar says when a version is out, and one click installs it. The version for
+  Windows of 0.3.0 cannot do it yet, so this one is downloaded by hand once.
+
 ## 0.3.0-alpha
 
 - The first version for Windows, in `Bloodcast-windows.zip`: records a screen, a window or an area with sound, a
