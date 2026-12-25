@@ -9,7 +9,7 @@
   the pointer. Drag it anywhere on the preview. Keep it all as your default.
 - The panel with the zooms and the pointer is now called ZOOM.
 - Move the recorder bar anywhere with its six dots. It stays there, and a double click on them sends it back.
-- The settings menu closes when you click outside the app.
+- Microphones and cameras open beside the settings menu, with their whole names. The menu closes when you click outside the app.
 - A recording that cannot start no longer leaves an empty folder behind.
 
 ## 0.2.0-alpha
