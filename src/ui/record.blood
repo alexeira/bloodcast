@@ -16,23 +16,33 @@ fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.close_ear()
     s.held = false
     s.sure = .None
+    s.taking = ""
     try {
         let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
         let source = Source { kind: t.kind, id: t.id, name: t.name.clone(), detail: "", w: t.spot.w.to_u64(), h: t.spot.h.to_u64(), area: t.spot }
         s.check_folder()
         let dir = fresh_cast(s.settings.root(library_dir()), "${stamp_now()} ${source.name.replace("/", "-")}")
         std.sys.Fs.make_dir_all(dir)?
+        s.taking = dir.clone()
         let inputs = s.settings.inputs(microphones(), cameras())
         s.recorder = .Some(Recorder.start(source, dir, inputs)?)
         s.asked = inputs
-        s.taking = dir
         s.screen = .Recording
         s.elapsed = 0.0
         s.pick = .None
     } catch {
-        Fault { why } => { s.notice = why.clone(); s.screen = .Home; s.pick = .None }
-        std.sys.IoError { path, .. } => { s.notice = "could not write to $path"; s.screen = .Home; s.pick = .None }
+        Fault { why } => s.give_up(why)
+        std.sys.IoError { path, .. } => s.give_up("could not write to $path")
     }
+}
+
+/// Goes back to the bar when a recording could not start, without leaving its empty folder behind.
+fn State.give_up(mut s: State, why: str) needs { std.sys.Fs } {
+    let _ = try remove_cast(s.taking)
+    s.taking = ""
+    s.notice = why.clone()
+    s.screen = .Home
+    s.pick = .None
 }
 
 /// Starts the wait before a recording. The app keeps this time itself: a timer would belong to the sheet, which is gone by now.
