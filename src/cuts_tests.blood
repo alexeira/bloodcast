@@ -1,0 +1,120 @@
+namespace bloodcast
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.00001 }
+
+priv fn on_grid(t: f64) -> bool { near(t * CUT_HZ, std.f64.round(t * CUT_HZ)) }
+
+test "cuts are taken off the recording and the pieces follow each other" {
+    let k = kept_pieces(1.0, 11.0, [Cut { start: 8.0, end: 9.0 }, Cut { start: 3.0, end: 5.0 }])
+    assert k.pieces == [KeptPiece { from: 1.0, to: 3.0, at: 0.0 }, KeptPiece { from: 5.0, to: 8.0, at: 2.0 }, KeptPiece { from: 9.0, to: 11.0, at: 5.0 }]
+    assert k.length() == 7.0 && k.end() == 11.0
+    assert k.recorded(1.5) == 2.5 && k.recorded(2.0) == 5.0 && k.recorded(5.5) == 9.5
+    assert k.edited(6.0) == (3.0, false) && k.edited(4.0) == (2.0, true) && k.edited(3.0) == (2.0, true) && k.edited(5.0) == (2.0, false)
+    assert k.edited(0.0) == (0.0, true) && k.edited(12.0) == (7.0, true) && k.edited(11.0) == (7.0, false)
+    assert k.shown(4.0) == 5.0 && k.shown(2.0) == 2.0
+}
+
+test "with nothing cut the video is the kept part, to the last bit" {
+    let k = kept_pieces(0.3, 14.7, [])
+    assert k.pieces.len() == 1 && k.length() == 14.7 - 0.3 && k.end() == 14.7
+    for i in 0..864u64 {
+        let e = i.to_f64() * (1.0 / 60.0)
+        assert k.moment(e) == Moment { t: 0.3 + e, piece: 0, since: 0.0 }
+    }
+    let slot = k.slot(0)
+    assert slot == SoundSlot { from: 0.3, last: std.i64.MAX } && slot.gain(0) == 1.0 && slot.gain(12345) == 1.0
+}
+
+test "cuts that overlap, touch, run backwards, are empty or lie outside are all taken" {
+    assert tidy_cuts([Cut { start: 4.0, end: 2.0 }, Cut { start: 4.0, end: 5.0 }, Cut { start: 7.0, end: 7.0 }, Cut { start: 3.0, end: 3.5 }]) == [Cut { start: 2.0, end: 5.0 }]
+    let k = kept_pieces(2.0, 8.0, [Cut { start: 0.0, end: 3.0 }, Cut { start: 7.0, end: 100.0 }, Cut { start: 20.0, end: 30.0 }])
+    assert k.pieces == [KeptPiece { from: 3.0, to: 7.0, at: 0.0 }] && k.end() == 7.0
+    assert tidy_cuts([Cut { start: 1.004, end: 2.009 }]) == [Cut { start: 1.0, end: 121.0 / 60.0 }]
+}
+
+test "half a second of video always remains" {
+    let k = kept_pieces(0.0, 10.0, [Cut { start: 0.0, end: 4.0 }, Cut { start: 4.5, end: 20.0 }])
+    assert near(k.length(), 0.5) && k.pieces == [KeptPiece { from: 4.0, to: 4.5, at: 0.0 }]
+    assert near(kept_pieces(0.0, 10.0, [Cut { start: 0.0, end: 10.0 }]).length(), 0.5)
+    // Trimmed closer than that, nothing more is taken.
+    assert kept_pieces(3.0, 3.2, [Cut { start: 0.0, end: 10.0 }]).pieces == [KeptPiece { from: 3.0, to: 3.2, at: 0.0 }]
+    let added = add_cut(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }], Cut { start: 0.0, end: 10.0 })
+    assert added.len() == 1 && near(kept_pieces(0.0, 10.0, added).length(), 0.5)
+    let moved = move_cut_edge(0.0, 10.0, 10.0, [Cut { start: 0.25, end: 2.0 }], 0, .End, 30.0)
+    assert moved == [Cut { start: 0.25, end: 9.75 }] && near(kept_pieces(0.0, 10.0, moved).length(), 0.5)
+    assert near(kept_pieces(0.0, 10.0, move_cut_edge(0.0, 10.0, 10.0, [Cut { start: 8.0, end: 9.0 }], 0, .Start, -5.0)).length(), 1.0)
+}
+
+test "a cut is added with those it touches, removed, and its edges moved up to its neighbors" {
+    let cuts = add_cut(0.0, 20.0, [Cut { start: 2.0, end: 3.0 }, Cut { start: 8.0, end: 9.0 }], Cut { start: 5.0, end: 3.0 })
+    assert cuts == [Cut { start: 2.0, end: 5.0 }, Cut { start: 8.0, end: 9.0 }]
+    assert add_cut(0.0, 20.0, cuts, Cut { start: 6.0, end: 6.001 }) == cuts
+    assert remove_cut(cuts, 0) == [Cut { start: 8.0, end: 9.0 }] && remove_cut(cuts, 7) == cuts
+    let step = 1.0 / CUT_HZ
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 0, .End, 6.0) == [Cut { start: 2.0, end: 6.0 }, Cut { start: 8.0, end: 9.0 }]
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 0, .End, 15.0)[0].end == on_cut_grid(8.0 - step)
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 1, .Start, 1.0)[1].start == on_cut_grid(5.0 + step)
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 0, .Start, 9.0)[0].start == on_cut_grid(5.0 - step)
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 1, .End, 99.0)[1].end == 20.0
+    assert move_cut_edge(0.0, 20.0, 20.0, cuts, 2, .End, 9.0) == cuts
+}
+
+test "the sound of each piece has its slot, and fades only at the joins" {
+    let k = kept_pieces(1.0, 11.0, [Cut { start: 3.0, end: 5.0 }, Cut { start: 8.0, end: 9.0 }])
+    let (a, b, c) = (k.slot(0), k.slot(1), k.slot(2))
+    assert a == SoundSlot { from: 1.0, last: 96_000, fade_out: true }
+    assert b == SoundSlot { from: 5.0, first: 96_000, last: 240_000, fade_in: true, fade_out: true }
+    assert c == SoundSlot { from: 9.0, first: 240_000, last: std.i64.MAX, fade_in: true }
+    assert a.gain(0) == 1.0 && a.gain(95_759) == 1.0 && a.gain(95_999) == 0.5 / 240.0
+    assert b.gain(96_000) == 0.5 / 240.0 && b.gain(96_120) > 0.49 && b.gain(96_240) == 1.0 && b.gain(239_999) == 0.5 / 240.0
+    assert c.gain(10_000_000) == 1.0
+    // A cut that reaches the end closes the last piece, with no fade: there is no join.
+    let ends = kept_pieces(0.0, 10.0, [Cut { start: 6.0, end: 10.0 }])
+    assert ends.slot(0) == SoundSlot { last: 288_000 } && ends.end() == 6.0
+}
+
+test "for any cuts the pieces are in order, inside the trims, and both maps undo each other" (seed: u64, mut random: std.Tape) {
+    for _ in 0..40u64 {
+        let from = random.pick(600).to_f64() / 97.0
+        let to = from + random.pick(2000).to_f64() / 89.0
+        let cuts: Vec<Cut> = []
+        for _ in 0..random.pick(8) {
+            let start = random.pick(3000).to_f64() / 101.0 - 3.0
+            let long = if random.pick(5) == 0 { 0.0 } else { random.pick(1200).to_f64() / 103.0 - 2.0 }
+            cuts.push(Cut { start, end: start + long })
+        }
+        let k = kept_pieces(from, to, cuts)
+        let at = 0.0
+        let before = from
+        for i in 0..k.pieces.len() {
+            let p = k.pieces[i]
+            assert p.from >= before && p.to >= p.from && p.to <= to && p.from >= from
+            assert near(p.at, at)
+            assert i == 0 || p.from > before
+            assert p.from == from || on_grid(p.from)
+            assert p.to == to || on_grid(p.to)
+            at += p.to - p.from
+            before = p.to
+        }
+        assert near(k.length(), at) && k.length() >= std.num.min<f64>(LEAST_KEPT, to - from) - 0.00001
+        let tidy = tidy_cuts(cuts)
+        assert tidy_cuts(tidy) == tidy
+        for i in 1..tidy.len() { assert tidy[i].start > tidy[i - 1].end }
+        for _ in 0..20u64 {
+            let e = k.length() * random.pick(1000).to_f64() / 1000.0
+            let (back, gone) = k.edited(k.recorded(e))
+            assert near(back, e) && !gone
+            let t = from - 1.0 + (to - from + 2.0) * random.pick(1000).to_f64() / 1000.0
+            let (edited, removed) = k.edited(t)
+            let inside = false
+            for p in k.pieces {
+                if t >= p.from && (t < p.to || p.to == k.end() && t <= p.to) { inside = true }
+            }
+            assert removed == !inside
+            if !removed { assert near(k.recorded(edited), t) }
+        }
+        let added = add_cut(from, to, cuts, Cut { start: from + random.pick(100).to_f64() / 7.0, end: from + random.pick(200).to_f64() / 7.0 })
+        let had = kept_pieces(from, to, cuts).length()
+        assert kept_pieces(from, to, added).length() >= std.num.min<f64>(LEAST_KEPT, had) - 0.00001
+    }
+}
