@@ -1,0 +1,76 @@
+namespace bloodcast.mac
+
+const MS: i64 = 1_000_000
+
+@target(os: "macos")
+extern service Planes {
+    fn plane(b: Obj, i: u64) -> std.ffi.Ptr<u8> = "CVPixelBufferGetBaseAddressOfPlane"
+    fn plane_row(b: Obj, i: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane"
+}
+
+/// A flat grey frame as a camera would deliver it, of brightness `luma`.
+fn grey(w: u64, h: u64, luma: u8) -> Obj needs { Mac, Gpu, Planes, std.Unsafe } {
+    let attrs = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(attrs, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
+    let out: u64 = 0
+    assert Gpu.buffer_new(.None, w, h, VIDEO_RANGE.to_u32(), attrs, mut out) == 0
+    let b = Obj { raw: out }
+    let _ = Gpu.lock(b, 0)
+    for plane in 0..2u64 {
+        let to = std.ffi.MutPtr.from_raw<u8>(Planes.plane(b, plane).raw())
+        for i in 0..Planes.plane_row(b, plane) * (h / (plane + 1)) { to.write_at(i, if plane == 0 { luma } else { 128 }) }
+    }
+    let _ = Gpu.unlock(b, 0)
+    b
+}
+
+fn brightness(b: Obj) -> i64 needs { Gpu, Planes, std.Unsafe } {
+    let _ = Gpu.lock(b, 1)
+    let luma = std.ffi.MutPtr.from_raw<u8>(Planes.plane(b, 0).raw()).read_at(0).to_i64()
+    let _ = Gpu.unlock(b, 1)
+    luma
+}
+
+test "a camera's file keeps the screen's clock through a hold, and is read back by it" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Audio, Cinema, Planes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // The test runner removes it.
+        let at = std.r#test.TempDir.with_prefix("bloodcast-camera")?.keep()
+        let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+        gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+        let film = CameraFilm { url: blank_file("$at/${bloodcast.CAMERA_FILE}").raw, gate: gate.raw() }
+        // The screen's first frame is at 1 s and the camera's at 1.5 s. Ten frames a second for 3 s,
+        // the second of them held. Each frame is brighter than the one before.
+        for i in 0..30u64 {
+            let now = 1500 * MS + i.to_i64() * 100 * MS
+            if i == 10 { hold_at(gate.raw(), true, now - 50 * MS) }
+            if i == 20 { hold_at(gate.raw(), false, now - 50 * MS) }
+            let pixels = grey(320, 240, (40 + i * 6).to_u8())
+            for _ in 0..1000u64 {
+                if film.input == 0 || Mac.input_ready(Obj { raw: film.input }) { break }
+                let _ = Mac.usleep(1_000)
+            }
+            film.see(pixels, now)
+            Mac.release(pixels)
+        }
+        assert film.clock.frames == 20
+        // Stopped at 5 s on the host clock, which is 4 s on the recording's.
+        let track = film.close(1000 * MS, 4000 * MS) ?? fail bloodcast.Fault { why: "no track" }
+        Mac.free(gate.raw())
+        assert track.kind is .Camera && track.file == bloodcast.CAMERA_FILE && track.offset == 0.5
+
+        let project = bloodcast.Project.blank()
+        project.tracks = [track]
+        let roll = Roll.open(at, project.filmed())?
+        defer roll.close()
+        let (before, _) = roll.frame(0.45)?
+        assert before == NONE
+        // Seconds of the recording, and which frame the camera showed then: the hold is in neither.
+        // The last is held until the end, and going back reads the file again.
+        for (t, i) in [(0.5f64, 0i64), (0.95, 4), (1.45, 9), (1.55, 20), (2.45, 29), (2.9, 29), (0.75, 2)] {
+            let (image, _) = roll.frame(t)?
+            assert image != NONE
+            // Read in full range, which stretches the 219 steps that were written over 255.
+            assert std.i64.abs(brightness(image) - (24 + i * 6) * 255 / 219) <= 2
+        }
+    }
+}

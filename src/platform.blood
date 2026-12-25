@@ -28,6 +28,8 @@ pub fn main() -> u8 {
                 bloodcast.mac.on_render(std.ffi.Ptr.null())
                 bloodcast.mac.on_errand(std.ffi.Ptr.null())
                 bloodcast.mac.on_still(std.ffi.Ptr.null())
+                bloodcast.mac.on_camera(bloodcast.mac.NONE, bloodcast.mac.Mac.sel(c"x"), bloodcast.mac.NONE, bloodcast.mac.NONE, 0)
+                bloodcast.mac.on_lens(std.ffi.Ptr.null())
             }
             command_line()
         }
@@ -108,6 +110,25 @@ pub fn Stills.has(s: Stills, id: u32) -> bool { s.mac.has(id) }
 /// Binds the picture of window `id` to an image slot of `w`, once there is one.
 pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { Native, ui.WindowHost } { s.mac.show(mut w, slot, id) }
 
+/// The cameras, an iPhone's among them when the system offers it, the system's own first.
+pub fn cameras() -> Vec<Device> needs { Native } {
+    if std.os.target() is .Windows { [] } else { bloodcast.mac.cameras() }
+}
+
+/// The live picture of a camera, before and during a recording, which shares it.
+pub struct Eye { priv mac: bloodcast.mac.Eye }
+
+/// Looks through the camera `id`, or the system's own when it is empty. `Painter.eye` draws what it sees.
+pub fn Eye.open(camera: str) -> Eye needs { Native } fails { Fault } {
+    if std.os.target() is .Windows { fail Fault { why: "cameras are not on Windows yet" } }
+    Eye { mac: bloodcast.mac.Eye.open(camera)? }
+}
+/// Stops looking, which lets go of the camera unless it is recording.
+pub fn Eye.close(e: Eye) needs { Native } {
+    if std.os.target() is .Windows { return }
+    e.mac.close()
+}
+
 /// Listens to a microphone to show its level before recording. Nothing is kept.
 pub struct Ear { priv mac: bloodcast.mac.Ear }
 
@@ -125,7 +146,7 @@ pub fn Ear.close(e: Ear) needs { Native } {
 /// Holds the recorder of the system it runs on and nothing in the other list.
 pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str }
 
-/// Starts recording `source`, and the sound that `inputs` asks for, into the existing folder `dir`.
+/// Starts recording `source`, and what `inputs` asks for, into the existing folder `dir`.
 pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         let win = bloodcast.win.Recorder.start(source, dir, inputs)?
@@ -135,7 +156,8 @@ pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder need
         Recorder { started_ns: mac.started_ns, mac: [mac], win: [], name: source.name.clone() }
     }
 }
-/// Stops recording and finishes the files. The tracks are the ones that were recorded.
+/// Stops recording and finishes the files. The tracks are the ones that were recorded: `Inputs.missing` says
+/// which of those asked for are not among them.
 pub fn Recorder.stop(r: Recorder) -> (Take, Stop, Vec<Track>) needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         let (take, stop) = r.win[0].stop()?
@@ -214,11 +236,17 @@ pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, 
     if std.os.target() is .Windows { fail no_window_yet() }
     p.mac[0].backdrop(mut w, slot, wide, high, u)?
 }
-/// The frame `player` last took, composed.
-pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: Uniforms, cursor: u64)
+/// The frame `player` last took, composed, with the camera where `camera` says. `Project.inset` says that.
+pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: Uniforms, cursor: u64,
+    camera: Option<CameraInset> = .None) needs { Native, ui.WindowHost } fails { Fault } {
+    if std.os.target() is .Windows { fail no_window_yet() }
+    p.mac[0].preview(mut w, slot, player.mac, wide, high, u, cursor, camera)?
+}
+/// The newest picture of `eye` as the video will show it, `side` pixels square. Says whether there was one.
+pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
     needs { Native, ui.WindowHost } fails { Fault } {
     if std.os.target() is .Windows { fail no_window_yet() }
-    p.mac[0].preview(mut w, slot, player.mac, wide, high, u, cursor)?
+    p.mac[0].eye(mut w, slot, eye.mac, side, mirror, round)?
 }
 /// The frame at `at` of the recording in `dir`, which ends at `to`. A movie that cannot be read draws nothing.
 pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, to: f64, u: Uniforms)

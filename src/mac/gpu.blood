@@ -54,6 +54,9 @@ pub extern service Gpu {
     fn unlock(b: Obj, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
     fn base(b: Obj) -> std.ffi.Ptr<u8> = "CVPixelBufferGetBaseAddress"
     fn row_bytes(b: Obj) -> u64 = "CVPixelBufferGetBytesPerRow"
+    fn pixel_format(b: Obj) -> u32 = "CVPixelBufferGetPixelFormatType"
+    fn attachment(b: Obj, key: Obj, mut mode: u32) -> Option<Obj> = "CVBufferCopyAttachment"
+    @objc("setBytes:length:atIndex:") fn use_glazing(e: Obj, g: Glazing, len: u64, i: u64)
 }
 
 const R8: u64 = 10
@@ -66,7 +69,7 @@ const RGBA16F: u64 = 115
 pub struct Drawing {
     pub commands: Obj
     pub target: Obj
-    priv holds: [Obj; 5]
+    priv holds: [Obj; 8]
 }
 
 @derive(Copy)
@@ -86,6 +89,10 @@ pub struct Renderer {
     priv backdrop_key: Backdrop = Backdrop {}
     priv blank: Obj
     priv sprites: Vec<Sprite> = []
+    /// Built when a camera is first drawn.
+    priv inset_bgra: Obj = NONE
+    priv inset_nv12: Obj = NONE
+    priv inset_alone: Obj = NONE
 }
 
 pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -178,7 +185,8 @@ fn run(e: Obj, p: Obj, u: bloodcast.Uniforms, w: u64, h: u64) needs { Gpu } {
 
 /// Starts drawing `u` into `target`: a BGRA surface, or the encoder's own planes when `planar`.
 /// `video` is a frame of the recording, or `NONE` for the backdrop alone.
-pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool) -> Drawing needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool, over: Option<Overlay> = .None) -> Drawing
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let w = Gpu.buffer_width(target)
     let h = Gpu.buffer_height(target)
     let commands = Mac.retain(Gpu.commands(r.queue))
@@ -193,7 +201,7 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         Gpu.use_texture(e, .Some(r.backdrop), 0)
         run(e, r.paint, u, w, h)
     }
-    let holds: [Obj; 5] = [NONE; 5]
+    let holds: [Obj; 8] = [NONE; 8]
     let shown = u
     if video == NONE {
         shown.has_video = 0.0
@@ -218,6 +226,12 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         holds[2] = r.wrap(target, BGRA8, 0, 1, true)?
         Gpu.use_texture(e, Gpu.wrapped(holds[2]), 4)
         run(e, r.bgra, shown, w, h)
+    }
+    if over is .Some(o) {
+        let (luma, chroma) = r.lay(e, o, w, h, planar)?
+        holds[5] = luma
+        holds[6] = chroma
+        holds[7] = Mac.retain(o.image)
     }
     Gpu.end(e)
     Gpu.commit(commands)

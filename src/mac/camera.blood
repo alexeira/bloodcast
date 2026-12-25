@@ -1,0 +1,452 @@
+/// The Mac's cameras, the iPhone's among them: listing them, showing one live, recording it beside the screen,
+/// and reading its file back.
+///
+/// One capture session serves a camera however many are looking at it, so a preview and a recording never open
+/// it twice. Its frames arrive on a queue of its own, which alone touches what it shares with them; whoever
+/// else needs that sends the queue an errand. A camera that fails leaves the screen recording as it was.
+namespace bloodcast.mac
+
+/// `420v`, which cameras deliver.
+const VIDEO_RANGE: u64 = 0x34323076
+/// `420f`, which holds either range without losing steps of it.
+const FULL_RANGE: u64 = 0x34323066
+
+const TAKE_FRAME: u64 = 1
+const ATTACH: u64 = 2
+const DETACH: u64 = 3
+const SET_CLOCK: u64 = 4
+
+/// `CMVideoDimensions`.
+@derive(Copy) @repr(C)
+pub struct Dimensions { pub w: i32, pub h: i32 }
+
+@target(os: "macos")
+pub extern service Video {
+    fn dimensions(form: Obj) -> Dimensions = "CMVideoFormatDescriptionGetDimensions"
+    fn host_clock() -> Obj = "CMClockGetHostTimeClock"
+    fn convert_time(move t: CMTime, from: Obj, to: Obj) -> CMTime = "CMSyncConvertTime"
+    fn dispatch_release(o: Obj) = "dispatch_release"
+    @objc("formats") fn formats(device: Obj) -> Obj
+    @objc("formatDescription") fn description(format: Obj) -> Obj
+    @objc("videoSupportedFrameRateRanges") fn rate_ranges(format: Obj) -> Obj
+    @objc("maxFrameRate") fn max_rate(range: Obj) -> f64
+    @objc("lockForConfiguration:") fn lock_device(device: Obj, mut err: u64) -> bool
+    @objc("unlockForConfiguration") fn unlock_device(device: Obj)
+    @objc("setActiveFormat:") fn use_format(device: Obj, format: Obj)
+    @objc("isConnected") fn connected(device: Obj) -> bool
+    @objc("removeObjectForKey:") fn dict_remove(d: Obj, k: Obj)
+    @objc_class("AVCaptureVideoDataOutput") fn AVCaptureVideoDataOutput() -> Class
+    @objc("setVideoSettings:") fn video_settings(output: Obj, settings: Obj)
+    @objc("setAlwaysDiscardsLateVideoFrames:") fn discard_late(output: Obj, on: bool)
+    @objc("setSampleBufferDelegate:queue:") fn deliver_to(output: Obj, delegate: Option<Obj>, queue: Option<Obj>)
+    @objc("synchronizationClock") fn session_clock(session: Obj) -> Option<Obj>
+    @c_symbol("bloodcast_on_camera") fn on_camera_ptr() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, i64) -> ()>
+    @c_symbol("bloodcast_on_lens") fn on_lens_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+}
+
+/// The cameras, the system's own first.
+pub fn cameras() -> Vec<bloodcast.Device> needs { Mac, Audio, std.Unsafe } {
+    let out: Vec<bloodcast.Device> = []
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let media = constant(c"AVMediaTypeVideo")
+    let types = Mac.array_new(Mac.NSMutableArray())
+    for kind in [c"AVCaptureDeviceTypeBuiltInWideAngleCamera", c"AVCaptureDeviceTypeExternal", c"AVCaptureDeviceTypeContinuityCamera"] {
+        Mac.array_add(types, constant(kind))
+    }
+    let list = Audio.found(Audio.discovery(Audio.AVCaptureDeviceDiscoverySession(), types, media, 0))
+    let main = if Audio.default_device(Audio.AVCaptureDevice(), media) is .Some(d) { string_of(Audio.unique_id(d)) } else { "" }
+    for wanted in [true, false] {
+        for i in 0..Mac.count(list) {
+            let d = Mac.at(list, i)
+            let id = string_of(Audio.unique_id(d))
+            if (id == main) == wanted { out.push(bloodcast.Device { id, name: string_of(Audio.device_name(d)) }) }
+        }
+    }
+    out
+}
+
+/// The file a camera is being written to. Touched only by its queue while attached.
+@derive(Copy) @repr(C)
+struct CameraFilm {
+    url: u64 = 0
+    writer: u64 = 0
+    input: u64 = 0
+    adaptor: u64 = 0
+    clock: bloodcast.CameraClock = bloodcast.CameraClock {}
+    /// Where the holds are.
+    gate: u64 = 0
+    failed: u64 = 0
+}
+
+fn camera_settings(w: u64, h: u64) -> Obj needs { Mac, std.Unsafe } {
+    let rate = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(rate, int(std.num.max<u64>(w * h * 9 / 2, 3_000_000)), constant(c"AVVideoAverageBitRateKey"))
+    // A key frame twice a second, so that the preview can jump into it.
+    Mac.dict_set(rate, int(bloodcast.CAMERA_FPS / 2), constant(c"AVVideoMaxKeyFrameIntervalKey"))
+    Mac.dict_set(rate, int(bloodcast.CAMERA_FPS), constant(c"AVVideoExpectedSourceFrameRateKey"))
+    Mac.dict_set(rate, yes(false), constant(c"AVVideoAllowFrameReorderingKey"))
+    let s = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(s, constant(c"AVVideoCodecTypeHEVC"), constant(c"AVVideoCodecKey"))
+    Mac.dict_set(s, int(w), constant(c"AVVideoWidthKey"))
+    Mac.dict_set(s, int(h), constant(c"AVVideoHeightKey"))
+    Mac.dict_set(s, rate, constant(c"AVVideoCompressionPropertiesKey"))
+    s
+}
+
+/// Starts the file. The first picture says how large it is.
+fn CameraFilm.open(mut film: CameraFilm, w: u64, h: u64) needs { Mac, Gpu, std.Unsafe } {
+    let err: u64 = 0
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), Obj { raw: film.url }, constant(c"AVFileTypeMPEG4"), mut err) ?? NONE
+    if writer == NONE { film.failed = 1; return }
+    let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(camera_settings(w, h)))
+    Mac.input_live(input, true)
+    let adaptor = Mac.adaptor_new(Mac.AVAssetWriterInputPixelBufferAdaptor(), input, Mac.dict_new(Mac.NSMutableDictionary()))
+    Mac.writer_add(writer, input)
+    film.writer = writer.raw
+    film.input = Mac.retain(input).raw
+    film.adaptor = Mac.retain(adaptor).raw
+    if !Mac.writer_start(writer) { film.failed = 1; return }
+    Mac.writer_open(writer, CMTime.ns(0))
+}
+
+/// Writes a picture seen at `at_ns` on the host clock, unless it falls in a hold or too soon after the last.
+fn CameraFilm.see(mut film: CameraFilm, pixels: Obj, at_ns: i64) needs { Mac, Gpu, std.Unsafe } {
+    if film.failed != 0 { return }
+    let clock = film.clock
+    let .Some(t) = clock.place(holds_at(film.gate), at_ns) else { return }
+    if film.writer == 0 { film.open(Gpu.buffer_width(pixels), Gpu.buffer_height(pixels)) }
+    // A picture the encoder has no room for is let go of: the one before it stays on screen meanwhile.
+    if film.failed != 0 || !Mac.input_ready(Obj { raw: film.input }) { return }
+    if Mac.adaptor_append(Obj { raw: film.adaptor }, pixels, CMTime.ns(t)) { film.clock = clock } else { film.failed = 1 }
+}
+
+/// Finishes the file and says what track it is, when it holds a picture. `zero` is when the screen's first frame
+/// was, and `end` when the recording stopped, both on the recording's clock.
+fn CameraFilm.close(mut film: CameraFilm, zero: i64, end: i64) -> Option<bloodcast.Track> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    if film.url != 0 { Mac.release(Obj { raw: film.url }) }
+    if film.writer == 0 { return .None }
+    let writer = Obj { raw: film.writer }
+    defer {
+        Mac.release(Obj { raw: film.input })
+        Mac.release(Obj { raw: film.adaptor })
+        Mac.release(writer)
+    }
+    if film.failed != 0 || film.clock.frames == 0 {
+        Mac.writer_cancel(writer)
+        return .None
+    }
+    Mac.input_finish(Obj { raw: film.input })
+    Mac.writer_close(writer, CMTime.ns(film.clock.length(end)))
+    if !(try finish(writer)).is_ok() { return .None }
+    .Some(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE, offset: film.clock.offset(zero) })
+}
+
+/// What the camera's queue keeps.
+@derive(Copy) @repr(C)
+struct Feed {
+    /// The latest picture, retained.
+    newest: u64 = 0
+    /// The one last asked for, retained until whoever asked releases it.
+    taken: u64 = 0
+    /// The file being written, or zero.
+    film: u64 = 0
+    /// The session's clock, or zero while it is the host's.
+    clock: u64 = 0
+}
+
+@derive(Copy) @repr(C)
+struct LensErrand { feed: u64, order: u64, value: u64 }
+
+/// One open camera, shared by all who use it. Touched by the main thread only.
+@derive(Copy) @repr(C)
+struct Glass {
+    users: u64
+    session: u64
+    output: u64
+    delegate: u64
+    queue: u64
+    device: u64
+    feed: u64
+}
+
+fn keep_frame(feed_at: u64, sample: Obj) needs { Mac, Gpu, Video, std.Unsafe } {
+    let pixels = Mac.sample_image(sample) ?? return
+    let cell = std.ffi.MutPtr.from_raw<Feed>(feed_at)
+    let feed = cell.read()
+    if feed.newest != 0 { Mac.release(Obj { raw: feed.newest }) }
+    feed.newest = Mac.retain(pixels).raw
+    cell.write(feed)
+    if feed.film == 0 { return }
+    let pts = Mac.sample_pts(sample)
+    let at = if feed.clock == 0 { pts } else { Video.convert_time(pts, Obj { raw: feed.clock }, Video.host_clock()) }
+    let film_cell = std.ffi.MutPtr.from_raw<CameraFilm>(feed.film)
+    let film = film_cell.read()
+    film.see(pixels, at.to_ns())
+    film_cell.write(film)
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_camera")
+pub fn on_camera(this: Obj, _cmd: Sel, _output: Obj, sample: Obj, _connection: i64) {
+    provide { std.Unsafe, Mac, Gpu, Video } {
+        let at: u64 = 0
+        let _ = Mac.ivar_get(this, c"feed", mut at)
+        if at != 0 { pooled() { keep_frame(at, sample) } }
+    }
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_lens")
+pub fn on_lens(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac } {
+        let errand = std.ffi.MutPtr.from_raw<LensErrand>(ctx.raw()).read()
+        let cell = std.ffi.MutPtr.from_raw<Feed>(errand.feed)
+        let feed = cell.read()
+        if errand.order == TAKE_FRAME {
+            feed.taken = if feed.newest == 0 { 0 } else { Mac.retain(Obj { raw: feed.newest }).raw }
+        } else if errand.order == SET_CLOCK {
+            feed.clock = errand.value
+        } else {
+            feed.film = if errand.order == ATTACH { errand.value } else { 0 }
+        }
+        cell.write(feed)
+    }
+}
+
+/// Has the camera's queue do `order`, and waits for it.
+fn Glass.send(g: Glass, order: u64, value: u64) needs { Mac, Video, std.Unsafe } {
+    let errand = std.ffi.MutPtr.from_raw<LensErrand>(Mac.calloc(1, std.mem.size_of<LensErrand>()))
+    defer Mac.free(errand.raw())
+    errand.write(LensErrand { feed: g.feed, order, value })
+    Mac.queue_sync(Obj { raw: g.queue }, std.ffi.Ptr.from_raw<u8>(errand.raw()), Video.on_lens_ptr())
+}
+
+fn camera_class() -> Class needs { Mac, Video } {
+    if Mac.class_named(c"BloodcastCamera") is .Some(c) { return c }
+    let c = Mac.class_pair(Mac.NSObject(), c"BloodcastCamera", 0)
+    let _ = Mac.class_ivar(c, c"feed", 8, 3, c"^v")
+    let _ = Mac.sample_method(c, Mac.sel(c"captureOutput:didOutputSampleBuffer:fromConnection:"), Video.on_camera_ptr(), c"v@:@@@")
+    Mac.class_register(c)
+    c
+}
+
+/// The open cameras by their `id`, kept on a class object because there is nowhere else for the process to keep them.
+fn open_cameras() -> Obj needs { Mac } {
+    let home = Obj { raw: Mac.NSObject().raw }
+    let key = Mac.sel(c"bloodcastCameras")
+    if Mac.tied(home, key) is .Some(table) { return table }
+    let table = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.tie(home, key, .Some(table), 1)
+    table
+}
+
+/// What `list`, the formats of a camera, offers. Reading it does not open the camera.
+fn offered_formats(list: Obj) -> Vec<bloodcast.CameraFormat> needs { Mac, Video } {
+    let offered: Vec<bloodcast.CameraFormat> = []
+    for i in 0..Mac.count(list) {
+        let format = Mac.at(list, i)
+        let size = Video.dimensions(Video.description(format))
+        let ranges = Video.rate_ranges(format)
+        let fps = 0.0
+        for j in 0..Mac.count(ranges) { fps = std.num.max<f64>(fps, Video.max_rate(Mac.at(ranges, j))) }
+        offered.push(bloodcast.CameraFormat { w: size.w.to_u64(), h: size.h.to_u64(), fps })
+    }
+    offered
+}
+
+/// Gives `device` the format to record, and returns whether it is locked, which it has to stay until the session
+/// runs or the session puts its own choice back.
+fn choose_format(device: Obj) -> bool needs { Mac, Video, std.Unsafe } {
+    let list = Video.formats(device)
+    let .Some(best) = bloodcast.best_camera_format(offered_formats(list)) else { return false }
+    let err: u64 = 0
+    if !Video.lock_device(device, mut err) { return false }
+    Video.use_format(device, Mac.at(list, best))
+    true
+}
+
+fn camera_refused() -> bool needs { Mac, Audio, std.Unsafe } {
+    let status = Audio.access(Audio.AVCaptureDevice(), constant(c"AVMediaTypeVideo"))
+    status == 1 || status == 2
+}
+
+/// Joins those using the camera `id`, or the system's own when it is empty, starting it for the first.
+/// Returns where its `Glass` is.
+fn glass_take(id: str) -> u64 needs { Mac, Audio, Video, std.Unsafe } fails { bloodcast.Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    if camera_refused() { fail bloodcast.Fault { why: "allow the camera in System Settings, under Privacy & Security" } }
+    let media = constant(c"AVMediaTypeVideo")
+    let found = if id.is_empty() { Audio.default_device(Audio.AVCaptureDevice(), media) } else { Audio.device_with(Audio.AVCaptureDevice(), text(id)) }
+    let device = found ?? fail bloodcast.Fault { why: "that camera is not there" }
+    let table = open_cameras()
+    let key = Audio.unique_id(device)
+    if Mac.dict_get(table, key) is .Some(n) {
+        let at = Mac.number(n).to_u64()
+        let cell = std.ffi.MutPtr.from_raw<Glass>(at)
+        let glass = cell.read()
+        // One that was unplugged and is back needs a session anew: the old one stays with those who hold it.
+        if Video.connected(Obj { raw: glass.device }) {
+            glass.users += 1
+            cell.write(glass)
+            return at
+        }
+    }
+    let err: u64 = 0
+    let input = Audio.device_input(Audio.AVCaptureDeviceInput(), device, mut err) ?? fail fault("could not open the camera", .Some(Obj { raw: err }))
+    let session = Mac.new(Audio.AVCaptureSession())
+    let output = Mac.new(Video.AVCaptureVideoDataOutput())
+    let settings = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(settings, int(VIDEO_RANGE), constant(c"kCVPixelBufferPixelFormatTypeKey"))
+    Mac.dict_set(settings, yes(true), constant(c"kCVPixelBufferMetalCompatibilityKey"))
+    Video.video_settings(output, settings)
+    Video.discard_late(output, true)
+    if !Audio.can_take(session, input) || !Audio.can_give(session, output) {
+        Mac.release(output)
+        Mac.release(session)
+        fail bloodcast.Fault { why: "could not open the camera" }
+    }
+    let feed = std.ffi.MutPtr.from_raw<Feed>(Mac.calloc(1, std.mem.size_of<Feed>()))
+    feed.write(Feed {})
+    let delegate = Mac.new(camera_class())
+    let _ = Mac.ivar_set(delegate, c"feed", feed.raw())
+    let queue = Mac.queue_new(c"bloodcast.camera", .None)
+    Video.deliver_to(output, .Some(delegate), .Some(queue))
+    Audio.take_input(session, input)
+    Audio.give_output(session, output)
+    let locked = choose_format(device)
+    Audio.session_start(session)
+    if locked { Video.unlock_device(device) }
+    let glass = Glass {
+        users: 1, session: session.raw, output: output.raw, delegate: delegate.raw, queue: queue.raw
+        device: Mac.retain(device).raw, feed: feed.raw()
+    }
+    if Video.session_clock(session) is .Some(clock) { glass.send(SET_CLOCK, clock.raw) }
+    let cell = std.ffi.MutPtr.from_raw<Glass>(Mac.calloc(1, std.mem.size_of<Glass>()))
+    cell.write(glass)
+    Mac.dict_set(table, int(cell.raw()), key)
+    cell.raw()
+}
+
+/// Leaves a camera, which stops when nobody is left.
+fn glass_drop(at: u64) needs { Mac, Audio, Video, std.Unsafe } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let cell = std.ffi.MutPtr.from_raw<Glass>(at)
+    let glass = cell.read()
+    glass.users -= 1
+    if glass.users > 0 {
+        cell.write(glass)
+        return
+    }
+    let session = Obj { raw: glass.session }
+    let output = Obj { raw: glass.output }
+    Audio.session_stop(session)
+    Video.deliver_to(output, .None, .None)
+    drain(Obj { raw: glass.queue }, std.ffi.Ptr.from_raw<u8>(at))
+    let feed = std.ffi.MutPtr.from_raw<Feed>(glass.feed).read()
+    if feed.newest != 0 { Mac.release(Obj { raw: feed.newest }) }
+    let table = open_cameras()
+    let key = Audio.unique_id(Obj { raw: glass.device })
+    if Mac.dict_get(table, key) is .Some(n) && Mac.number(n).to_u64() == at { Video.dict_remove(table, key) }
+    Mac.release(output)
+    Mac.release(session)
+    Mac.release(Obj { raw: glass.delegate })
+    Mac.release(Obj { raw: glass.device })
+    Video.dispatch_release(Obj { raw: glass.queue })
+    Mac.free(glass.feed)
+    Mac.free(at)
+}
+
+/// The live picture of a camera.
+pub struct Eye { priv glass: u64 }
+
+/// Looks through the camera `id`, or the system's own when it is empty.
+pub fn Eye.open(id: str) -> Eye needs { Mac, Audio, Video, std.Unsafe } fails { bloodcast.Fault } { Eye { glass: glass_take(id)? } }
+
+/// The newest picture, to be released by the caller, or `NONE` before the first and once the camera is gone.
+pub fn Eye.newest(e: Eye) -> Obj needs { Mac, Video, std.Unsafe } {
+    let glass = std.ffi.MutPtr.from_raw<Glass>(e.glass).read()
+    if !Video.connected(Obj { raw: glass.device }) { return NONE }
+    glass.send(TAKE_FRAME, 0)
+    Obj { raw: std.ffi.MutPtr.from_raw<Feed>(glass.feed).read().taken }
+}
+
+/// Stops looking. The camera stops with its last user.
+pub fn Eye.close(e: Eye) needs { Mac, Audio, Video, std.Unsafe } { glass_drop(e.glass) }
+
+/// The camera side of a recording.
+@derive(Copy)
+pub struct Lens { priv glass: u64, priv film: u64 }
+
+/// Records the camera `id` into `dir`, or returns `.None` when it is not allowed or will not start.
+pub fn Lens.open(id: str, dir: str, gate: u64) -> Option<Lens> needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    if !input_allowed(c"AVMediaTypeVideo") { return .None }
+    let at = try { glass_take(id)? } catch { bloodcast.Fault { .. } => return .None }
+    let film = std.ffi.MutPtr.from_raw<CameraFilm>(Mac.calloc(1, std.mem.size_of<CameraFilm>()))
+    film.write(CameraFilm { url: blank_file("$dir/${bloodcast.CAMERA_FILE}").raw, gate })
+    let glass = std.ffi.MutPtr.from_raw<Glass>(at).read()
+    glass.send(ATTACH, film.raw())
+    .Some(Lens { glass: at, film: film.raw() })
+}
+
+/// Lets no more pictures into the file.
+pub fn Lens.cut(l: Lens) needs { Mac, Video, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Glass>(l.glass).read().send(DETACH, 0)
+}
+
+/// Finishes the file of a lens that was cut, and lets go of the camera.
+pub fn Lens.close(l: Lens, zero: i64, end: i64) -> Option<bloodcast.Track> needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let film = std.ffi.MutPtr.from_raw<CameraFilm>(l.film).read()
+    let track = film.close(zero, end)
+    Mac.free(l.film)
+    glass_drop(l.glass)
+    track
+}
+
+/// Reads a camera's file by the time of the recording it belongs to.
+pub struct Roll {
+    priv path: str = ""
+    priv track: bloodcast.Track
+    priv length: f64 = 0.0
+    priv reader: Reader = Reader { reader: NONE, output: NONE }
+    priv at: f64 = 0.0
+    priv image: Obj = NONE
+}
+
+pub fn Roll.none() -> Roll { Roll { track: bloodcast.Track { kind: .Camera, file: "" } } }
+
+/// The camera of the recording in `dir` whose track is `found`, or one that shows nothing when there is none.
+pub fn Roll.open(dir: str, found: Option<bloodcast.Track>) -> Roll needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let .Some(track) = found else { return Roll.none() }
+    let path = "$dir/${track.file}"
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url(path), .None)
+    if Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeVideo"))) is .None { fail bloodcast.Fault { why: "could not read ${track.file}" } }
+    Roll { path, length: Cinema.length(asset).to_ns().to_f64() / 1_000_000_000.0, track: track.clone() }
+}
+
+/// The camera's picture at `t` of the recording, or `NONE` before its first, and whether it changed.
+/// The last one is held after the file ends.
+pub fn Roll.frame(mut r: Roll, t: f64) -> (Obj, bool) needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let moment: Option<f64> = if r.path.is_empty() { .None } else { r.track.moment(t) }
+    let .Some(into) = moment else {
+        let changed = r.image != NONE
+        r.image = NONE
+        return (NONE, changed)
+    }
+    // The reader only goes forward: going back, or far ahead, needs a new one.
+    if r.reader.reader == NONE || into < r.at - 0.001 || into > r.at + 1.0 {
+        r.reader.close()
+        r.reader = Reader { reader: NONE, output: NONE }
+        r.image = NONE
+        r.reader = Reader.of(r.path, "could not read ${r.track.file}", bloodcast.clamp(into, 0.0, std.num.max<f64>(0.0, r.length - 0.05)), r.length, FULL_RANGE)?
+    }
+    r.at = into
+    let (image, fresh) = r.reader.at(into)
+    let changed = fresh || r.image == NONE && image != NONE
+    r.image = image
+    (image, changed)
+}
+
+pub fn Roll.close(r: Roll) needs { Mac, Cinema } { r.reader.close() }

@@ -73,13 +73,50 @@ test "after a peak the gain comes back slowly" {
     assert a == low && b > a && b - a < 0.1
 }
 
-fn some_tracks(kinds: Vec<TrackKind>) -> Vec<Track> { [Track { kind: k, file: "" } for k in kinds] }
+test "what was asked for and is missing is told in words" {
+    assert unrecorded([]) == ""
+    assert unrecorded([.Microphone]) == "not recorded: your microphone. see if the system lets bloodcast use it."
+    assert unrecorded([.SystemAudio, .Camera]) == "not recorded: the sound of the system, your camera. see if the system lets bloodcast use them."
+}
 
-test "an input that was asked for and is missing is told, and only then" {
-    let mic = Track { kind: .Microphone, file: "mic.m4a" }
-    let sound = Track { kind: .SystemAudio, file: "sound.m4a" }
-    let both = Inputs { sound: true, mic: .Some("") }
-    assert missing(Inputs {}, []) == "" && missing(both, some_tracks([.Microphone, .SystemAudio])) == "" && missing(Inputs {}, some_tracks([.Microphone])) == ""
-    assert missing(both, some_tracks([.SystemAudio])).starts_with("your microphone") && missing(both, some_tracks([.Microphone])).starts_with("the sound")
-    assert missing(both, []).starts_with("no sound")
+fn filmed_project(offset: f64) -> Project {
+    let p = Project.new(Take { name: "", w: 1920, h: 1080, scale: 2.0, duration: 4.0, frames: 0, dropped: 0, samples: [], clicks: [], cursors: [], looks: [] })
+    p.tracks = [Track { kind: .Camera, file: CAMERA_FILE, offset }]
+    p
+}
+
+test "the camera is shown only when it was recorded, is on and its track is enabled" {
+    let p = filmed_project(0.0)
+    let shown = p.inset(p.filmed_path(p.poses()), 1.0, 1920.0, 1080.0)
+    assert shown is .Some(_)
+    p.tracks[0].enabled = false
+    assert p.inset(p.filmed_path(p.poses()), 1.0, 1920.0, 1080.0) is .None
+    p.tracks[0].enabled = true
+    p.look.camera.on = false
+    assert p.inset(p.filmed_path(p.poses()), 1.0, 1920.0, 1080.0) is .None
+    p.look.camera.on = true
+    p.tracks = []
+    assert p.inset(p.camera_path(p.poses()), 1.0, 1920.0, 1080.0) is .None
+}
+
+test "a track's own time starts at its offset" {
+    let late = Track { kind: .Camera, file: CAMERA_FILE, offset: 0.5 }
+    assert late.moment(0.4) is .None
+    assert late.moment(0.5) == .Some(0.0)
+    assert late.moment(2.0) == .Some(1.5)
+    let early = Track { kind: .Camera, file: CAMERA_FILE, offset: -0.25 }
+    assert early.moment(0.0) == .Some(0.25)
+}
+
+test "a picture that moved, faded or appeared is a change, and one at rest is not" {
+    let a = CameraInset { frame: CameraFrame { x: 100.0, y: 50.0, size: 200.0, radius: 100.0, opacity: 1.0 }, mirror: true, shadow: 0.8 }
+    let still = a
+    still.frame.x += 0.01
+    let moved = a
+    moved.frame.x += 2.0
+    let faded = a
+    faded.frame.opacity = 0.5
+    assert camera_unmoved(.Some(a), .Some(still)) && camera_unmoved(.None, .None)
+    assert !camera_unmoved(.Some(a), .Some(moved)) && !camera_unmoved(.Some(a), .Some(faded))
+    assert !camera_unmoved(.None, .Some(a)) && !camera_unmoved(.Some(a), .None)
 }

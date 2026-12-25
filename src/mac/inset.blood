@@ -1,0 +1,212 @@
+/// Draws the camera's picture over a composed frame, as a dispatch of its own: a recording without a camera
+/// runs none of this.
+namespace bloodcast.mac
+
+/// Mirrors `Inset` in the shader. `left` and `top` are the first pixel the dispatch covers.
+@derive(Copy) @repr(C)
+pub struct Glazing {
+    x: f32 = 0.0, y: f32 = 0.0, size: f32 = 1.0, radius: f32 = 0.0
+    opacity: f32 = 1.0, shadow: f32 = 0.0, mirror: f32 = 0.0, full: f32 = 0.0
+    kr: f32 = 0.2126, kb: f32 = 0.0722, src_w: f32 = 1.0, src_h: f32 = 1.0
+    left: u32 = 0, top: u32 = 0
+}
+
+/// A camera picture to lay over a frame.
+@derive(Copy)
+pub struct Overlay { pub image: Obj, pub inset: bloodcast.CameraInset }
+
+/// How far the shadow reaches, as a share of the picture's size.
+const REACH_SHARE: f64 = 0.09
+
+/// The colours of `image`, whose matrix and range are its own.
+fn glazing_of(image: Obj) -> Glazing needs { Mac, Gpu, std.Unsafe } {
+    let w = Gpu.buffer_width(image)
+    let h = Gpu.buffer_height(image)
+    let mode: u32 = 0
+    let matrix = if Gpu.attachment(image, constant(c"kCVImageBufferYCbCrMatrixKey"), mut mode) is .Some(m) {
+        let name = string_of(m)
+        Mac.release(m)
+        name
+    } else { "" }
+    let (kr, kb) = bloodcast.camera_weights(matrix, h)
+    Glazing {
+        full: if Gpu.pixel_format(image) == FULL_RANGE.to_u32() { 1.0 } else { 0.0 }
+        kr: kr.to_f32(), kb: kb.to_f32(), src_w: w.to_f32(), src_h: h.to_f32()
+    }
+}
+
+/// An even pixel at or before `at`, inside `0..limit`.
+fn even_from(at: f64, limit: u64) -> u64 { std.num.min<u64>(bloodcast.clamp(std.f64.floor(at), 0.0, limit.to_f64()).to_u64() / 2 * 2, limit) }
+
+/// Lays `over` onto the frame that `e` is drawing, whose textures are bound.
+fn Renderer.lay(mut r: Renderer, e: Obj, over: Overlay, w: u64, h: u64, planar: bool) -> (Obj, Obj)
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_insets()?
+    let f = over.inset.frame
+    let k = glazing_of(over.image)
+    k.x = f.x.to_f32()
+    k.y = f.y.to_f32()
+    k.size = f.size.to_f32()
+    k.radius = f.radius.to_f32()
+    k.opacity = f.opacity.to_f32()
+    k.shadow = over.inset.shadow.to_f32()
+    k.mirror = if over.inset.mirror { 1.0 } else { 0.0 }
+    let room = f.size * REACH_SHARE * 3.0 + 2.0
+    let left = even_from(f.x - room, w)
+    let top = even_from(f.y - room, h)
+    let right = even_from(f.x + f.size + room + 1.0, w)
+    let bottom = even_from(f.y + f.size + room + 1.0, h)
+    k.left = left.to_u32()
+    k.top = top.to_u32()
+    let luma = r.wrap(over.image, R8, 0, 1, false)?
+    let chroma = r.wrap(over.image, RG8, 1, 2, false)?
+    Gpu.use_texture(e, Gpu.wrapped(luma), 6)
+    Gpu.use_texture(e, Gpu.wrapped(chroma), 7)
+    Gpu.use_glazing(e, k, std.mem.size_of<Glazing>(), 1)
+    Gpu.use_pipeline(e, if planar { r.inset_nv12 } else { r.inset_bgra })
+    let per = if planar { 2u64 } else { 1u64 }
+    if right > left && bottom > top {
+        Gpu.dispatch(e, GridSize { w: (right - left) / per, h: (bottom - top) / per, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
+    }
+    (luma, chroma)
+}
+
+fn Renderer.build_insets(mut r: Renderer) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    if r.inset_bgra != NONE { return }
+    let err: u64 = 0
+    let library = Gpu.library(r.device, text("$SHADER$INSET_SHADER"), .None, mut err)
+        ?? fail fault("the camera's shader does not compile", .Some(Obj { raw: err }))
+    defer Mac.release(library)
+    r.inset_bgra = pipeline(r.device, library, "inset_bgra")?
+    r.inset_nv12 = pipeline(r.device, library, "inset_nv12")?
+    r.inset_alone = pipeline(r.device, library, "inset_alone")?
+}
+
+/// Lets go of what drawing a camera built, for a renderer that is about to be dropped.
+pub fn Renderer.close_insets(r: Renderer) needs { Mac } {
+    for p in [r.inset_bgra, r.inset_nv12, r.inset_alone] {
+        if p != NONE { Mac.release(p) }
+    }
+}
+
+/// Draws `image` alone into `target`, a square BGRA surface, cut and mirrored as in the video, and clear around it.
+pub fn Renderer.portrait(mut r: Renderer, image: Obj, target: Obj, mirror: bool, round: f64) -> Drawing
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_insets()?
+    let side = Gpu.buffer_width(target)
+    let k = glazing_of(image)
+    k.size = side.to_f32()
+    k.radius = (bloodcast.clamp(round, 0.0, 1.0) * side.to_f64() / 2.0).to_f32()
+    k.mirror = if mirror { 1.0 } else { 0.0 }
+    let holds: [Obj; 8] = [NONE; 8]
+    holds[0] = r.wrap(image, R8, 0, 1, false)?
+    holds[1] = r.wrap(image, RG8, 1, 2, false)?
+    holds[2] = r.wrap(target, BGRA8, 0, 1, true)?
+    holds[3] = Mac.retain(image)
+    let commands = Mac.retain(Gpu.commands(r.queue))
+    let e = Gpu.encoder(commands)
+    Gpu.use_texture(e, Gpu.wrapped(holds[2]), 4)
+    Gpu.use_texture(e, Gpu.wrapped(holds[0]), 6)
+    Gpu.use_texture(e, Gpu.wrapped(holds[1]), 7)
+    Gpu.use_glazing(e, k, std.mem.size_of<Glazing>(), 1)
+    Gpu.use_pipeline(e, r.inset_alone)
+    Gpu.dispatch(e, GridSize { w: side, h: side, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
+    Gpu.end(e)
+    Gpu.commit(commands)
+    Drawing { commands, target, holds }
+}
+
+/// Follows `SHADER`, whose `compose` and `rounded` it uses.
+const INSET_SHADER: str = r##"
+struct Inset {
+    float x, y, size, radius;
+    float opacity, shadow, mirror, full;
+    float kr, kb, src_w, src_h;
+    uint left, top;
+};
+
+static float3 inset_rgb(float y, float2 c, constant Inset &k) {
+    bool full = k.full > 0.5;
+    float l = full ? y : (y - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 u = (c - 128.0 / 255.0) * (full ? 1.0 : 255.0 / 224.0);
+    float r = l + 2.0 * (1.0 - k.kr) * u.y;
+    float b = l + 2.0 * (1.0 - k.kb) * u.x;
+    return saturate(float3(r, (l - k.kr * r - k.kb * b) / (1.0 - k.kr - k.kb), b));
+}
+
+// The centred square of the camera's frame, averaged over as many reads as it is shrunk by.
+static float3 inset_picture(float2 px, constant Inset &k, texture2d<float> luma, texture2d<float> chroma) {
+    float2 src = float2(k.src_w, k.src_h);
+    float side = min(k.src_w, k.src_h);
+    float shrink = side / k.size;
+    int n = shrink > 1.02 ? min(int(ceil(shrink * 0.5)) + 1, 6) : 1;
+    float y = 0.0; float2 c = 0.0;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+        float2 q = (px + (float2(i, j) + 0.5) / float(n) - 0.5 - float2(k.x, k.y)) / k.size;
+        if (k.mirror > 0.5) { q.x = 1.0 - q.x; }
+        float2 uv = (0.5 * (src - side) + clamp(q * side, 0.5, side - 0.5)) / src;
+        y += luma.sample(smooth, uv).r;
+        c += chroma.sample(smooth, uv).rg;
+    }
+    return inset_rgb(y / float(n * n), c / float(n * n), k);
+}
+
+static float inset_edge(float2 px, constant Inset &k, float2 shift, float grow) {
+    float2 half_size = float2(0.5 * k.size);
+    return rounded(px, float2(k.x, k.y) + half_size + shift, half_size, k.radius + grow);
+}
+
+static float3 inset_over(float2 px, constant Frame &f, constant Inset &k, texture2d<float> luma, texture2d<float> chroma,
+                         texture2d<float> back, texture2d<float> cursor, texture2d<float> eye_y, texture2d<float> eye_c) {
+    float edge = inset_edge(px, k, 0.0, 0.0);
+    float inside = saturate(0.5 - edge);
+    float cover = inside * k.opacity;
+    float3 rgb = 0.0;
+    if (cover < 1.0) {
+        rgb = compose(px, f, luma, chroma, back, cursor);
+        if (k.shadow > 0.0 && inside < 1.0) {
+            float reach = k.size * 0.09;
+            float far = inset_edge(px, k, float2(0, reach * 0.42), reach * 0.2);
+            float near = inset_edge(px, k, float2(0, reach * 0.06), 0.0);
+            float dark = 0.42 * exp(-max(far, 0.0) / (reach * 0.62)) + 0.18 * exp(-max(near, 0.0) / (reach * 0.10));
+            // None under the picture, which would show through when it fades, and none left at the box's edge.
+            rgb *= 1.0 - saturate(dark * k.shadow) * k.opacity * (1.0 - inside) * smoothstep(reach * 3.0, reach * 2.0, edge);
+        }
+    }
+    if (cover > 0.0) { rgb = mix(rgb, inset_picture(px, k, eye_y, eye_c), cover); }
+    return rgb;
+}
+
+kernel void inset_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                       texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
+                       texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
+    uint2 at = id + uint2(k.left, k.top);
+    out.write(float4(inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c), 1.0), at);
+}
+
+kernel void inset_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                       texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out_y [[texture(4)]],
+                       texture2d<float, access::write> out_c [[texture(5)]],
+                       texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
+    uint2 block = id + uint2(k.left, k.top) / 2;
+    float3 sum = 0.0;
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = block * 2 + uint2(i & 1, i >> 1);
+        float3 rgb = inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c);
+        sum += rgb;
+        out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
+    }
+    sum *= 0.25;
+    float y = dot(sum, float3(0.2126, 0.7152, 0.0722));
+    out_c.write(float4((128.0 + 224.0 * float2((sum.b - y) / 1.8556, (sum.r - y) / 1.5748)) / 255.0, 0, 0), block);
+}
+
+kernel void inset_alone(texture2d<float, access::write> out [[texture(4)]], texture2d<float> eye_y [[texture(6)]],
+                        texture2d<float> eye_c [[texture(7)]], constant Inset &k [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
+    float2 px = float2(id) + 0.5;
+    float cover = saturate(0.5 - inset_edge(px, k, 0.0, 0.0));
+    out.write(float4(inset_picture(px, k, eye_y, eye_c) * cover, cover), id);
+}
+"##

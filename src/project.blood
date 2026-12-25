@@ -18,13 +18,16 @@ pub struct Track {
     pub gain: f64 = 1.0
 }
 
-/// What `inputs` asked for and `tracks` does not have, in words, or nothing.
-pub fn missing(inputs: Inputs, tracks: Vec<Track>) -> str {
-    let sound = inputs.sound && (tracks.find_index { t => t.kind is .SystemAudio }) is .None
-    let mic = !(inputs.mic is .None) && (tracks.find_index { t => t.kind is .Microphone }) is .None
-    if sound && mic { "no sound was recorded: neither the microphone nor the system." } else if mic {
-        "your microphone was not recorded. see if the system lets bloodcast use it."
-    } else if sound { "the sound of the system was not recorded." } else { "" }
+/// The words for what was asked for and left no track, or nothing.
+pub fn unrecorded(kinds: Vec<TrackKind>) -> str {
+    if kinds.len() == 0 { return "" }
+    let names = ""
+    for k in kinds {
+        if names.len() > 0 { names = "$names, " }
+        names = "$names${match k { .SystemAudio => "the sound of the system", .Microphone => "your microphone", .Camera => "your camera" }}"
+    }
+    let them = if kinds.len() == 1 { "it" } else { "them" }
+    "not recorded: $names. see if the system lets bloodcast use $them."
 }
 
 @derive(std.Json)
@@ -124,4 +127,48 @@ pub fn Limiter.block(mut l: Limiter, now: f64, next: f64) -> (f64, f64) {
     let from = std.num.min<f64>(l.gain, headroom(now))
     l.gain = std.num.min<f64>(std.num.min<f64>(from + RELEASE, headroom(now)), headroom(next))
     (from, l.gain)
+}
+
+/// The camera picture of one moment: where it goes and how it is drawn.
+@derive(Copy, Eq, Show)
+pub struct CameraInset { pub frame: CameraFrame, pub mirror: bool, pub shadow: f64 }
+
+/// The track of the camera, when one was recorded and it is not turned off.
+pub fn Project.filmed(p: Project) -> Option<Track> {
+    for t in p.tracks {
+        if t.kind is .Camera && t.enabled { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// `camera_path`, but empty and free to make when there is no camera to show.
+pub fn Project.filmed_path(p: Project, poses: Vec<Pose>) -> CameraPath {
+    if p.filmed() is .Some(_) { return p.camera_path(poses) }
+    let none: Vec<Pose> = []
+    p.camera_path(none)
+}
+
+/// A path that shows nothing, for before a recording is open.
+pub fn no_camera_path() -> CameraPath { Project.blank().filmed_path([]) }
+
+/// What of the camera to draw at `t` on a `w` by `h` canvas. `path` is that of `filmed_path`.
+pub fn Project.inset(p: Project, path: CameraPath, t: f64, w: f64, h: f64) -> Option<CameraInset> {
+    if p.filmed() is .None { return .None }
+    let .Some(frame) = path.at(t, w, h) else { return .None }
+    .Some(CameraInset { frame, mirror: p.look.camera.mirror, shadow: p.look.camera.shadow })
+}
+
+/// Seconds into this track's own file at the recording's `t`, or `.None` before it starts.
+pub fn Track.moment(track: Track, t: f64) -> Option<f64> {
+    let into = t - track.offset
+    if into < -0.0005 { .None } else { .Some(std.num.max<f64>(into, 0.0)) }
+}
+
+/// Whether two moments of the picture look alike, so that an export need not draw the second one.
+pub fn camera_unmoved(a: Option<CameraInset>, b: Option<CameraInset>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    let near = std.f64.abs(x.frame.x - y.frame.x) < 0.25 && std.f64.abs(x.frame.y - y.frame.y) < 0.25
+        && std.f64.abs(x.frame.size - y.frame.size) < 0.25 && std.f64.abs(x.frame.radius - y.frame.radius) < 0.25
+    near && std.f64.abs(x.frame.opacity - y.frame.opacity) < 0.004 && x.mirror == y.mirror && x.shadow == y.shadow
 }
