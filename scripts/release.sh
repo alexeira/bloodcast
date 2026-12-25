@@ -9,6 +9,7 @@ version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
 build=${BLOODCAST_BUILD:-$(date +%Y%m%d.%H%M)}
 out=dist/$version
 windows_zip=dist/windows.zip
+oldest_windows_build=22000
 publish=false
 [ "${1:-}" = --publish ] && publish=true
 
@@ -20,6 +21,8 @@ stop() {
 refuse_to_publish_half_done_work() {
   [ -z "$(git status --porcelain)" ] || stop "there are changes without a commit"
   [ "$(git branch --show-current)" = main ] || stop "releases come from main"
+  git fetch -q origin main
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || stop "main is not what GitHub has: changes arrive there by pull request"
   gh release view "v$version" -R "$repo" >/dev/null 2>&1 && stop "v$version is already published" || true
 }
 
@@ -61,10 +64,16 @@ notes_of_versions_nobody_received() {
 
 add_the_app_for_windows() {
   [ -f "$windows_zip" ] || stop "build the app for Windows with scripts/windows-app.ps1 and leave its zip in $windows_zip"
-  built_from=$(unzip -p "$windows_zip" Bloodcast/COMMIT.txt | tr -d '\r\n') || stop "the app for Windows does not say what it was built from"
-  git diff --quiet "$built_from" HEAD -- src assets package.blood package.lock scripts/windows-app.ps1 ||
+  unzip -p "$windows_zip" Bloodcast/RELEASE.json >"$out/windows.json" || stop "the app for Windows does not say what it is"
+  git diff --quiet "$(plutil -extract commit raw "$out/windows.json")" HEAD -- src assets package.blood package.lock scripts/windows-app.ps1 ||
     stop "the app for Windows was built from other code"
+  [ "$(plutil -extract feed raw "$out/windows.json")" = "$feed" ] || stop "the app for Windows looks for updates in another place"
   cp "$windows_zip" "$out/Bloodcast-windows.zip"
+  printf '{"system":"windows","version":"%s","build":%s,"sha256":"%s","size":%s,"windows":%s}' \
+    "$version" "$(plutil -extract build raw "$out/windows.json")" "$(shasum -a 256 "$out/Bloodcast-windows.zip" | cut -d' ' -f1)" \
+    "$(stat -f %z "$out/Bloodcast-windows.zip")" "$oldest_windows_build" >"$out/update-windows.json"
+  openssl dgst -sha256 -sign "$keys/update-key.pem" -out "$out/update-windows.json.sig" "$out/update-windows.json"
+  rm "$out/windows.json"
 }
 
 [ -f "$keys/update-key.pem" ] || stop "the keys are not in $keys"
@@ -88,7 +97,8 @@ if ! $publish; then
 fi
 
 git tag -a "v$version" -m "Bloodcast $version"
-git push origin main "v$version"
+git push origin "v$version"
 gh release create "v$version" -R "$repo" --title "Bloodcast $version" --notes-file "$out/notes.md" --latest \
-  "$out/Bloodcast.dmg" "$out/Bloodcast.zip" "$out/Bloodcast-windows.zip" "$out/update.json" "$out/update.json.sig"
+  "$out/Bloodcast.dmg" "$out/Bloodcast.zip" "$out/Bloodcast-windows.zip" "$out/update.json" "$out/update.json.sig" \
+  "$out/update-windows.json" "$out/update-windows.json.sig"
 echo "published: https://github.com/$repo/releases/tag/v$version"
