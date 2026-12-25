@@ -136,7 +136,8 @@ priv fn play_bursts(out: Outlet, seconds: f64, gate: u64, held: (f64, f64)) -> i
     }
 }
 
-/// Only this process is heard, so nothing of the user's is ever captured.
+/// Only this process is heard, so nothing of the user's is ever captured. The live tests share the
+/// output, so each has a switch of its own and they are run one at a time.
 test "what one process plays is recorded in time, with held time taken out" {
     if std.os.target() is .Windows {
         provide { std.Unsafe } {
@@ -186,6 +187,67 @@ test "what one process plays is recorded in time, with held time taken out" {
                     assert std.f64.abs(ends - (span - 1.0)) < 0.15
                     Kernel.free(gate)
                     Kernel.free(meter)
+                }
+            }
+        }
+    }
+}
+
+/// Heard through the loopback of the silent output, which is exact and holds nothing but this test.
+test "the player's sound is in step with the picture's clock, also after a seek" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("BLOODCAST_LIVE_PLAYER") is .Some(dir) && silent_output() is .Some(id) {
+                    let _ = Dx.initialize_runtime(1)
+                    assert Mf.startup(0x0002_0070, 0) >= 0
+                    let path = "$dir/${bloodcast.SOUND_FILE}"
+                    let data = click_track(2)
+                    let file = Aac.open(path, 2)?
+                    file.write(data, 8 * 48_000)?
+                    assert file.finish(path)
+                    Kernel.free(data)
+                    let project = bloodcast.Project.blank()
+                    project.tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+                    project.save(dir)?
+                    let intake = Intake.open(.Endpoint { id: id.clone(), of_played: true })?
+                    defer intake.close()
+                    let since = now_ns()
+                    let speaker = Speaker.start(dir, since, id.clone(), 0.002)
+                    let moved: i64 = 0
+                    let last: i64 = 0
+                    let found: u64 = 0
+                    loop {
+                        let now = now_ns()
+                        // At 1.5 s the picture jumps to 3.5 s.
+                        if moved == 0 && now - since > 1_500_000_000 {
+                            moved = now - 3_500_000_000
+                            speaker.follow(moved)
+                        }
+                        while intake.next()? is .Some(p) {
+                            let from = std.ffi.MutPtr.from_raw<f32>(p.data)
+                            for i in 0..p.frames {
+                                if p.silent || std.f64.abs(from.read_at(i * 2).to_f64()) <= 0.0004 { continue }
+                                let at = p.from_ns + (i * 1_000_000 / 48).cast_signed()
+                                if at - last > 300_000_000 {
+                                    let clock = if moved != 0 && at > moved + 3_500_000_000 { moved } else { since }
+                                    let heard = (at - clock).to_f64() / 1_000_000_000.0
+                                    dbg(heard)
+                                    let near = 100.0
+                                    for wanted in [1.0f64, 4.0, 5.0] { near = std.num.min<f64>(near, std.f64.abs(heard - wanted)) }
+                                    assert near < 0.04
+                                    found += 1
+                                }
+                                last = at
+                            }
+                            intake.done(p)
+                        }
+                        if now - since > 3_300_000_000 { break }
+                        Kernel.sleep(5)
+                    }
+                    speaker.stop()
+                    // The burst at 1 s, and after the seek those at 4 and 5 s.
+                    assert found == 3
                 }
             }
         }

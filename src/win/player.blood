@@ -1,5 +1,5 @@
 /// Plays a recording for the preview: a clock, and the decoder following it on the graphics card
-/// of the painter. No sound yet.
+/// of the painter. The sound follows the same clock.
 namespace bloodcast.win
 
 /// How long one turn of the interface may spend reaching the frame it was sent to, in 100 ns units.
@@ -16,6 +16,23 @@ pub struct Player {
     priv wanted: Option<f64> = .None
     /// The frame sent for has not been decoded yet.
     priv seeking: bool = false
+    priv dir: str = ""
+    /// The sound, while playing.
+    priv speaker: Option<Speaker> = .None
+    priv roll: Roll
+    /// The camera's picture to show with the frame.
+    priv seen: Option<Eyeful> = .None
+}
+
+/// The camera's track as `cast.json` in `dir` lists it.
+fn camera_track(dir: str) -> Option<bloodcast.Track> needs { Kernel, std.Unsafe } {
+    let text = text_of_file("$dir/${bloodcast.PROJECT}") ?? return .None
+    try {
+        for t in std.json.decode<bloodcast.Project>(text)?.tracks {
+            if t.kind is .Camera { return .Some(t.clone()) }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
 }
 
 /// `w` by `h` is the recording's picture. The decoder's own frames are padded past it, so the size is not asked of the movie.
@@ -24,19 +41,34 @@ pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64) -> Player needs { Service
     try {
         reader.push(Reader.open(gpu, dir, w, h, 0.0)?)
     } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
-    Player { reader }
+    // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
+    // A camera that cannot be read leaves the preview without it.
+    let roll = try { Roll.open(gpu, dir, camera_track(dir))? } catch { bloodcast.Fault { why } => {
+        say_error("bloodcast: $why\n")
+        Roll.none()
+    } }
+    Player { reader, roll: move roll, dir: dir.clone() }
 }
 
 pub fn Player.close(p: Player) needs { Services, std.Unsafe } {
+    if p.speaker is .Some(s) { s.stop() }
+    p.roll.close()
     for r in p.reader { r.close() }
 }
 
 fn seconds_since(ns: i64) -> f64 needs { Kernel } { (now_ns() - ns).to_f64() / 1_000_000_000.0 }
 fn ns_ago(seconds: f64) -> i64 needs { Kernel } { now_ns() - (seconds * 1_000_000_000.0).to_u64().cast_signed() }
 
-pub fn Player.set_playing(mut p: Player, on: bool) needs { Kernel } {
+pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe } {
     if on == p.playing || p.reader.len() == 0 { return }
-    if on { p.since_ns = ns_ago(p.at) } else { p.at = p.time() }
+    if on {
+        p.since_ns = ns_ago(p.at)
+        p.speaker = .Some(Speaker.start(p.dir, p.since_ns))
+    } else {
+        p.at = p.time()
+        if p.speaker is .Some(s) { s.stop() }
+        p.speaker = .None
+    }
     p.playing = on
 }
 
@@ -55,7 +87,10 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
         if p.wanted is .Some(t) {
             p.wanted = .None
             p.at = t
-            if p.playing { p.since_ns = ns_ago(t) }
+            if p.playing {
+                p.since_ns = ns_ago(t)
+                if p.speaker is .Some(s) { s.follow(p.since_ns) }
+            }
             p.reader[0].jump(t)?
             p.seeking = true
         }
@@ -64,12 +99,21 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
         if reached { p.seeking = false }
         fresh = new
     } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); p.seeking = false } }
+    // The camera's file is read by the time shown, so it keeps to the screen through seeks and pauses.
+    try {
+        let (eye, changed) = p.roll.frame(p.time())?
+        p.seen = eye
+        fresh = fresh || changed
+    } catch { bloodcast.Fault { .. } => p.seen = .None }
     (p.reader[0].shown, fresh)
 }
 
 pub fn Player.settling(p: Player) -> bool {
     p.reader.len() > 0 && (p.seeking || !(p.wanted is .None) || !p.reader[0].shown)
 }
+
+/// The camera's picture for that frame.
+pub fn Player.eye(p: Player) -> Option<Eyeful> { p.seen }
 
 /// The frame on screen, once there is one.
 pub fn Player.frame(p: Player) -> Option<Planes> {

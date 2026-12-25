@@ -33,6 +33,13 @@ fn Score.close(mut s: Score) needs { Com, Kernel, std.Unsafe } {
 /// Frame `i`, at `frame / fps` seconds, in 100 ns units.
 pub fn frame_ticks(frame: u64, fps: u64) -> i64 { (frame * 10_000_000 / fps).to_i64() }
 
+/// The camera to lay on a frame, when there is a picture and a place for it.
+pub fn overlay(eye: Option<Eyeful>, inset: Option<bloodcast.CameraInset>) -> Option<Overlay> {
+    let picture = eye ?? return .None
+    let place = inset ?? return .None
+    .Some(Overlay { eye: picture, inset: place })
+}
+
 fn free_frame(movie: Movie) -> FreeFrame needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     for _ in 0..5000u64 {
         if movie.frame()? is .Some(f) { return f }
@@ -52,6 +59,9 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     r.load_cursors(p.take, dir)
     let reader = Reader.open(gpu, dir, p.take.w, p.take.h, p.from)?
     defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(gpu, dir, p.filmed())?
+    defer roll.close()
     let heard = p.sounds()
     let bits = w * h * how.fps / 10
     let movie = Movie.open(gpu, out, Format {
@@ -77,19 +87,24 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let last = bloodcast.Pose {}
     let last_cursor: u64 = 0
     let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
     for i in 0..count {
         let t = p.from + i.to_f64() * step
         let (shot, fresh) = reader.at(t)?
         let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
-        if how.skip && !fresh && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
+        if how.skip && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        last_inset = inset
         last = pose
         last_cursor = cursor
         last_at = i
         let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
         let blank = free_frame(movie)?
         clock.start()
-        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor)?
+        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor, overlay(eye, inset))?
         clock.stop()
         movie.submit(blank, frame_ticks(i, how.fps))?
         score.feed(movie, i * bloodcast.MIX_RATE / how.fps + SOUND_LEAD)?
@@ -113,13 +128,18 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     let reader = Reader.open(gpu, dir, p.take.w, p.take.h, t)?
     defer reader.close()
     let (shot, _) = reader.at(t)?
-    let (u, cursor) = p.frame(p.poses(), t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let poses = p.poses()
+    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let roll = Roll.open(gpu, dir, p.filmed())?
+    defer roll.close()
+    let (eye, _) = roll.frame(t)?
+    let inset = p.inset(p.filmed_path(poses), t, w.to_f64(), h.to_f64())
     let target = image(gpu, w, h, RGBA8, true)?
     defer release_image(target)
     let clock = Stopwatch.new(gpu)?
     defer clock.close()
     clock.start()
-    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor)?
+    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset))?
     clock.stop()
     let took = clock.total()
     save(gpu, target, out)?

@@ -1,0 +1,135 @@
+/// Draws the camera's picture over a composed frame, as a dispatch of its own: a recording without a camera
+/// runs none of this. The shader is that of `src/mac/inset.blood`.
+namespace bloodcast.win
+
+/// Mirrors `Inset` in the shader. `left` and `top` are the first pixel the dispatch covers.
+@derive(Copy) @repr(C)
+pub struct Glazing {
+    x: f32 = 0.0, y: f32 = 0.0, size: f32 = 1.0, radius: f32 = 0.0
+    opacity: f32 = 1.0, shadow: f32 = 0.0, mirror: f32 = 0.0, full: f32 = 0.0
+    kr: f32 = 0.2126, kb: f32 = 0.0722, src_w: f32 = 1.0, src_h: f32 = 1.0
+    left: u32 = 0, top: u32 = 0
+}
+
+/// A camera's picture and the colours its file is written in.
+@derive(Copy)
+pub struct Eyeful {
+    pub planes: Planes
+    pub w: u64
+    pub h: u64
+    pub kr: f64
+    pub kb: f64
+    /// Whether its levels run from 0 to 255 rather than 16 to 235.
+    pub full: bool
+}
+
+/// A camera picture to lay over a frame.
+@derive(Copy)
+pub struct Overlay { pub eye: Eyeful, pub inset: bloodcast.CameraInset }
+
+/// How far the shadow reaches, as a share of the picture's size.
+const REACH_SHARE: f64 = 0.09
+
+/// An even pixel at or before `at`, inside `0..limit`.
+fn even_from(at: f64, limit: u64) -> u64 { std.num.min<u64>(bloodcast.clamp(std.f64.floor(at), 0.0, limit.to_f64()).to_u64() / 2 * 2, limit) }
+
+/// What the shader is told of `over` on a `w` by `h` canvas, and the right and bottom of what it draws.
+pub fn glazing_of(over: Overlay, w: u64, h: u64) -> (Glazing, u64, u64) {
+    let f = over.inset.frame
+    let room = f.size * REACH_SHARE * 3.0 + 2.0
+    let left = even_from(f.x - room, w)
+    let top = even_from(f.y - room, h)
+    let right = even_from(f.x + f.size + room + 1.0, w)
+    let bottom = even_from(f.y + f.size + room + 1.0, h)
+    let k = Glazing {
+        x: f.x.to_f32(), y: f.y.to_f32(), size: f.size.to_f32(), radius: f.radius.to_f32()
+        opacity: f.opacity.to_f32(), shadow: over.inset.shadow.to_f32()
+        mirror: if over.inset.mirror { 1.0 } else { 0.0 }, full: if over.eye.full { 1.0 } else { 0.0 }
+        kr: over.eye.kr.to_f32(), kb: over.eye.kb.to_f32(), src_w: over.eye.w.to_f32(), src_h: over.eye.h.to_f32()
+        left: left.to_u32(), top: top.to_u32()
+    }
+    (k, right, bottom)
+}
+
+/// Follows `SHADER`, whose `compose` and `rounded` it uses.
+pub const INSET_SHADER: str = r##"
+cbuffer Inset : register(b1) {
+    float inset_x, inset_y, inset_size, inset_radius;
+    float inset_opacity, inset_shadow, inset_mirror, inset_full;
+    float inset_kr, inset_kb, eye_w, eye_h;
+    uint inset_left, inset_top;
+};
+
+Texture2D<float> eye_y : register(t6);
+Texture2D<float2> eye_c : register(t7);
+
+float3 inset_rgb(float y, float2 c) {
+    bool full = inset_full > 0.5;
+    float l = full ? y : (y - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 u = (c - 128.0 / 255.0) * (full ? 1.0 : 255.0 / 224.0);
+    float r = l + 2.0 * (1.0 - inset_kr) * u.y;
+    float b = l + 2.0 * (1.0 - inset_kb) * u.x;
+    return saturate(float3(r, (l - inset_kr * r - inset_kb * b) / (1.0 - inset_kr - inset_kb), b));
+}
+
+// The centred square of the camera's frame, averaged over as many reads as it is shrunk by.
+float3 inset_picture(float2 px) {
+    float2 src = float2(eye_w, eye_h);
+    float side = min(eye_w, eye_h);
+    float shrink = side / inset_size;
+    int n = shrink > 1.02 ? min(int(ceil(shrink * 0.5)) + 1, 6) : 1;
+    float y = 0.0;
+    float2 c = float2(0.0, 0.0);
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+        float2 q = (px + (float2(i, j) + 0.5) / float(n) - 0.5 - float2(inset_x, inset_y)) / inset_size;
+        if (inset_mirror > 0.5) { q.x = 1.0 - q.x; }
+        float2 uv = (0.5 * (src - side) + clamp(q * side, 0.5, side - 0.5)) / src;
+        y += eye_y.SampleLevel(bilinear, uv, 0.0);
+        c += eye_c.SampleLevel(bilinear, uv, 0.0);
+    }
+    return inset_rgb(y / float(n * n), c / float(n * n));
+}
+
+float inset_edge(float2 px, float2 shift, float grow) {
+    float half_one = 0.5 * inset_size;
+    float2 half_size = float2(half_one, half_one);
+    return rounded(px, float2(inset_x, inset_y) + half_size + shift, half_size, inset_radius + grow);
+}
+
+float3 inset_over(float2 px) {
+    float edge = inset_edge(px, float2(0.0, 0.0), 0.0);
+    float inside = saturate(0.5 - edge);
+    float cover = inside * inset_opacity;
+    float3 rgb = float3(0.0, 0.0, 0.0);
+    if (cover < 1.0) {
+        rgb = compose(px);
+        if (inset_shadow > 0.0 && inside < 1.0) {
+            float reach = inset_size * 0.09;
+            float wide_edge = inset_edge(px, float2(0.0, reach * 0.42), reach * 0.2);
+            float close_edge = inset_edge(px, float2(0.0, reach * 0.06), 0.0);
+            float dark = 0.42 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.18 * exp(-max(close_edge, 0.0) / (reach * 0.10));
+            // None under the picture, which would show through when it fades, and none left at the box's edge.
+            rgb *= 1.0 - saturate(dark * inset_shadow) * inset_opacity * (1.0 - inside) * smoothstep(reach * 3.0, reach * 2.0, edge);
+        }
+    }
+    if (cover > 0.0) { rgb = lerp(rgb, inset_picture(px), cover); }
+    return rgb;
+}
+
+[numthreads(16, 16, 1)]
+void inset_bgra(uint3 id : SV_DispatchThreadID) {
+    uint2 at = id.xy + uint2(inset_left, inset_top);
+    out_rgb[at] = float4(inset_over(float2(at) + 0.5), 1.0);
+}
+
+[numthreads(16, 16, 1)]
+void inset_nv12(uint3 id : SV_DispatchThreadID) {
+    uint2 block = id.xy + uint2(inset_left, inset_top) / 2;
+    float3 rgb[4];
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = block * 2 + uint2(i & 1, i >> 1);
+        rgb[i] = inset_over(float2(at) + 0.5);
+    }
+    write_block(block, rgb);
+}
+"##

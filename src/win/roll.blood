@@ -1,0 +1,102 @@
+/// The camera's file of a recording, read beside the screen's by the time of the recording.
+namespace bloodcast.win
+
+const MATRIX_SAID: str = "3E23D450-2C75-4D25-A00E-B91670D12327"
+const RANGE_SAID: str = "C21B8EE5-B956-4071-8DAF-325EDF5CAB11"
+const SIZE_SAID: str = "1652C33D-D6B2-4012-B834-72030849A37D"
+const LENGTH_SAID: str = "6C990D33-BB8E-477A-8598-0D5D96FCD88A"
+
+/// What a movie says of its picture before any of it is decoded.
+@derive(Copy)
+struct Shape { w: u64, h: u64, matrix: u32, range: u32, length: f64 }
+
+fn number(attributes: u64, slot: u64, key: str) -> u64 needs { Com, Kernel, std.Unsafe } {
+    let id = guid(key)
+    defer Kernel.free(id)
+    let out = block(8)
+    defer Kernel.free(out)
+    if Com.i2(method(attributes, slot), attributes, id, out) < 0 { return 0 }
+    peek64(out)
+}
+
+fn shape_of(path: str) -> Shape needs { Mf, Com, Wasapi, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let url = wide(path)
+    defer Kernel.free(url)
+    let reader: u64 = 0
+    check(Mf.source_reader(url, 0, mut reader), "open $path")?
+    defer release(reader)
+    let first_video: u64 = 0xFFFF_FFFC
+    let kind: u64 = 0
+    check(Com.o2(method(reader, 5), reader, first_video, 0, mut kind), "read $path")?
+    defer release(kind)
+    let size = number(kind, 8, SIZE_SAID)
+    let matrix = (number(kind, 7, MATRIX_SAID) & 0xFFFF_FFFF).to_u32()
+    let range = (number(kind, 7, RANGE_SAID) & 0xFFFF_FFFF).to_u32()
+    let value = block(24)
+    defer Kernel.free(value)
+    let whole_file: u64 = 0xFFFF_FFFF
+    let id = guid(LENGTH_SAID)
+    defer Kernel.free(id)
+    let length = if Com.i3(method(reader, 12), reader, whole_file, id, value) >= 0 { peek64(value + 8).to_f64() / 10_000_000.0 } else { 0.0 }
+    let _ = Wasapi.clear_variant(value)
+    let w = size >> 32
+    let h = size & 0xFFFF_FFFF
+    if w < 2 || h < 2 { fail bloodcast.Fault { why: "could not read $path" } }
+    Shape { w, h, matrix, range, length }
+}
+
+/// The name of the matrix Media Foundation numbers, as `camera_weights` knows them.
+pub fn matrix_name(number: u32) -> str {
+    match number {
+        1 => "709"
+        2 => "601"
+        3 => "240M"
+        4 => "2020"
+        5 => "2020"
+        _ => ""
+    }
+}
+
+/// The camera of a recording, or one that shows nothing.
+pub struct Roll {
+    priv reader: Vec<Reader> = []
+    priv track: bloodcast.Track
+    priv eye: Option<Eyeful> = .None
+    priv length: f64 = 0.0
+    /// Whether the last call had a picture.
+    priv showing: bool = false
+}
+
+pub fn Roll.none() -> Roll { Roll { track: bloodcast.Track { kind: .Camera, file: "" } } }
+
+/// The camera of the recording in `dir` whose track is `found`.
+pub fn Roll.open(gpu: Gpu, dir: str, found: Option<bloodcast.Track>) -> Roll needs { Mf, Com, Wasapi, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let .Some(track) = found else { return Roll.none() }
+    let path = "$dir/${track.file}"
+    let shape = shape_of(path)?
+    let reader = Reader.open_file(gpu, path, shape.w, shape.h, 0.0)?
+    let (kr, kb) = bloodcast.camera_weights(matrix_name(shape.matrix), shape.h)
+    let eye = Eyeful { planes: reader.planes(), w: shape.w, h: shape.h, kr, kb, full: shape.range == 1 }
+    Roll { reader: [reader], track: track.clone(), eye: .Some(eye), length: shape.length }
+}
+
+/// The camera's picture at `t` of the recording, or `.None` before its first, and whether it changed.
+/// The last one is held after the file ends.
+pub fn Roll.frame(mut r: Roll, t: f64) -> (Option<Eyeful>, bool) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let moment: Option<f64> = if r.reader.len() == 0 { .None } else { r.track.moment(t) }
+    let .Some(into) = moment else {
+        let changed = r.showing
+        r.showing = false
+        return (.None, changed)
+    }
+    // Past the end there is nothing to jump to: stop short of it and read on.
+    r.reader[0].jump(std.num.min<f64>(into, std.num.max<f64>(r.reader[0].read_up_to(), r.length - 0.05)))?
+    let (image, fresh) = r.reader[0].at(into)?
+    let changed = fresh || !r.showing && !(image is .None)
+    r.showing = !(image is .None)
+    (if r.showing { r.eye } else { .None }, changed)
+}
+
+pub fn Roll.close(r: Roll) needs { Com, std.Unsafe } {
+    for reader in r.reader { reader.close() }
+}

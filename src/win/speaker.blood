@@ -1,0 +1,162 @@
+/// Plays the sound tracks of a recording for the preview, on a thread of its own, in step with the
+/// clock that the picture follows.
+namespace bloodcast.win
+
+/// How far the sound may sit from the picture before it is started again, in seconds.
+const DRIFT_LET_BE: f64 = 0.02
+/// What a stream is first taken to need from being started to being heard, in nanoseconds.
+const FIRST_LATENCY: i64 = 30_000_000
+
+/// What the thread is told when it starts.
+@derive(std.Json)
+struct Cue {
+    dir: str
+    /// The playing device, or the system's own when it is empty.
+    device: str
+    /// What the mix is multiplied by: 1, but for a test that must not be heard.
+    gain: f64
+}
+
+/// Shared with the sound thread.
+@derive(Copy) @repr(C)
+struct Deskside {
+    cue: u64
+    cue_len: u64
+    /// The reading of the performance counter at the recording's start. A seek moves it.
+    since_ns: i64
+    stop: u64
+}
+
+/// The frame of the mix that should leave at `when`, for a recording that started at `since`.
+pub fn frame_due(since: i64, when: i64) -> i64 {
+    std.f64.round((when - since).to_f64() * 48_000.0 / 1_000_000_000.0).to_i64()
+}
+
+/// How far ahead of the picture a stream is, in seconds, when its frame `first` left at `began`.
+pub fn sound_lead(first: i64, began: i64, since: i64) -> f64 {
+    first.to_f64() / 48_000.0 - (began - since).to_f64() / 1_000_000_000.0
+}
+
+struct Feeder {
+    priv out: Outlet
+    priv mixer: Mixer
+    priv gain: f64
+    /// The block being written out and how much of it has gone.
+    priv block: u64 = 0
+    priv used: u64 = 1_024
+}
+
+/// Writes `frames` more into the stream's buffer.
+fn Feeder.fill(mut f: Feeder, frames: u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let written: u64 = 0
+    while written < frames {
+        if f.used == BLOCK {
+            f.block = f.mixer.next()?
+            f.used = 0
+        }
+        let count = std.num.min<u64>(frames - written, BLOCK - f.used)
+        let at = f.out.buffer(count)
+        if at == 0 { fail bloodcast.Fault { why: "the sound device is gone" } }
+        let into = std.ffi.MutPtr.from_raw<f32>(at)
+        let from = std.ffi.MutPtr.from_raw<f32>(f.block + f.used * 8)
+        for i in 0..count * 2 { into.write_at(i, (from.read_at(i).to_f64() * f.gain).to_f32()) }
+        f.out.commit(count)
+        f.used += count
+        written += count
+    }
+}
+
+fn play_until_stopped(c: Cue, desk: std.ffi.MutPtr<Deskside>) needs { Services, std.sys.Host, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tracks = bloodcast.Project.load(c.dir)?.sounds()
+    if tracks.is_empty() { return }
+    let _ = Dx.initialize_runtime(1)
+    check(Mf.startup(0x0002_0070, 0), "start Media Foundation")?
+    let out = Outlet.open(c.device)?
+    defer out.close()
+    let feeder = Feeder { out, mixer: Mixer.open(c.dir, tracks, 0.0)?, gain: c.gain }
+    defer feeder.mixer.close()
+    let stop = desk.read().stop
+    let latency = FIRST_LATENCY
+    let since: i64 = 0
+    // The frame of the mix that the stream started with, and when it was started.
+    let first: i64 = 0
+    let started: i64 = 0
+    let again = true
+    loop {
+        let wanted = desk.read().since_ns
+        if again || wanted != since {
+            since = wanted
+            again = false
+            out.flush()
+            first = std.num.max<i64>(0, frame_due(since, now_ns() + latency))
+            feeder.mixer.seek(first)?
+            feeder.used = BLOCK
+            feeder.fill(out.room)?
+            out.start()
+            started = now_ns()
+        }
+        feeder.fill(out.room - std.num.min<u64>(out.queued(), out.room))?
+        if Kernel.wait(stop, 5) == 0 { return }
+        // Read once it has run long enough to be steady.
+        if now_ns() - started > 150_000_000 && out.began() is .Some(began) && std.f64.abs(sound_lead(first, began, since)) > DRIFT_LET_BE {
+            latency = std.num.max<i64>(0, std.num.min<i64>(200_000_000, began - started))
+            again = true
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_speaker")
+fn speaker_thread(at: u64) -> u32 {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Services } {
+            let desk = std.ffi.MutPtr.from_raw<Deskside>(at)
+            let d = desk.read()
+            try { play_until_stopped(std.json.decode<Cue>(kept(d.cue, d.cue_len))?, desk)? } catch {
+                bloodcast.Fault { why } => say_error("bloodcast: $why\n")
+                std.sys.IoError { .. } => say_error("bloodcast: the recording could not be read\n")
+                std.Malformed { .. } => say_error("bloodcast: the recording could not be read\n")
+                std.json.Bad { .. } => say_error("bloodcast: the recording could not be read\n")
+            }
+        }
+    }
+    0
+}
+
+/// The sound of a recording being played.
+@derive(Copy)
+pub struct Speaker {
+    priv desk: u64
+    priv thread: u64
+}
+
+/// Plays the tracks of the recording in `dir`, as `cast.json` there has them now.
+pub fn Speaker.start(dir: str, since_ns: i64, device: str = "", gain: f64 = 1.0) -> Speaker needs { Services, std.Unsafe } {
+    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), device: device.clone(), gain }))
+    let desk = block(std.mem.size_of<Deskside>())
+    let manual: i32 = 1
+    let stop = Kernel.create_event(0, manual, 0, 0)
+    std.ffi.MutPtr.from_raw<Deskside>(desk).write(Deskside { cue, cue_len, since_ns, stop })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.speaker(), desk, 0, mut id)
+    Speaker { desk, thread }
+}
+
+/// The recording now started at `since_ns`: the sound moves to it.
+pub fn Speaker.follow(s: Speaker, since_ns: i64) needs { std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Deskside>(s.desk)
+    let d = cell.read()
+    d.since_ns = since_ns
+    cell.write(d)
+}
+
+pub fn Speaker.stop(s: Speaker) needs { Kernel, std.Unsafe } {
+    let d = std.ffi.MutPtr.from_raw<Deskside>(s.desk).read()
+    let _ = Kernel.set_event(d.stop)
+    // A thread stuck in a driver keeps its memory.
+    if s.thread != 0 && Kernel.wait(s.thread, 2_000) != 0 { return }
+    let _ = Kernel.close(s.thread)
+    let _ = Kernel.close(d.stop)
+    Kernel.free(d.cue)
+    Kernel.free(s.desk)
+}

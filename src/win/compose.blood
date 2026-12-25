@@ -26,6 +26,10 @@ pub struct Renderer {
     priv backdrop_key: Backdrop = Backdrop {}
     priv blank: Image
     priv sprites: Vec<Sprite> = []
+    /// Built when a camera is first drawn.
+    priv inset_bgra: u64 = 0
+    priv inset_nv12: u64 = 0
+    priv glazing: u64 = 0
 }
 
 pub fn Renderer.new(gpu: Gpu) -> Renderer needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
@@ -68,7 +72,7 @@ pub fn Renderer.close(mut r: Renderer) needs { Com, std.Unsafe } {
     r.release_sprites()
     release_image(r.blank)
     release_image(r.backdrop)
-    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite] { release(s) }
+    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.glazing] { release(s) }
 }
 
 /// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
@@ -99,9 +103,10 @@ fn Renderer.unbind(r: Renderer) needs { Com, Kernel, std.Unsafe } {
     bind(r.gpu.context, 67, 0, [0; 4], 4)
 }
 
-/// Draws `u` into `target`, `w` by `h`. `video` is the recording's frame, or `.None` for the backdrop alone.
-pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: u64, h: u64, u: bloodcast.Uniforms, cursor: u64)
-    needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+/// Draws `u` into `target`, `w` by `h`. `video` is the recording's frame, or `.None` for the backdrop alone,
+/// and `over` the camera to lay on it.
+pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: u64, h: u64, u: bloodcast.Uniforms, cursor: u64,
+    over: Option<Overlay> = .None) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let context = r.gpu.context
     let shown = u
     let (luma, chroma) = match video {
@@ -135,7 +140,33 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: 
             dispatch(context, r.nv12, w / 2, h / 2)
         }
     }
+    if over is .Some(o) { r.lay(o, target, w, h)? }
     r.unbind()
+}
+
+/// Lays `over` onto the frame just drawn, whose textures are still bound.
+fn Renderer.lay(mut r: Renderer, over: Overlay, target: Target, w: u64, h: u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if r.inset_bgra == 0 {
+        let source = "$SHADER$INSET_SHADER"
+        r.inset_bgra = shader(r.gpu, source, c"inset_bgra")?
+        r.inset_nv12 = shader(r.gpu, source, c"inset_nv12")?
+        r.glazing = constants(r.gpu, std.mem.size_of<Glazing>())?
+    }
+    let (k, right, bottom) = glazing_of(over, w, h)
+    let left = k.left.to_u64()
+    let top = k.top.to_u64()
+    if right <= left || bottom <= top { return }
+    let context = r.gpu.context
+    let at = block(std.mem.size_of<Glazing>() + 8)
+    std.ffi.MutPtr.from_raw<Glazing>(at).write(k)
+    update(r.gpu, r.glazing, at, 0)
+    Kernel.free(at)
+    bind(context, 71, 1, [r.glazing, 0, 0, 0], 1)
+    bind(context, 67, 6, [over.eye.planes.luma, over.eye.planes.chroma, 0, 0], 2)
+    let planar = target is .Planar
+    let per = if planar { 2u64 } else { 1u64 }
+    dispatch(context, if planar { r.inset_nv12 } else { r.inset_bgra }, (right - left) / per, (bottom - top) / per)
+    bind(context, 67, 6, [0; 4], 2)
 }
 
 /// Turns captured pictures into the planes the encoder takes.
