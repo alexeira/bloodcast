@@ -9,6 +9,7 @@
   the pointer. Drag it anywhere on the preview. Keep it all as your default.
 - The panel with the zooms and the pointer is now called ZOOM.
 - The settings menu closes when you click outside the app.
+- A recording that cannot start no longer leaves an empty folder behind.
 
 ## 0.2.0-alpha
 
