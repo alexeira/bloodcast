@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0-alpha
+
+- Records the sound of the Mac and a microphone, each on its own track, and mixes them into the video.
+- Pauses a recording. The time it was held is in neither the picture nor the sound.
+- A new recorder bar: a close button you can hit, switches for the microphone and the sound, and a menu for the save
+  folder, the countdown and which microphone to use. It remembers all of them.
+- Shows the open windows as pictures. Pointing at the real one still works.
+- While recording: pause, start again and throw away, next to stop. The last two ask first.
+- Says so when a microphone or the sound was asked for and could not be recorded.
+
 ## 0.1.2-alpha
 
 - A zoom moves on both axes together, whatever the shape of the recording. When it was narrower or wider than the
