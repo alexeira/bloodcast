@@ -1,0 +1,193 @@
+namespace bloodcast.win
+
+/// 8 s of clicks at 1, 2.5 and 4 s and a tone from 5 to 6.5 s, as floats to be freed.
+priv fn click_track(channels: u64) -> u64 needs { Kernel, std.Unsafe } {
+    let frames: u64 = 8 * 48_000
+    let data = Kernel.calloc(frames * channels, 4)
+    let out = std.ffi.MutPtr.from_raw<f32>(data)
+    for n in 0..frames {
+        let t = n.to_f64() / 48_000.0
+        let v = 0.0
+        for c in [1.0f64, 2.5, 4.0] {
+            if t >= c && t < c + 0.02 { v = 0.5 * std.f64.cos((t - c) * 6.283185307179586 * 1_000.0) }
+        }
+        if t >= 5.0 && t < 6.5 { v = 0.25 * std.f64.sin((t - 5.0) * 6.283185307179586 * 440.0) }
+        for c in 0..channels { out.write_at(n * channels + c, v.to_f32()) }
+    }
+    data
+}
+
+/// Where each burst of the first channel starts, in frames from the start of the file.
+priv fn onsets(path: str) -> Vec<i64> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let clip = Clip.open(path)?
+    defer clip.close()
+    let out: Vec<i64> = []
+    let last: i64 = -1_000_000
+    while clip.next()? is .Some(p) {
+        let from = std.ffi.MutPtr.from_raw<f32>(p.data)
+        for i in 0..p.frames {
+            let v = from.read_at(i * clip.channels).to_f64()
+            if std.f64.abs(v) <= 0.08 { continue }
+            let at = p.at + i.to_i64()
+            if at - last > 24_000 { out.push(at) }
+            last = at
+        }
+        clip.done(p)
+    }
+    out
+}
+
+test "a track written here reads back with its clicks where they were put" {
+    // Needs Media Foundation, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let _ = Dx.initialize_runtime(1)
+                assert Mf.startup(0x0002_0070, 0) >= 0
+                let kept = std.sys.Env.var("BLOODCAST_SOUND_DIR")
+                let dir = if kept is .Some(d) { d.clone() } else { std.sys.Env.var("TEMP") ?? "." }
+                for channels in [1u64, 2] {
+                    let path = "$dir/bloodcast-clicks-$channels.m4a"
+                    let data = click_track(channels)
+                    let file = Aac.open(path, channels)?
+                    // In the packets a device gives, which is how a recording writes.
+                    for i in 0..800u64 { file.write(data + i * 480 * channels * 4, 480)? }
+                    assert file.written == 8 * 48_000
+                    assert file.finish(path)
+                    Kernel.free(data)
+                    let found = onsets(path)?
+                    for at in found { dbg(at) }
+                    let wanted = [48_000i64, 120_000, 192_000, 240_000]
+                    assert found.len() == 4
+                    for i in 0..4u64 { assert std.i64.abs(found[i] - wanted[i]) <= 480 }
+                    if kept is .None { std.sys.Fs.remove(path)? }
+                }
+                if kept is .Some(_) {
+                    for name in ["mac-sound", "mac-mic"] {
+                        for at in onsets("$dir/$name.m4a")? {
+                            let line = "$name $at"
+                            dbg(line)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the sound devices can be listed, the system's own first" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                for flow in [PLAYED, RECORDED] {
+                    for d in endpoints(flow) {
+                        assert !d.id.is_empty()
+                        if std.sys.Env.var("BLOODCAST_SOUND_DIR") is .Some(_) { dbg("$flow ${d.name} ${d.id}") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A virtual output of Steam's with no speaker behind it, when the computer has one.
+priv fn silent_output() -> Option<str> needs { Services, std.Unsafe } {
+    for d in endpoints(PLAYED) {
+        if d.name.contains("Steam Streaming Speakers") { return .Some(d.id.clone()) }
+    }
+    .None
+}
+
+/// Plays `seconds` of 10 ms bursts at 0.5, 1.7 and 3.0 s, far below what can be heard, and calls
+/// the holds on and off on the way. Returns when its first frame left, which is later than when
+/// it was started.
+priv fn play_bursts(out: Outlet, seconds: f64, gate: u64, held: (f64, f64)) -> i64 needs { Services, std.Unsafe } {
+    let written: u64 = 0
+    let total = (seconds * 48_000.0).to_u64()
+    let began: i64 = 0
+    let left: i64 = 0
+    loop {
+        let room = std.num.min<u64>(out.room - out.queued(), total - written)
+        if room > 0 {
+            let at = out.buffer(room)
+            assert at != 0
+            let to = std.ffi.MutPtr.from_raw<f32>(at)
+            for i in 0..room {
+                let t = (written + i).to_f64() / 48_000.0
+                let v = 0.0
+                for c in [0.5f64, 1.7, 3.0] {
+                    if t >= c && t < c + 0.01 { v = 0.002 * std.f64.cos((t - c) * 6.283185307179586 * 1_000.0) }
+                }
+                to.write_at(i * 2, v.to_f32())
+                to.write_at(i * 2 + 1, v.to_f32())
+            }
+            out.commit(room)
+            written += room
+        }
+        if began == 0 {
+            out.start()
+            began = now_ns()
+        }
+        let t = (now_ns() - began).to_f64() / 1_000_000_000.0
+        hold_at(gate, t >= held.0 && t < held.1, now_ns())
+        if out.began() is .Some(at) { left = at }
+        if t >= seconds { return left }
+        Kernel.sleep(5)
+    }
+}
+
+/// Only this process is heard, so nothing of the user's is ever captured.
+test "what one process plays is recorded in time, with held time taken out" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("BLOODCAST_LIVE_SOUND") is .Some(dir) && silent_output() is .Some(id) {
+                    let _ = Dx.initialize_runtime(1)
+                    let out = Outlet.open(id)?
+                    defer out.close()
+                    let gate = new_gate()
+                    let meter = new_meter()
+                    let booth = Booth.open(Listen { dir: dir.clone(), system: true, only: Kernel.current_process_id(), gate, meter })
+                    Kernel.sleep(200)
+                    let began = play_bursts(out, 3.5, gate, (1.2, 2.2))
+                    Kernel.sleep(600)
+                    let ended = now_ns()
+                    booth.stop(ended)
+                    let tracks = booth.close(began)
+                    assert tracks.len() == 1
+                    let path = "$dir/${bloodcast.SOUND_FILE}"
+                    let offset = tracks[0].offset
+                    let span = (ended - began).to_f64() / 1_000_000_000.0
+                    let line = "offset $offset s, stopped $span s after the first frame left"
+                    dbg(line)
+                    let clip = Clip.open(path)?
+                    defer clip.close()
+                    let last: i64 = -1_000_000
+                    let length: i64 = 0
+                    let heard: Vec<f64> = []
+                    while clip.next()? is .Some(p) {
+                        let from = std.ffi.MutPtr.from_raw<f32>(p.data)
+                        for i in 0..p.frames {
+                            if std.f64.abs(from.read_at(i * clip.channels).to_f64()) <= 0.0005 { continue }
+                            let at = p.at + i.to_i64()
+                            if at - last > 24_000 { heard.push(offset + at.to_f64() / 48_000.0) }
+                            last = at
+                        }
+                        length = p.at + p.frames.to_i64()
+                        clip.done(p)
+                    }
+                    for t in heard { dbg(t) }
+                    let ends = offset + length.to_f64() / 48_000.0
+                    dbg(ends)
+                    // The burst at 1.7 s fell in the hold, and the one at 3 s moved up by it.
+                    assert heard.len() == 2
+                    assert std.f64.abs(heard[0] - 0.5) < 0.08
+                    assert std.f64.abs(heard[1] - 2.0) < 0.08
+                    assert std.f64.abs(ends - (span - 1.0)) < 0.15
+                    Kernel.free(gate)
+                    Kernel.free(meter)
+                }
+            }
+        }
+    }
+}

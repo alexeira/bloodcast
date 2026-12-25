@@ -10,6 +10,8 @@ pub shareable extern service Mf {
     fn sample_allocator(iid: u64, mut out: u64) -> i32 = "MFCreateVideoSampleAllocatorEx";
     fn sink_writer(url: u64, stream: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSinkWriterFromURL";
     fn source_reader(url: u64, attributes: u64, mut out: u64) -> i32 = "MFCreateSourceReaderFromURL";
+    fn memory_buffer(size: u32, mut out: u64) -> i32 = "MFCreateMemoryBuffer";
+    fn sample(mut out: u64) -> i32 = "MFCreateSample";
 }
 
 const VIDEO: str = "73646976-0000-0010-8000-00AA00389B71"
@@ -47,6 +49,8 @@ pub struct Format {
     pub bits: u64
     /// Frames from one key frame to the next.
     pub keyframes: u64
+    /// Whether it has a stereo sound track, fed with `Movie.hear`.
+    pub sound: bool = false
 }
 
 /// A free NV12 texture of the encoder's pool.
@@ -60,6 +64,7 @@ pub struct FreeFrame {
 pub struct Movie {
     priv writer: u64
     priv stream: u64
+    priv sound_stream: u64
     priv allocator: u64
     priv gpu: Gpu
     /// The sample held back until the next one says how long it lasts, or 0.
@@ -122,6 +127,7 @@ pub fn Movie.open(gpu: Gpu, path: str, f: Format) -> Movie needs { Mf, Com, Kern
     set_u32(encoding, B_FRAMES, 0)?
     set_u32(encoding, KEYFRAME_EVERY, f.keyframes)?
     check(Com.i3(method(writer, 4), writer, stream, input, encoding), "start the encoder at ${f.w}×${f.h}")?
+    let sound_stream = if f.sound { add_aac_stream(writer, 2)? } else { 0 }
     check(Com.i0(method(writer, 5), writer), "start the encoder")?
 
     let interface = guid("545b3a48-3283-4f62-866f-a62d8f598f9f")
@@ -135,7 +141,7 @@ pub fn Movie.open(gpu: Gpu, path: str, f: Format) -> Movie needs { Mf, Com, Kern
     defer release(surface)
     set_u32(surface, BIND_FLAGS, BIND_UNORDERED.to_u64())?
     check(Com.i4(method(allocator, 7), allocator, 2, 8, surface, input), "make room for the frames")?
-    Movie { writer, stream, allocator, gpu }
+    Movie { writer, stream, sound_stream, allocator, gpu }
 }
 
 /// A free frame to draw on, or nothing while the encoder holds them all.
@@ -183,6 +189,11 @@ pub fn Movie.submit(mut m: Movie, f: FreeFrame, at: i64) needs { Com, std.Unsafe
     m.write_pending(at)?
     m.pending = f.sample
     m.pending_at = at
+}
+
+/// Adds `frames` of stereo floats at `data` to the sound track, from its frame `at` on.
+pub fn Movie.hear(m: Movie, data: u64, frames: u64, at: u64) needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    write_sound(m.writer, m.sound_stream, data, frames, 2, at)?
 }
 
 /// Writes the last frame, held until `end`, and completes the file.

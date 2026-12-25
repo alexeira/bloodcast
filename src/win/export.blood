@@ -6,6 +6,29 @@ namespace bloodcast.win
 
 /// A repeated frame is written at least this often, in seconds, so players can seek.
 const LONGEST_HOLD: f64 = 0.5
+/// How far ahead of the picture the sound of an export is written, in frames of sound.
+const SOUND_LEAD: u64 = 48_000
+
+/// The sound of an export. Without tracks it has no mixer, and feeding it does nothing.
+struct Score {
+    priv mixer: Vec<Mixer> = []
+    priv done: u64 = 0
+    priv total: u64 = 0
+}
+
+/// Writes sound up to frame `until`.
+fn Score.feed(mut s: Score, movie: Movie, until: u64) needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    while s.mixer.len() > 0 && s.done < std.num.min<u64>(until, s.total) {
+        let block = s.mixer[0].next()?
+        let count = std.num.min<u64>(BLOCK, s.total - s.done)
+        movie.hear(block, count, s.done)?
+        s.done += count
+    }
+}
+
+fn Score.close(mut s: Score) needs { Com, Kernel, std.Unsafe } {
+    for m in mut s.mixer { m.close() }
+}
 
 /// Frame `i`, at `frame / fps` seconds, in 100 ns units.
 pub fn frame_ticks(frame: u64, fps: u64) -> i64 { (frame * 10_000_000 / fps).to_i64() }
@@ -29,11 +52,13 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     r.load_cursors(p.take, dir)
     let reader = Reader.open(gpu, dir, p.take.w, p.take.h, p.from)?
     defer reader.close()
+    let heard = p.sounds()
     let bits = w * h * how.fps / 10
     let movie = Movie.open(gpu, out, Format {
         w, h, fps: how.fps, codec: how.codec
         bits: if how.codec is .H264 { bits * 3 / 2 } else { bits }
         keyframes: how.fps * 2
+        sound: !heard.is_empty()
     })?
     defer movie.close()
     let clock = Stopwatch.new(gpu)?
@@ -41,6 +66,12 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
 
     let step = 1.0 / how.fps.to_f64()
     let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
+    let score = Score {}
+    defer score.close()
+    if !heard.is_empty() {
+        score.mixer.push(Mixer.open(dir, heard, p.from)?)
+        score.total = count * bloodcast.MIX_RATE / how.fps
+    }
     let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
     let made = bloodcast.Rendered { frames: count }
     let last = bloodcast.Pose {}
@@ -61,10 +92,12 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor)?
         clock.stop()
         movie.submit(blank, frame_ticks(i, how.fps))?
+        score.feed(movie, i * bloodcast.MIX_RATE / how.fps + SOUND_LEAD)?
         made.written += 1
         share.write(i.to_f64() / count.to_f64())
         if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }
     }
+    score.feed(movie, score.total)?
     movie.finish(frame_ticks(count, how.fps))?
     made.gpu = clock.total()
     say_error("encoder: ${movie.encoder()}\n")
@@ -160,6 +193,8 @@ fn render_thread(at: u64) -> u32 {
                             fail bloodcast.Fault { why: why.clone() }
                         }
                     }
+                    // The movie is closed by now, and can be told what Media Foundation leaves out.
+                    if !e.project.sounds().is_empty() { declare_no_lead(e.out)? }
                     Report { frames: made.frames, written: made.written, gpu: made.gpu }
                 }
             } catch {

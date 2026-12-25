@@ -1,0 +1,380 @@
+/// The sound devices of Windows: listing them, and streams that capture from them or play to them.
+///
+/// Every stream here is 48 kHz floats, whatever the device runs at.
+namespace bloodcast.win
+
+@target(os: "windows")
+pub shareable extern service Wasapi {
+    fn activate_async(path: u64, iid: u64, parameters: u64, handler: u64, mut operation: u64) -> i32 = "ActivateAudioInterfaceAsync";
+    fn clear_variant(at: u64) -> i32 = "PropVariantClear";
+}
+
+pub const PLAYED: u32 = 0
+pub const RECORDED: u32 = 1
+
+const ENUMERATOR_CLASS: str = "BCDE0395-E52F-467C-8E3D-C4579291692E"
+const ENUMERATOR: str = "A95664D2-9614-4F35-A746-DE8DB63617E6"
+const AUDIO_CLIENT: str = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+const CAPTURE_CLIENT: str = "C8ADBD64-E71E-48A0-A4DE-185C395CD317"
+const RENDER_CLIENT: str = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
+const STREAM_CLOCK: str = "CD63314F-3FBA-4A1B-812C-EF96358728E7"
+const FRIENDLY_NAME: str = "A45C254E-DF1C-4EFD-8020-67D146A850E0"
+const UNKNOWN: str = "00000000-0000-0000-C000-000000000046"
+const AGILE: str = "94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"
+const ACTIVATION_HANDLER: str = "41D949AB-9862-444A-80F6-C261334DA5EB"
+
+const EVERY_CONTEXT: u64 = 23
+const LOOPBACK: u64 = 0x0002_0000
+/// The system resamples and remixes to the format asked for.
+const CONVERTED: u64 = 0x8800_0000
+const SILENT_PACKET: u64 = 0x2
+const BAD_TIMESTAMP: u64 = 0x4
+
+/// Where a capture stream takes its sound from.
+pub enum Feed {
+    /// Everything the computer plays, except what the process `pid` and its children play; or with `only`, nothing but that.
+    Programs { pid: u32, only: bool }
+    /// A device by its id, or the system's own when it is empty. `of_played` hears what a playing device plays.
+    Endpoint { id: str, of_played: bool }
+}
+
+/// A stream that is capturing.
+@derive(Copy)
+pub struct Intake {
+    priv client: u64
+    priv capture: u64
+    pub channels: u64
+}
+
+/// Frames of a capture stream, to be given back with `Intake.done`. `from_ns` is when the first one
+/// was heard on the performance counter, or 0 when the system did not say.
+@derive(Copy)
+pub struct Packet {
+    pub data: u64
+    pub frames: u64
+    pub silent: bool
+    pub from_ns: i64
+}
+
+/// A stream that is playing.
+@derive(Copy)
+pub struct Outlet {
+    priv client: u64
+    priv render: u64
+    priv clock: u64
+    priv ticks_a_second: u64
+    pub room: u64
+}
+
+fn enumerator() -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    // Fails harmlessly on a thread that already has an apartment.
+    let _ = Dx.initialize_runtime(1)
+    let class = guid(ENUMERATOR_CLASS)
+    let interface = guid(ENUMERATOR)
+    let out: u64 = 0
+    let made = Dx.create_instance(class, 0, EVERY_CONTEXT.to_u32(), interface, mut out)
+    Kernel.free(class)
+    Kernel.free(interface)
+    check(made, "look for sound devices")?
+    out
+}
+
+fn default_endpoint(list: u64, flow: u32) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let device: u64 = 0
+    check(Com.o2(method(list, 4), list, flow.to_u64(), 0, mut device), "find a sound device")?
+    device
+}
+
+fn id_text(device: u64) -> str needs { Dx, Com, Kernel, std.Unsafe } {
+    let at: u64 = 0
+    if Com.o0(method(device, 5), device, mut at) < 0 { return "" }
+    let id = utf8_of(at)
+    Dx.task_free(at)
+    id
+}
+
+fn friendly_name(device: u64) -> str needs { Wasapi, Com, Kernel, std.Unsafe } {
+    let store: u64 = 0
+    if Com.o1(method(device, 4), device, 0, mut store) < 0 { return "" }
+    defer release(store)
+    let key = block(20)
+    defer Kernel.free(key)
+    let set = guid(FRIENDLY_NAME)
+    poke64(key, peek64(set))
+    poke64(key + 8, peek64(set + 8))
+    poke32(key + 16, 14)
+    Kernel.free(set)
+    let value = block(24)
+    defer Kernel.free(value)
+    if Com.i2(method(store, 5), store, key, value) < 0 { return "" }
+    let text_value: u16 = 31
+    let name = if peek16(value) == text_value { utf8_of(peek64(value + 8)) } else { "" }
+    let _ = Wasapi.clear_variant(value)
+    name
+}
+
+/// The devices plugged in that play or record, as `flow` says, the system's own first.
+pub fn endpoints(flow: u32) -> Vec<bloodcast.Device> needs { Services, std.Unsafe } {
+    let out: Vec<bloodcast.Device> = []
+    try {
+        let list = enumerator()?
+        defer release(list)
+        let main = try {
+            let device = default_endpoint(list, flow)?
+            let id = id_text(device)
+            release(device)
+            id
+        } catch { bloodcast.Fault { .. } => "" }
+        let present: u64 = 1
+        let all: u64 = 0
+        check(Com.o2(method(list, 3), list, flow.to_u64(), present, mut all), "list sound devices")?
+        defer release(all)
+        let count: u64 = 0
+        check(Com.o0(method(all, 3), all, mut count), "list sound devices")?
+        for wanted in [true, false] {
+            for i in 0..(count & 0xFFFF_FFFF) {
+                let device: u64 = 0
+                if Com.o1(method(all, 4), all, i, mut device) < 0 { continue }
+                let id = id_text(device)
+                if (id == main) == wanted { out.push(bloodcast.Device { id: id.clone(), name: friendly_name(device) }) }
+                release(device)
+            }
+        }
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+    out
+}
+
+/// 32-bit floats at the mix's rate.
+fn wave_format(channels: u64) -> u64 needs { Kernel, std.Unsafe } {
+    let floats: u64 = 3
+    let width = channels * 4
+    words([
+        (floats | (channels << 16)).to_u32(), bloodcast.MIX_RATE.to_u32(), (bloodcast.MIX_RATE * width).to_u32()
+        (width | (32u64 << 16)).to_u32(), 0
+    ])
+}
+
+fn asks_for(riid: u64, name: str) -> bool needs { Kernel, std.Unsafe } {
+    let id = guid(name)
+    defer Kernel.free(id)
+    peek64(riid) == peek64(id) && peek64(riid + 8) == peek64(id + 8)
+}
+
+/// The activation handler is a table of four functions followed by the event it sets.
+const HANDLER_EVENT: u64 = 40
+
+@target(os: "windows")
+@c_fn("bloodcast_win_handler_query")
+fn handler_query(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let known = asks_for(riid, UNKNOWN) || asks_for(riid, AGILE) || asks_for(riid, ACTIVATION_HANDLER)
+            poke64(out, if known { this } else { 0 })
+            if known { 0 } else { -2147467262 }
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_handler_count")
+fn handler_count(_this: u64) -> u32 { 1 }
+
+@target(os: "windows")
+@c_fn("bloodcast_win_handler_done")
+fn handler_done(this: u64, _operation: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let _ = Kernel.set_event(peek64(this + HANDLER_EVENT))
+        }
+    }
+    0
+}
+
+/// An audio client that hears programs rather than a device. Windows 10 build 20348 is the first to have it.
+fn program_client(pid: u32, only: bool) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let process_loopback: u32 = 1
+    let parameters = words([process_loopback, pid, if only { 0 } else { 1 }])
+    defer Kernel.free(parameters)
+    let variant = block(24)
+    defer Kernel.free(variant)
+    let bytes_value: u16 = 65
+    std.ffi.MutPtr.from_raw<u16>(variant).write(bytes_value)
+    poke32(variant + 8, 12)
+    poke64(variant + 16, parameters)
+    // Never freed: the system may let go of it after the activation has been answered.
+    let handler = block(48)
+    poke64(handler, handler + 8)
+    poke64(handler + 8, std.ffi.CFn.raw(Callbacks.handler_query()))
+    poke64(handler + 16, std.ffi.CFn.raw(Callbacks.handler_count()))
+    poke64(handler + 24, std.ffi.CFn.raw(Callbacks.handler_count()))
+    poke64(handler + 32, std.ffi.CFn.raw(Callbacks.handler_done()))
+    let done = Kernel.create_event(0, 1, 0, 0)
+    defer { let _ = Kernel.close(done) }
+    poke64(handler + HANDLER_EVENT, done)
+    let path = wide("VAD\\Process_Loopback")
+    defer Kernel.free(path)
+    let interface = guid(AUDIO_CLIENT)
+    defer Kernel.free(interface)
+    let operation: u64 = 0
+    check(Wasapi.activate_async(path, interface, variant, handler, mut operation), "hear the system")?
+    if Kernel.wait(done, 3000) != 0 { fail bloodcast.Fault { why: "the system did not answer about its sound" } }
+    defer release(operation)
+    let answer = block(16)
+    defer Kernel.free(answer)
+    check(Com.i2(method(operation, 3), operation, answer, answer + 8), "hear the system")?
+    check(peek_i32(answer), "hear the system")?
+    peek64(answer + 8)
+}
+
+fn device_client(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let list = enumerator()?
+    defer release(list)
+    let device: u64 = 0
+    if id.is_empty() { device = default_endpoint(list, flow)? } else {
+        let name = wide(id)
+        defer Kernel.free(name)
+        check(Com.o1(method(list, 5), list, name, mut device), "find that sound device")?
+    }
+    defer release(device)
+    let interface = guid(AUDIO_CLIENT)
+    defer Kernel.free(interface)
+    let client: u64 = 0
+    check(Com.o3(method(device, 3), device, interface, EVERY_CONTEXT, 0, mut client), "open the sound device")?
+    client
+}
+
+/// The channels the device itself runs with, at most two.
+fn own_channels(client: u64) -> u64 needs { Dx, Com, std.Unsafe } {
+    let format: u64 = 0
+    if Com.o0(method(client, 8), client, mut format) < 0 { return 2 }
+    let channels = peek16(format + 2).to_u64()
+    Dx.task_free(format)
+    std.num.max<u64>(1, std.num.min<u64>(channels, 2))
+}
+
+fn start_client(client: u64, flags: u64, channels: u64, buffer_ticks: u64, service: str, doing: str) -> u64 needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let format = wave_format(channels)
+    defer Kernel.free(format)
+    check(Com.i6(method(client, 3), client, 0, flags, buffer_ticks, 0, format, 0), doing)?
+    let interface = guid(service)
+    defer Kernel.free(interface)
+    let out: u64 = 0
+    check(Com.o1(method(client, 14), client, interface, mut out), doing)?
+    out
+}
+
+/// Opens `feed` and starts capturing it, or fails when the system will not give it.
+pub fn Intake.open(feed: Feed) -> Intake needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (client, channels, flags) = match feed {
+        .Programs { pid, only } => (program_client(pid, only)?, 2u64, LOOPBACK | CONVERTED)
+        .Endpoint { id, of_played } => {
+            if of_played {
+                (device_client(id, PLAYED)?, 2u64, LOOPBACK | CONVERTED)
+            } else {
+                let client = device_client(id, RECORDED)?
+                (client, own_channels(client), CONVERTED)
+            }
+        }
+    }
+    let one_second: u64 = 10_000_000
+    try {
+        let capture = start_client(client, flags, channels, one_second, CAPTURE_CLIENT, "record sound")?
+        let i = Intake { client, capture, channels }
+        check(Com.i0(method(client, 10), client), "record sound")?
+        i
+    } catch { bloodcast.Fault { why } => {
+        release(client)
+        fail bloodcast.Fault { why: why.clone() }
+    } }
+}
+
+/// The oldest packet waiting, if any. Fails when the device has gone.
+pub fn Intake.next(i: Intake) -> Option<Packet> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let waiting: u64 = 0
+    check(Com.o0(method(i.capture, 5), i.capture, mut waiting), "record sound")?
+    if waiting & 0xFFFF_FFFF == 0 { return .None }
+    let out = block(40)
+    defer Kernel.free(out)
+    check(Com.i5(method(i.capture, 3), i.capture, out, out + 8, out + 16, out + 24, out + 32), "record sound")?
+    let frames = peek32(out + 8).to_u64()
+    if frames == 0 { return .None }
+    let flags = peek32(out + 16).to_u64()
+    let from_ns = if flags & BAD_TIMESTAMP != 0 { 0 } else { peek64(out + 32).cast_signed() * 100 }
+    .Some(Packet { data: peek64(out), frames, silent: flags & SILENT_PACKET != 0, from_ns })
+}
+
+pub fn Intake.done(i: Intake, p: Packet) needs { Com, std.Unsafe } {
+    let _ = Com.i1(method(i.capture, 4), i.capture, p.frames)
+}
+
+pub fn Intake.close(i: Intake) needs { Com, std.Unsafe } {
+    let _ = Com.i0(method(i.client, 11), i.client)
+    release(i.capture)
+    release(i.client)
+}
+
+/// Opens a stereo stream on the playing device `id`, or the system's own when it is empty. Not started.
+pub fn Outlet.open(id: str) -> Outlet needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let client = device_client(id, PLAYED)?
+    let tenth_of_a_second: u64 = 1_000_000
+    try {
+        let render = start_client(client, CONVERTED, 2, tenth_of_a_second, RENDER_CLIENT, "play sound")?
+        let room: u64 = 0
+        check(Com.o0(method(client, 4), client, mut room), "play sound")?
+        let interface = guid(STREAM_CLOCK)
+        defer Kernel.free(interface)
+        let clock: u64 = 0
+        check(Com.o1(method(client, 14), client, interface, mut clock), "play sound")?
+        let ticks_a_second: u64 = 0
+        check(Com.o0(method(clock, 3), clock, mut ticks_a_second), "play sound")?
+        Outlet { client, render, clock, ticks_a_second, room: room & 0xFFFF_FFFF }
+    } catch { bloodcast.Fault { why } => {
+        release(client)
+        fail bloodcast.Fault { why: why.clone() }
+    } }
+}
+
+/// When the first frame written since the stream was opened or flushed left the device, on the
+/// performance counter in nanoseconds. `.None` before it has.
+pub fn Outlet.began(o: Outlet) -> Option<i64> needs { Com, Kernel, std.Unsafe } {
+    let at = block(16)
+    defer Kernel.free(at)
+    if o.ticks_a_second == 0 || Com.i2(method(o.clock, 4), o.clock, at, at + 8) < 0 || peek64(at) == 0 { return .None }
+    let played = peek64(at).to_f64() / o.ticks_a_second.to_f64()
+    .Some(peek64(at + 8).cast_signed() * 100 - (played * 1_000_000_000.0).to_i64())
+}
+
+/// Frames written and not yet played.
+pub fn Outlet.queued(o: Outlet) -> u64 needs { Com, std.Unsafe } {
+    let queued: u64 = 0
+    let _ = Com.o0(method(o.client, 6), o.client, mut queued)
+    queued & 0xFFFF_FFFF
+}
+
+/// Room for `frames` stereo floats, to be handed back with `commit`. Zero when the device has gone.
+pub fn Outlet.buffer(o: Outlet, frames: u64) -> u64 needs { Com, std.Unsafe } {
+    let at: u64 = 0
+    if Com.o1(method(o.render, 3), o.render, frames, mut at) < 0 { return 0 }
+    at
+}
+
+pub fn Outlet.commit(o: Outlet, frames: u64) needs { Com, std.Unsafe } {
+    let _ = Com.i2(method(o.render, 4), o.render, frames, 0)
+}
+
+pub fn Outlet.start(o: Outlet) needs { Com, std.Unsafe } {
+    let _ = Com.i0(method(o.client, 10), o.client)
+}
+
+/// Stops and drops what was written and not yet played.
+pub fn Outlet.flush(o: Outlet) needs { Com, std.Unsafe } {
+    let _ = Com.i0(method(o.client, 11), o.client)
+    let _ = Com.i0(method(o.client, 12), o.client)
+}
+
+pub fn Outlet.close(o: Outlet) needs { Com, std.Unsafe } {
+    let _ = Com.i0(method(o.client, 11), o.client)
+    release(o.clock)
+    release(o.render)
+    release(o.client)
+}

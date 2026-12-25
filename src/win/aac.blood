@@ -1,0 +1,218 @@
+/// AAC through Media Foundation: the tracks of a recording and the sound of an export are written here,
+/// and tracks are read back.
+namespace bloodcast.win
+
+const AUDIO: str = "73647561-0000-0010-8000-00AA00389B71"
+const PCM_SOUND: str = "00000001-0000-0010-8000-00AA00389B71"
+const FLOAT_SOUND: str = "00000003-0000-0010-8000-00AA00389B71"
+const AAC_SOUND: str = "00001610-0000-0010-8000-00AA00389B71"
+const MAJOR: str = "48EBA18E-F8C9-4687-BF11-0A74C9F96A8F"
+const SUB: str = "F7E34C9A-42E8-4714-B74B-CB29D72C35E5"
+const CHANNELS: str = "37E48BF5-645E-4C5B-89DE-ADA9E29B696A"
+const SAMPLES_A_SECOND: str = "5FAEEAE7-0290-4C31-9E8A-C534F68D9DBA"
+const SAMPLE_BITS: str = "F2DEB57F-40FA-4764-AA33-ED4F2D1FF669"
+const BYTES_A_SECOND: str = "1AAB75C8-CFEF-451C-AB95-AC034B8E1731"
+const BLOCK_ALIGNMENT: str = "322DE230-9EEB-43BD-AB7A-FF412251541D"
+const CONTAINER_KIND: str = "150FF23F-4ABC-478B-AC4F-E1916FBA1CCA"
+const MPEG4_CONTAINER: str = "DC6CD05D-B9D0-40EF-BD35-FA622C1AB28A"
+const NO_THROTTLING: str = "08B845D8-2B74-4AFE-9D53-BE16D2D5AE4F"
+const FIRST_SOUND: u64 = 0xFFFF_FFFD
+/// Bytes a second of one channel: 96 kbit, as on the Mac.
+const CHANNEL_BYTES: u64 = 12_000
+
+fn sound_type(subtype: str, channels: u64, bits: u64) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let kind: u64 = 0
+    check(Mf.media_type(mut kind), "describe the sound")?
+    set_guid(kind, MAJOR, AUDIO)?
+    set_guid(kind, SUB, subtype)?
+    set_u32(kind, CHANNELS, channels)?
+    set_u32(kind, SAMPLES_A_SECOND, bloodcast.MIX_RATE)?
+    set_u32(kind, SAMPLE_BITS, bits)?
+    kind
+}
+
+/// Adds an AAC stream fed with 16-bit sound to a sink writer that has not begun.
+pub fn add_aac_stream(writer: u64, channels: u64) -> u64 needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let output = sound_type(AAC_SOUND, channels, 16)?
+    defer release(output)
+    set_u32(output, BYTES_A_SECOND, channels * CHANNEL_BYTES)?
+    let stream: u64 = 0
+    check(Com.o1(method(writer, 3), writer, output, mut stream), "set up the sound encoder")?
+    let input = sound_type(PCM_SOUND, channels, 16)?
+    defer release(input)
+    set_u32(input, BLOCK_ALIGNMENT, channels * 2)?
+    set_u32(input, BYTES_A_SECOND, bloodcast.MIX_RATE * channels * 2)?
+    check(Com.i3(method(writer, 4), writer, stream, input, 0), "start the sound encoder")?
+    stream
+}
+
+/// A 16-bit sample of a float one.
+pub fn pcm16(v: f32) -> i16 { bloodcast.clamp(std.f64.round(v.to_f64() * 32768.0), -32768.0, 32767.0).to_i16() }
+
+fn frames_ticks(frames: u64) -> u64 { frames * 10_000_000 / bloodcast.MIX_RATE }
+
+/// Writes `frames` of interleaved floats at `data`, or of silence when it is 0, heard from frame `at` of the file on.
+pub fn write_sound(writer: u64, stream: u64, data: u64, frames: u64, channels: u64, at: u64)
+    needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if frames == 0 { return }
+    let length = frames * channels * 2
+    let buffer: u64 = 0
+    check(Mf.memory_buffer(length.to_u32(), mut buffer), "make room for the sound")?
+    defer release(buffer)
+    let out = block(24)
+    defer Kernel.free(out)
+    check(Com.i3(method(buffer, 3), buffer, out, out + 8, out + 16), "make room for the sound")?
+    let into = std.ffi.MutPtr.from_raw<i16>(peek64(out))
+    let from = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..frames * channels { into.write_at(i, if data == 0 { 0i16 } else { pcm16(from.read_at(i)) }) }
+    let _ = Com.i0(method(buffer, 4), buffer)
+    check(Com.i1(method(buffer, 6), buffer, length), "make room for the sound")?
+    let sample: u64 = 0
+    check(Mf.sample(mut sample), "make room for the sound")?
+    defer release(sample)
+    check(Com.i1(method(sample, 42), sample, buffer), "make room for the sound")?
+    check(Com.i1(method(sample, 36), sample, frames_ticks(at)), "time the sound")?
+    check(Com.i1(method(sample, 38), sample, frames_ticks(at + frames) - frames_ticks(at)), "time the sound")?
+    check(Com.i2(method(writer, 6), writer, stream, sample), "encode the sound")?
+}
+
+/// A sound file being written.
+@derive(Copy)
+pub struct Aac {
+    priv writer: u64
+    priv stream: u64
+    pub channels: u64
+    pub written: u64 = 0
+}
+
+pub fn Aac.open(path: str, channels: u64) -> Aac needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let options: u64 = 0
+    check(Mf.attributes(mut options, 2), "create $path")?
+    defer release(options)
+    set_guid(options, CONTAINER_KIND, MPEG4_CONTAINER)?
+    set_u32(options, NO_THROTTLING, 1)?
+    let url = wide(path)
+    defer Kernel.free(url)
+    let writer: u64 = 0
+    check(Mf.sink_writer(url, 0, options, mut writer), "create $path")?
+    try {
+        let stream = add_aac_stream(writer, channels)?
+        check(Com.i0(method(writer, 5), writer), "start the sound encoder")?
+        Aac { writer, stream, channels }
+    } catch { bloodcast.Fault { why } => {
+        release(writer)
+        fail bloodcast.Fault { why: why.clone() }
+    } }
+}
+
+/// Adds `frames` of interleaved floats to the end of the file, or of silence when `data` is 0.
+pub fn Aac.write(mut a: Aac, data: u64, frames: u64) needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let most: u64 = 4_800
+    let done: u64 = 0
+    while done < frames {
+        let count = std.num.min<u64>(most, frames - done)
+        write_sound(a.writer, a.stream, if data == 0 { 0 } else { data + done * a.channels * 4 }, count, a.channels, a.written)?
+        a.written += count
+        done += count
+    }
+}
+
+/// Completes the file at `path`, and says whether it could.
+pub fn Aac.finish(a: Aac, path: str) -> bool needs { Com, Kernel, std.Unsafe } {
+    let done = Com.i0(method(a.writer, 11), a.writer) >= 0
+    release(a.writer)
+    if done {
+        try { declare_no_lead(path)? } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+    }
+    done
+}
+
+/// A sound file being read as 48 kHz floats, with its own count of channels.
+@derive(Copy)
+pub struct Clip {
+    priv reader: u64
+    pub channels: u64
+    /// Frames the file starts with that are not sound.
+    priv lead: i64
+    /// Where the sound ends, or 0 when the file does not say.
+    priv end: i64
+}
+
+/// Some frames of a clip, to be given back with `Clip.done`. `at` counts from the start of the file.
+@derive(Copy)
+pub struct Piece {
+    pub data: u64
+    pub frames: u64
+    pub at: i64
+    priv sample: u64
+    priv buffer: u64
+}
+
+pub fn Clip.open(path: str) -> Clip needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let url = wide(path)
+    defer Kernel.free(url)
+    let reader: u64 = 0
+    check(Mf.source_reader(url, 0, mut reader), "open $path")?
+    try {
+        let native: u64 = 0
+        check(Com.o2(method(reader, 5), reader, FIRST_SOUND, 0, mut native), "read $path")?
+        let out = block(4)
+        defer Kernel.free(out)
+        let id = guid(CHANNELS)
+        defer Kernel.free(id)
+        let _ = Com.i2(method(native, 7), native, id, out)
+        release(native)
+        let channels = std.num.max<u64>(1, std.num.min<u64>(peek32(out).to_u64(), 2))
+        let kind = sound_type(FLOAT_SOUND, channels, 32)?
+        defer release(kind)
+        check(Com.i3(method(reader, 7), reader, FIRST_SOUND, 0, kind), "decode $path")?
+        let said = gapless_in(path)
+        let lead = (said.lead * bloodcast.MIX_RATE / said.rate).cast_signed()
+        let end = (said.valid * bloodcast.MIX_RATE / said.rate).cast_signed()
+        Clip { reader, channels, lead, end }
+    } catch { bloodcast.Fault { why } => {
+        release(reader)
+        fail bloodcast.Fault { why: why.clone() }
+    } }
+}
+
+/// Moves to frame `at` or somewhat before it.
+pub fn Clip.seek(c: Clip, at: u64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    set_position(c.reader, (at.cast_signed() + c.lead).to_f64() / bloodcast.MIX_RATE.to_f64())?
+}
+
+/// The next frames, or `.None` at the end. Those of the lead-in have a negative `at`.
+pub fn Clip.next(c: Clip) -> Option<Piece> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    loop {
+        let out = block(32)
+        defer Kernel.free(out)
+        let result = Com.i6(method(c.reader, 9), c.reader, FIRST_SOUND, 0, out, out + 8, out + 16, out + 24)
+        check(result, "decode the sound")?
+        let flags = peek32(out + 8)
+        let at = peek64(out + 16).cast_signed()
+        let sample = peek64(out + 24)
+        if sample == 0 {
+            let end_of_stream: u32 = 0x2
+            if flags & end_of_stream != 0 { return .None }
+            continue
+        }
+        let buffer: u64 = 0
+        check(Com.o0(method(sample, 41), sample, mut buffer), "decode the sound")?
+        let lock = block(24)
+        defer Kernel.free(lock)
+        check(Com.i3(method(buffer, 3), buffer, lock, lock + 8, lock + 16), "decode the sound")?
+        let frames = peek32(lock + 16).to_u64() / (c.channels * 4)
+        let rate = bloodcast.MIX_RATE.to_i64()
+        let place = (at * rate + 5_000_000) / 10_000_000 - c.lead
+        if c.end > 0 && place + frames.cast_signed() > c.end { frames = std.num.max<i64>(0, c.end - place).cast_unsigned() }
+        return .Some(Piece { data: peek64(lock), frames, at: place, sample, buffer })
+    }
+}
+
+pub fn Clip.done(c: Clip, p: Piece) needs { Com, std.Unsafe } {
+    let _ = Com.i0(method(p.buffer, 4), p.buffer)
+    release(p.buffer)
+    release(p.sample)
+}
+
+pub fn Clip.close(c: Clip) needs { Com, std.Unsafe } { release(c.reader) }

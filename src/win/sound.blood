@@ -1,0 +1,378 @@
+/// Sound: the system and a microphone recorded to files of their own, and the level of a microphone.
+///
+/// The sound has a thread of its own, so nothing about it can hold up or stop the picture. As on the Mac,
+/// every packet is placed by its own time on the clock of the screen with held time taken out, so a gap
+/// never shifts what follows.
+namespace bloodcast.win
+
+/// A level older than this is from an input that has gone quiet or away, in nanoseconds.
+const LEVEL_LASTS: i64 = 300_000_000
+/// A playing device sends nothing while nothing plays. Past the first of these without a packet, silence
+/// is written up to the second before now, which leaves room for one that is late.
+const QUIET_AFTER: i64 = 200_000_000
+const QUIET_BEHIND: i64 = 100_000_000
+const NS_A_FRAME: f64 = 1_000_000_000.0 / 48_000.0
+/// Jitter that is let be before a track is padded or trimmed: 10 ms.
+const SLACK_FRAMES: u64 = 480
+
+/// Where the packets of one input fall on its track.
+@derive(Copy)
+pub struct Strip {
+    /// When the track's first frame was heard, on the recording's clock.
+    pub start_ns: i64 = 0
+    pub written: u64 = 0
+}
+
+/// What a packet adds to a track: `silent` frames, then `count` of its own from `first` on.
+@derive(Copy, Eq, Show)
+pub struct Splicing { pub silent: u64 = 0, pub first: u64 = 0, pub count: u64 = 0 }
+
+/// Places `frames` heard from `from_ns` on the host clock: what was held is cut out, and the rest goes
+/// where its own time says, after silence when something is missing before it.
+pub fn Strip.place(mut s: Strip, holds: bloodcast.Holds, from_ns: i64, frames: u64) -> Splicing {
+    let (lo, hi) = holds.clip(from_ns, from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()) ?? return Splicing {}
+    let first = std.num.min<u64>(std.f64.round((lo - from_ns).to_f64() / NS_A_FRAME).to_u64(), frames)
+    let count = std.num.min<u64>(std.f64.round((hi - lo).to_f64() / NS_A_FRAME).to_u64(), frames - first)
+    let at = holds.place(lo).0
+    if s.written == 0 { s.start_ns = at }
+    let due = std.f64.round((at - s.start_ns).to_f64() / NS_A_FRAME).to_i64()
+    let (silent, skip) = bloodcast.splice(s.written, due, count, SLACK_FRAMES)
+    s.written += silent + count - skip
+    Splicing { silent, first: first + skip, count: count - skip }
+}
+
+/// The frames of silence owed to a playing device that has sent nothing since `covered_ns`.
+pub fn quiet_frames(covered_ns: i64, now: i64) -> u64 {
+    if now - covered_ns <= QUIET_AFTER { return 0 }
+    frames_between(covered_ns, now - QUIET_BEHIND)
+}
+
+fn frames_between(from_ns: i64, to_ns: i64) -> u64 { std.f64.round(std.i64.to_f64(std.num.max<i64>(0, to_ns - from_ns)) / NS_A_FRAME).to_u64() }
+
+/// Written by the main thread only, into the copy that nobody is reading.
+@derive(Copy) @repr(C)
+struct Gate { turn: u64, holds: [bloodcast.Holds; 2] }
+
+/// A record of holds that other threads read, to be freed with `Kernel.free`.
+pub fn new_gate() -> u64 needs { Kernel, std.Unsafe } {
+    let at = block(std.mem.size_of<Gate>())
+    std.ffi.MutPtr.from_raw<Gate>(at).write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    at
+}
+
+pub fn holds_at(gate: u64) -> bloodcast.Holds needs { std.Unsafe } {
+    let g = std.ffi.MutPtr.from_raw<Gate>(gate).read()
+    g.holds[g.turn % 2]
+}
+
+pub fn hold_at(gate: u64, on: bool, now: i64) needs { std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Gate>(gate)
+    let g = cell.read()
+    let holds = g.holds[g.turn % 2]
+    holds.hold(on, now)
+    g.holds[(g.turn + 1) % 2] = holds
+    g.turn += 1
+    cell.write(g)
+}
+
+/// How loud the system and the microphone were, and when.
+@derive(Copy) @repr(C)
+struct Meter { level: [f64; 2], heard_ns: [i64; 2] }
+
+pub fn new_meter() -> u64 needs { Kernel } { block(std.mem.size_of<Meter>()) }
+
+pub fn meter_levels(meter: u64) -> (f64, f64) needs { Kernel, std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<Meter>(meter).read()
+    let now = now_ns()
+    let read = [0.0f64; 2]
+    for i in 0..2u64 {
+        if now - m.heard_ns[i] < LEVEL_LASTS { read[i] = m.level[i] }
+    }
+    (read[0], read[1])
+}
+
+fn heard(meter: u64, which: u64, level: f64) needs { Kernel, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Meter>(meter)
+    let m = cell.read()
+    m.level[which] = level
+    m.heard_ns[which] = now_ns()
+    cell.write(m)
+}
+
+/// How loud `samples` floats at `data` look on a meter.
+fn level_of(data: u64, samples: u64) -> f64 needs { std.Unsafe } {
+    if samples == 0 { return 0.0 }
+    let from = std.ffi.MutPtr.from_raw<f32>(data)
+    let power = 0.0
+    for i in 0..samples {
+        let v = from.read_at(i).to_f64()
+        power += v * v
+    }
+    bloodcast.loudness(10.0 * std.f64.log10(power / samples.to_f64() + 0.000000000001))
+}
+
+/// What the sound thread is told.
+@derive(std.Json)
+pub struct Listen {
+    pub dir: str
+    pub system: bool = false
+    pub mic: bool = false
+    /// Empty means the microphone the system uses.
+    pub mic_id: str = ""
+    /// For a test: the only process to hear, instead of all but this one.
+    pub only: u32 = 0
+    /// Where the holds and the levels are.
+    pub gate: u64 = 0
+    pub meter: u64 = 0
+}
+
+/// A track that was written, and when its first frame was heard on the recording's clock.
+@derive(std.Json)
+struct Taped { mic: bool, start_ns: i64 }
+
+@derive(std.Json)
+struct Heard { tapes: Vec<Taped> = [] }
+
+/// One input being written. It belongs to the sound thread.
+struct Deck {
+    priv intake: Intake
+    priv mic: bool
+    priv path: str
+    priv file: Vec<Aac> = []
+    priv strip: Strip = Strip {}
+    /// The host time up to which the input has been accounted for.
+    priv covered_ns: i64
+    priv gone: bool = false
+    priv broken: bool = false
+}
+
+/// Writes what `frames` heard from `from_ns` add to the track. `data` of 0 is silence.
+fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_ns: i64) needs { Mf, Com, Kernel, std.Unsafe } {
+    d.covered_ns = from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()
+    if d.broken { return }
+    let piece = d.strip.place(holds, from_ns, frames)
+    if piece.silent + piece.count == 0 { return }
+    try {
+        if d.file.len() == 0 { d.file.push(Aac.open(d.path, d.intake.channels)?) }
+        d.file[0].write(0, piece.silent)?
+        d.file[0].write(if data == 0 { 0 } else { data + piece.first * d.intake.channels * 4 }, piece.count)?
+    } catch { bloodcast.Fault { why } => {
+        d.broken = true
+        say_error("bloodcast: $why\n")
+    } }
+}
+
+/// Takes every packet that is waiting, up to `end_ns`.
+fn Deck.drain(mut d: Deck, gate: u64, meter: u64) needs { Mf, Com, Kernel, std.Unsafe } {
+    if d.gone { return }
+    try {
+        while d.intake.next()? is .Some(p) {
+            let from = if p.from_ns != 0 { p.from_ns } else { now_ns() - (p.frames.to_f64() * NS_A_FRAME).to_i64() }
+            let data = if p.silent { 0 } else { p.data }
+            heard(meter, if d.mic { 1 } else { 0 }, if data == 0 { 0.0 } else { level_of(data, p.frames * d.intake.channels) })
+            d.take(holds_at(gate), data, p.frames, from)
+            d.intake.done(p)
+        }
+    } catch { bloodcast.Fault { why } => {
+        d.gone = true
+        say_error("bloodcast: $why\n")
+    } }
+}
+
+/// Makes up with silence for a playing device that sends nothing while nothing plays.
+fn Deck.pad(mut d: Deck, gate: u64, frames: u64) needs { Mf, Com, Kernel, std.Unsafe } {
+    if d.mic || frames == 0 { return }
+    d.take(holds_at(gate), 0, frames, d.covered_ns)
+}
+
+/// Finishes the file, and says what is in it. One that could not be written is deleted.
+fn Deck.close(mut d: Deck) -> Option<Taped> needs { Mf, Com, Kernel, std.Unsafe } {
+    d.intake.close()
+    if d.file.len() == 0 { return .None }
+    let written = d.file[0].finish(d.path)
+    if d.broken || !written || d.strip.written == 0 {
+        let path = wide(d.path)
+        let _ = Kernel.delete_file(path)
+        Kernel.free(path)
+        return .None
+    }
+    .Some(Taped { mic: d.mic, start_ns: d.strip.start_ns })
+}
+
+/// The stream of everything the computer plays but us. Where the system cannot leave us out, all of it.
+fn system_intake(only: u32) -> Intake needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let pid = if only != 0 { only } else { Kernel.current_process_id() }
+    try { Intake.open(.Programs { pid, only: only != 0 })? } catch {
+        bloodcast.Fault { why } => {
+            if only != 0 { fail bloodcast.Fault { why: why.clone() } }
+            say_error("bloodcast: $why, so the app's own sound is recorded too\n")
+            Intake.open(.Endpoint { id: "", of_played: true })?
+        }
+    }
+}
+
+fn deck(o: Listen, mic: bool) -> Option<Deck> needs { Services, std.Unsafe } {
+    try {
+        let intake = if mic { Intake.open(.Endpoint { id: o.mic_id.clone(), of_played: false })? } else { system_intake(o.only)? }
+        let path = "${o.dir}/${if mic { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }}"
+        let name = wide(path)
+        let _ = Kernel.delete_file(name)
+        Kernel.free(name)
+        .Some(Deck { intake, mic, path, covered_ns: now_ns() })
+    } catch { bloodcast.Fault { why } => {
+        say_error("bloodcast: $why\n")
+        .None
+    } }
+}
+
+/// Shared with the sound thread. It writes the report before it ends.
+@derive(Copy) @repr(C)
+struct Station {
+    order: u64
+    order_len: u64
+    report: u64
+    report_len: u64
+    ready: u64
+    stop: u64
+    /// When the recording ended, set before `stop`.
+    end_ns: i64
+}
+
+fn listen_until_stopped(o: Listen, station: std.ffi.MutPtr<Station>) -> Heard needs { Services, std.Unsafe } {
+    let shared = station.read()
+    let decks: Vec<Deck> = []
+    if Mf.startup(0x0002_0070, 0) >= 0 {
+        if o.system && deck(o, false) is .Some(d) { decks.push(move d) }
+        if o.mic && deck(o, true) is .Some(d) { decks.push(move d) }
+    }
+    let _ = Kernel.set_event(shared.ready)
+    loop {
+        let stopped = Kernel.wait(shared.stop, 10) == 0
+        let now = if stopped { station.read().end_ns } else { now_ns() }
+        for i in 0..decks.len() {
+            decks[i].drain(o.gate, o.meter)
+            // At the end the silence runs to the very end of the recording.
+            let owed = if stopped { frames_between(decks[i].covered_ns, now) } else { quiet_frames(decks[i].covered_ns, now) }
+            decks[i].pad(o.gate, owed)
+        }
+        if stopped { break }
+    }
+    let out = Heard {}
+    for i in 0..decks.len() {
+        if decks[i].close() is .Some(t) { out.tapes.push(move t) }
+    }
+    out
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_sound")
+fn sound_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let station = std.ffi.MutPtr.from_raw<Station>(at)
+            let first = station.read()
+            let report = try {
+                listen_until_stopped(std.json.decode<Listen>(kept(first.order, first.order_len))?, station)
+            } catch { std.json.Bad { .. } => {
+                let _ = Kernel.set_event(first.ready)
+                Heard {}
+            } }
+            let done = station.read()
+            let (out, length) = keep(std.json.encode(report))
+            done.report = out
+            done.report_len = length
+            station.write(done)
+        }
+    }
+    0
+}
+
+/// The sound being recorded beside a picture. `thread` is 0 when none was asked for.
+@derive(Copy)
+pub struct Booth {
+    priv station: u64 = 0
+    priv thread: u64 = 0
+}
+
+/// Starts recording what `o` asks for. An input that will not start is left out.
+pub fn Booth.open(o: Listen) -> Booth needs { Services, std.Unsafe } {
+    if !o.system && !o.mic { return Booth {} }
+    let (order, order_len) = keep(std.json.encode(o))
+    let station = block(std.mem.size_of<Station>())
+    let manual: i32 = 1
+    let ready = Kernel.create_event(0, manual, 0, 0)
+    let stop = Kernel.create_event(0, manual, 0, 0)
+    std.ffi.MutPtr.from_raw<Station>(station).write(Station { order, order_len, report: 0, report_len: 0, ready, stop, end_ns: 0 })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.sound(), station, 0, mut id)
+    if thread != 0 {
+        // A driver that hangs must not hold the picture up.
+        let _ = Kernel.wait(ready, 3000)
+    }
+    Booth { station, thread }
+}
+
+/// Tells the booth that the recording ended at `end_ns` on the host clock.
+pub fn Booth.stop(b: Booth, end_ns: i64) needs { Kernel, std.Unsafe } {
+    if b.thread == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<Station>(b.station)
+    let s = cell.read()
+    s.end_ns = end_ns
+    cell.write(s)
+    let _ = Kernel.set_event(s.stop)
+}
+
+/// Waits for the files and lists them. `zero` is when the picture's first frame was, on the recording's clock.
+pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Kernel, std.Unsafe } {
+    let tracks: Vec<bloodcast.Track> = []
+    if b.thread == 0 { return tracks }
+    let cell = std.ffi.MutPtr.from_raw<Station>(b.station)
+    // A thread stuck in a driver keeps its memory.
+    if Kernel.wait(b.thread, 10_000) != 0 { return tracks }
+    let s = cell.read()
+    let report = std.json.decode<Heard>(kept(s.report, s.report_len)) catch { std.json.Bad { .. } => Heard {} }
+    for t in report.tapes {
+        tracks.push(bloodcast.Track {
+            kind: if t.mic { .Microphone } else { .SystemAudio }
+            file: if t.mic { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }
+            offset: (t.start_ns - zero).to_f64() / 1_000_000_000.0
+        })
+    }
+    let _ = Kernel.close(b.thread)
+    let _ = Kernel.close(s.ready)
+    let _ = Kernel.close(s.stop)
+    Kernel.free(s.order)
+    Kernel.free(s.report)
+    Kernel.free(b.station)
+    tracks
+}
+
+/// Listens to a microphone to show its level before recording. Nothing is kept.
+@derive(Copy)
+pub struct Ear {
+    priv intake: Intake
+    priv meter: u64
+}
+
+/// Listens to the microphone `mic`, or to the system's own when it is empty.
+pub fn Ear.open(mic: str) -> Ear needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let intake = Intake.open(.Endpoint { id: mic.clone(), of_played: false })?
+    Ear { intake, meter: new_meter() }
+}
+
+/// `0..1`.
+pub fn Ear.level(e: Ear) -> f64 needs { Services, std.Unsafe } {
+    try {
+        while e.intake.next()? is .Some(p) {
+            heard(e.meter, 0, if p.silent { 0.0 } else { level_of(p.data, p.frames * e.intake.channels) })
+            e.intake.done(p)
+        }
+    } catch { bloodcast.Fault { .. } => {} }
+    meter_levels(e.meter).0
+}
+
+/// Stops listening, which lets go of the microphone.
+pub fn Ear.close(e: Ear) needs { Services, std.Unsafe } {
+    e.intake.close()
+    Kernel.free(e.meter)
+}

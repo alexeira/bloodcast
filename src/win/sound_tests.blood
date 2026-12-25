@@ -1,0 +1,85 @@
+namespace bloodcast.win
+
+const MS: i64 = 1_000_000
+
+/// Feeds 10 ms packets from `from` to `to` milliseconds and adds up what reaches the track.
+priv fn feed(mut s: Strip, holds: bloodcast.Holds, from: i64, to: i64) -> (u64, u64) {
+    let silent: u64 = 0
+    let own: u64 = 0
+    let t = from
+    while t < to {
+        let p = s.place(holds, t * MS, 480)
+        silent += p.silent
+        own += p.count
+        t += 10
+    }
+    (silent, own)
+}
+
+test "packets that follow each other are written as they are, jitter and all" {
+    let s = Strip {}
+    let holds = bloodcast.Holds {}
+    assert s.place(holds, 5_000 * MS, 480) == Splicing { count: 480 }
+    assert s.place(holds, 5_013 * MS, 480) == Splicing { count: 480 }
+    assert s.place(holds, 5_018 * MS, 480) == Splicing { count: 480 }
+    assert s.start_ns == 5_000 * MS && s.written == 1_440
+}
+
+test "a device that sends nothing for a while leaves silence, not a shift" {
+    let s = Strip {}
+    let holds = bloodcast.Holds {}
+    let (first_silent, _) = feed(mut s, holds, 1_000, 2_000)
+    let (silent, own) = feed(mut s, holds, 4_000, 5_000)
+    assert first_silent == 0 && silent == 96_000 && own == 48_000
+    assert s.written == 4 * 48_000
+}
+
+test "held time is in no track and what follows does not move" {
+    let s = Strip {}
+    let holds = bloodcast.Holds {}
+    let _ = feed(mut s, holds, 1_000, 2_000)
+    holds.hold(true, 2_005 * MS)
+    let _ = feed(mut s, holds, 2_000, 3_000)
+    holds.hold(false, 5_005 * MS)
+    let (silent, _) = feed(mut s, holds, 3_000, 6_000)
+    // 5 s of packets less the 3 s held, to within the slack of one splice.
+    assert silent == 0 && s.written >= 2 * 48_000 - 480 && s.written <= 2 * 48_000 + 480
+    // A click a quarter of a second after the hold lands there, a quarter of a second after where it began.
+    let due = (holds.place(6_000 * MS).0 - s.start_ns) * 48 / 1_000_000
+    assert std.i64.to_u64(due) == s.written
+}
+
+test "a track that begins in a hold starts where the hold began" {
+    let s = Strip {}
+    let holds = bloodcast.Holds {}
+    holds.hold(true, 500 * MS)
+    assert s.place(holds, 1_000 * MS, 480) == Splicing {}
+    holds.hold(false, 2_000 * MS)
+    assert s.place(holds, 2_100 * MS, 480) == Splicing { count: 480 }
+    assert s.start_ns == 600 * MS
+}
+
+test "silence is owed only after a while without packets, and not all of it at once" {
+    assert quiet_frames(1_000 * MS, 1_200 * MS) == 0
+    assert quiet_frames(1_000 * MS, 1_300 * MS) == 9_600
+}
+
+test "a picture taken in a hold goes where the hold ended, once it has ended for a while" {
+    let holds = bloodcast.Holds {}
+    assert resume_ticks(holds, 90_000_000) is .None
+    holds.hold(true, 2_000 * MS)
+    assert resume_ticks(holds, 90_000_000) is .None
+    let (at, held) = recorded_ticks(holds, 30_000_000)
+    assert held && at == 20_000_000
+    holds.hold(false, 5_000 * MS)
+    assert resume_ticks(holds, 50_200_000) is .None
+    assert resume_ticks(holds, 50_600_000) == .Some(20_000_000)
+    assert recorded_ticks(holds, 60_000_000).0 == 30_000_000
+}
+
+test "a float sample becomes 16 bits without wrapping" {
+    assert pcm16(0.0) == 0i16
+    assert pcm16(0.5) == 16_384i16
+    assert pcm16(1.5) == 32_767i16
+    assert pcm16(-1.5) == -32_768i16
+}

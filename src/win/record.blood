@@ -10,9 +10,15 @@ const FRAME_TICKS: i64 = 166_667
 /// How long past the end to wait for frames drawn before it.
 const LATE_FRAME_MARGIN: i64 = 1_000_000
 const POLL_TICKS: i64 = 83_333
+const RESUMED_FOR: i64 = 500_000
 
 @derive(std.Json)
-struct Order { dir: str, name: str, kind: bloodcast.SourceKind, id: u32, x: f64, y: f64, w: f64, h: f64 }
+struct Order {
+    dir: str, name: str, kind: bloodcast.SourceKind, id: u32, x: f64, y: f64, w: f64, h: f64
+    system: bool, mic: bool, mic_id: str
+    /// Where the holds and the levels are.
+    gate: u64, meter: u64
+}
 
 @derive(std.Json)
 struct Outcome {
@@ -20,6 +26,7 @@ struct Outcome {
     take: Option<bloodcast.Take> = .None
     stop_at: f64 = 0.0
     stop_lasts: f64 = 0.0
+    tracks: Vec<bloodcast.Track> = []
 }
 
 /// Shared with the recording thread. It writes before it signals `ready` or ends, and is read only after.
@@ -35,7 +42,7 @@ struct Cell {
     running: u64
 }
 
-pub struct Recorder { priv cell: std.ffi.MutPtr<Cell>, priv thread: u64, pub started_ns: i64 }
+pub struct Recorder { priv cell: std.ffi.MutPtr<Cell>, priv thread: u64, priv gate: u64, priv meter: u64, pub started_ns: i64 }
 
 /// Whether a frame `at` ticks into the recording is due, keeping 60 a second from a faster
 /// source; `due` is the next slot and moves on when the answer is yes.
@@ -84,6 +91,21 @@ pub fn Holes.show(mut h: Holes, at: i64) -> u64 {
     h.missing = false
     h.shown = at
     lost
+}
+
+/// The counter's `ticks` on the recording's own clock, which stands still while held, and whether they fell in a hold.
+pub fn recorded_ticks(holds: bloodcast.Holds, ticks: i64) -> (i64, bool) {
+    let (ns, held) = holds.place(ticks * 100)
+    (ns / 100, held)
+}
+
+/// Where a picture taken during a hold belongs in the movie: where the last hold ended, once one settled
+/// there long enough for the screen to have sent a picture of its own.
+pub fn resume_ticks(holds: bloodcast.Holds, now: i64) -> Option<i64> {
+    let ns = holds.resumed() ?? return .None
+    let (at, held) = recorded_ticks(holds, now)
+    if held || at - ns / 100 < RESUMED_FOR { return .None }
+    .Some(ns / 100)
 }
 
 /// What the capture reads and how its pixels map to the recording and the screen.
@@ -145,9 +167,15 @@ struct Pointer {
     polls: u64 = 0
 }
 
-/// One poll. Look times are in seconds of the counter until the first frame is known.
-fn Pointer.poll(mut p: Pointer, aim: Aim) needs { User, Gdi, Kernel, std.Unsafe } {
-    let now = now_ticks()
+/// One poll. Look times are in seconds of the recording's clock until the first frame is known.
+fn Pointer.poll(mut p: Pointer, aim: Aim, holds: bloodcast.Holds) needs { User, Gdi, Kernel, std.Unsafe } {
+    let (now, held) = recorded_ticks(holds, now_ticks())
+    if held {
+        // What is pressed while held is no click later.
+        let _ = p.left.pressed(User.key_state(1))
+        let _ = p.right.pressed(User.key_state(2))
+        return
+    }
     if aim.window != 0 && p.polls % 6 == 0 {
         let bounds = window_bounds(aim.window)
         if bounds.w > 0 && bounds.h > 0 { p.on = bounds }
@@ -178,6 +206,19 @@ fn save_shapes(shapes: Vec<Picture>, dir: str) -> Vec<bloodcast.Cursor> needs { 
     out
 }
 
+/// Copies the recorded part of `frame` and returns how much of it the source covers.
+fn keep_picture(gpu: Gpu, aim: Aim, taken: Image, frame: ScreenFrame) -> (u64, u64) needs { Com, Kernel, std.Unsafe } {
+    let right = std.num.min<u64>(aim.left + aim.w, frame.w)
+    let bottom = std.num.min<u64>(aim.top + aim.h, frame.h)
+    let valid = (std.num.max<u64>(right, aim.left) - aim.left, std.num.max<u64>(bottom, aim.top) - aim.top)
+    if valid.0 > 0 && valid.1 > 0 {
+        let area = words([aim.left.to_u32(), aim.top.to_u32(), 0, right.to_u32(), bottom.to_u32(), 1])
+        Com.copy(method(gpu.context, 46), gpu.context, taken.texture, 0, 0, 0, 0, frame.texture, 0, area)
+        Kernel.free(area)
+    }
+    valid
+}
+
 fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let gpu = open_gpu()?
     defer close_gpu(gpu)
@@ -195,6 +236,16 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let high_resolution: u32 = 2
     let timer = Kernel.create_timer(0, 0, high_resolution, 0x1F0003)
     defer { let _ = Kernel.close(timer) }
+
+    // The sound starts first, so that it covers the first frame.
+    let booth = Booth.open(Listen { dir: o.dir.clone(), system: o.system, mic: o.mic, mic_id: o.mic_id.clone(), gate: o.gate, meter: o.meter })
+    let heard = false
+    defer {
+        if !heard {
+            booth.stop(now_ns())
+            let _ = booth.close(0)
+        }
+    }
 
     let pointer = Pointer { on: aim.on }
     defer { for i in 0..pointer.shapes.len() { Kernel.free(pointer.shapes[i].pixels) } }
@@ -219,46 +270,69 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let dropped: u64 = 0
     let holes = Holes {}
     let next_poll: i64 = 0
+    // A picture came during a hold and nothing newer has reached the movie.
+    let stale = false
+    let valid = (0u64, 0u64)
     loop {
-        if end == 0 && Kernel.wait(c.stop, 0) == 0 { end = now_ticks() }
-        if start != 0 { holes.look(now_ticks() - start) }
+        if end == 0 && Kernel.wait(c.stop, 0) == 0 {
+            end = now_ticks()
+            booth.stop(end * 100)
+        }
+        let holds = holds_at(o.gate)
+        let (here, held_now) = recorded_ticks(holds, now_ticks())
+        if start != 0 { holes.look(here - start) }
         while next_frame(capture)? is .Some(frame) {
             defer close_frame(frame)
-            if start == 0 { start = frame.ticks }
-            let at = frame.ticks - start
-            if (end != 0 && frame.ticks > end) || !take_frame(mut due, at) { continue }
+            if end != 0 && frame.ticks > end { continue }
+            let (seen, held) = recorded_ticks(holds, frame.ticks)
+            if held {
+                valid = keep_picture(gpu, aim, taken, frame)
+                stale = true
+                continue
+            }
+            if start == 0 { start = seen }
+            let at = seen - start
+            if !take_frame(mut due, at) { continue }
             if movie.frame()? is .Some(blank) {
-                let right = std.num.min<u64>(aim.left + w, frame.w)
-                let bottom = std.num.min<u64>(aim.top + h, frame.h)
-                let valid = (std.num.max<u64>(right, aim.left) - aim.left, std.num.max<u64>(bottom, aim.top) - aim.top)
-                if valid.0 > 0 && valid.1 > 0 {
-                    let area = words([aim.left.to_u32(), aim.top.to_u32(), 0, right.to_u32(), bottom.to_u32(), 1])
-                    Com.copy(method(gpu.context, 46), gpu.context, taken.texture, 0, 0, 0, 0, frame.texture, 0, area)
-                    Kernel.free(area)
-                }
+                valid = keep_picture(gpu, aim, taken, frame)
                 converter.convert(taken, valid, .Planar { luma: blank.luma, chroma: blank.chroma })
                 movie.submit(blank, at)?
                 dropped += holes.show(at)
                 last = at
+                stale = false
             } else {
                 dropped += 1
                 holes.miss()
             }
         }
+        // A screen that is still after a hold sends nothing, though its picture may have changed while held.
+        if stale && resume_ticks(holds, now_ticks()) is .Some(resumed) {
+            if start == 0 { start = resumed }
+            let at = resumed - start
+            if (movie.written == 0 || at > last) && movie.frame()? is .Some(blank) {
+                let _ = take_frame(mut due, at)
+                converter.convert(taken, valid, .Planar { luma: blank.luma, chroma: blank.chroma })
+                movie.submit(blank, at)?
+                dropped += holes.show(at)
+                last = at
+                stale = false
+            }
+        }
         let now = now_ticks()
         if now >= next_poll {
-            pointer.poll(aim)
+            pointer.poll(aim, holds)
             next_poll = now + POLL_TICKS
         }
         if end != 0 && now - end >= LATE_FRAME_MARGIN { break }
-        if start == 0 && now - opened > 50_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        if start == 0 && !held_now && !stale && now - opened > 50_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
         let two_milliseconds: i64 = -20_000
         let _ = Kernel.set_timer(timer, mut two_milliseconds, 0, 0, 0, 0)
         let _ = Kernel.wait(timer, 100)
     }
     if start == 0 { fail bloodcast.Fault { why: "the screen sent no frames" } }
     // A still screen sends nothing, so the last frame has to be held until the end.
-    let length = std.num.max<i64>(end - start, last + FRAME_TICKS)
+    let (stopped, _) = recorded_ticks(holds_at(o.gate), end)
+    let length = std.num.max<i64>(stopped - start, last + FRAME_TICKS)
     dropped += holes.show(length)
     movie.finish(length)?
     let duration = length.to_f64() / 10_000_000.0
@@ -272,7 +346,9 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         clicks: samples(pointer.clicks, start, duration)
         cursors, looks
     }
-    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / 10_000_000.0, stop_lasts: holes.lasts.to_f64() / 10_000_000.0 }
+    let tracks = booth.close(start * 100)
+    heard = true
+    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / 10_000_000.0, stop_lasts: holes.lasts.to_f64() / 10_000_000.0, tracks }
 }
 
 pub fn keep(s: str) -> (u64, u64) needs { Kernel, std.Unsafe } {
@@ -329,10 +405,14 @@ fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Kernel
 
 /// Starts recording `source` into the existing folder `dir`.
 pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    if inputs.sound || inputs.mic != .None || inputs.camera != .None { fail bloodcast.Fault { why: "sound and cameras are not on Windows yet" } }
+    if inputs.camera != .None { fail bloodcast.Fault { why: "cameras cannot be recorded on Windows yet" } }
     let area = source.area
+    let gate = new_gate()
+    let meter = new_meter()
+    let mic_id = if inputs.mic is .Some(id) { id.clone() } else { "" }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), kind: source.kind, id: source.id, x: area.x, y: area.y, w: area.w, h: area.h
+        system: inputs.sound, mic: inputs.mic != .None, mic_id, gate, meter
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(Kernel.calloc(1, std.mem.size_of<Cell>()))
     let manual: i32 = 1
@@ -346,20 +426,35 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     let _ = Kernel.wait(ready, forever)
     let c = cell.read()
     if c.running == 0 {
+        Kernel.free(gate)
+        Kernel.free(meter)
         let outcome = end_thread(cell, thread)?
         fail bloodcast.Fault { why: outcome.failed.clone() }
     }
-    Recorder { cell, thread, started_ns: c.started_ns }
+    Recorder { cell, thread, gate, meter, started_ns: c.started_ns }
 }
 
-/// Stops recording and finishes the movie.
-pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+/// Holds the recording, or goes on with it.
+pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Kernel, std.Unsafe } { hold_at(r.gate, on, now_ns()) }
+
+/// How loud the system and the microphone are now, `0..1` each.
+pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Kernel, std.Unsafe } { meter_levels(r.meter) }
+
+/// Seconds recorded since the start.
+pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Kernel, std.Unsafe } {
+    (holds_at(r.gate).place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0
+}
+
+/// Stops recording and finishes the files.
+pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let _ = Kernel.set_event(r.cell.read().stop)
     let outcome = end_thread(r.cell, r.thread)?
+    Kernel.free(r.gate)
+    Kernel.free(r.meter)
     if !outcome.failed.is_empty() { fail bloodcast.Fault { why: outcome.failed.clone() } }
     let take = match move outcome.take {
         .Some(t) => t
         .None => fail bloodcast.Fault { why: "the recording ended without a result" }
     }
-    (take, bloodcast.Stop { at: outcome.stop_at, lasts: outcome.stop_lasts })
+    (take, bloodcast.Stop { at: outcome.stop_at, lasts: outcome.stop_lasts }, [t.clone() for t in outcome.tracks])
 }

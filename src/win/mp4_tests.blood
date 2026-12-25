@@ -1,0 +1,67 @@
+namespace bloodcast.win
+
+priv fn boxed(kind: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let length: u64 = 8
+    for p in parts { length += p.len() }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(length.to_u32())
+    out.push_str(kind)
+    for p in parts { out.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn words_of(values: Vec<u32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_be(v) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn name_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// A `moov` with a video track and a sound one of `rate`, and whatever else.
+priv fn movie(rate: u32, length: u32, extra: Vec<Vec<u8>>) -> Vec<u8> {
+    let picture = boxed("trak", [boxed("mdia", [
+        boxed("mdhd", [words_of([0, 0, 0, 600, 1_200, 0])])
+        boxed("hdlr", [words_of([0, 0]), name_of("vide"), words_of([0, 0, 0])])
+    ])])
+    let sound = boxed("trak", [boxed("mdia", [
+        boxed("mdhd", [words_of([0, 0, 0, rate, length, 0])])
+        boxed("hdlr", [words_of([0, 0]), name_of("soun"), words_of([0, 0, 0])])
+    ])])
+    let parts: Vec<Vec<u8>> = [picture, sound]
+    for e in extra { parts.push(e.clone()) }
+    boxed("moov", parts)
+}
+
+/// The tag as the Mac writes it.
+priv fn tag(text: str) -> Vec<u8> {
+    boxed("udta", [name_of("iTunSMPB"), boxed("data", [words_of([1, 0]), name_of(text)])])
+}
+
+test "the lead-in the Mac declares is read, with the rate it is counted in" {
+    let moov = movie(24_000, 387_072, [tag(" 00000000 00000840 000003C0 000000000005DC00 00000000 00000000")])
+    assert gapless_of(moov.view_of()) == Gapless { lead: 2112, valid: 384_000, rate: 24_000 }
+    let silent = movie(48_000, 383_999, [])
+    assert gapless_of(silent.view_of()) == Gapless {}
+}
+
+test "a movie told it has no lead-in says so, keeps its tracks and says it once" {
+    let moov = movie(48_000, 383_999, [boxed("udta", [name_of("something of the encoder's")])])
+    let once = without_lead(moov.view_of()) ?? []
+    assert gapless_of(once.view_of()) == Gapless { valid: 383_999 }
+    let twice = without_lead(once.view_of()) ?? []
+    assert twice.len() == once.len()
+    let tracks = movie(48_000, 383_999, [])
+    for i in 8..tracks.len() { assert once[i] == tracks[i] }
+}
+
+test "a movie without sound is left as it is" {
+    let moov = boxed("moov", [boxed("trak", [boxed("mdia", [
+        boxed("mdhd", [words_of([0, 0, 0, 600, 1_200, 0])])
+        boxed("hdlr", [words_of([0, 0]), name_of("vide"), words_of([0, 0, 0])])
+    ])])])
+    assert without_lead(moov.view_of()) is .None
+    let cut: Vec<u8> = [0, 0, 1, 0, 'm', 'o', 'o', 'v']
+    assert without_lead(cut.view_of()) is .None
+    assert gapless_of(cut.view_of()) == Gapless {}
+}
