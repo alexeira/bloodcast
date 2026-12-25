@@ -1,13 +1,518 @@
-/// Microphones, and how loud things are.
+/// Sound: microphones and their level, and the system and a microphone recorded to files of their own.
+///
+/// The sound comes through a second ScreenCaptureKit stream with its own queue, so nothing about it can hold
+/// up or stop the picture, and a recorded window still gets everything the Mac plays. Every buffer is placed
+/// by its own time on the clock of the screen, with held time taken out, so a gap never shifts what follows.
 namespace bloodcast.mac
 
-pub fn microphones() -> Vec<bloodcast.Device> { [] }
+const LINEAR_PCM: u64 = 0x6c70636d
+const MPEG4_AAC: u64 = 0x61616320
+const IS_FLOAT: u32 = 1
+const IS_PACKED: u32 = 8
+const NOT_INTERLEAVED: u32 = 32
+/// Silence is written in pieces, so that a long gap needs no long buffer.
+const SILENT_PIECE: u64 = 4_800
+/// A level older than this is from an input that has gone quiet or away, in nanoseconds.
+const LEVEL_LASTS: i64 = 300_000_000
 
-pub struct Ear { priv session: Obj }
+/// `AudioStreamBasicDescription`.
+@derive(Copy) @repr(C)
+pub struct SoundForm {
+    pub rate: f64
+    pub format: u32
+    pub flags: u32
+    pub bytes_per_packet: u32
+    pub frames_per_packet: u32
+    pub bytes_per_frame: u32
+    pub channels: u32
+    pub bits: u32
+    pub reserved: u32
+}
 
-pub fn Ear.open(_mic: str) -> Ear fails { bloodcast.Fault } { fail bloodcast.Fault { why: "microphones are not ready yet" } }
-pub fn Ear.level(_e: Ear) -> f64 { 0.0 }
-pub fn Ear.close(_e: Ear) {}
+/// `CMSampleTimingInfo`.
+@derive(Copy) @repr(C)
+pub struct Timing { pub duration: CMTime, pub at: CMTime, pub decode: CMTime }
 
-pub fn Recorder.hold(mut _r: Recorder, _on: bool) {}
-pub fn Recorder.levels(_r: Recorder) -> (f64, f64) { (0.0, 0.0) }
+@target(os: "macos")
+pub extern service Audio {
+    fn form_of(sample: Obj) -> Option<Obj> = "CMSampleBufferGetFormatDescription"
+    fn basic_form(form: Obj) -> u64 = "CMAudioFormatDescriptionGetStreamBasicDescription"
+    fn frames(sample: Obj) -> i64 = "CMSampleBufferGetNumSamples"
+    fn data_of(sample: Obj) -> Option<Obj> = "CMSampleBufferGetDataBuffer"
+    fn data_len(block: Obj) -> u64 = "CMBlockBufferGetDataLength"
+    fn copy_out(block: Obj, offset: u64, len: u64, dest: u64) -> i32 = "CMBlockBufferCopyDataBytes"
+    fn block_new(alloc: Option<Obj>, memory: u64, len: u64, block_alloc: Option<Obj>, custom: u64, offset: u64, used: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock"
+    fn copy_in(source: u64, block: Obj, offset: u64, len: u64) -> i32 = "CMBlockBufferReplaceDataBytes"
+    fn form_new(alloc: Option<Obj>, form: SoundForm, layout_len: u64, layout: u64, cookie_len: u64, cookie: u64, extensions: Option<Obj>, mut out: u64) -> i32 = "CMAudioFormatDescriptionCreate"
+    fn sound_new(alloc: Option<Obj>, block: Obj, form: Obj, frames: i64, move at: CMTime, packets: u64, mut out: u64) -> i32 = "CMAudioSampleBufferCreateReadyWithPacketDescriptions"
+    fn timing_of(sample: Obj, i: i64, mut out: Timing) -> i32 = "CMSampleBufferGetSampleTimingInfo"
+    fn retimed(alloc: Option<Obj>, sample: Obj, count: i64, timing: Timing, mut out: u64) -> i32 = "CMSampleBufferCreateCopyWithNewTiming"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+
+    @objc("setCapturesAudio:") fn captures_sound(c: Obj, on: bool)
+    @objc("setExcludesCurrentProcessAudio:") fn excludes_own_sound(c: Obj, on: bool)
+    @objc("setSampleRate:") fn sound_rate(c: Obj, v: i64)
+    @objc("setChannelCount:") fn sound_channels(c: Obj, v: i64)
+    @objc("setCaptureMicrophone:") fn captures_mic(c: Obj, on: bool)
+    @objc("setMicrophoneCaptureDeviceID:") fn capture_device(c: Obj, id: Obj)
+    @objc("setQueueDepth:") fn sound_depth(c: Obj, v: i64)
+
+    @objc_class("AVCaptureDevice") fn AVCaptureDevice() -> Class
+    @objc("defaultDeviceWithMediaType:") fn default_device(c: Class, media: Obj) -> Option<Obj>
+    @objc("deviceWithUniqueID:") fn device_with(c: Class, id: Obj) -> Option<Obj>
+    @objc("authorizationStatusForMediaType:") fn access(c: Class, media: Obj) -> i64
+    @objc("requestAccessForMediaType:completionHandler:") fn ask_access(c: Class, media: Obj, b: objc.OnceBlock<fn(bool) -> ()>)
+    @objc_block("once") fn answered(f: (bool) -> ()) -> objc.OnceBlock<fn(bool) -> ()>
+    @objc_class("AVCaptureDeviceDiscoverySession") fn AVCaptureDeviceDiscoverySession() -> Class
+    @objc("discoverySessionWithDeviceTypes:mediaType:position:") fn discovery(c: Class, types: Obj, media: Obj, position: i64) -> Obj
+    @objc("devices") fn found(s: Obj) -> Obj
+    @objc("uniqueID") fn unique_id(d: Obj) -> Obj
+    @objc("localizedName") fn device_name(d: Obj) -> Obj
+    @objc_class("AVCaptureSession") fn AVCaptureSession() -> Class
+    @objc_class("AVCaptureDeviceInput") fn AVCaptureDeviceInput() -> Class
+    @objc_class("AVCaptureAudioDataOutput") fn AVCaptureAudioDataOutput() -> Class
+    @objc("deviceInputWithDevice:error:") fn device_input(c: Class, device: Obj, mut err: u64) -> Option<Obj>
+    @objc("canAddInput:") fn can_take(s: Obj, input: Obj) -> bool
+    @objc("addInput:") fn take_input(s: Obj, input: Obj)
+    @objc("canAddOutput:") fn can_give(s: Obj, output: Obj) -> bool
+    @objc("addOutput:") fn give_output(s: Obj, output: Obj)
+    @objc("startRunning") fn session_start(s: Obj)
+    @objc("stopRunning") fn session_stop(s: Obj)
+    @objc("connections") fn connections(output: Obj) -> Obj
+    @objc("audioChannels") fn meters(connection: Obj) -> Obj
+    @objc("averagePowerLevel") fn power(channel: Obj) -> f32
+}
+
+/// Whether the microphone may be used. Asks the first time, and waits for the answer.
+fn mic_allowed() -> bool needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let media = constant(c"AVMediaTypeAudio")
+    let status = Audio.access(Audio.AVCaptureDevice(), media)
+    if status != 0 { return status == 3 }
+    let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
+    let done = Mac.sema_new(0)
+    let block = Audio.answered() { yes_ =>
+        if yes_ { cell.write(1) }
+        let _ = Mac.sema_signal(done)
+    }
+    defer objc.once_block_release(move block)
+    Audio.ask_access(Audio.AVCaptureDevice(), media, block)
+    // An unanswered question leaves the cell behind, for the answer to land in.
+    if Mac.sema_wait(done, Mac.time_after(0, 60_000_000_000)) != 0 { return false }
+    let yes_ = cell.read() == 1
+    Mac.free(cell.raw())
+    yes_
+}
+
+/// The microphones plugged in, the system's own first.
+pub fn microphones() -> Vec<bloodcast.Device> needs { Mac, Audio, std.Unsafe } {
+    let out: Vec<bloodcast.Device> = []
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let media = constant(c"AVMediaTypeAudio")
+    let types = Mac.array_new(Mac.NSMutableArray())
+    Mac.array_add(types, constant(c"AVCaptureDeviceTypeMicrophone"))
+    let list = Audio.found(Audio.discovery(Audio.AVCaptureDeviceDiscoverySession(), types, media, 0))
+    let main = if Audio.default_device(Audio.AVCaptureDevice(), media) is .Some(d) { string_of(Audio.unique_id(d)) } else { "" }
+    for wanted in [true, false] {
+        for i in 0..Mac.count(list) {
+            let d = Mac.at(list, i)
+            let id = string_of(Audio.unique_id(d))
+            if (id == main) == wanted { out.push(bloodcast.Device { id, name: string_of(Audio.device_name(d)) }) }
+        }
+    }
+    out
+}
+
+pub struct Ear { priv session: Obj, priv output: Obj }
+
+/// Listens to the microphone `mic`, or to the system's own when it is empty.
+pub fn Ear.open(mic: str) -> Ear needs { Mac, Audio, std.Unsafe } fails { bloodcast.Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let media = constant(c"AVMediaTypeAudio")
+    let status = Audio.access(Audio.AVCaptureDevice(), media)
+    if status == 1 || status == 2 { fail bloodcast.Fault { why: "allow the microphone in System Settings, under Privacy & Security" } }
+    let found = if mic.is_empty() { Audio.default_device(Audio.AVCaptureDevice(), media) } else { Audio.device_with(Audio.AVCaptureDevice(), text(mic)) }
+    let device = found ?? fail bloodcast.Fault { why: "that microphone is not there" }
+    let err: u64 = 0
+    let input = Audio.device_input(Audio.AVCaptureDeviceInput(), device, mut err) ?? fail fault("could not open the microphone", .Some(Obj { raw: err }))
+    let session = Mac.new(Audio.AVCaptureSession())
+    let output = Mac.new(Audio.AVCaptureAudioDataOutput())
+    if !Audio.can_take(session, input) || !Audio.can_give(session, output) {
+        Mac.release(output)
+        Mac.release(session)
+        fail bloodcast.Fault { why: "could not listen to the microphone" }
+    }
+    Audio.take_input(session, input)
+    Audio.give_output(session, output)
+    Audio.session_start(session)
+    Ear { session, output }
+}
+
+/// `0..1`.
+pub fn Ear.level(e: Ear) -> f64 needs { Mac, Audio } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let links = Audio.connections(e.output)
+    let level = 0.0
+    for i in 0..Mac.count(links) {
+        let meters = Audio.meters(Mac.at(links, i))
+        for j in 0..Mac.count(meters) { level = std.num.max<f64>(level, bloodcast.loudness(Audio.power(Mac.at(meters, j)).to_f64())) }
+    }
+    level
+}
+
+/// Stops listening, which lets go of the microphone.
+pub fn Ear.close(e: Ear) needs { Mac, Audio } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    Audio.session_stop(e.session)
+    Mac.release(e.output)
+    Mac.release(e.session)
+}
+
+/// Written by the main thread only, into the copy that nobody is reading.
+@derive(Copy) @repr(C)
+struct Gate { turn: u64, holds: [bloodcast.Holds; 2] }
+
+fn holds_at(gate: u64) -> bloodcast.Holds needs { std.Unsafe } {
+    let g = std.ffi.MutPtr.from_raw<Gate>(gate).read()
+    g.holds[g.turn % 2]
+}
+
+fn hold_at(gate: u64, on: bool, now: i64) needs { std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Gate>(gate)
+    let g = cell.read()
+    let holds = g.holds[g.turn % 2]
+    holds.hold(on, now)
+    g.holds[(g.turn + 1) % 2] = holds
+    g.turn += 1
+    cell.write(g)
+}
+
+/// One sound file being written. Touched only by the sound queue until that is drained.
+@derive(Copy) @repr(C)
+struct Tape {
+    /// Where to write, or zero when this input was not asked for.
+    url: u64 = 0
+    writer: u64 = 0
+    input: u64 = 0
+    form: u64 = 0
+    rate: u64 = 0
+    channels: u64 = 0
+    /// When the first sample was heard, on the clock of the recording.
+    start_ns: i64 = 0
+    written: u64 = 0
+    failed: u64 = 0
+    heard_ns: i64 = 0
+    level: f64 = 0.0
+}
+
+/// What the sound queue works on. The tapes are in the order of ScreenCaptureKit's outputs: system, then microphone.
+@derive(Copy) @repr(C)
+struct Desk { gate: u64, tapes: [Tape; 2] }
+
+fn pcm_form(rate: u64, channels: u64) -> Obj needs { Audio } {
+    let out: u64 = 0
+    let width = (channels * 4).to_u32()
+    let _ = Audio.form_new(.None, SoundForm {
+        rate: rate.to_f64(), format: LINEAR_PCM.to_u32(), flags: IS_FLOAT | IS_PACKED, bytes_per_packet: width
+        frames_per_packet: 1, bytes_per_frame: width, channels: channels.to_u32(), bits: 32, reserved: 0
+    }, 0, 0, 0, 0, .None, mut out)
+    Obj { raw: out }
+}
+
+/// A sample buffer of `frames` interleaved floats copied from `data`, to be released by the caller.
+pub fn pcm_sample(data: u64, frames: u64, channels: u64, form: Obj, move at: CMTime) -> Option<Obj> needs { Mac, Audio } {
+    let len = frames * channels * 4
+    let block: u64 = 0
+    if Audio.block_new(.None, 0, len, .None, 0, 0, len, 1, mut block) != 0 { return .None }
+    let memory = Obj { raw: block }
+    defer Mac.release(memory)
+    if Audio.copy_in(data, memory, 0, len) != 0 { return .None }
+    let out: u64 = 0
+    if Audio.sound_new(.None, memory, form, frames.to_i64(), at, 0, mut out) != 0 { return .None }
+    .Some(Obj { raw: out })
+}
+
+/// The settings of an AAC track. A low rate takes no more bits than the encoder chooses for it.
+pub fn aac_settings(rate: u64, channels: u64) -> Obj needs { Mac, std.Unsafe } {
+    let s = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(s, int(MPEG4_AAC), constant(c"AVFormatIDKey"))
+    Mac.dict_set(s, int(rate), constant(c"AVSampleRateKey"))
+    Mac.dict_set(s, int(channels), constant(c"AVNumberOfChannelsKey"))
+    if rate >= 44_100 { Mac.dict_set(s, int(channels * 96_000), constant(c"AVEncoderBitRateKey")) }
+    s
+}
+
+/// Starts the file of `tape`. The first buffer says what goes into it.
+fn Tape.open(mut tape: Tape, rate: u64, channels: u64) needs { Mac, Audio, std.Unsafe } {
+    tape.rate = rate
+    tape.channels = channels
+    let err: u64 = 0
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), Obj { raw: tape.url }, constant(c"AVFileTypeAppleM4A"), mut err) ?? NONE
+    if writer == NONE { tape.failed = 1; return }
+    let settings = aac_settings(std.num.min<u64>(rate, bloodcast.MIX_RATE), channels)
+    let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeAudio"), .Some(settings))
+    Mac.input_live(input, true)
+    Mac.writer_add(writer, input)
+    tape.writer = writer.raw
+    tape.input = Mac.retain(input).raw
+    tape.form = pcm_form(rate, channels).raw
+    if !Mac.writer_start(writer) { tape.failed = 1; return }
+    Mac.writer_open(writer, CMTime.ns(0))
+}
+
+/// Adds `frames` of interleaved sound at `data` to the end of the track.
+fn Tape.append(mut tape: Tape, data: u64, frames: u64) needs { Mac, Audio } {
+    if tape.failed != 0 || frames == 0 { return }
+    let input = Obj { raw: tape.input }
+    for _ in 0..500u64 {
+        if Mac.input_ready(input) { break }
+        let _ = Mac.usleep(1_000)
+    }
+    let at = CMTime { value: tape.written.to_i64(), timescale: tape.rate.to_i32(), flags: 1, epoch: 0 }
+    let sample = pcm_sample(data, frames, tape.channels, Obj { raw: tape.form }, at) ?? NONE
+    if sample == NONE || !Mac.input_ready(input) || !Mac.input_append(input, sample) { tape.failed = 1 } else { tape.written += frames }
+    if sample != NONE { Mac.release(sample) }
+}
+
+/// Puts a buffer heard at `from_ns` on the host clock on the track: what was held is cut out, and the rest
+/// goes where its own time says, after silence when something is missing before it.
+fn Tape.hear(mut tape: Tape, holds: bloodcast.Holds, data: u64, frames: u64, channels: u64, rate: u64, from_ns: i64) needs { Mac, Audio, std.Unsafe } {
+    if tape.failed != 0 { return }
+    let ns_per_frame = 1_000_000_000.0 / rate.to_f64()
+    let (lo, hi) = holds.clip(from_ns, from_ns + (frames.to_f64() * ns_per_frame).to_i64()) ?? return
+    let first = std.num.min<u64>(std.f64.round((lo - from_ns).to_f64() / ns_per_frame).to_u64(), frames)
+    let count = std.num.min<u64>(std.f64.round((hi - lo).to_f64() / ns_per_frame).to_u64(), frames - first)
+    let at = holds.place(lo).0
+    if tape.writer == 0 {
+        tape.start_ns = at
+        tape.open(rate, channels)
+    }
+    // A device that changes its format cannot go on in the same file.
+    if rate != tape.rate || channels != tape.channels { return }
+    let due = std.f64.round((at - tape.start_ns).to_f64() / ns_per_frame).to_i64()
+    let (silent, skip) = bloodcast.splice(tape.written, due, count, rate / 100)
+    if silent > 0 {
+        let quiet = Mac.calloc(SILENT_PIECE * channels, 4)
+        defer Mac.free(quiet)
+        let left = silent
+        while left > 0 && tape.failed == 0 {
+            let n = std.num.min<u64>(left, SILENT_PIECE)
+            tape.append(quiet, n)
+            left -= n
+        }
+    }
+    tape.append(data + (first + skip) * channels * 4, count - skip)
+}
+
+/// Reads the float or integer sound of `sample` into interleaved floats of one or two channels, to be freed by the caller.
+fn read_sound(sample: Obj) -> Option<(u64, u64, u64, u64)> needs { Mac, Audio, std.Unsafe } {
+    let form = Audio.form_of(sample) ?? return .None
+    let at = Audio.basic_form(form)
+    if at == 0 { return .None }
+    let f = std.ffi.MutPtr.from_raw<SoundForm>(at).read()
+    let block = Audio.data_of(sample) ?? return .None
+    let count = Audio.frames(sample).to_u64()
+    let len = Audio.data_len(block)
+    let all = f.channels.to_u64()
+    let bytes = f.bits.to_u64() / 8
+    let float = f.flags & IS_FLOAT != 0
+    if f.format.to_u64() != LINEAR_PCM || count == 0 || all == 0 || !(bytes == 4 || bytes == 2 && !float) { return .None }
+    let apart = f.flags & NOT_INTERLEAVED != 0
+    let plane = len / all
+    if (if apart { plane < count * bytes } else { len < count * all * bytes }) { return .None }
+    let raw = Mac.calloc(len, 1)
+    defer Mac.free(raw)
+    if Audio.copy_out(block, 0, len, raw) != 0 { return .None }
+    let channels = std.num.min<u64>(all, 2)
+    let out = Mac.calloc(count * channels, 4)
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    for c in 0..channels {
+        for n in 0..count {
+            let from = raw + if apart { c * plane + n * bytes } else { (n * all + c) * bytes }
+            let v: f32 = if float { std.ffi.MutPtr.from_raw<f32>(from).read() } else if bytes == 2 {
+                std.ffi.MutPtr.from_raw<i16>(from).read().to_f32() / 32768.0
+            } else {
+                (std.ffi.MutPtr.from_raw<i32>(from).read().to_f64() / 2147483648.0).to_f32()
+            }
+            to.write_at(n * channels + c, v)
+        }
+    }
+    .Some((out, count, channels, f.rate.to_u64()))
+}
+
+/// A buffer of sound from the stream. `kind` is ScreenCaptureKit's: 1 is the system, 2 the microphone.
+pub fn keep_sound(desk_at: u64, sample: Obj, kind: i64) needs { Mac, Audio, std.Unsafe } {
+    if kind != 1 && kind != 2 { return }
+    let cell = std.ffi.MutPtr.from_raw<Desk>(desk_at)
+    let desk = cell.read()
+    let which = (kind - 1).to_u64()
+    let tape = desk.tapes[which]
+    if tape.url == 0 { return }
+    let (data, frames, channels, rate) = read_sound(sample) ?? return
+    defer Mac.free(data)
+    if rate == 0 { return }
+    let samples = std.ffi.MutPtr.from_raw<f32>(data)
+    let power = 0.0
+    for i in 0..frames * channels {
+        let v = samples.read_at(i).to_f64()
+        power += v * v
+    }
+    tape.level = bloodcast.loudness(10.0 * std.f64.log10(power / (frames * channels).to_f64() + 0.000000000001))
+    tape.heard_ns = now_ns()
+    tape.hear(holds_at(desk.gate), data, frames, channels, rate, Mac.sample_pts(sample).to_ns())
+    desk.tapes[which] = tape
+    cell.write(desk)
+}
+
+/// The sound being recorded beside a picture.
+pub struct Booth {
+    priv stream: Obj = NONE
+    priv output: Obj = NONE
+    priv queue: Obj = NONE
+    priv desk: std.ffi.MutPtr<Desk>
+    priv gate: std.ffi.MutPtr<Gate>
+    priv dir: str
+}
+
+/// Records the system, a microphone or both from a stream of their own, or returns `NONE` when that will not start.
+/// The picture it is given is two pixels, once a second, and is never looked at.
+fn listen(display: Obj, sound: bool, mic: Option<str>, output: Obj, queue: Obj) -> Obj needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let filter = Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), display, Mac.array_new(Mac.NSMutableArray()), Mac.array_new(Mac.NSMutableArray()))
+    defer Mac.release(filter)
+    let cfg = Mac.new(Mac.SCStreamConfiguration())
+    defer Mac.release(cfg)
+    Mac.cfg_width(cfg, 2)
+    Mac.cfg_height(cfg, 2)
+    Mac.cfg_interval(cfg, CMTime { value: 1, timescale: 1, flags: 1, epoch: 0 })
+    Mac.cfg_cursor(cfg, false)
+    Audio.sound_depth(cfg, 8)
+    if sound {
+        Audio.captures_sound(cfg, true)
+        Audio.excludes_own_sound(cfg, true)
+        Audio.sound_rate(cfg, bloodcast.MIX_RATE.to_i64())
+        Audio.sound_channels(cfg, 2)
+    }
+    if mic is .Some(id) {
+        Audio.captures_mic(cfg, true)
+        if !id.is_empty() { Audio.capture_device(cfg, text(id)) }
+    }
+    let stream = Mac.stream_init(Mac.alloc(Mac.SCStream()), filter, cfg, .None)
+    let err: u64 = 0
+    // The screen's output is taken only so that the system does not complain about having none.
+    let added = Mac.stream_output(stream, output, 0, queue, mut err)
+        && (!sound || Mac.stream_output(stream, output, 1, queue, mut err))
+        && (mic is .None || Mac.stream_output(stream, output, 2, queue, mut err))
+    let started = added && (try stream_call("could not record the sound", stream, true)).is_ok()
+    if !started {
+        Mac.release(stream)
+        return NONE
+    }
+    stream
+}
+
+/// Starts recording what `inputs` asks for into `dir`. An input that will not start is left out.
+pub fn Booth.open(content: Obj, inputs: bloodcast.Inputs, dir: str) -> Booth needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+    gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let desk = std.ffi.MutPtr.from_raw<Desk>(Mac.calloc(1, std.mem.size_of<Desk>()))
+    desk.write(Desk { gate: gate.raw(), tapes: [Tape {}; 2] })
+    let booth = Booth { desk, gate, dir: dir.clone() }
+    let mic: Option<str> = if inputs.mic is .Some(id) && mic_allowed() { .Some(id.clone()) } else { .None }
+    if !inputs.sound && mic is .None { return booth }
+    let list = Mac.displays(content)
+    let display = NONE
+    for i in 0..Mac.count(list) {
+        if Mac.display_id(Mac.at(list, i)) == Mac.main_display() || display == NONE { display = Mac.at(list, i) }
+    }
+    if display == NONE { return booth }
+    booth.queue = Mac.queue_new(c"bloodcast.sound", .None)
+    booth.output = Mac.new(output_class())
+    let _ = Mac.ivar_set(booth.output, c"desk", desk.raw())
+    for (sound, with_mic) in [(inputs.sound, true), (inputs.sound, false), (false, true)] {
+        let asked: Option<str> = if with_mic { mic.clone() } else { .None }
+        if booth.stream != NONE || !sound && asked is .None { continue }
+        // The tapes are ready before the stream that fills them starts.
+        let d = desk.read()
+        d.tapes = [Tape {}; 2]
+        if sound { d.tapes[0].url = blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        if asked is .Some(_) { d.tapes[1].url = blank_file("$dir/${bloodcast.MIC_FILE}").raw }
+        desk.write(d)
+        booth.stream = listen(display, sound, asked, booth.output, booth.queue)
+    }
+    booth
+}
+
+/// The URL of a file that is not there yet, retained.
+fn blank_file(path: str) -> Obj needs { Mac, Audio } {
+    provide { std.mem.Arena } {
+        let _ = Audio.unlink(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" })
+    }
+    Mac.retain(file_url(path))
+}
+
+pub fn Booth.hold(b: Booth, on: bool) needs { Mac, std.Unsafe } { hold_at(b.gate.raw(), on, now_ns()) }
+
+pub fn Booth.gate(b: Booth) -> u64 { b.gate.raw() }
+
+pub fn Booth.holds(b: Booth) -> bloodcast.Holds needs { std.Unsafe } { holds_at(b.gate.raw()) }
+
+pub fn Booth.levels(b: Booth) -> (f64, f64) needs { Mac, std.Unsafe } {
+    let d = b.desk.read()
+    let now = now_ns()
+    let read = [0.0f64; 2]
+    for i in 0..2u64 {
+        if now - d.tapes[i].heard_ns < LEVEL_LASTS { read[i] = d.tapes[i].level }
+    }
+    (read[0], read[1])
+}
+
+/// Finishes one file and says whether it holds a track. A file that could not be written is left out.
+fn Tape.close(mut tape: Tape) -> bool needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    if tape.url != 0 { Mac.release(Obj { raw: tape.url }) }
+    if tape.writer == 0 { return false }
+    let writer = Obj { raw: tape.writer }
+    defer {
+        Mac.release(Obj { raw: tape.input })
+        Mac.release(Obj { raw: tape.form })
+        Mac.release(writer)
+    }
+    if tape.failed != 0 || tape.written == 0 {
+        Mac.writer_cancel(writer)
+        return false
+    }
+    Mac.input_finish(Obj { raw: tape.input })
+    (try finish(writer)).is_ok()
+}
+
+/// Stops listening and finishes the files. `zero` is when the picture's first frame was, on the recording's clock.
+pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    if b.stream != NONE {
+        let _ = try stream_call("could not stop recording the sound", b.stream, false)
+        drain(b.queue, std.ffi.Ptr.from_raw<u8>(b.desk.raw()))
+        Mac.release(b.stream)
+    }
+    if b.output != NONE { Mac.release(b.output) }
+    let desk = b.desk.read()
+    let tracks: Vec<bloodcast.Track> = []
+    for i in 0..2u64 {
+        let tape = desk.tapes[i]
+        if !tape.close() { continue }
+        tracks.push(bloodcast.Track {
+            kind: if i == 0 { .SystemAudio } else { .Microphone }
+            file: if i == 0 { bloodcast.SOUND_FILE } else { bloodcast.MIC_FILE }
+            offset: (tape.start_ns - zero).to_f64() / 1_000_000_000.0
+        })
+    }
+    Mac.free(b.desk.raw())
+    Mac.free(b.gate.raw())
+    tracks
+}
+
+/// Holds the recording, or goes on with it.
+pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Mac, std.Unsafe } { r.booth.hold(on) }
+
+/// How loud the system and the microphone are now, `0..1` each.
+pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Mac, std.Unsafe } { r.booth.levels() }

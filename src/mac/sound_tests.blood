@@ -1,0 +1,50 @@
+namespace bloodcast.mac
+
+const RATE: u64 = 48_000
+/// Ten milliseconds.
+const PIECE: u64 = 480
+
+/// Fills `data` with stereo silence, or with a square wave when `loud`.
+fn fill(data: u64, loud: bool) needs { std.Unsafe } {
+    let to = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..PIECE * 2 {
+        let v: f32 = if !loud { 0.0 } else if (i / 2) % 48 < 24 { 0.5 } else { -0.5 }
+        to.write_at(i, v)
+    }
+}
+
+test "sound written around a hold and a gap reads back where the clock puts it" {
+    provide { std.sys.Host, std.Unsafe, Mac, Audio, Cinema, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // The test runner removes it.
+        let at = std.r#test.TempDir.with_prefix("bloodcast-sound")?.keep()
+        let holds = bloodcast.Holds {}
+        holds.hold(true, 2_000_000_000)
+        holds.hold(false, 3_000_000_000)
+        let tape = Tape { url: blank_file("$at/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        // Four seconds on the host clock with a click at 3.5: a second of them held, half a second never delivered.
+        for i in 0..400u64 {
+            if i >= 50 && i < 100 { continue }
+            fill(data, i == 350)
+            tape.hear(holds, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.written == 3 * RATE
+        assert tape.close()
+
+        let total = 3 * RATE
+        let track = bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }
+        let voice = Voice.open(at, track, 0.0, total)? ?? fail bloodcast.Fault { why: "nothing to read" }
+        let read = Mac.calloc(total * 2, 4)
+        voice.add(read, 0, total)
+        let samples = std.ffi.MutPtr.from_raw<f32>(read)
+        let first = total
+        for i in 0..total {
+            if samples.read_at(i * 2) > 0.2 || samples.read_at(i * 2) < -0.2 { first = i; break }
+        }
+        // A second of it was held, so the click is at 2.5 s. Within 2 ms: the encoder rounds the edge.
+        assert first + 96 > 5 * RATE / 2 && first < 5 * RATE / 2 + 96
+        Mac.free(read)
+        voice.close()
+    }
+}

@@ -87,3 +87,32 @@ pub fn Project.frame(p: Project, poses: Vec<Pose>, t: f64, step: f64, w: f64, h:
     let cursor: Option<Cursor> = if c < p.take.cursors.len() { .Some(p.take.cursors[c]) } else { .None }
     (uniforms(p.look, p.take, w, h, now, was, cursor), c)
 }
+
+/// Samples a second of every mix, and of the export's sound.
+pub const MIX_RATE: u64 = 48_000
+/// The loudest a mix may be. The room left above is for what the AAC encoder adds back.
+pub const CEILING: f64 = 0.89
+/// How much of its gain a limiter gets back with each block.
+const RELEASE: f64 = 0.04
+
+/// The tracks that are heard.
+pub fn Project.sounds(p: Project) -> Vec<Track> {
+    [t.clone() for t in p.tracks if t.enabled && !(t.kind is .Camera)]
+}
+
+/// Where the first sample of `t` falls, in samples from the start of a video that begins at `from`.
+/// Negative when the track started before.
+pub fn Track.shift(t: Track, from: f64) -> i64 { std.f64.round((t.offset - from) * MIX_RATE.to_f64()).to_i64() }
+
+/// Keeps a mix under `CEILING`: it turns down ahead of a peak and comes back slowly.
+pub struct Limiter { pub gain: f64 = 1.0 }
+
+fn headroom(peak: f64) -> f64 { if peak > CEILING { CEILING / peak } else { 1.0 } }
+
+/// The gain at the start and at the end of a block whose loudest sample is `now`, followed by one whose loudest is `next`.
+/// Ramping between the two keeps every sample of the block under the ceiling.
+pub fn Limiter.block(mut l: Limiter, now: f64, next: f64) -> (f64, f64) {
+    let from = std.num.min<f64>(l.gain, headroom(now))
+    l.gain = std.num.min<f64>(std.num.min<f64>(from + RELEASE, headroom(now)), headroom(next))
+    (from, l.gain)
+}

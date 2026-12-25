@@ -23,6 +23,10 @@ struct Film {
     frames: u64
     dropped: u64
     failed: u64
+    /// Where the holds are.
+    gate: u64
+    /// The newest picture of a hold that is still on, or that nothing has replaced since.
+    pending: u64
 }
 
 /// Written by the pointer queue.
@@ -45,6 +49,7 @@ struct Trail {
     top: f64
     w: f64
     h: f64
+    gate: u64
 }
 
 @derive(Copy) @repr(C)
@@ -65,6 +70,7 @@ pub struct Recorder {
     priv pointer_q: Obj
     priv film: std.ffi.MutPtr<Film>
     priv trail: std.ffi.MutPtr<Trail>
+    priv booth: Booth
     pub dir: str
     pub name: str
     pub w: u64
@@ -73,38 +79,79 @@ pub struct Recorder {
     pub started_ns: i64
 }
 
+/// Adds a frame to the movie at `at`, on the recording's clock.
+fn Film.put(mut film: Film, sample: Obj, at: i64) needs { Mac, Audio, std.Unsafe } {
+    let pts = Mac.sample_pts(sample)
+    let moved = at != pts.to_ns()
+    if film.first_ns == 0 {
+        Mac.writer_open(Obj { raw: film.writer }, if moved { CMTime.ns(at) } else { pts })
+        film.first_ns = at
+    } else if at <= film.last_ns {
+        return
+    }
+    let input = Obj { raw: film.input }
+    if !Mac.input_ready(input) {
+        film.dropped += 1
+        return
+    }
+    let frame = sample
+    if moved {
+        let timing = Timing { duration: CMTime.ns(0), at: CMTime.ns(0), decode: CMTime.ns(0) }
+        let _ = Audio.timing_of(sample, 0, mut timing)
+        timing.at = CMTime.ns(at)
+        let out: u64 = 0
+        if Audio.retimed(.None, sample, 1, timing, mut out) != 0 { film.failed = 1; return }
+        frame = Obj { raw: out }
+    }
+    if Mac.input_append(input, frame) {
+        film.frames += 1
+        film.last_ns = at
+        film.pace.show(at)
+    } else {
+        film.failed = 1
+    }
+    if moved { Mac.release(frame) }
+}
+
+/// Puts the picture that a hold ended on into the movie, when `shown`, and lets go of it.
+fn Film.settle(mut film: Film, at: i64, shown: bool) needs { Mac, Audio, std.Unsafe } {
+    if film.pending == 0 { return }
+    let pending = Obj { raw: film.pending }
+    if shown { film.put(pending, at) }
+    Mac.release(pending)
+    film.pending = 0
+}
+
 @target(os: "macos")
 @c_fn("bloodcast_on_sample")
 pub fn on_sample(this: Obj, _cmd: Sel, _stream: Obj, sample: Obj, kind: i64) {
-    provide { std.Unsafe, Mac } {
-        if kind != 0 { return }
+    provide { std.Unsafe, Mac, Audio } {
         let at: u64 = 0
+        let _ = Mac.ivar_get(this, c"desk", mut at)
+        if at != 0 {
+            pooled() { keep_sound(at, sample, kind) }
+            return
+        }
+        if kind != 0 { return }
         let _ = Mac.ivar_get(this, c"film", mut at)
         let cell = std.ffi.MutPtr.from_raw<Film>(at)
         let film = cell.read()
         if film.failed != 0 { return }
-        let pts = Mac.sample_pts(sample)
+        let (t, held) = holds_at(film.gate).place(Mac.sample_pts(sample).to_ns())
         let moving = Mac.sample_image(sample) is .Some(_)
-        film.dropped += film.pace.lost(pts.to_ns(), moving)
-        if !moving {
-            film.pace.rest(pts.to_ns())
+        if held {
+            film.pace.hold()
+            if moving {
+                film.settle(t, false)
+                film.pending = Mac.retain(sample).raw
+            }
             cell.write(film)
             return
         }
-        if film.first_ns == 0 {
-            Mac.writer_open(Obj { raw: film.writer }, pts)
-            film.first_ns = pts.to_ns()
-        }
-        let input = Obj { raw: film.input }
-        if !Mac.input_ready(input) {
-            film.dropped += 1
-        } else if Mac.input_append(input, sample) {
-            film.frames += 1
-            film.last_ns = pts.to_ns()
-            film.pace.show(film.last_ns)
-        } else {
-            film.failed = 1
-        }
+        // Nothing new after a hold: the screen is as the hold left it.
+        film.settle(t, !moving)
+        film.dropped += film.pace.lost(t, moving)
+        if moving { film.put(sample, t) } else { film.pace.rest(t) }
         cell.write(film)
     }
 }
@@ -200,7 +247,14 @@ pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
         let e = Mac.event_new(.None) ?? return
         let p = Mac.event_point(e)
         Mac.release(e)
-        let t = now_ns()
+        // The system's own press counter catches clicks shorter than one poll.
+        let presses = (Mac.event_count(0, 1) + Mac.event_count(0, 3)).to_u64()
+        let (t, held) = holds_at(trail.gate).place(now_ns())
+        if held {
+            trail.seen = presses
+            cell.write(trail)
+            return
+        }
         if trail.window != 0 && trail.ticks % 6 == 0 {
             pooled() {
                 if window_bounds(trail.window.to_u32()) is .Some(r) {
@@ -229,8 +283,6 @@ pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
             trail.x = x
             trail.y = y
         }
-        // The system's own press counter catches clicks shorter than one poll.
-        let presses = (Mac.event_count(0, 1) + Mac.event_count(0, 3)).to_u64()
         if presses != trail.seen {
             if trail.click_count < MAX_CLICKS && x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 {
                 std.ffi.MutPtr.from_raw<Mark>(trail.clicks).write_at(trail.click_count, Mark { t, x, y })
@@ -327,6 +379,7 @@ fn output_class() -> Class needs { Mac } {
     if Mac.class_named(c"BloodcastOutput") is .Some(c) { return c }
     let c = Mac.class_pair(Mac.NSObject(), c"BloodcastOutput", 0)
     let _ = Mac.class_ivar(c, c"film", 8, 3, c"^v")
+    let _ = Mac.class_ivar(c, c"desk", 8, 3, c"^v")
     let _ = Mac.sample_method(c, Mac.sel(c"stream:didOutputSampleBuffer:ofType:"), Mac.on_sample_ptr(), c"v@:@@q")
     Mac.class_register(c)
     c
@@ -347,8 +400,8 @@ fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, ob
     if cell.read() != 0 { fail fault(doing, .Some(Obj { raw: cell.read() })) }
 }
 
-/// Starts recording `source` into the existing folder `dir`.
-pub fn Recorder.start(source: bloodcast.Source, dir: str, _inputs: bloodcast.Inputs) -> Recorder needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+/// Starts recording `source`, and the sound that `inputs` asks for, into the existing folder `dir`.
+pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let content = shareable()?
@@ -420,8 +473,11 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, _inputs: bloodcast.Inp
     Mac.writer_add(writer, input)
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
 
+    // Started first, so that the sound covers the picture from its first frame.
+    let booth = Booth.open(content, inputs, dir)
+    errdefer { let _ = booth.close(0) }
     let film = std.ffi.MutPtr.from_raw<Film>(Mac.calloc(1, std.mem.size_of<Film>()))
-    film.write(Film { pace: bloodcast.Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0 })
+    film.write(Film { pace: bloodcast.Pace { mute: if source.kind is .Window { 1 } else { 0 } }, writer: writer.raw, input: Mac.retain(input).raw, first_ns: 0, last_ns: 0, frames: 0, dropped: 0, failed: 0, gate: booth.gate(), pending: 0 })
     let output = Mac.new(output_class())
     let _ = Mac.ivar_set(output, c"film", film.raw())
     let frames_q = Mac.queue_new(c"bloodcast.frames", .None)
@@ -436,7 +492,7 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, _inputs: bloodcast.Inp
         shapes: Mac.calloc(MAX_SHAPES, std.mem.size_of<Picture>()), shape_count: 0
         seen: (Mac.event_count(0, 1) + Mac.event_count(0, 3)).to_u64(), ticks: 0
         window: if source.kind is .Window { source.id.to_u64() } else { 0 }
-        x: 0.0, y: 0.0, left: bounds.origin.x, top: bounds.origin.y, w: bounds.size.width, h: bounds.size.height
+        x: 0.0, y: 0.0, left: bounds.origin.x, top: bounds.origin.y, w: bounds.size.width, h: bounds.size.height, gate: booth.gate()
     })
     let pointer_q = Mac.queue_new(c"bloodcast.pointer", .None)
     let timer = Mac.source_new(std.ffi.Ptr.from_raw<u8>(Mac.dlsym(-2, c"_dispatch_source_type_timer")), 0, 0, pointer_q)
@@ -447,7 +503,7 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, _inputs: bloodcast.Inp
     stream_call("could not start recording", stream, true)?
     Mac.source_resume(timer)
     Recorder {
-        stream, output, timer, frames_q, pointer_q, film, trail, dir: dir.clone(), name: source.name.clone(), w, h
+        stream, output, timer, frames_q, pointer_q, film, trail, booth, dir: dir.clone(), name: source.name.clone(), w, h
         scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
     }
 }
@@ -487,17 +543,24 @@ fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<bloodcast.Cursor>, Ve
     (cursors, changes)
 }
 
-/// Stops recording and finishes the movie.
-pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+/// Seconds recorded so far: held time does not count.
+pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth.holds().place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0 }
+
+/// Stops recording and finishes the movie and the sound.
+pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, Audio, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
-    let end = now_ns()
+    let now = now_ns()
     Mac.source_cancel(r.timer)
     drain(r.pointer_q, std.ffi.Ptr.from_raw<u8>(r.trail.raw()))
     let stopped = try stream_call("could not stop recording", r.stream, false)
     drain(r.frames_q, std.ffi.Ptr.from_raw<u8>(r.film.raw()))
     let film = r.film.read()
     let trail = r.trail.read()
+    let holds = r.booth.holds()
+    let end = holds.place(now).0
+    if holds.resumed() is .Some(at) { film.settle(at, true) } else { film.settle(0, false) }
+    let tracks = r.booth.close(film.first_ns)
     defer {
         Mac.free(trail.points)
         Mac.free(trail.clicks)
@@ -533,7 +596,7 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
         samples: marks(trail.points, trail.count, film.first_ns, duration)
         clicks: marks(trail.clicks, trail.click_count, film.first_ns, duration)
         cursors, looks
-    }, stop, [])
+    }, stop, tracks)
 }
 
 /// Completes `writer`, waiting for its file to be whole.

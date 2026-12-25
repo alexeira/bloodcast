@@ -29,19 +29,34 @@ pub struct Player {
     priv wanted: Option<f64> = .None
     priv at: f64 = 0.0
     pub playing: bool = false
+    priv dir: str = ""
+    priv item: Obj = NONE
+    /// Where each sound track plays, and the file it came from.
+    priv lanes: Vec<Obj> = []
+    priv files: Vec<str> = []
 }
 
 /// No recording yet.
 pub fn Player.none() -> Player { Player {} }
 
-pub fn Player.open(dir: str) -> Player needs { Mac, Reel, std.Unsafe } {
-    let item = Reel.item_new(Reel.AVPlayerItem(), file_url("$dir/${bloodcast.MOVIE}"))
+pub fn Player.open(dir: str) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+    let sounds = saved_sounds(dir)
+    let lanes: Vec<Obj> = []
+    let item = NONE
+    if sounds.is_empty() {
+        item = Reel.item_new(Reel.AVPlayerItem(), file_url("$dir/${bloodcast.MOVIE}"))
+    } else {
+        let (whole, found) = composed(dir, sounds)
+        lanes = found
+        item = Mixer.item_of(Reel.AVPlayerItem(), whole)
+        set_volumes(item, lanes, [t.file.clone() for t in sounds], sounds)
+    }
     let output = Reel.output_init(Mac.alloc(Reel.AVPlayerItemVideoOutput()), planar())
     Reel.item_output(item, output)
     let player = Mac.retain(Reel.player_new(Reel.AVPlayer(), item))
     Reel.may_wait(player, false)
     Reel.at_end(player, 1)
-    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)) }
+    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds] }
 }
 
 pub fn Player.close(p: Player) needs { Mac, Reel } {
@@ -52,9 +67,11 @@ pub fn Player.close(p: Player) needs { Mac, Reel } {
     if p.frame != NONE { Mac.release(p.frame) }
 }
 
-pub fn Player.set_playing(mut p: Player, on: bool) needs { Reel } {
+pub fn Player.set_playing(mut p: Player, on: bool) needs { Mac, Mixer, Reel } {
     if on == p.playing || p.player == NONE { return }
     p.playing = on
+    // What was changed about the tracks since is heard from here on.
+    if on && !p.lanes.is_empty() { set_volumes(p.item, p.lanes, p.files, saved_sounds(p.dir)) }
     if on { Reel.play(p.player) } else {
         Reel.pause(p.player)
         p.at = Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0

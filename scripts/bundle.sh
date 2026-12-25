@@ -40,6 +40,7 @@ set_plist CFBundleVersion string "$build_that_refreshes_the_icon_cache"
 set_plist LSMinimumSystemVersion string "$oldest_macos.0"
 set_plist NSHighResolutionCapable bool true
 set_plist NSScreenCaptureUsageDescription string "Bloodcast records the screen or window you choose. Recordings stay on this Mac."
+set_plist NSMicrophoneUsageDescription string "Bloodcast records the microphone you choose, to put your voice in the video. It stays on this Mac."
 if [ -n "$update_feed_only_in_official_builds" ]; then
   set_plist BloodcastFeed string "$update_feed_only_in_official_builds"
 fi
