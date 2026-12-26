@@ -1,0 +1,341 @@
+/// Downloads a speech model on a thread of its own with WinHTTP, with no cookie nor anything of the user, and
+/// follows no redirect by itself. What to ask and when stands in `src/models.blood`.
+namespace bloodcast.win
+
+const BUFFER: u64 = 262_144
+const NEVER_REDIRECT: u32 = 0
+const CUSTOM_HEADER: u32 = 65535
+const FOR_READING: u32 = 0x8000_0000
+const FOR_WRITING: u32 = 0x4000_0000
+const SHARED_WITH_ALL: u32 = 7
+const SHARED_WITH_READERS: u32 = 1
+const MADE_ANEW: u32 = 2
+const ONLY_EXISTING: u32 = 3
+const EXISTING_OR_NEW: u32 = 4
+const ORDINARY_FILE: u32 = 0x80
+const REPLACING: u32 = 1
+const FROM_START: u32 = 0
+const FROM_END: u32 = 2
+
+@target(os: "windows")
+pub shareable extern service Depot {
+    fn header_words(request: u64, what: u32, name: u64, out: u64, mut length: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn free_space(path: u64, mut available: u64, total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn end_file(file: u64) -> i32 = "SetEndOfFile";
+    fn hash_new(algorithm: u64, mut hash: u64, object: u64, object_length: u32, secret: u64, secret_length: u32, flags: u32) -> i32 = "BCryptCreateHash";
+    fn hash_more(hash: u64, data: u64, length: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn hash_end(hash: u64, out: u64, length: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn hash_gone(hash: u64) -> i32 = "BCryptDestroyHash";
+    @c_symbol("bloodcast_win_fetch") fn on_fetch() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+/// An open file, or 0.
+fn model_handle(path: str, access: u32, share: u32, disposition: u32) -> u64 needs { Kernel } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let file = Kernel.create_file(name, access, share, 0, disposition, ORDINARY_FILE, 0)
+    if file == std.u64.MAX { 0 } else { file }
+}
+
+fn size_of_file(path: str) -> bloodcast.FetchReply needs { Kernel } {
+    let file = model_handle(path, FOR_READING, SHARED_WITH_ALL, ONLY_EXISTING)
+    if file == 0 { return .No }
+    defer { let _ = Kernel.close(file) }
+    let size: i64 = 0
+    if Kernel.seek_file(file, 0, mut size, FROM_END) == 0 { return .No }
+    .Number(size.to_u64())
+}
+
+fn words_of_file(path: str) -> bloodcast.FetchReply needs { Kernel, std.Unsafe } {
+    let bytes = small_file(path, 256) ?? return .No
+    .Words(std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .No })
+}
+
+fn write_words(path: str, words: str) -> bool needs { Kernel } {
+    let file = model_handle(path, FOR_WRITING, SHARED_WITH_READERS, MADE_ANEW)
+    if file == 0 { return false }
+    defer { let _ = Kernel.close(file) }
+    let written: u32 = 0
+    Kernel.write_file(file, std.bytes.of_str(words).view_of(), words.len().to_u32(), mut written, 0) != 0 && written.to_u64() == words.len()
+}
+
+fn make_folders(path: str) -> bool needs { Files, Kernel } {
+    make_parents(path, "file")
+    let _ = make_folder(path)
+    is_folder(path)
+}
+
+/// Keeps at it for two seconds, as antivirus programs hold new files.
+fn move_over(from: str, to: str) -> bool needs { Files, Kernel } {
+    let a = wide(from)
+    defer Kernel.free(a)
+    let b = wide(to)
+    defer Kernel.free(b)
+    for _ in 0..8u64 {
+        if Files.move_entry(a, b, REPLACING) != 0 { return true }
+        if Files.attributes(a) == NO_ATTRIBUTES { return false }
+        Kernel.sleep(250)
+    }
+    false
+}
+
+fn free_bytes(dir: str) -> bloodcast.FetchReply needs { Kernel, Depot } {
+    let name = wide(dir)
+    defer Kernel.free(name)
+    let available: u64 = 0
+    if Depot.free_space(name, mut available, 0, 0) == 0 { return .No }
+    .Number(available)
+}
+
+fn sha256_of(path: str, stopped: () -> bool) -> bloodcast.FetchReply needs { Kernel, Depot, Crypt, std.Unsafe } {
+    let file = model_handle(path, FOR_READING, SHARED_WITH_ALL, ONLY_EXISTING)
+    if file == 0 { return .No }
+    defer { let _ = Kernel.close(file) }
+    let sha256_algorithm: u64 = 0x41
+    let hash: u64 = 0
+    if Depot.hash_new(sha256_algorithm, mut hash, 0, 0, 0, 0, 0) != 0 { return .No }
+    defer { let _ = Depot.hash_gone(hash) }
+    let buffer = block(BUFFER)
+    defer Kernel.free(buffer)
+    loop {
+        if stopped() { return .No }
+        let got: u32 = 0
+        if Kernel.read_file(file, buffer, BUFFER.to_u32(), mut got, 0) == 0 { return .No }
+        if got == 0 { break }
+        if Depot.hash_more(hash, buffer, got, 0) != 0 { return .No }
+    }
+    let out = block(32)
+    defer Kernel.free(out)
+    if Depot.hash_end(hash, out, 32, 0) != 0 { return .No }
+    .Words(to_hex([peek8(out + i) for i in 0..32u64]))
+}
+
+/// What a step on the disk does, on any thread.
+pub fn model_disk(step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Files, Kernel, Depot, std.Unsafe } {
+    match step {
+        .Size(path) => size_of_file(path)
+        .Read(path) => words_of_file(path)
+        .Write(path, words) => if write_words(path, words) { .Yes } else { .No }
+        .Folder(path) => if make_folders(path) { .Yes } else { .No }
+        .Free(dir) => free_bytes(dir)
+        .Move(from, to) => if move_over(from, to) { .Yes } else { .No }
+        .Erase(path) => {
+            let name = wide(path)
+            defer Kernel.free(name)
+            if Kernel.delete_file(name) != 0 { .Yes } else { .No }
+        }
+        _ => .No
+    }
+}
+
+pub fn models_dir() -> str needs { Kernel, std.Unsafe } {
+    let data = environment("LOCALAPPDATA").replace("\\", "/")
+    "${if data.is_empty() { "." } else { data.clone() }}/Bloodcast/models"
+}
+
+/// The catalog a test names in `BLOODCAST_MODELS`.
+pub fn models_override() -> Option<str> needs { Kernel, std.Unsafe } {
+    let path = environment("BLOODCAST_MODELS")
+    if path.is_empty() { return .None }
+    let bytes = small_file(path, 65536) ?? return .Some("")
+    .Some(std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => "" })
+}
+
+/// The connection and the file of one download.
+struct Haul { session: u64, connection: u64 = 0, request: u64 = 0, file: u64 = 0, chunk: Vec<u8> }
+
+fn hang_up(mut h: Haul) needs { Web } {
+    if h.request != 0 { let _ = Web.close_web(h.request) }
+    if h.connection != 0 { let _ = Web.close_web(h.connection) }
+    h.request = 0
+    h.connection = 0
+}
+
+fn header_of(request: u64, name: str) -> str needs { Kernel, Depot, std.Unsafe } {
+    let wanted = wide(name)
+    defer Kernel.free(wanted)
+    let out = block(4096)
+    defer Kernel.free(out)
+    let length: u32 = 4094
+    if Depot.header_words(request, CUSTOM_HEADER, wanted, out, mut length, 0) == 0 { return "" }
+    long_text(out)
+}
+
+/// A redirect's address is longer than `utf8_of` reads.
+fn long_text(at: u64) -> str needs { Kernel, std.Unsafe } {
+    let out: Vec<u8> = [0u8 for _ in 0..4096u64]
+    let length = Kernel.to_utf8(65001, 0, at, -1, mut out.items.slice_mut(0, 4096), 4096, 0, 0)
+    if length <= 1 { return "" }
+    std.text.from_utf8_slice(out.view_of()[0..length.to_u64() - 1]) catch { std.Malformed { .. } => "" }
+}
+
+fn ask(mut h: Haul, url: str, from: u64) -> bloodcast.FetchReply needs { Web, Kernel, Depot, std.Unsafe } {
+    hang_up(mut h)
+    let at = bloodcast.parse_link(url) ?? return .No
+    if h.session == 0 { return .No }
+    let host = wide(at.host)
+    defer Kernel.free(host)
+    let path = wide(at.path)
+    defer Kernel.free(path)
+    let verb = wide("GET")
+    defer Kernel.free(verb)
+    h.connection = Web.connection(h.session, host, at.port.to_u16(), 0)
+    if h.connection == 0 { return .No }
+    h.request = Web.request(h.connection, verb, path, 0, 0, 0, if at.secure { SECURE } else { 0 })
+    if h.request == 0 { return .No }
+    let off = COOKIES_AND_AUTHENTICATION
+    if Web.set_option(h.request, DISABLE_FEATURE, mut off, 4) == 0 { return .No }
+    let headers = wide(if from > 0 { "Range: bytes=$from-\r\nAccept-Encoding: identity" } else { "Accept-Encoding: identity" })
+    defer Kernel.free(headers)
+    let up_to_the_nul: u32 = 0xFFFF_FFFF
+    if Web.send(h.request, headers, up_to_the_nul, 0, 0, 0, 0) == 0 || Web.receive(h.request, 0) == 0 { return .No }
+    let status: u32 = 0
+    let length: u32 = 4
+    if Web.header(h.request, STATUS_AS_NUMBER, 0, mut status, mut length, 0) == 0 { return .No }
+    .Head {
+        status: status.to_u64()
+        range: header_of(h.request, "Content-Range")
+        length: header_of(h.request, "Content-Length")
+        location: header_of(h.request, "Location")
+    }
+}
+
+fn pull(mut h: Haul) -> bloodcast.FetchReply needs { Web, Kernel } {
+    if h.request == 0 || h.file == 0 { return .No }
+    let got: u32 = 0
+    if Web.read(h.request, mut h.chunk.items.slice_mut(0, BUFFER), BUFFER.to_u32(), mut got) == 0 { return .No }
+    if got == 0 { return .Number(0) }
+    let written: u32 = 0
+    if Kernel.write_file(h.file, h.chunk.view_of()[0..got.to_u64()], got, mut written, 0) == 0 || written != got { return .No }
+    .Number(got.to_u64())
+}
+
+/// Opens `path` to write at its end. Windows lets no other process write it meanwhile.
+fn open_to_grow(mut h: Haul, path: str) -> bool needs { Kernel } {
+    let file = model_handle(path, FOR_WRITING, SHARED_WITH_READERS, EXISTING_OR_NEW)
+    if file == 0 { return false }
+    let end: i64 = 0
+    if Kernel.seek_file(file, 0, mut end, FROM_END) == 0 {
+        let _ = Kernel.close(file)
+        return false
+    }
+    h.file = file
+    true
+}
+
+/// `got`, `checking` and the report are written by the thread, `stop` by the interface. The report is read only
+/// after the thread has ended.
+@derive(Copy) @repr(C)
+struct FetchDesk { order: u64, order_len: u64, report: u64, report_len: u64, got: u64, checking: u64, stop: u64 }
+
+@derive(std.Json)
+struct FetchOrder { model: bloodcast.SpeechModel, dir: str }
+
+pub struct Fetcher { priv desk: u64, priv thread: u64 }
+
+/// The places of a `FetchDesk`'s words, written alone so that neither thread undoes the other.
+const REPORT: u64 = 16
+const REPORT_LENGTH: u64 = 24
+const GOT: u64 = 32
+const CHECKING: u64 = 40
+const STOP: u64 = 48
+
+fn step_of(mut h: Haul, at: u64, step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Web, Crypt, Files, Kernel, Depot, std.Unsafe } {
+    match step {
+        .Open(path) => if open_to_grow(mut h, path) { .Yes } else { .No }
+        .Empty => {
+            let start: i64 = 0
+            if h.file != 0 && Kernel.seek_file(h.file, 0, mut start, FROM_START) != 0 { let _ = Depot.end_file(h.file) }
+            .Yes
+        }
+        .Shut => {
+            hang_up(mut h)
+            if h.file != 0 { let _ = Kernel.close(h.file) }
+            h.file = 0
+            .Yes
+        }
+        .Ask { url, from } => ask(mut h, url, from)
+        .Pull => pull(mut h)
+        .Hash(path) => sha256_of(path, { => peek64(at + STOP) != 0 })
+        .Stopped => if peek64(at + STOP) != 0 { .Yes } else { .No }
+        .Pause => {
+            for _ in 0..20u64 {
+                if peek64(at + STOP) != 0 { break }
+                Kernel.sleep(50)
+            }
+            .Yes
+        }
+        .Got(n) => {
+            poke64(at + GOT, n)
+            .Yes
+        }
+        .Checking => {
+            poke64(at + CHECKING, 1)
+            .Yes
+        }
+        _ => model_disk(step)
+    }
+}
+
+/// A session of its own that leaves redirects to `src/models.blood` and does not wait long on a silent server.
+fn download_session() -> u64 needs { Web, Kernel } {
+    let session = open_session()
+    if session == 0 { return 0 }
+    let never = NEVER_REDIRECT
+    let kept_to = Web.set_option(session, REDIRECT_POLICY, mut never, 4) != 0 && Web.time_limits(session, 10_000, 10_000, 15_000, 15_000) != 0
+    if !kept_to {
+        let _ = Web.close_web(session)
+        return 0
+    }
+    session
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_fetch")
+fn fetch_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let h = Haul { session: download_session(), chunk: [0u8 for _ in 0..BUFFER] }
+            let end = try {
+                let order = std.json.decode<FetchOrder>(kept(peek64(at), peek64(at + 8)))?
+                bloodcast.fetch_model(order.model, order.dir) { step => step_of(mut h, at, step) }
+            } catch {
+                std.json.Bad { .. } => bloodcast.FetchEnd.Failed("the download could not be started")
+            }
+            if h.session != 0 { let _ = Web.close_web(h.session) }
+            let (report, report_len) = keep(std.json.encode(end))
+            poke64(at + REPORT, report)
+            poke64(at + REPORT_LENGTH, report_len)
+        }
+    }
+    0
+}
+
+pub fn Fetcher.start(model: bloodcast.SpeechModel, dir: str) -> Fetcher needs { Kernel, Depot, std.Unsafe } {
+    let (order, order_len) = keep(std.json.encode(FetchOrder { model: model.clone(), dir: dir.clone() }))
+    let desk = block(std.mem.size_of<FetchDesk>())
+    std.ffi.MutPtr.from_raw<FetchDesk>(desk).write(FetchDesk { order, order_len, report: 0, report_len: 0, got: 0, checking: 0, stop: 0 })
+    let id: u32 = 0
+    Fetcher { desk, thread: Kernel.create_thread(0, 0, Depot.on_fetch(), desk, 0, mut id) }
+}
+
+/// Once it gives an end the download is over and freed.
+pub fn Fetcher.look(f: Fetcher) -> bloodcast.FetchLook needs { Kernel, std.Unsafe } {
+    if f.thread != 0 && Kernel.wait(f.thread, 0) != 0 {
+        return bloodcast.FetchLook { got: peek64(f.desk + GOT), checking: peek64(f.desk + CHECKING) != 0, end: .None }
+    }
+    let d = std.ffi.MutPtr.from_raw<FetchDesk>(f.desk).read()
+    let words = if d.report == 0 { "" } else { kept(d.report, d.report_len) }
+    let end = std.json.decode<bloodcast.FetchEnd>(words) catch { _ => bloodcast.FetchEnd.Failed("the download was lost") }
+    if f.thread != 0 { let _ = Kernel.close(f.thread) }
+    Kernel.free(d.order)
+    Kernel.free(d.report)
+    Kernel.free(f.desk)
+    bloodcast.FetchLook { got: d.got, checking: false, end: .Some(end) }
+}
+
+pub fn Fetcher.stop(f: Fetcher) needs { std.Unsafe } {
+    poke64(f.desk + STOP, 1)
+}
+
+pub fn nap(milliseconds: u32) needs { Kernel } { Kernel.sleep(milliseconds) }

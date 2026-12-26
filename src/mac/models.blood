@@ -1,0 +1,385 @@
+/// Downloads a speech model on a thread of its own with CFNetwork, which sends no cookie, name or language of
+/// the user and follows no redirect by itself. What to ask and when stands in `src/models.blood`.
+namespace bloodcast.mac
+
+const BUFFER: u64 = 262_144
+/// Silence this long ends a request.
+const STALLED_NS: i64 = 30_000_000_000
+const STREAM_AT_END: i64 = 5
+const STREAM_FAILED: i64 = 7
+const LOCK_WITHOUT_WAITING: i32 = 2 | 4
+
+@target(os: "macos")
+pub extern service Depot {
+    fn request_new(allocator: u64, method: Obj, url: Obj, version: Obj) -> Obj = "CFHTTPMessageCreateRequest"
+    fn request_header(message: Obj, name: Obj, value: Obj) = "CFHTTPMessageSetHeaderFieldValue"
+    fn response_status(message: Obj) -> i64 = "CFHTTPMessageGetResponseStatusCode"
+    fn response_header(message: Obj, name: Obj) -> Option<Obj> = "CFHTTPMessageCopyHeaderFieldValue"
+    fn stream_new(allocator: u64, request: Obj) -> Obj = "CFReadStreamCreateForHTTPRequest"
+    fn system_proxies() -> Option<Obj> = "CFNetworkCopySystemProxySettings"
+    fn stream_set(stream: Obj, key: Obj, value: Obj) -> bool = "CFReadStreamSetProperty"
+    fn stream_get(stream: Obj, key: Obj) -> Option<Obj> = "CFReadStreamCopyProperty"
+    fn this_run_loop() -> Obj = "CFRunLoopGetCurrent"
+    fn stream_schedule(stream: Obj, run_loop: Obj, mode: Obj) = "CFReadStreamScheduleWithRunLoop"
+    fn stream_open(stream: Obj) -> bool = "CFReadStreamOpen"
+    fn stream_has_bytes(stream: Obj) -> bool = "CFReadStreamHasBytesAvailable"
+    fn stream_status(stream: Obj) -> i64 = "CFReadStreamGetStatus"
+    fn stream_read(stream: Obj, into: u64, room: i64) -> i64 = "CFReadStreamRead"
+    fn stream_close(stream: Obj) = "CFReadStreamClose"
+
+    fn file_open(path: std.ffi.CStr, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn file_read(into: u64, size: u64, count: u64, file: u64) -> u64 = "fread"
+    fn file_write(from: u64, size: u64, count: u64, file: u64) -> u64 = "fwrite"
+    fn file_seek(file: u64, offset: i64, whence: i32) -> i32 = "fseeko"
+    fn file_position(file: u64) -> i64 = "ftello"
+    fn file_flush(file: u64) -> i32 = "fflush"
+    fn file_close(file: u64) -> i32 = "fclose"
+    fn file_number(file: u64) -> i32 = "fileno"
+    fn file_lock(number: i32, how: i32) -> i32 = "flock"
+    fn file_cut(number: i32, length: i64) -> i32 = "ftruncate"
+    fn file_move(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
+    fn file_erase(path: std.ffi.CStr) -> i32 = "unlink"
+    fn folder_new(path: std.ffi.CStr, mode: u16) -> i32 = "mkdir"
+    fn volume(path: std.ffi.CStr, into: u64) -> i32 = "statvfs"
+    fn variable(name: std.ffi.CStr) -> u64 = "getenv"
+
+    fn hash_begin(state: u64) -> i32 = "CC_SHA256_Init"
+    fn hash_more(state: u64, data: u64, length: u32) -> i32 = "CC_SHA256_Update"
+    fn hash_end(out: u64, state: u64) -> i32 = "CC_SHA256_Final"
+
+    @c_symbol("bloodcast_on_fetch") fn on_fetch_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+}
+
+fn environment_value(name: std.ffi.CStr) -> str needs { Depot, std.Unsafe } {
+    let at = Depot.variable(name)
+    if at == 0 { return "" }
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..4096u64 {
+        let b = p.read_at(i)
+        if b == 0 { break }
+        bytes.push_byte(b)
+    }
+    bytes.to_str() ?? ""
+}
+
+fn path_of(path: str, use_it: std.ffi.CStr -> i64) -> i64 {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }
+        use_it(c)
+    }
+}
+
+fn open_file(path: str, mode: std.ffi.CStr) -> u64 needs { Depot } {
+    path_of(path) { c => Depot.file_open(c, mode).to_i64() }.to_u64()
+}
+
+fn size_of_file(path: str) -> bloodcast.FetchReply needs { Depot } {
+    let file = open_file(path, c"rb")
+    if file == 0 { return .No }
+    defer { let _ = Depot.file_close(file) }
+    if Depot.file_seek(file, 0, 2) != 0 { return .No }
+    let size = Depot.file_position(file)
+    if size < 0 { .No } else { .Number(size.to_u64()) }
+}
+
+fn words_of_file(path: str) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    let file = open_file(path, c"rb")
+    if file == 0 { return .No }
+    defer { let _ = Depot.file_close(file) }
+    let at = Mac.calloc(1, 256)
+    defer Mac.free(at)
+    let got = Depot.file_read(at, 1, 256, file)
+    .Words(kept(at, got))
+}
+
+fn write_words(path: str, words: str) -> bool needs { Mac, Depot, std.Unsafe } {
+    let file = open_file(path, c"wb")
+    if file == 0 { return false }
+    let (at, length) = keep(words)
+    defer Mac.free(at)
+    let written = Depot.file_write(at, 1, length, file)
+    Depot.file_close(file) == 0 && written == length
+}
+
+fn make_folders(path: str) -> bool needs { Depot } {
+    let parts = path.split("/")
+    let at = ""
+    let last: i64 = 0
+    for i in 0..parts.len() {
+        if i > 0 { at.push("/") }
+        at.push(parts[i])
+        if !parts[i].is_empty() { last = path_of(at) { c => Depot.folder_new(c, 493).to_i64() } }
+    }
+    // It is there already or it was made just now; what cannot be made shows as the file is opened.
+    last == 0 || path_of(path) { c => Depot.file_open(c, c"r").to_i64() } != 0
+}
+
+fn free_bytes(dir: str) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    let at = Mac.calloc(1, 64)
+    defer Mac.free(at)
+    let answered = path_of(dir) { c => Depot.volume(c, at).to_i64() }
+    if answered != 0 { return .No }
+    let block_size = std.ffi.MutPtr.from_raw<u64>(at + 8).read()
+    let available = std.ffi.MutPtr.from_raw<u32>(at + 24).read()
+    .Number(block_size * available.to_u64())
+}
+
+fn sha256_of(path: str, stopped: () -> bool) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    let file = open_file(path, c"rb")
+    if file == 0 { return .No }
+    defer { let _ = Depot.file_close(file) }
+    let state = Mac.calloc(1, 128)
+    defer Mac.free(state)
+    let out = Mac.calloc(1, 32)
+    defer Mac.free(out)
+    let buffer = Mac.calloc(1, BUFFER)
+    defer Mac.free(buffer)
+    let _ = Depot.hash_begin(state)
+    loop {
+        if stopped() { return .No }
+        let got = Depot.file_read(buffer, 1, BUFFER, file)
+        if got == 0 { break }
+        let _ = Depot.hash_more(state, buffer, got.to_u32())
+    }
+    let _ = Depot.hash_end(out, state)
+    let digits = "0123456789abcdef"
+    let p = std.ffi.MutPtr.from_raw<u8>(out)
+    let words = ""
+    for i in 0..32u64 {
+        let b = p.read_at(i).to_u64()
+        words.push(digits[b / 16..b / 16 + 1])
+        words.push(digits[b % 16..b % 16 + 1])
+    }
+    .Words(words)
+}
+
+/// What a step on the disk does, on any thread.
+pub fn model_disk(step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    match step {
+        .Size(path) => size_of_file(path)
+        .Read(path) => words_of_file(path)
+        .Write(path, words) => if write_words(path, words) { .Yes } else { .No }
+        .Folder(path) => if make_folders(path) { .Yes } else { .No }
+        .Free(dir) => free_bytes(dir)
+        .Move(from, to) => {
+            let done = provide { std.mem.Arena } {
+                let a = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => c"" }
+                let b = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => c"" }
+                Depot.file_move(a, b) == 0
+            }
+            if done { .Yes } else { .No }
+        }
+        .Erase(path) => {
+            let answered = path_of(path) { c => Depot.file_erase(c).to_i64() }
+            if answered == 0 { .Yes } else { .No }
+        }
+        _ => .No
+    }
+}
+
+pub fn models_dir() -> str needs { Depot, std.Unsafe } {
+    let home = environment_value(c"HOME")
+    let root = if home.is_empty() { "/tmp" } else { home.clone() }
+    "$root/Library/Application Support/Bloodcast/models"
+}
+
+/// The catalog a test names in `BLOODCAST_MODELS`.
+pub fn models_override() -> Option<str> needs { Mac, Depot, std.Unsafe } {
+    let path = environment_value(c"BLOODCAST_MODELS")
+    if path.is_empty() { return .None }
+    let file = open_file(path, c"rb")
+    if file == 0 { return .Some("") }
+    defer { let _ = Depot.file_close(file) }
+    let at = Mac.calloc(1, 65536)
+    defer Mac.free(at)
+    .Some(kept(at, Depot.file_read(at, 1, 65536, file)))
+}
+
+/// The connection and the file of one download.
+struct Haul { stream: u64 = 0, file: u64 = 0, buffer: u64 }
+
+fn hang_up(mut h: Haul) needs { Mac, Depot } {
+    if h.stream == 0 { return }
+    Depot.stream_close(Obj { raw: h.stream })
+    Mac.release(Obj { raw: h.stream })
+    h.stream = 0
+}
+
+/// Turns the thread's run loop until the stream has bytes or is over, the user cancels or it stalls.
+fn wait_for_stream(stream: Obj, stopped: () -> bool) -> bool needs { Mac, Depot, std.Unsafe } {
+    let began = now_ns()
+    loop {
+        if Depot.stream_has_bytes(stream) { return true }
+        let status = Depot.stream_status(stream)
+        if status == STREAM_AT_END { return true }
+        if status == STREAM_FAILED || stopped() || now_ns() - began > STALLED_NS { return false }
+        let _ = Mac.turn_loop(constant(c"kCFRunLoopDefaultMode"), 0.05, true)
+    }
+}
+
+fn header_of(response: Obj, name: str) -> str needs { Mac, Depot } {
+    let value = Depot.response_header(response, text(name)) ?? return ""
+    let words = string_of(value)
+    Mac.release(value)
+    words
+}
+
+fn ask(mut h: Haul, url: str, from: u64, stopped: () -> bool) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    hang_up(mut h)
+    pooled() {
+        let at = Mac.url(Mac.NSURL(), text(url))
+        if at.raw == 0 { return .No }
+        let request = Depot.request_new(0, text("GET"), at, constant(c"kCFHTTPVersion1_1"))
+        defer Mac.release(request)
+        Depot.request_header(request, text("User-Agent"), text("Bloodcast"))
+        Depot.request_header(request, text("Accept-Encoding"), text("identity"))
+        if from > 0 { Depot.request_header(request, text("Range"), text("bytes=$from-")) }
+        let stream = Depot.stream_new(0, request)
+        if Depot.system_proxies() is .Some(proxies) {
+            let _ = Depot.stream_set(stream, constant(c"kCFStreamPropertyHTTPProxy"), proxies)
+            Mac.release(proxies)
+        }
+        Depot.stream_schedule(stream, Depot.this_run_loop(), constant(c"kCFRunLoopDefaultMode"))
+        h.stream = stream.raw
+        if !Depot.stream_open(stream) || !wait_for_stream(stream, stopped) { return .No }
+        let response = Depot.stream_get(stream, constant(c"kCFStreamPropertyHTTPResponseHeader")) ?? return .No
+        defer Mac.release(response)
+        .Head {
+            status: Depot.response_status(response).to_u64()
+            range: header_of(response, "Content-Range")
+            length: header_of(response, "Content-Length")
+            location: header_of(response, "Location")
+        }
+    }
+}
+
+fn pull(h: Haul, stopped: () -> bool) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    if h.stream == 0 || h.file == 0 { return .No }
+    let stream = Obj { raw: h.stream }
+    if !wait_for_stream(stream, stopped) { return .No }
+    if !Depot.stream_has_bytes(stream) && Depot.stream_status(stream) == STREAM_AT_END { return .Number(0) }
+    let got = Depot.stream_read(stream, h.buffer, BUFFER.to_i64())
+    if got < 0 { return .No }
+    let n = got.to_u64()
+    if n > 0 && (Depot.file_write(h.buffer, 1, n, h.file) != n || Depot.file_flush(h.file) != 0) { return .No }
+    .Number(n)
+}
+
+/// Opens `path` to write at its end, unless another process is writing it.
+fn open_to_grow(mut h: Haul, path: str) -> bool needs { Depot } {
+    let file = open_file(path, c"ab")
+    if file == 0 { return false }
+    if Depot.file_lock(Depot.file_number(file), LOCK_WITHOUT_WAITING) != 0 {
+        let _ = Depot.file_close(file)
+        return false
+    }
+    h.file = file
+    true
+}
+
+/// `got`, `checking` and the report are written by the thread, `stop` by the interface. The report is read only
+/// after `finished` is signalled.
+@derive(Copy) @repr(C)
+struct FetchCell { order: u64, order_len: u64, report: u64, report_len: u64, got: u64, checking: u64, stop: u64, finished: u64 }
+
+@derive(std.Json)
+struct FetchOrder { model: bloodcast.SpeechModel, dir: str }
+
+pub struct Fetcher { priv cell: std.ffi.MutPtr<FetchCell>, priv finished: Obj }
+
+/// The places of `got`, `checking` and `stop` in a `FetchCell`, written alone so that neither thread undoes the other.
+const GOT: u64 = 32
+const CHECKING: u64 = 40
+const STOP: u64 = 48
+
+fn cell_word(at: u64, place: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at + place) }
+
+fn step_of(mut h: Haul, at: u64, step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Mac, Depot, std.Unsafe } {
+    let stopped_at = cell_word(at, STOP)
+    match step {
+        .Open(path) => if open_to_grow(mut h, path) { .Yes } else { .No }
+        .Empty => {
+            if h.file != 0 { let _ = Depot.file_cut(Depot.file_number(h.file), 0) }
+            .Yes
+        }
+        .Shut => {
+            hang_up(mut h)
+            if h.file != 0 { let _ = Depot.file_close(h.file) }
+            h.file = 0
+            .Yes
+        }
+        .Ask { url, from } => ask(mut h, url, from, { => stopped_at.read() != 0 })
+        .Pull => pull(h, { => stopped_at.read() != 0 })
+        .Hash(path) => sha256_of(path, { => stopped_at.read() != 0 })
+        .Stopped => if stopped_at.read() != 0 { .Yes } else { .No }
+        .Pause => {
+            for _ in 0..20u64 {
+                if stopped_at.read() != 0 { break }
+                let _ = Mac.usleep(50_000)
+            }
+            .Yes
+        }
+        .Got(n) => {
+            cell_word(at, GOT).write(n)
+            .Yes
+        }
+        .Checking => {
+            cell_word(at, CHECKING).write(1)
+            .Yes
+        }
+        _ => model_disk(step)
+    }
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_fetch")
+pub fn on_fetch(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac, Depot } {
+        let cell = std.ffi.MutPtr.from_raw<FetchCell>(ctx.raw())
+        let first = cell.read()
+        let pool = Mac.pool_push()
+        let h = Haul { buffer: Mac.calloc(1, BUFFER) }
+        let end = try {
+            let order = std.json.decode<FetchOrder>(kept(first.order, first.order_len))?
+            bloodcast.fetch_model(order.model, order.dir) { step => step_of(mut h, ctx.raw(), step) }
+        } catch {
+            std.json.Bad { .. } => bloodcast.FetchEnd.Failed("the download could not be started")
+        }
+        Mac.free(h.buffer)
+        let (report, report_len) = keep(std.json.encode(end))
+        cell_word(ctx.raw(), 16).write(report)
+        cell_word(ctx.raw(), 24).write(report_len)
+        Mac.pool_pop(pool)
+        let _ = Mac.sema_signal(Obj { raw: first.finished })
+    }
+}
+
+pub fn Fetcher.start(model: bloodcast.SpeechModel, dir: str) -> Fetcher needs { Mac, Work, Depot, std.Unsafe } {
+    let (order, order_len) = keep(std.json.encode(FetchOrder { model: model.clone(), dir: dir.clone() }))
+    let finished = Mac.sema_new(0)
+    let cell = std.ffi.MutPtr.from_raw<FetchCell>(Mac.calloc(1, std.mem.size_of<FetchCell>()))
+    cell.write(FetchCell { order, order_len, report: 0, report_len: 0, got: 0, checking: 0, stop: 0, finished: finished.raw })
+    let utility: i64 = 17
+    Work.run(Work.global_queue(utility, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Depot.on_fetch_ptr())
+    Fetcher { cell, finished }
+}
+
+/// Once it gives an end the download is over and freed.
+pub fn Fetcher.look(f: Fetcher) -> bloodcast.FetchLook needs { Mac, std.Unsafe } {
+    if Mac.sema_wait(f.finished, 0) != 0 {
+        return bloodcast.FetchLook { got: cell_word(f.cell.raw(), GOT).read(), checking: cell_word(f.cell.raw(), CHECKING).read() != 0, end: .None }
+    }
+    let c = f.cell.read()
+    let end = std.json.decode<bloodcast.FetchEnd>(kept(c.report, c.report_len)) catch { _ => bloodcast.FetchEnd.Failed("the download was lost") }
+    Mac.free(c.order)
+    Mac.free(c.report)
+    Mac.free(f.cell.raw())
+    bloodcast.FetchLook { got: c.got, checking: false, end: .Some(end) }
+}
+
+pub fn Fetcher.stop(f: Fetcher) needs { std.Unsafe } {
+    cell_word(f.cell.raw(), STOP).write(1)
+}
+
+pub fn nap(milliseconds: u32) needs { Mac } { let _ = Mac.usleep(milliseconds * 1000) }
