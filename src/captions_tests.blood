@@ -1,0 +1,188 @@
+namespace bloodcast
+
+const SOME_WORDS: [str; 12] = ["a", "so", "word,", "done.", "why?", "bloodcast", "internationalisation", "  two  words ", "", "漢", "字。", "\n"]
+
+/// Words as an engine might send them, in any order, overlapping, empty or with no usable time.
+fn any_words(mut t: std.Tape) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let at = 0.0
+    for _ in 0..t.pick(60) {
+        let start = match t.pick(12) { 0 => -1.0, 1 => 0.0, 2 => std.f64.sqrt(-1.0), _ => at + t.pick(30).to_f64() * 0.05 }
+        let end = match t.pick(10) { 0 => start - 1.0, 1 => std.f64.sqrt(-1.0), _ => start + t.pick(20).to_f64() * 0.05 }
+        if start > at { at = start + t.pick(10).to_f64() * 0.05 }
+        out.push(Word { start, end, text: SOME_WORDS[t.pick(12)].clone() })
+    }
+    out
+}
+
+test "for any words the phrases lose none, keep them in order, overlap none and hold two lines" (seed: u64, mut t: std.Tape) {
+    let said = any_words(mut t)
+    let per_line = 12 + t.pick(27)
+    let phrases = captions_from(said, per_line)
+    let got: Vec<Word> = []
+    for c in phrases {
+        assert !c.words.is_empty()
+        let letters: u64 = 0
+        for _ in c.text().chars() { letters += 1 }
+        assert c.words.len() == 1 || letters <= caption_room(per_line)
+        assert c.words.len() == 1 || c.words[c.words.len() - 1].end - c.words[0].start <= CAPTION_LONGEST
+        for w in c.words { got.push(w.clone()) }
+    }
+    assert got == clean_words(said)
+    let kept_texts = 0u64
+    for w in said { if !w.text.trim().is_empty() { kept_texts += 1 } }
+    assert got.len() == kept_texts
+    for i in 0..got.len() {
+        assert got[i].start >= 0.0 && got[i].end >= got[i].start
+        assert i == 0 || got[i - 1].end <= got[i].start
+    }
+    // On screen they are in order too, and never two at once, whatever is cut.
+    let cuts: Vec<Cut> = [Cut { start: t.pick(40).to_f64() * 0.25, end: t.pick(80).to_f64() * 0.25 }]
+    let spans = caption_spans(phrases, kept_pieces(0.0, 100.0, cuts))
+    for i in 0..spans.len() {
+        assert spans[i].to >= spans[i].from
+        assert i == 0 || spans[i - 1].to <= spans[i].from && spans[i - 1].index < spans[i].index
+    }
+}
+
+fn spoken(line: str, from: f64, each: f64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        out.push(Word { start, end: start + each * 0.9, text: parts[i].clone() })
+    }
+    out
+}
+
+fn ten_a_byte(s: str) -> f64 { s.len().to_f64() * 10.0 }
+
+/// What is on screen at `t`, or a stand-in that no check expects.
+fn shown_at(p: Project, t: f64) -> CaptionShown {
+    p.caption_at(t) ?? CaptionShown { index: 999, words: [], word: 999, style: CaptionStyle {} }
+}
+
+fn readings(phrases: Vec<Caption>) -> Vec<str> { [c.text() for c in phrases] }
+
+test "phrases break at pauses, sentences and commas" {
+    let words = spoken("Hola a todos. Hoy vamos a grabar la pantalla", 0.0, 0.3)
+    for w in spoken("después de una pausa", 9.0, 0.3) { words.push(w.clone()) }
+    let phrases = readings(captions_from(words, 38))
+    assert phrases == ["Hola a todos.", "Hoy vamos a grabar la pantalla", "después de una pausa"]
+    let comma = readings(captions_from(spoken("uno dos tres cuatro cinco seis siete, ocho nueve diez", 0.0, 0.3), 24))
+    assert comma[0] == "uno dos tres cuatro cinco seis siete,"
+}
+
+test "no word is left alone when the phrase before has one to give" {
+    // Without the rule: seven words fill the room and the eighth is alone.
+    let phrases = readings(captions_from(spoken("alpha bravo charlie delta echo foxtrot golf hotel", 0.0, 0.4), 24))
+    assert phrases == ["alpha bravo charlie delta echo foxtrot", "golf hotel"]
+}
+
+test "a phrase too short to read joins the next when there is room" {
+    let words = spoken("Yes. we can do that right now", 0.0, 0.2)
+    assert readings(captions_from(words, 38)) == ["Yes. we can do that right now"]
+}
+
+test "a phrase stays at least 0.8 s, bridges a short silence and never runs into the next" {
+    let phrases: Vec<Caption> = [Caption { words: spoken("one.", 1.0, 0.2) }, Caption { words: spoken("two", 5.0, 1.0) }, Caption { words: spoken("three", 6.1, 1.0) }]
+    let spans = caption_spans(phrases, kept_pieces(0.0, 20.0, []))
+    assert std.f64.abs(spans[0].to - (1.0 + CAPTION_SHORTEST)) < 0.000001
+    assert spans[1].to == 6.1 && spans[1].from == 5.0
+}
+
+test "across a cut a phrase shows only what is heard, in the video's time" {
+    let c = Captions { phrases: [Caption { words: spoken("keep cut cut again", 1.0, 1.0) }] }
+    let p = Project.blank()
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.cuts = [Cut { start: 2.0, end: 4.0 }]
+    p.captions = .Some(c)
+    let shown = shown_at(p, 1.5)
+    assert shown.words == ["keep", "again"] && shown.word == 0
+    assert p.caption_at(3.0) is .None
+    assert shown_at(p, 4.5).word == 1
+    assert p.srt() == "1\n00:00:01,000 --> 00:00:02,900\nkeep again\n\n"
+    p.captions = .None
+    assert p.srt() == "" && p.caption_at(1.5) is .None
+}
+
+test "the word being said stays lit until the next begins, and hidden captions show nothing" {
+    let p = Project.blank()
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.captions = .Some(Captions { phrases: [Caption { words: spoken("one two", 1.0, 1.0) }] })
+    assert shown_at(p, 1.95).word == 0
+    assert shown_at(p, 2.0).word == 1
+    assert p.caption_at(0.9) is .None
+    let c = p.captions ?? Captions {}
+    c.hidden = true
+    p.captions = .Some(c)
+    assert p.caption_at(2.0) is .None
+}
+
+test "a page is two lines at most, a few words when asked, and no word alone at the end" {
+    let words: Vec<str> = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg"]
+    // Nine letters a line: two words.
+    assert caption_page(words, 0, .Phrase, 9.0) { s => s.len().to_f64() } == (0, 4)
+    assert caption_page(words, 5, .Phrase, 9.0) { s => s.len().to_f64() } == (4, 7)
+    assert caption_page(words, 2, .Few, 100.0) { s => s.len().to_f64() } == (0, 3)
+    assert caption_page(words, 4, .Few, 100.0) { s => s.len().to_f64() } == (3, 5)
+    assert caption_page(words, 6, .Few, 100.0) { s => s.len().to_f64() } == (5, 7)
+}
+
+test "a changed text keeps the times spread over its words" {
+    let before = spoken("one two", 2.0, 1.0)
+    let same = retimed(before, "One two!")
+    assert same[0].start == 2.0 && same[1].start == 3.0 && same[0].text == "One"
+    let more = retimed(before, "one and two")
+    assert more.len() == 3 && more[0].start == 2.0 && more[2].end == before[1].end
+    assert more[0].end == more[1].start && more[1].end == more[2].start
+    assert retimed(before, "  ").is_empty()
+}
+
+test "editing keeps what the video does not have, and phrases join and split" {
+    let phrases: Vec<Caption> = [Caption { words: spoken("keep gone here", 1.0, 1.0) }, Caption { words: spoken("and there", 8.0, 1.0) }]
+    let kept = kept_pieces(0.0, 20.0, [Cut { start: 2.0, end: 3.0 }])
+    let c = reworded(phrases[0], kept, "kept right here")
+    assert c.text() == "kept right gone here" && joined_words([w.text.clone() for w in heard_words(c, kept)]) == "kept right here"
+    join_captions(mut phrases, 0, 1)
+    assert phrases.len() == 1 && phrases[0].text() == "keep gone here and there"
+    split_caption(mut phrases, 0, 3)
+    assert readings(phrases) == ["keep gone here", "and there"]
+}
+
+test "Chinese is written without spaces and lit a character at a time" {
+    let words: Vec<str> = ["漢", "字", "ok", "then"]
+    assert joined_words(words) == "漢字 ok then"
+    assert word_bytes(words, 1) == TextToken { from: 3, to: 6 }
+    assert word_bytes(words, 2) == TextToken { from: 7, to: 9 }
+}
+
+test "the lit rectangle covers its word and no neighbour, and the edge only darkens" {
+    let style = CaptionStyle {}
+    let shown = CaptionShown { index: 0, words: ["aaaa", "bbbb", "cccc"], word: 1, style }
+    let plate = caption_plate(shown, 1920.0) { s => ten_a_byte(s) }
+    let shape = ink_shape(plate.layout, 1.0)
+    let rects = lit_rects(plate, shape) { s => ten_a_byte(s) }
+    assert rects.len() == 1
+    // The line is 14 letters wide, and the second word its bytes 5 to 9, with half a space on each side.
+    let left = shape.margin + 45.0
+    assert rects[0].x == left.to_u64() && rects[0].w == 50 && rects[0].y == 0 && rects[0].h == shape.h
+    let (w, h) = (20u64, 20u64)
+    let pixels: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    // A stroke four pixels wide, as of a letter.
+    for y in 4..16u64 {
+        for x in 8..12u64 {
+            pixels[(y * w + x) * 4] = 200
+            pixels[(y * w + x) * 4 + 3] = 255
+        }
+    }
+    add_edge(mut pixels, w, h, 70.0, 1.0)
+    let at = (10 * w + 11) * 4
+    assert pixels[at] == 200 && pixels[at + 3] == 255
+    assert pixels[at + 7] > 100 && pixels[at + 4] == 0 && pixels[3] == 0
+    let lit: buf<u8> = std.buf.filled<u8>(w * h * 4, 9)
+    light_word(mut pixels, lit, w, [InkRect { x: 11, y: 10, w: 1, h: 1 }])
+    assert pixels[at] == 9 && pixels[at + 7] > 100
+}
