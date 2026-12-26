@@ -89,6 +89,7 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let last_cursor: u64 = 0
     let last_at: u64 = 0
     let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
     let piece: u64 = 0
     for i in 0..count {
         let moment = kept.moment(i.to_f64() * step)
@@ -104,15 +105,18 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         let (eye, seen) = roll.frame(t)?
         let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
         let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
-        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        let texts = p.texts_at(poses, t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
         last_inset = inset
         last = pose
         last_cursor = cursor
         last_at = i
         let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64(), moment.since)
         let blank = free_frame(movie)?
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
         clock.start()
-        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor, overlay(eye, inset))?
+        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor, overlay(eye, inset), lettering)?
         clock.stop()
         movie.submit(blank, frame_ticks(i, how.fps))?
         score.feed(movie, i * bloodcast.MIX_RATE / how.fps + SOUND_LEAD)?
@@ -148,8 +152,9 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     defer release_image(target)
     let clock = Stopwatch.new(gpu)?
     defer clock.close()
+    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
     clock.start()
-    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset))?
+    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset), lettering)?
     clock.stop()
     let took = clock.total()
     save(gpu, target, out)?
