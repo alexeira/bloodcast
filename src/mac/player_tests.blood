@@ -111,3 +111,42 @@ test "what the player plays has the sound of each kept piece at its place, faded
         Mac.free(data)
     }
 }
+
+test "the player plays each stretch at its rate, and the picture and the clock keep to the map" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, Reel, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-paced-player")?.keep()
+        still_recording(dir)?
+        // Half a second, eight of them in one, one in two, and half a second.
+        let p = Player.open(dir, 10.0, [], [bloodcast.Pace { start: 0.5, end: 8.5, rate: 8.0 }, bloodcast.Pace { start: 8.5, end: 9.5, rate: 0.5 }])
+        pump_until(mut p, 3.0) { _ => true }
+        assert p.rate() == 1.0
+        p.seek(4.0)
+        pump_until(mut p, 3.0) { _ => true }
+        assert p.time() == 4.0 && p.rate() == 8.0
+        p.seek(9.0)
+        pump_until(mut p, 3.0) { _ => true }
+        assert p.time() == 9.0 && p.rate() == 0.5
+        p.seek(0.0)
+        pump_until(mut p, 3.0) { _ => true }
+        let began = now_ns()
+        let last = 0.0
+        let moved = began
+        let stall: i64 = 0
+        p.set_playing(true)
+        // Up to 1.5 s of video in: 9.0 of the recording.
+        pump_until(mut p, 6.0) { t =>
+            let now = now_ns()
+            if t > last {
+                if last > 0.45 && last < 0.6 { stall = std.num.max<i64>(stall, now - moved) }
+                last = t
+                moved = now
+            }
+            t >= 9.0
+        }
+        let took = (now_ns() - began).to_f64() / 1_000_000_000.0
+        p.set_playing(false)
+        // 2.5 s of video.
+        assert p.time() >= 9.0 && took > 2.0 && took < 3.5 && stall < 100_000_000
+        p.close()
+    }
+}

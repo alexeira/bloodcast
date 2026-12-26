@@ -105,6 +105,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let last_inset: Option<bloodcast.CameraInset> = .None
     let last_texts = bloodcast.TextScene {}
     let piece: u64 = 0
+    let last_t = kept.pieces[0].from
     for i in 0..count {
         let inner = Mac.pool_push()
         defer Mac.pool_pop(inner)
@@ -112,12 +113,13 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         let t = moment.t
         // The first frame after a join is always drawn: nothing before it tells what it shows.
         let joined = moment.piece != piece
-        if joined && moment.since - kept.pieces[piece].to > DECODE_THROUGH {
+        if joined && moment.since - last_t > DECODE_THROUGH {
             reader.close()
             reader = Reader { reader: NONE, output: NONE }
             reader = Reader.open(dir, moment.since, kept.end())?
         }
         piece = moment.piece
+        last_t = t
         let (image, fresh) = reader.at(t)
         let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
@@ -130,7 +132,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         last_cursor = cursor
         last_at = i
         last_inset = inset
-        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64(), moment.since)
+        let (u, _) = p.frame(poses, t, bloodcast.blur_step(step, moment.rate), w.to_f64(), h.to_f64(), moment.since)
         let target: u64 = 0
         if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail bloodcast.Fault { why: "no memory for another frame" } }
         tag_color(Obj { raw: target })
@@ -175,7 +177,7 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
     let movie = Reader.open(dir, t, p.take.duration)?
     let (image, _) = movie.at(t)
     let poses = p.poses()
-    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64(), moment.since)
+    let (u, cursor) = p.frame(poses, t, bloodcast.blur_step(1.0 / 60.0, moment.rate), w.to_f64(), h.to_f64(), moment.since)
     let roll = Roll.open(dir, p.filmed())?
     defer roll.close()
     let (eye, _) = roll.frame(t)?

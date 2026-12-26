@@ -52,3 +52,28 @@ test "an export with cuts is as long as what is kept, and draws the first frame 
         assert at.contains(75) && at.contains(225)
     }
 }
+
+test "an export with paces is as long as they make it, and each stretch passes at its own" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-paced-export")?.keep()
+        still_recording(dir)?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        // One second, seven in 1.75, and two: the change at nine falls 3.75 s into the video.
+        p.paces = [bloodcast.Pace { start: 1.0, end: 8.0, rate: 4.0 }]
+        let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360 }) { _ => true }?
+        assert made.frames == 285
+        let out = Reader.of("$dir/out.mp4", "nothing was written", 0.0, 6.0)?
+        let at: Vec<u64> = []
+        while out.ahead is .Some(shot) {
+            at.push(std.f64.round(shot.t * 60.0).to_u64())
+            Mac.release(shot.sample)
+            out.ahead = out.pull()
+        }
+        out.close()
+        assert at.contains(225)
+    }
+}

@@ -18,6 +18,8 @@ struct Voice {
     priv shift: i64 = 0
     priv held: Option<Piece> = .None
     priv ended: bool = false
+    /// For a slot at another rate: what makes its sound, from a source counted from the slot's start.
+    priv stretch: Vec<bloodcast.Stretch> = []
 }
 
 fn Voice.open(dir: str, track: bloodcast.Track, kept: bloodcast.Kept) -> Voice needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
@@ -29,7 +31,8 @@ fn Voice.open(dir: str, track: bloodcast.Track, kept: bloodcast.Kept) -> Voice n
 fn Voice.aim(mut v: Voice, piece: u64) {
     v.piece = piece
     v.slot = v.slots[piece]
-    v.shift = v.slot.first + v.track.shift(v.slot.from)
+    // What is added to a frame of the track to place it: in the mix, or at another rate from the slot's start.
+    v.shift = if v.slot.rate == 1.0 { v.slot.first + v.track.shift(v.slot.from) } else { v.track.shift(v.slot.from) }
 }
 
 fn Voice.release(mut v: Voice) needs { Com, std.Unsafe } {
@@ -41,7 +44,14 @@ fn Voice.release(mut v: Voice) needs { Com, std.Unsafe } {
 fn Voice.wind(mut v: Voice, at: i64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     v.release()
     v.ended = false
-    v.clip.seek(std.num.max<i64>(0, std.num.max<i64>(at, v.slot.first) - v.shift - PREROLL).cast_unsigned())?
+    v.stretch.clear()
+    if !v.slot.sound { return }
+    let need = std.num.max<i64>(at, v.slot.first)
+    if v.slot.rate != 1.0 {
+        v.stretch.push(bloodcast.Stretch.new(v.slot.rate, need - v.slot.first, std.f64.round((v.slot.last - v.slot.first).to_f64() * v.slot.rate).to_i64()))
+        need = v.stretch[0].needs_from()
+    }
+    v.clip.seek(std.num.max<i64>(0, need - v.shift - PREROLL).cast_unsigned())?
 }
 
 /// Makes the mix's frame `at` the next one.
@@ -66,6 +76,8 @@ fn Voice.add(mut v: Voice, out: u64, from: i64) needs { Com, Kernel, std.Unsafe 
 
 /// `add` for the frames of the piece aimed at.
 fn Voice.add_piece(mut v: Voice, out: u64, from: i64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if !v.slot.sound { return }
+    if !v.stretch.is_empty() { return v.add_stretched(out, from)? }
     let to = std.ffi.MutPtr.from_raw<f32>(out)
     let until = from + BLOCK.to_i64()
     loop {
@@ -100,6 +112,33 @@ fn Voice.add_piece(mut v: Voice, out: u64, from: i64) needs { Com, Kernel, std.U
         }
         if end > until { return }
         v.release()
+    }
+}
+
+/// `add_piece` for a slot at another rate: the track is heard by the stretcher, which gives the slot's frames.
+fn Voice.add_stretched(mut v: Voice, out: u64, from: i64) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    let lo = std.num.max<i64>(from, v.slot.first)
+    let hi = std.num.min<i64>(from + BLOCK.to_i64(), v.slot.last)
+    for at in lo..hi {
+        let wants = v.stretch[0].wants(at - v.slot.first)
+        while v.stretch[0].heard() < wants && !v.ended {
+            let .Some(p) = v.clip.next()? else {
+                v.ended = true
+                break
+            }
+            let data = std.ffi.MutPtr.from_raw<f32>(p.data)
+            let channels = v.clip.channels
+            // A mono track is heard on both sides.
+            let right = std.num.min<u64>(1, channels - 1)
+            for i in 0..p.frames { v.stretch[0].hear(p.at + v.shift + i.to_i64(), data.read_at(i * channels), data.read_at(i * channels + right)) }
+            v.clip.done(p)
+        }
+        let (left, right) = v.stretch[0].frame(at - v.slot.first)
+        let gain = v.gain * v.slot.gain(at)
+        let into = (at - from).to_u64() * 2
+        to.write_at(into, to.read_at(into) + (left.to_f64() * gain).to_f32())
+        to.write_at(into + 1, to.read_at(into + 1) + (right.to_f64() * gain).to_f32())
     }
 }
 

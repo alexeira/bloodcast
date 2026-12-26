@@ -14,6 +14,8 @@ const LET_GO: i64 = 16_384
 
 pub struct Stretch {
     priv rate: f64
+    /// Where the source ends: past it lies what another piece plays, or nothing the video has.
+    priv end: i64
     /// Stereo source, from its frame `base` on.
     priv source: Vec<f32> = []
     priv base: i64 = 0
@@ -25,9 +27,9 @@ pub struct Stretch {
     priv fade: [f32; 768] = [0.0f32; 768]
 }
 
-/// A stretcher at `rate`, giving its output from frame `from` on.
-pub fn Stretch.new(rate: f64, from: i64 = 0) -> Stretch {
-    let s = Stretch { rate, step: from / HOP }
+/// A stretcher at `rate`, giving its output from frame `from` on, of a source that ends at frame `end`.
+pub fn Stretch.new(rate: f64, from: i64 = 0, end: i64 = std.i64.MAX) -> Stretch {
+    let s = Stretch { rate, end, step: from / HOP }
     if s.step > 0 { s.taken = s.nominal(s.step - 1) }
     s.base = std.num.max<i64>(0, s.taken - SEEK)
     for i in 0..768u64 { s.fade[i] = (0.5 - 0.5 * std.f64.cos(3.14159265358979 * (i.to_f64() + 0.5) / 768.0)).to_f32() }
@@ -70,7 +72,7 @@ pub fn Stretch.frame(mut s: Stretch, at: i64) -> (f32, f32) {
 
 fn Stretch.sample(s: Stretch, frame: i64, side: i64) -> f32 {
     let i = (frame - s.base) * 2 + side
-    if i < 0 || i >= s.source.len().to_i64() { 0.0 } else { s.source[i.to_u64()] }
+    if frame >= s.end || i < 0 || i >= s.source.len().to_i64() { 0.0 } else { s.source[i.to_u64()] }
 }
 
 fn Stretch.mono(s: Stretch, frame: i64) -> f64 { (s.sample(frame, 0) + s.sample(frame, 1)).to_f64() }
@@ -92,9 +94,11 @@ fn Stretch.likeness(s: Stretch, from: i64, goal: i64, sparse: i64) -> f64 {
 /// Where the next stretch is best taken: it goes on from `goal`, which is used as it is when it is in reach and
 /// nothing is better.
 fn Stretch.best(s: Stretch, nominal: i64, goal: i64) -> i64 {
-    let low = std.num.max<i64>(0, nominal - SEEK)
-    let high = nominal + SEEK
-    let place = if goal >= low && goal <= high { goal } else { std.num.max<i64>(low, nominal) }
+    // What is taken now is read for two steps, this one and the next, and all of it from before the end.
+    let latest = std.num.max<i64>(0, s.end - 2 * HOP)
+    let low = std.num.min<i64>(std.num.max<i64>(0, nominal - SEEK), latest)
+    let high = std.num.min<i64>(nominal + SEEK, latest)
+    let place = if goal >= low && goal <= high { goal } else { std.num.min<i64>(std.num.max<i64>(low, nominal), high) }
     let score = s.likeness(place, goal, SPARSE)
     loop (from: i64 = low) {
         if from > high { break }
