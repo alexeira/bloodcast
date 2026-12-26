@@ -346,6 +346,24 @@ static bool look_at_model(const std::string & path, Model & model) {
     return true;
 }
 
+/// Whisper places the start of a word in the pause before it, or on the tail of the word before: the sound of a
+/// word starts after a pause that lies within its first 0.3 s. Times are centiseconds.
+static int64_t after_the_pause(const std::vector<float> & sound, double quiet, int64_t from, int64_t to) {
+    int64_t start = from, run = 0;
+    for (int64_t at = from; at + 2 < to; at += 2) {
+        const size_t sample = size_t(at) * (RATE / 100);
+        if (sample + FRAME <= sound.size() && power_of(sound, sample) < quiet) {
+            run += 2;
+            if (run >= 8 || at + 2 - run == start) start = at + 2;
+        } else if (at >= from + 30) {
+            break;
+        } else {
+            run = 0;
+        }
+    }
+    return start;
+}
+
 /// In shorter pieces, or with its own timestamps, Whisper skips whole sentences. The first piece with words settles
 /// the language, so a later one cannot drift into another.
 static int hear_with_whisper(const std::string & path, const Model & model, const std::vector<float> & sound,
@@ -359,6 +377,7 @@ static int hear_with_whisper(const std::string & path, const Model & model, cons
     if (!ctx) return BAD_MODEL;
     if (!whisper_is_multilingual(ctx)) language = "en";
     Teller teller;
+    const double quiet_power = quiet_under(sound);
     const int code = by_pieces(sound, voices, 20, 29.5, [&](size_t from, size_t to) {
         whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         p.n_threads = threads;
@@ -389,6 +408,7 @@ static int hear_with_whisper(const std::string & path, const Model & model, cons
             words.insert(words.end(), segment.begin(), segment.end());
         }
         if (language == "auto" && !words.empty()) language = whisper_lang_str(whisper_full_lang_id(ctx));
+        for (Word & w : words) w.t0 = after_the_pause(sound, quiet_power, std::max(w.t0, offset), std::min(w.t1, last));
         teller.tell(words, offset, last);
         return int(DONE);
     });
