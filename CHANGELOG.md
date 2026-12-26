@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1-alpha
+
+- The editor no longer jumps as the captions arrive: a recording with sound keeps their place in
+  the timeline from the start.
+- With the first text the timeline makes room for it smoothly, instead of in one jump.
+
 ## 0.5.0-alpha
 
 - Captions from your voice, with the word being said in blood red. You choose the speech model from three, it is

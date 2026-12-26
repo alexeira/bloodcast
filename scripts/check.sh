@@ -2,14 +2,29 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
 files_of_this_project_without_its_packages() {
   find src -name '*.blood' ! -name '*_tests.blood'
 }
 
+test_what_does_not_need_a_mac() {
+  results=$scratch/tests
+  blood test >"$results" 2>&1 || true
+  tail -1 "$results"
+  not_run_for_another_reason=$(grep '^refused ' "$results" | grep -v -e '@target(os = "macos")' -e ': same as above$' || true)
+  if [ -n "$not_run_for_another_reason" ] || ! grep -q 'listed=.* passed=[1-9][0-9]* failed=0 ' "$results"; then
+    grep -v '^refused .*@target(os = "macos")' "$results"
+    return 1
+  fi
+}
+
 blood pkg fetch
 blood check $(files_of_this_project_without_its_packages)
-blood test
-
-windows_code=$(mktemp -d)
-trap 'rm -rf "$windows_code"' EXIT
-blood build --target windows-x64 --emit ir -o "$windows_code/ir"
+if [ "$(uname)" = Linux ]; then
+  test_what_does_not_need_a_mac
+else
+  blood test
+fi
+blood build --target windows-x64 --emit ir -o "$scratch/ir"
