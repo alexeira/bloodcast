@@ -12,8 +12,13 @@
 - The right-hand panels live on a rail: Backdrop, Zoom, Pointer, Camera and Text. Selecting a zoom, a text, a caption,
   the camera picture or the recorded pointer opens the section it belongs to. Render settings open from a button at
   the top right, which shows the render's progress.
-- The timeline no longer moves when captions arrive: a recording with sound keeps room for them from the start.
 - Old recordings open unchanged, with their own zooms and backdrops.
+
+## 0.5.1-alpha
+
+- The editor no longer jumps as the captions arrive: a recording with sound keeps their place in
+  the timeline from the start.
+- With the first text the timeline makes room for it smoothly, instead of in one jump.
 
 ## 0.5.0-alpha
 

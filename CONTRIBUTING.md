@@ -31,10 +31,12 @@ You need an Apple Silicon Mac with macOS 15 or later, Apple's command line tools
 Blood fetches it the first time.
 
 ```sh
-scripts/check.sh                     # what CI runs
+scripts/check.sh                     # what CI runs, and on a Mac the tests that need one
 blood build -o bloodcast && ./bloodcast
 scripts/bundle.sh && open Bloodcast.app   # the real app, with its own permission
 ```
+
+CI runs on Linux, where the tests that call macOS are left out, so run `scripts/check.sh` on a Mac before you open a pull request.
 
 `scripts/bundle.sh` takes a signing identity as its argument, and signs ad hoc without one. Use `check.sh` rather than a bare
 `blood check`, which also reports refusals that belong to the `objc` package.
