@@ -15,6 +15,8 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <unistd.h>
 #endif
@@ -60,7 +62,9 @@ static FILE * open_file(const std::string & path) {
     int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring wide(n, 0);
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], n);
-    return _wfopen(wide.c_str(), L"rb");
+    HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    return _fdopen(_open_osfhandle(reinterpret_cast<intptr_t>(file), _O_RDONLY | _O_BINARY), "rb");
 #else
     return fopen(path.c_str(), "rb");
 #endif

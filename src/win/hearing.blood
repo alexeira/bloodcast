@@ -195,19 +195,14 @@ fn write_down(order: bloodcast.HearOrder, desk: std.ffi.MutPtr<HearDesk>) -> blo
     defer Kernel.free(name)
     let write: u32 = 0x4000_0000
     let only_new: u32 = 1
-    let temporary: u32 = 0x100
-    let file = Kernel.create_file(name, write, 0, 0, only_new, temporary, 0)
+    // It goes with its last handle, however the app ends.
+    let temporary_until_closed: u32 = 0x0400_0100
+    let read_and_removed_by_others: u32 = 5
+    let file = Kernel.create_file(name, write, read_and_removed_by_others, 0, only_new, temporary_until_closed, 0)
     if file == std.u64.MAX { fail bloodcast.Fault { why: "there is no room for the sound of the recording." } }
-    defer remove_file(sound)
+    defer { let _ = Kernel.close(file) }
     let cancel = std.ffi.MutPtr.from_raw<u64>(desk.read().cancel)
-    let samples = try { pour(order.track, file, cancel)? } catch {
-        bloodcast.Fault { why } => {
-            let _ = Kernel.close(file)
-            fail bloodcast.Fault { why: why.clone() }
-        }
-    }
-    let _ = Kernel.close(file)
-    let .Some(samples) = samples else { fail bloodcast.Fault { why: "stopped" } }
+    let .Some(samples) = pour(order.track, file, cancel)? else { fail bloodcast.Fault { why: "stopped" } }
     follow_helper(order, sound, samples, desk)?
 }
 
