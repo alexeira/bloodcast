@@ -144,6 +144,17 @@ pub fn redirect_policy(session: u64) -> u32 needs { Web } {
     value
 }
 
+/// Each side of a running visit writes only its own word: progress and report by the worker, cancel by the
+/// interface. No shared struct is copied back over the other side's word.
+fn read_word(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0 { return 0 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(0)
+}
+
+fn write_word(addr: u64, value: u64) needs { std.Unsafe } {
+    if addr != 0 { std.ffi.MutPtr.from_raw<u64>(addr).write_at(0, value) }
+}
+
 fn body_of(request: u64, limit: u64, desk: Option<std.ffi.MutPtr<VisitDesk>>) -> Option<Vec<u8>> needs { Web, Kernel, std.Unsafe } {
     let out: Vec<u8> = []
     let chunk: Vec<u8> = [0u8 for _ in 0..CHUNK]
@@ -156,9 +167,8 @@ fn body_of(request: u64, limit: u64, desk: Option<std.ffi.MutPtr<VisitDesk>>) ->
         for i in 0..got.to_u64() { out.push(chunk[i]) }
         if desk is .Some(d) {
             let c = d.read()
-            if c.cancel != 0 { return .None }
-            let next = VisitDesk { order: c.order, order_len: c.order_len, report: c.report, report_len: c.report_len, gate: c.gate, got: out.len(), cancel: c.cancel }
-            d.write(next)
+            if read_word(c.cancel_addr) != 0 { return .None }
+            write_word(c.got_addr, out.len())
         }
     }
     .Some(out)
@@ -495,7 +505,7 @@ fn stage_release(feed: str, r: bloodcast.WindowsRelease, dir: str, desk: std.ffi
     let zip = fetch_with("$feed/$ZIP", r.size, .Some(desk)) ?? {
         remove_tree(staging.clone())
         let c = desk.read()
-        if c.cancel != 0 { return VisitReport { cancelled: true } }
+        if read_word(c.cancel_addr) != 0 { return VisitReport { cancelled: true } }
         return VisitReport { trouble: "offline", why: "the new version did not arrive" }
     }
     if zip.len() != r.size || to_hex(sha256(zip.view_of())) != r.sha256 { remove_tree(staging); return VisitReport { trouble: "damaged", why: "the new version arrived damaged" } }
@@ -568,7 +578,7 @@ struct VisitReport { found: Option<bloodcast.WindowsRelease> = .None, reachable:
 
 /// Shared with the thread of a visit. `gate` is a lock, and the report is read only after the thread has ended.
 @derive(Copy) @repr(C)
-struct VisitDesk { order: u64, order_len: u64, report: u64, report_len: u64, gate: u64, got: u64, cancel: u64 }
+struct VisitDesk { order: u64, order_len: u64, report_addr: u64, report_len_addr: u64, gate: u64, got_addr: u64, cancel_addr: u64 }
 
 /// A visit to the feed or a download, away from the interface.
 pub struct Visit { priv desk: std.ffi.MutPtr<VisitDesk>, priv gate: u64, priv thread: u64 }
@@ -592,11 +602,9 @@ fn visit_thread(at: u64) -> u32 {
             } catch {
                 std.json.Bad { .. } => VisitReport { why: "the update could not be read" }
             }
-            let done = desk.read()
             let (out, length) = keep(std.json.encode(report))
-            done.report = out
-            done.report_len = length
-            desk.write(done)
+            write_word(d.report_addr, out)
+            write_word(d.report_len_addr, length)
         }
     }
     0
@@ -606,27 +614,38 @@ fn Visit.start(q: VisitOrder) -> Visit needs { Services, std.Unsafe } {
     let (order, order_len) = keep(std.json.encode(q))
     let gate = block(8)
     let desk = std.ffi.MutPtr.from_raw<VisitDesk>(block(std.mem.size_of<VisitDesk>()))
-    desk.write(VisitDesk { order, order_len, report: 0, report_len: 0, gate, got: 0, cancel: 0 })
+    let report_addr = block(8)
+    let report_len_addr = block(8)
+    let got_addr = block(8)
+    let cancel_addr = block(8)
+    write_word(report_addr, 0)
+    write_word(report_len_addr, 0)
+    write_word(got_addr, 0)
+    write_word(cancel_addr, 0)
+    desk.write(VisitDesk { order, order_len, report_addr, report_len_addr, gate, got_addr, cancel_addr })
     let id: u32 = 0
     Visit { desk, gate, thread: Kernel.create_thread(0, 0, Errands.visit(), desk.raw(), 0, mut id) }
 }
 
 fn Visit.cancel(v: Visit) needs { std.Unsafe } {
-    let d = v.desk.read()
-    d.cancel = 1
-    v.desk.write(d)
+    write_word(v.desk.read().cancel_addr, 1)
 }
 
-fn Visit.got(v: Visit) -> u64 needs { std.Unsafe } { v.desk.read().got }
+fn Visit.got(v: Visit) -> u64 needs { std.Unsafe } { read_word(v.desk.read().got_addr) }
 
 /// The report, once, when it has come. The visit is over after that.
 fn Visit.report(v: Visit) -> Option<VisitReport> needs { Kernel, std.Unsafe } {
     if v.thread != 0 && Kernel.wait(v.thread, 0) != 0 { return .None }
     let d = v.desk.read()
-    let words = if d.report == 0 { "" } else { kept(d.report, d.report_len) }
+    let report = read_word(d.report_addr)
+    let words = if report == 0 { "" } else { kept(report, read_word(d.report_len_addr)) }
     if v.thread != 0 { let _ = Kernel.close(v.thread) }
     Kernel.free(d.order)
-    Kernel.free(d.report)
+    Kernel.free(report)
+    Kernel.free(d.report_addr)
+    Kernel.free(d.report_len_addr)
+    Kernel.free(d.got_addr)
+    Kernel.free(d.cancel_addr)
     Kernel.free(v.gate)
     Kernel.free(v.desk.raw())
     .Some(std.json.decode<VisitReport>(words) catch { _ => VisitReport { why: "the update could not be read" } })

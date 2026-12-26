@@ -201,25 +201,33 @@ fn trouble_of(code: str, why: str) -> bloodcast.UpdateTrouble {
     }
 }
 
+/// Each side of a running errand has its own word: the worker writes the progress and the answer,
+/// the interface writes only the cancel flag. No field is ever copied from the other side.
+fn read_word(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0 { return 0 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(0)
+}
+
+fn write_word(addr: u64, value: u64) needs { std.Unsafe } {
+    if addr != 0 { std.ffi.MutPtr.from_raw<u64>(addr).write_at(0, value) }
+}
+
 fn download_to(feed: str, r: bloodcast.Release, dir: str, cell: std.ffi.MutPtr<ErrandCell>) -> Answer needs { Mac, Vault, std.Unsafe } {
     let zip = "$dir/Bloodcast.zip"
     let list = Mac.array_new(Mac.NSMutableArray())
     for a in ["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "900", "--output", zip.clone(), "$feed/Bloodcast.zip"] { Mac.array_add(list, text(a)) }
     let task = Vault.launch(Vault.NSTask(), text("/usr/bin/curl"), list)
+    let c = cell.read()
     while Vault.task_running(task) {
-        let c = cell.read()
-        if c.cancel != 0 {
+        if read_word(c.cancel_addr) != 0 {
             Vault.terminate(task)
             break
         }
-        let next = c
-        next.got = std.num.min<u64>(size_at(zip.clone()) ?? 0, r.size)
-        cell.write(next)
+        write_word(c.got_addr, std.num.min<u64>(size_at(zip.clone()) ?? 0, r.size))
         let _ = Mac.usleep(40_000)
     }
     Vault.wait_task(task)
-    let c = cell.read()
-    if c.cancel != 0 { remove_dir(dir); return Answer { cancelled: true } }
+    if read_word(c.cancel_addr) != 0 { remove_dir(dir); return Answer { cancelled: true } }
     if Vault.exit_code(task) != 0 { remove_dir(dir); return Answer { trouble: "offline", why: "the new version did not arrive" } }
     let err: u64 = 0
     let .Some(packed) = Vault.data_at(Vault.NSData(), file_url(zip.clone()), 0, mut err) else { remove_dir(dir); return Answer { trouble: "damaged", why: "the new version arrived damaged" } }
@@ -254,7 +262,7 @@ struct Answer { found: Option<bloodcast.Release> = .None, reachable: bool = fals
 
 /// `answer` belongs to the errand until `finished` is signalled.
 @derive(Copy) @repr(C)
-struct ErrandCell { request: u64, request_len: u64, answer: u64, answer_len: u64, finished: u64, got: u64, cancel: u64 }
+struct ErrandCell { request: u64, request_len: u64, answer_addr: u64, answer_len_addr: u64, finished: u64, got_addr: u64, cancel_addr: u64 }
 
 /// A visit to the feed or a download, away from the interface.
 pub struct Errand { priv cell: std.ffi.MutPtr<ErrandCell>, priv finished: Obj }
@@ -269,8 +277,10 @@ pub fn on_errand(ctx: std.ffi.Ptr<u8>) {
         let answer = try {
             let q = std.json.decode<Request>(kept(c.request, c.request_len))?
             if q.mode == "download" {
-                let .Some(r) = q.release else { return }
-                download_to(q.feed, r, q.dir, cell)
+                match q.release {
+                    .Some(r) => download_to(q.feed, r, q.dir, cell),
+                    .None => Answer { trouble: "offline", why: "the update could not be read" }
+                }
             } else {
                 let (reachable, found, trouble) = look_seen(q.feed, bloodcast.UPDATE_KEY)
                 Answer { found, reachable, trouble }
@@ -279,10 +289,8 @@ pub fn on_errand(ctx: std.ffi.Ptr<u8>) {
             std.json.Bad { .. } => Answer { why: "the update could not be read" }
         }
         let (at, len) = keep(std.json.encode(answer))
-        let last = cell.read()
-        last.answer = at
-        last.answer_len = len
-        cell.write(last)
+        write_word(c.answer_addr, at)
+        write_word(c.answer_len_addr, len)
         Mac.pool_pop(pool)
         let _ = Mac.sema_signal(Obj { raw: c.finished })
     }
@@ -292,27 +300,33 @@ fn Errand.start(q: Request) -> Errand needs { Mac, Work, Vault, std.Unsafe } {
     let (request, request_len) = keep(std.json.encode(q))
     let finished = Mac.sema_new(0)
     let cell = std.ffi.MutPtr.from_raw<ErrandCell>(Mac.calloc(1, std.mem.size_of<ErrandCell>()))
-    cell.write(ErrandCell { request, request_len, answer: 0, answer_len: 0, finished: finished.raw, got: 0, cancel: 0 })
+    let answer_addr = Mac.calloc(1, 8)
+    let answer_len_addr = Mac.calloc(1, 8)
+    let got_addr = Mac.calloc(1, 8)
+    let cancel_addr = Mac.calloc(1, 8)
+    cell.write(ErrandCell { request, request_len, answer_addr, answer_len_addr, finished: finished.raw, got_addr, cancel_addr })
     Work.run(Work.global_queue(17, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Vault.on_errand_ptr())
     Errand { cell, finished }
 }
 
 /// Asks the errand to stop; it clears anything it had made.
 fn Errand.cancel(e: Errand) needs { std.Unsafe } {
-    let c = e.cell.read()
-    c.cancel = 1
-    e.cell.write(c)
+    write_word(e.cell.read().cancel_addr, 1)
 }
 
-fn Errand.got(e: Errand) -> u64 needs { std.Unsafe } { e.cell.read().got }
+fn Errand.got(e: Errand) -> u64 needs { std.Unsafe } { read_word(e.cell.read().got_addr) }
 
 /// The answer, once, when it has come. The errand is over after that.
 fn Errand.answer(e: Errand) -> Option<Answer> needs { Mac, std.Unsafe } {
     if Mac.sema_wait(e.finished, 0) != 0 { return .None }
     let c = e.cell.read()
-    let words = kept(c.answer, c.answer_len)
+    let words = kept(read_word(c.answer_addr), read_word(c.answer_len_addr))
     Mac.free(c.request)
-    Mac.free(c.answer)
+    Mac.free(read_word(c.answer_addr))
+    Mac.free(c.answer_addr)
+    Mac.free(c.answer_len_addr)
+    Mac.free(c.got_addr)
+    Mac.free(c.cancel_addr)
     Mac.free(e.cell.raw())
     .Some(std.json.decode<Answer>(words) catch { _ => Answer { why: "the update could not be read" } })
 }
