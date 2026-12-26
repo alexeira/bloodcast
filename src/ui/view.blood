@@ -456,6 +456,7 @@ fn draw_scissors_line(s: State, mut v: ui.View<Msg>) {
 
 /// The words over a removed stretch shown in place.
 const BRING_BACK: str = "click to bring back"
+const DRAG_TO_MOVE: str = "drag to move, "
 
 /// How long what the cut `i` took from the video is.
 fn State.removed_by(s: State, i: u64) -> f64 {
@@ -468,27 +469,26 @@ fn State.removed_by(s: State, i: u64) -> f64 {
 /// Says under the artery what a click on the pin or the removed stretch the pointer is on does.
 fn draw_click_words(s: State, mut v: ui.View<Msg>) {
     if !(s.grip is .None) || s.job is .Some(_) { return }
-    let .Some(over) = s.over else { return }
-    let (words, middle): (str, f32) = match over {
+    let made = s.cuts_standing()
+    let next = !s.hint().is_empty()
+    let (words, middle): (str, f32) = match s.over ?? .None {
         .Gone(i) => {
             if i >= s.project.cuts.len() { return }
             let c = s.project.cuts[i]
             let middle = (s.vein_x(std.num.max<f64>(c.start, s.project.from)) + s.vein_x(std.num.min<f64>(c.end, s.project.to))) / 2.0
-            if s.cuts_shown { (BRING_BACK.clone(), middle) } else { ("${tenth(s.removed_by(i))} s removed. $BRING_BACK", s.vein_x(c.start)) }
+            if s.cuts_shown { (BRING_BACK.clone(), middle) } else { ("${tenth(s.removed_by(i))} s removed. $DRAG_TO_MOVE$BRING_BACK", s.vein_x(c.start)) }
         }
-        .SplitPin(t) => ("click to join", s.vein_x(t))
-        _ => return
+        .SplitPin(t) => ("${DRAG_TO_MOVE}click to join", s.vein_x(t))
+        _ => if next { (s.hint(), s.vein_x(made[made.len() - 1])) } else { return }
     }
     let wide = text_w(words, MONO, 12.0) + 22.0
     let x = std.f32.clamp(middle - wide / 2.0, MARGIN, s.win.w - MARGIN - wide)
-    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
-    put(mut v, "back", x, 50.0, wide, 20.0) { v =>
-        v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(20.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", words, 12.0, WHITE) }
-    }
+    draw_plate(mut v, "back", x, 50.0, wide, words)
 }
 
 fn draw_edit(s: State, mut v: ui.View<Msg>) {
     let ground = v.style(ui.Style { bg: .Some(rgb(VOID)) })
+    v.stack("window", ui.Box { h: .Fill }) { v =>
     v.col("edit", ui.Box { h: .Fill, style: ground }) { v =>
         v.row("top", ui.Box { h: .Fixed(TOP), align: .Center, gap: 16.0, pad: ui.Insets { left: 88.0, top: 0.0, right: 22.0, bottom: 20.0 } }) { v =>
             v.row("back", ui.Box { w: .Hug, align: .Center }) { v =>
@@ -497,7 +497,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             }
             say_in(mut v, "name", cut(s.project.take.name, 40), 13.0, DIM)
             v.space()
-            if s.notice.len() > 0 { say_in(mut v, "notice", s.notice, 13.0, 0xff4057) } else if s.remark.len() > 0 { say_in(mut v, "remark", s.remark, 13.0, SOFT) }
+            if s.notice.len() > 0 { say_in(mut v, "notice", s.notice, 13.0, 0xff4057) } else if s.remark.len() > 0 { say_in(mut v, "remark", s.remark, 13.0, SOFT) } else if s.texts_unshown() > 0 { say_in(mut v, "unshown", "${s.texts_unshown()} more in the TEXT list", 13.0, AMBER) }
         }
         v.row("mid", ui.Box { h: .Fill }) { v =>
             let (w, h) = s.stage_size()
@@ -558,33 +558,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
-        // With a piece's speed in it the row is full: everything draws closer, and says less in a narrow window.
-        let speeding = s.selected_piece() is .Some(_)
-        let unshown = s.texts_unshown()
-        let tight = speeding && (s.win.w < SPEED_ROOMY || unshown > 0)
-        v.row("run", ui.Box { h: .Fixed(FOOT - VEIN_H - 12.0), align: .Center, gap: if speeding { 8.0 } else { 14.0 }, pad: ui.Insets.xy(MARGIN, 0.0) }) { v =>
-            link(mut v, "play", if s.player.playing() { "pause" } else { "play" }, 14.0, RED, .Play)
-            scissors_button(mut v, "cut", s.tool, .Tool)
-            link(mut v, "text", "text", 14.0, SOFT, .AddText)
-            // Always there, faint while there is nothing to take, so that the rest stays put.
-            if s.can_undo() { link(mut v, "undo", "undo", 14.0, SOFT, .Undo) } else { say_in(mut v, "undo", "undo", 14.0, FAINT) }
-            if s.can_redo() { link(mut v, "redo", "redo", 14.0, SOFT, .Redo) } else { say_in(mut v, "redo", "redo", 14.0, FAINT) }
-            say_in(mut v, "at", clock(s.place(s.head)), 14.0, WHITE)
-            say_in(mut v, "of", "/ ${clock(s.shown_length())}", 14.0, DIM)
-            // After the times, so that they stay put when it comes and goes.
-            if s.removable_piece() is .Some(_) { link(mut v, "remove", "remove", 14.0, RED, .Remove) }
-            let hint = if tight { "" } else { s.hint() }
-            if !hint.is_empty() { say_in(mut v, "hint", hint, 12.0, SOFT) }
-            draw_speed(s, mut v)
-            v.space()
-            // Shorter while cutting has its own words in the row, or they would not all fit the narrowest window.
-            let list = if hint.is_empty() && s.project.cuts.is_empty() { "the TEXT list" } else { "TEXT" }
-            if unshown > 0 { say_in(mut v, "unshown", if tight { "+$unshown texts" } else { "$unshown more in $list ·" }, 13.0, AMBER) }
-            if !s.project.cuts.is_empty() { link(mut v, "shown", if s.cuts_shown { "hide cuts" } else { "show cuts" }, 13.0, SOFT, .ShowCuts) }
-            let n = s.project.zooms.len()
-            let zooms = if tight { "" } else { "${n} ${if n == 1 { "zoom" } else { "zooms" }} · " }
-            say_in(mut v, "sum", "${zooms}keeps ${tenth(s.project.kept().length())} s", 13.0, DIM)
-        }
+        v.spacer("run", .Fill, .Fixed(s.run_h()))
         let lane = s.lane_h()
         v.col("times", ui.Box { h: .Fixed(VEIN_H + lane) }) { v =>
             v.stack("artery", ui.Box { h: .Fixed(VEIN_H) }) { v =>
@@ -618,7 +592,9 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 _ => .Pass
             }
         }
-        v.spacer("end", .Fill, .Fixed(12.0))
+        v.spacer("end", .Fill, .Fixed(RUN_END))
+    }
+    draw_run(s, mut v)
     }
     v.key(.Space, ui.Mods {}, .Play)
     if s.framing.held || s.picked_text() is .Some(_) {

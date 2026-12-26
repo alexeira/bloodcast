@@ -32,12 +32,12 @@ test "with nothing split, the speed is that of the whole video, and trimming fur
     } } }
 }
 
-test "the sound goes off past twice the speed and comes back with it, unless it was asked otherwise" {
+test "the sound of a piece is on until it is turned off, whatever its speed" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?
         speed_there(mut s, 8.0, 4.0)
-        assert !s.project.paces[0].sound
-        send(mut s, .Speed(1.5))
+        assert s.project.paces[0].sound
+        send(mut s, .Speed(16.0))
         assert s.project.paces[0].sound
         send(mut s, .PieceSound(false))
         send(mut s, .Speed(2.0))
@@ -186,6 +186,33 @@ fn on_offer(s: State) -> Vec<f64> {
     let out: Vec<f64> = []
     for msg in v.msgs { if msg is .Speed(rate) { out.push(rate) } }
     out
+}
+
+test "every control stands apart from the next, inside the window, and none depends on what is selected" {
+    let order: Vec<Tool> = [.Cut, .Text, .Undo, .Redo, .Played, .Play, .Total, .Rate(0), .Rate(1), .Rate(2), .Rate(3), .Rate(4), .Rate(5), .Dial, .Sound, .Remove, .Cuts]
+    for w in [1080.0f32, 1240.0, 1440.0, 2560.0] {
+        let from: f32 = 0.0
+        for tool in order {
+            let (x, wide) = tool_place(tool, w)
+            assert x >= from && wide > 0.0
+            from = x + wide
+        }
+        assert from <= w
+    }
+    let (x, wide) = tool_place(.Play, 1440.0)
+    assert x + wide / 2.0 == 720.0
+}
+
+test "a control with nothing to do says what it is waiting for" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        assert s.tool_words(.Remove) == NO_PIECE && s.tool_words(.Rate(3)) == NO_PIECE
+        click_vein(mut s, 9.0)
+        assert s.tool_words(.Remove) == ONE_PIECE && s.tool_words(.Rate(3)).contains("2×")
+        split_there(mut s, 12.0)
+        click_vein(mut s, 9.0)
+        assert s.tool_words(.Remove).contains("Backspace")
+    } } }
 }
 
 test "the row offers the speeds of a selected piece, and only then" {
