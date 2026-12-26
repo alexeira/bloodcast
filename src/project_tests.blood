@@ -188,3 +188,81 @@ test "the backdrop fields packed for the shader stay in their groups" {
     assert u.background == 6.0 && u.tinted == 1.0 && u.splash_kind == 4.0
     assert u.ground_r > 0.0 && u.img_id == 0.0
 }
+
+test "a cast saved before crops loads with none, and its frames take the old path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/a.cast")?
+        assert p.crop is .None && p.crop_box() is .None
+        let u = uniforms(p.look, p.take, 1920.0, 1080.0, Pose {}, Pose {}, .None, p.crop_box())
+        assert u.crop_x == 0.0 && u.crop_y == 0.0 && u.crop_w == 1.0 && u.crop_h == 1.0
+        let (a, b) = canvas(p.look, p.take, 1080, p.crop_box())
+        assert p.look.shape is .Tall && a == 1080 && b == 1920
+    }
+}
+
+test "a crop fits the part shown inside the same margin and ORIGINAL takes its shape" {
+    let p = Project.blank()
+    p.take.w = 1920
+    p.take.h = 1080
+    p.take.scale = 2.0
+    p.take.duration = 10.0
+    p.to = 10.0
+    // A 4:3 part of the recording, three quarters of its width and all its height.
+    p.crop = .Some(Crop { x: 0.125, y: 0.0, w: 0.75, h: 1.0 })
+    let (w, h) = canvas(p.look, p.take, 1080, p.crop_box())
+    assert p.look.shape is .Wide && w == 1920 && h == 1080
+    p.look.shape = .Source
+    let (ow, oh) = canvas(p.look, p.take, 1080, p.crop_box())
+    assert ow == 1440 && oh == 1080 && ow % 2 == 0 && oh % 2 == 0
+    assert Project.page_width(p) == canvas(p.look, p.take, PAGE, p.crop_box()).0.to_f64()
+    // On a wide canvas the cropped card is 4:3, inside the same margin, and the crop is packed for the shaders.
+    p.look.shape = .Wide
+    let none: Vec<Pose> = []
+    let u = p.frame(none, 0.0, 0.0, 1920.0, 1080.0).0
+    assert std.f64.abs((u.card_w / u.card_h).to_f64() - 4.0 / 3.0) < 0.0001
+    assert std.f64.abs((u.card_x + u.card_w / 2.0).to_f64() - 960.0) < 0.001 && std.f64.abs((u.card_y + u.card_h / 2.0).to_f64() - 540.0) < 0.001
+    assert u.card_h.to_f64() < 1080.0 * (1.0 - 2.0 * p.look.padding) + 0.001
+    assert u.src_w == 1920.0 && u.src_h == 1080.0 && u.crop_x == 0.125 && u.crop_w == 0.75 && u.crop_h == 1.0
+    // A crop saved and loaded keeps its numbers.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        p.save("/a.cast")?
+        let q = Project.load("/a.cast")?
+        assert q.crop == p.crop && q.crop_box() == p.crop_box()
+    }
+}
+
+test "a crop maps the pointer and clicks to the shown part and clamps a zoom aimed outside" {
+    let p = Project.blank()
+    p.take.w = 1000
+    p.take.h = 1000
+    p.take.scale = 1.0
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.take.samples = [Sample { t: 0.0, x: 0.1, y: 0.1 }, Sample { t: 0.01, x: 0.1, y: 0.1 }]
+    p.look.shape = .Square
+    p.take.clicks = [Sample { t: 1.0, x: 0.5, y: 0.5 }, Sample { t: 5.0, x: 0.1, y: 0.1 }]
+    p.zooms = [Zoom { start: 7.0, end: 9.0, scale: 2.0, manual: true, x: 0.29, y: 0.29 }]
+    p.crop = .Some(Crop { x: 0.3, y: 0.3, w: 0.4, h: 0.4 })
+    let poses = p.poses()
+    // A pointer sample outside the crop lands outside the shown picture; the shader hides it there.
+    assert poses[0].x < 0.0 && poses[0].y < 0.0
+    let cursor = Cursor { w: 20.0, h: 30.0, hot_x: 2.0, hot_y: 3.0 }
+    let u = uniforms(p.look, p.take, 1000.0, 1000.0, Pose { x: poses[0].x, y: poses[0].y }, Pose {}, .Some(cursor), p.crop_box())
+    assert u.cur_alpha == 0.0
+    // A click inside splashes on the shown picture; a click outside is dropped.
+    let inside = pose_at(poses, 1.05)
+    assert inside.splash >= 0.0 && std.f64.abs(inside.splash_x - 0.5) < 0.15 && std.f64.abs(inside.splash_y - 0.5) < 0.15
+    let outside = pose_at(poses, 5.05)
+    assert outside.splash < 0.0
+    // A manual zoom aimed outside the crop stays at its visible edge, while its stored target is kept.
+    let zoomed = pose_at(poses, 8.9)
+    assert zoomed.zoom > 1.9 && zoomed.focus_x < 0.02 && zoomed.focus_y < 0.02
+    assert p.zooms[0].x == 0.29 && p.zooms[0].y == 0.29
+    p.crop = .None
+    let whole = p.poses()
+    let restored = pose_at(whole, 8.9)
+    assert restored.focus_x > 0.05 && restored.focus_y > 0.05
+}

@@ -1,0 +1,133 @@
+namespace bloodcast
+
+const CROP_DIR: str = "/crop.cast"
+
+fn crop_cast() -> State needs { Native, std.sys.Host, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(CROP_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: CROP_DIR.clone(), touring: true }
+    s.project.take.w = 2000
+    s.project.take.h = 1000
+    s.project.take.scale = 2.0
+    s.project.take.duration = 10.0
+    s.project.to = 10.0
+    s.poses = s.project.poses()
+    s.camera_path = s.project.filmed_path(s.poses)
+    s.save()
+    s.begin_history()
+    s
+}
+
+fn crop_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+/// The whole recording's rectangle on the preview, as fractions of the canvas.
+fn crop_rest(s: State) -> (f64, f64, f64, f64) {
+    let (sw, sh) = s.stage_size()
+    Stage.new(s.project.look, sw.to_f64(), sh.to_f64(), 2000.0, 1000.0).rest()
+}
+
+fn crop_grip_down(s: State) -> CropGrip {
+    match s.crop_over {
+        .Some(g) => g
+        .None => .Move
+    }
+}
+
+test "crop mode shows the whole recording; a drag is one undo step and leaving shows the result" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = crop_cast()?
+        assert s.project.crop_box() is .None
+        crop_send(mut s, .CropOpen)
+        assert s.cropping && s.preview_crop() is .None && s.section is .Backdrop
+        assert s.poses == s.project.poses()
+        let (rx, ry, rw, rh) = crop_rest(s)
+        // The right side, halfway up the whole recording.
+        let (x0, y0) = (rx + rw, ry + rh / 2.0)
+        crop_send(mut s, .CropTouch { touch: .Down, x: x0, y: y0 })
+        assert s.crop_hand is .Some(_)
+        let grip = crop_grip_down(s)
+        match grip {
+            .Edge { across, down } => assert across == 1 && down == 0
+            _ => assert false
+        }
+        // Drag the right side in by a quarter of the recording's width.
+        let x1 = x0 - rw * 0.25
+        crop_send(mut s, .CropTouch { touch: .Move, x: x1, y: y0 })
+        assert s.history.done.len() == 0 && s.project.crop is .Some(_)
+        crop_send(mut s, .CropTouch { touch: .Up, x: x1, y: y0 })
+        assert s.history.done.len() == 1
+        assert s.project.crop == .Some(Crop { x: 0.0, y: 0.0, w: 0.75, h: 1.0 })
+        assert Project.load(CROP_DIR)?.crop == s.project.crop
+        assert s.crop_field_value(.CropW) == "1500" && s.crop_field_value(.CropH) == "1000"
+        // Leaving keeps the crop and shows it; undo takes it back and redo brings it again.
+        crop_send(mut s, .CropDone)
+        assert !s.cropping && s.preview_crop() == s.project.crop && s.crop_hand is .None
+        crop_send(mut s, .Undo)
+        assert s.project.crop is .None && s.preview_crop() is .None
+        crop_send(mut s, .Redo)
+        assert s.project.crop == .Some(Crop { x: 0.0, y: 0.0, w: 0.75, h: 1.0 })
+    } } }
+}
+
+test "a locked drag keeps the ratio, crops stop at 64 px, typed numbers clamp and reset clears" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = crop_cast()?
+        crop_send(mut s, .CropOpen)
+        // Type a 1000 × 500 crop from the top left.
+        crop_send(mut s, .FieldFocus(.CropW))
+        assert s.desk.typing && s.desk.entry.from() == 0 && s.desk.entry.to() == 4
+        crop_send(mut s, .Typed { field: .CropW, text: "1000" })
+        crop_send(mut s, .FieldKey { field: .CropW, key: .Enter, mods: ui.Mods {} })
+        crop_send(mut s, .FieldFocus(.CropH))
+        crop_send(mut s, .Typed { field: .CropH, text: "500" })
+        crop_send(mut s, .FieldKey { field: .CropH, key: .Enter, mods: ui.Mods {} })
+        assert !s.desk.typing && s.project.crop == .Some(Crop { x: 0.0, y: 0.0, w: 0.5, h: 0.5 })
+        assert s.crop_field_value(.CropW) == "1000" && s.crop_field_value(.CropH) == "500"
+        crop_send(mut s, .CropLock(true))
+        let (rx, ry, rw, rh) = crop_rest(s)
+        // Grow the bottom-right corner by 200 × 100 source pixels, which keeps the 2:1 ratio.
+        let (x0, y0) = (rx + rw * 0.5, ry + rh * 0.5)
+        let (x1, y1) = (x0 + rw * 0.1, y0 + rh * 0.1)
+        let before = s.history.done.len()
+        crop_send(mut s, .CropTouch { touch: .Down, x: x0, y: y0 })
+        crop_send(mut s, .CropTouch { touch: .Move, x: x1, y: y1 })
+        crop_send(mut s, .CropTouch { touch: .Up, x: x1, y: y1 })
+        let (_, _, gw, gh) = s.crop_px()
+        assert std.f64.abs(gw - 1200.0) <= 1.0 && std.f64.abs(gh - 600.0) <= 1.0
+        assert std.f64.abs(gw / gh - 2.0) < 0.01 && s.history.done.len() == before + 1
+        // Drag the same corner far past the opposite one: the ratio stays and neither side goes under 64 px.
+        let (x2, y2) = (rx + rw * 0.6, ry + rh * 0.6)
+        crop_send(mut s, .CropTouch { touch: .Down, x: x2, y: y2 })
+        crop_send(mut s, .CropTouch { touch: .Move, x: rx, y: ry })
+        crop_send(mut s, .CropTouch { touch: .Up, x: rx, y: ry })
+        let (_, _, mw, mh) = s.crop_px()
+        assert mw >= 64.0 && mh >= 64.0 && std.f64.abs(mw / mh - 2.0) < 0.03
+        // A locked number typed digit by digit keeps the ratio it started with, even while
+        // the incomplete values on the way are clamped.
+        crop_send(mut s, .FieldFocus(.CropH))
+        crop_send(mut s, .Typed { field: .CropH, text: "5" })
+        crop_send(mut s, .Typed { field: .CropH, text: "0" })
+        crop_send(mut s, .Typed { field: .CropH, text: "0" })
+        crop_send(mut s, .FieldKey { field: .CropH, key: .Enter, mods: ui.Mods {} })
+        assert s.crop_field_value(.CropW) == "1000" && s.crop_field_value(.CropH) == "500"
+        // Free again: a number too large stops at the recording's side, one too small at 64.
+        crop_send(mut s, .CropLock(false))
+        crop_send(mut s, .FieldFocus(.CropW))
+        crop_send(mut s, .Typed { field: .CropW, text: "99999" })
+        crop_send(mut s, .FieldKey { field: .CropW, key: .Enter, mods: ui.Mods {} })
+        assert s.crop_field_value(.CropW) == "2000"
+        crop_send(mut s, .FieldFocus(.CropH))
+        crop_send(mut s, .Typed { field: .CropH, text: "0" })
+        crop_send(mut s, .FieldKey { field: .CropH, key: .Enter, mods: ui.Mods {} })
+        assert s.crop_field_value(.CropH) == "64"
+        // Reset clears the crop yet stays in crop mode, so another can be drawn at once.
+        crop_send(mut s, .CropReset)
+        assert s.cropping && s.project.crop is .None
+        assert s.crop_field_value(.CropW) == "2000" && s.crop_field_value(.CropH) == "1000"
+        crop_send(mut s, .CropDone)
+        assert !s.cropping
+    } } }
+}
