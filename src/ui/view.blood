@@ -343,6 +343,14 @@ fn draw_zoom_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
+fn tile_name(i: u64) -> str {
+    match i { 0 => "OFF", 1 => "RING", 2 => "RIPPLE", 3 => "PULSE", 4 => "STREAKS", _ => "SPLATTER" }
+}
+
+fn tile_splash(i: u64) -> Option<SplashKind> {
+    match i { 1 => .Some(.Ring), 2 => .Some(.Ripple), 3 => .Some(.Pulse), 4 => .Some(.Streaks), 5 => .Some(.Splatter), _ => .None }
+}
+
 fn draw_pointer_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     let l = s.project.look
     v.scroll("pointer", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
@@ -350,15 +358,63 @@ fn draw_pointer_panel(s: State, mut v: ui.View<Msg>, w: f32) {
             dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
             dial(mut v, "glide", "pointer smoothing", "${std.f64.round(s.share(.Smoothing) * 100.0).to_u64()}%", w, s.share(.Smoothing).to_f32(), .LetGo) { x => .Turn { knob: .Smoothing, share: x } }
             dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
-            v.col("splash", ui.Box { w: .Fixed(w), gap: 5.0 }) { v =>
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            v.row("splashHead", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center }) { v =>
                 say_in(mut v, "l", "splash on click", 13.0, SOFT)
-                v.row("kinds", ui.Box { w: .Fixed(w), gap: 5.0, align: .Center }) { v =>
-                    tab(mut v, "off", "OFF", !l.splash, .SplashOff, 0.0, 12.0)
-                    tab(mut v, "ring", "RING", l.splash && l.splash_kind is .Ring, .SplashKind(.Ring), 0.0, 12.0)
-                    tab(mut v, "ripple", "RIPPLE", l.splash && l.splash_kind is .Ripple, .SplashKind(.Ripple), 0.0, 12.0)
-                    tab(mut v, "pulse", "PULSE", l.splash && l.splash_kind is .Pulse, .SplashKind(.Pulse), 0.0, 12.0)
-                    tab(mut v, "streaks", "STREAKS", l.splash && l.splash_kind is .Streaks, .SplashKind(.Streaks), 0.0, 12.0)
-                    tab(mut v, "splatter", "SPLATTER", l.splash && l.splash_kind is .Splatter, .SplashKind(.Splatter), 0.0, 12.0)
+                v.space()
+                let opened = s.picker_at(.Splash)
+                let hot = v.is_hovered(v.scope_id().child("swatch"))
+                let ring_color: u32 = if opened { if hot { 0xf4475f } else { RED } } else if hot { WHITE } else { VOID }
+                let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(ring_color)) })
+                let dot = v.style(ui.Style { bg: .Some(rgb(l.splash_colour)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+                v.stack("swatch", ui.Box { w: .Fixed(74.0), h: .Fixed(22.0) }) { v =>
+                    v.row("in", ui.Box { w: .Fixed(74.0), h: .Fixed(22.0), align: .Center, gap: 5.0 }) { v =>
+                        v.stack("dot", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
+                            v.rect("r", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: ring })
+                            v.col("in", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), pad: ui.Insets.xy(3.0, 3.0) }) { v =>
+                                v.rect("d", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dot })
+                            }
+                        }
+                        say_in(mut v, "h", hex_words(l.splash_colour), 11.0, if hot || opened { WHITE } else { DIM })
+                    }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { button, .. } => if button is .Left { .Take } else { .Pass }
+                            .Up { .. } => .Send(.ColourOpen { field: .Splash, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h })
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+            let cell = (w - 20.0) / 3.0
+            let tall = cell * (TILE_H / TILE_W)
+            for row in 0..2u64 {
+                v.row_at("tiles", row, ui.Box { w: .Fixed(w), gap: 10.0 }) { v =>
+                    for col in 0..3u64 {
+                        let i = row * 3 + col
+                        let kind = tile_splash(i)
+                        let on = match kind { .None => !l.splash, .Some(k) => l.splash && l.splash_kind == k }
+                        let hot = v.is_hovered(v.id_at("t", i))
+                        let pick: Msg = match kind { .None => .SplashOff, .Some(k) => .SplashKind(k) }
+                        v.col_at("t", i, ui.Box { w: .Fixed(cell), gap: 2.0 }) { v =>
+                            v.on_click(move pick)
+                            let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on { RED } else if hot { 0x5b5550 } else { LINE })) })
+                            v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
+                                picture(mut v, "p", S_TILE + i.to_u32(), cell, tall)
+                                v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
+                            }
+                            let label = tile_name(i)
+                            let st = ink(mut v, COND, 10.0, if on { WHITE } else if hot { 0xede4d8 } else { DIM })
+                            v.col("cap", ui.Box { w: .Fixed(cell), h: .Fixed(16.0), gap: 1.0 }) { v =>
+                                v.text("lbl", label, st)
+                                if on {
+                                    let bar = v.style(ui.Style { bg: .Some(rgb(RED)) })
+                                    v.rect("u", ui.Box { w: .Fixed(text_w(label, COND, 10.0)), h: .Fixed(2.0), style: bar })
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

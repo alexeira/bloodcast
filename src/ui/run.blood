@@ -17,11 +17,13 @@ pub struct Drawn {
     priv camera: Option<CameraInset> = .None
     priv texts: TextScene = TextScene {}
     priv crop: Option<Crop> = .None
+    /// A click, press or corrected trail is still moving the pointer or splashing.
+    priv busy: bool = false
 }
 
 /// Whether drawing `b` would give the picture `a` gave, from the same frame of the recording.
 fn Drawn.same(a: Drawn, b: Drawn) -> bool {
-    a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts && a.crop == b.crop
+    !a.busy && !b.busy && a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts && a.crop == b.crop
 }
 
 /// The preview of this moment. While playing, a screen that refreshes more often than anything moves is left
@@ -35,18 +37,6 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
     let aimed = s.aiming() is .Some(_)
     let cropping = s.cropping
     let now = s.moment()
-    let next = Drawn {
-        wide, high, pose: pose_at(if aimed || cropping { resting } else { s.poses }, now.t)
-        cursor: if cropping { 99 } else { s.project.take.cursor_at(now.t) }
-        camera: if cropping { .None } else { s.picture_now(wide.to_f64(), high.to_f64()) }
-        texts: if cropping { TextScene {} } else { s.text_scene() }
-        crop: if cropping { .None } else { s.project.crop_box() }
-    }
-    if playing && !fresh && !s.dirty && s.drawn.same(next) {
-        s.painter.catch_up(mut w, S_STAGE)?
-        return
-    }
-    s.measure_texts()
     // The blur's shutter is half of the time since the picture before this one.
     let step = if playing { blur_step(std.num.min<f64>(s.clock.step / now.rate, LONGEST_SHUTTER), now.rate) } else { 0.0 }
     let (u, cursor) = if cropping {
@@ -54,8 +44,90 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
     } else {
         s.project.frame(if aimed { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
     }
+    let next = Drawn {
+        wide, high, pose: pose_at(if aimed || cropping { resting } else { s.poses }, now.t)
+        cursor
+        camera: if cropping { .None } else { s.picture_now(wide.to_f64(), high.to_f64()) }
+        texts: if cropping { TextScene {} } else { s.text_scene() }
+        crop: if cropping { .None } else { s.project.crop_box() }
+        busy: u.busy()
+    }
+    if playing && !fresh && !s.dirty && s.drawn.same(next) {
+        s.painter.catch_up(mut w, S_STAGE)?
+        return
+    }
+    s.measure_texts()
     s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, next.camera, if cropping { .None } else { .Some(next.texts.clone()) })?
     s.drawn = next
+}
+
+/// What a selector tile shows: the kind it stands for, and its phase in the active tile's loop.
+fn kind_of_tile(i: u64) -> Option<SplashKind> {
+    match i { 1 => .Some(.Ring), 2 => .Some(.Ripple), 3 => .Some(.Pulse), 4 => .Some(.Streaks), 5 => .Some(.Splatter), _ => .None }
+}
+
+fn tile_of_kind(k: SplashKind) -> u64 {
+    match k { .Ring => 1, .Ripple => 2, .Pulse => 3, .Streaks => 4, .Splatter => 5 }
+}
+
+/// The pointer image the selector tiles show: the arrow, if the recording has one, else its first cursor.
+fn tile_cursor(take: Take) -> u64 {
+    let best: u64 = 0
+    let tall = 0.0
+    for i in 0..take.cursors.len() {
+        let c = take.cursors[i]
+        let k = c.h / std.num.max(c.w, 0.1)
+        if k > tall { tall = k; best = i }
+    }
+    best
+}
+
+/// The moment of a splash the tile loop shows `elapsed` seconds after it began, or its poster under
+/// reduced motion and between loops.
+pub fn tile_loop_at(kind: SplashKind, calm: bool, elapsed: f64) -> f64 {
+    let poster = splash_poster(kind)
+    if calm { return poster }
+    let lasts = splash_lasts(kind)
+    let cycle = lasts + 0.95
+    let el = elapsed - std.f64.floor(elapsed / cycle) * cycle
+    if el < lasts { std.num.max<f64>(el, 0.001) } else { poster }
+}
+
+/// Draws the six selector tiles while the Pointer panel is open. The five that are not active are
+/// posters rendered once; the active one loops its splash while the pointer panel is showing.
+fn State.paint_tiles(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.WindowHost } fails { Fault } {
+    let l = s.project.look
+    let (wide, high) = (px(TILE_W, s.win.scale), px(TILE_H, s.win.scale))
+    let idx = tile_cursor(s.project.take)
+    let cursor: Option<Cursor> = if idx < s.project.take.cursors.len() { .Some(s.project.take.cursors[idx]) } else { .None }
+    let key = "${s.dir}:${l.splash_colour}:${idx}:${wide}:${high}:${calm}"
+    if s.tile_key != key {
+        for i in 0..6u64 {
+            let kind = kind_of_tile(i)
+            let at = match kind { .Some(k) => splash_poster(k), .None => 0.0 }
+            let u = tile_uniforms(l, cursor, wide.to_f64(), high.to_f64(), kind, at)
+            s.painter.tile(mut w, S_TILE + i.to_u32(), wide, high, u, idx, false)?
+        }
+        s.tile_key = key
+        s.tile_active = 99
+        s.tile_start = s.time
+    }
+    let active: u64 = if l.splash { tile_of_kind(l.splash_kind) } else { 0 }
+    if s.tile_active != active {
+        if s.tile_active >= 1 && s.tile_active <= 5 {
+            let old = kind_of_tile(s.tile_active) ?? .Ring
+            let u = tile_uniforms(l, cursor, wide.to_f64(), high.to_f64(), .Some(old), splash_poster(old))
+            s.painter.tile(mut w, S_TILE + s.tile_active.to_u32(), wide, high, u, idx, false)?
+        }
+        s.tile_active = active
+        s.tile_start = s.time
+    }
+    if active >= 1 && !calm {
+        let kind = kind_of_tile(active) ?? .Ring
+        let at = tile_loop_at(kind, calm, s.time - s.tile_start)
+        let u = tile_uniforms(l, cursor, wide.to_f64(), high.to_f64(), .Some(kind), at)
+        s.painter.tile(mut w, S_TILE + active.to_u32(), wide, high, u, idx, true)?
+    }
 }
 
 /// Draws whatever the main window's pictures need for this moment.
@@ -93,6 +165,7 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
             s.swatches = true
         }
         if pictured && (fresh || s.dirty || s.player.playing()) { s.paint_preview(mut w, fresh)? }
+        if s.section is .Pointer { s.paint_tiles(mut w, calm)? }
         // The render's progress is a share of the video, which the cuts make shorter than the artery.
         let fill: f32 = if s.job is .Some(_) {
             let done = if s.job_state is .Some(.Running { share, .. }) { share } else { 0.0 }
