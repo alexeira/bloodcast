@@ -1,0 +1,104 @@
+/// The pieces of the artery: what splits and cuts leave of the kept part, in seconds of the recording.
+namespace bloodcast
+
+/// No split falls closer than this to another edge of a piece.
+pub const SPLIT_ROOM: f64 = 0.1
+/// Two lengths closer than this are one.
+const ROUNDING: f64 = 0.000001
+
+/// A stretch of the video that can be selected and removed.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub start: f64, pub end: f64 }
+
+/// Which of the tidy `cuts` has removed the moment `t`.
+pub fn gone_at(cuts: Vec<Cut>, t: f64) -> Option<u64> {
+    for i in 0..cuts.len() {
+        if t >= cuts[i].start && t < cuts[i].end { return .Some(i) }
+    }
+    .None
+}
+
+/// The ends of the kept part and of every cut: what a split keeps away from.
+fn edges(from: f64, to: f64, cuts: Vec<Cut>) -> Vec<f64> {
+    let out: Vec<f64> = [from, to]
+    for c in cuts {
+        out.push(c.start)
+        out.push(c.end)
+    }
+    out
+}
+
+fn has_room(t: f64, from: f64, to: f64, cuts: Vec<Cut>) -> bool {
+    if t <= from || t >= to || gone_at(cuts, t) is .Some(_) { return false }
+    for e in edges(from, to, cuts) {
+        if std.f64.abs(t - e) < SPLIT_ROOM - ROUNDING { return false }
+    }
+    true
+}
+
+/// The splits that divide something, in order. One that a trim or a cut has reached is kept in the project
+/// but not shown, and is back when the trim or the cut leaves it.
+pub fn splits_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = [t for t in splits if has_room(t, from, to, cuts)]
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+/// Where a split asked for at `t` falls, or `.None` when there is no room for one.
+pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64) -> Option<f64> {
+    let at = on_cut_grid(t)
+    if !has_room(at, from, to, cuts) { return .None }
+    for other in splits {
+        if std.f64.abs(at - other) < SPLIT_ROOM - ROUNDING { return .None }
+    }
+    .Some(at)
+}
+
+pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> Vec<Piece> {
+    let marks = splits_in_force(from, to, cuts, splits)
+    let out: Vec<Piece> = []
+    for kept in kept_pieces(from, to, cuts).pieces {
+        let start = kept.from
+        for t in marks {
+            if t > start && t < kept.to {
+                out.push(Piece { start, end: t })
+                start = t
+            }
+        }
+        out.push(Piece { start, end: kept.to })
+    }
+    out
+}
+
+pub enum Removal { Made(Vec<Cut>), TooShort, Full }
+
+/// `cuts` once `piece` is out of the video from `from` to `to`. `most` is how many cuts there may be.
+pub fn removal(from: f64, to: f64, cuts: Vec<Cut>, piece: Piece, most: u64) -> Removal {
+    if kept_pieces(from, to, cuts).length() - (piece.end - piece.start) < LEAST_KEPT - ROUNDING { return .TooShort }
+    // The trims are not on the cuts' steps: a piece that reaches one is cut past it, or a sliver would stay.
+    let start = if piece.start <= from + ROUNDING { std.f64.floor(from * CUT_HZ) / CUT_HZ } else { piece.start }
+    let end = if piece.end >= to - ROUNDING { std.f64.ceil(to * CUT_HZ) / CUT_HZ } else { piece.end }
+    let out = add_cut(from, to, cuts, Cut { start, end })
+    if out.len() > most { .Full } else { .Made(move out) }
+}
+
+/// `move_cut_edge`, with an edge that comes within a step of a trim taken past it.
+pub fn drag_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, edge: CutEdge, t: f64) -> Vec<Cut> {
+    let out = move_cut_edge(from, to, duration, cuts, i, edge, t)
+    if i >= out.len() { return out }
+    let step = 1.0 / CUT_HZ
+    match edge {
+        .Start => if out[i].start > from && out[i].start - from < step { out[i].start = std.f64.floor(from * CUT_HZ) / CUT_HZ }
+        .End => if out[i].end < to && to - out[i].end < step { out[i].end = std.f64.ceil(to * CUT_HZ) / CUT_HZ }
+    }
+    tidy_cuts(out)
+}
+
+/// The furthest the start of the video can be trimmed to and still leave `LEAST_KEPT` of it.
+pub fn latest_from(to: f64, cuts: Vec<Cut>) -> f64 {
+    let kept = kept_pieces(0.0, to, cuts)
+    kept.recorded(std.num.max<f64>(kept.length() - LEAST_KEPT, 0.0))
+}
+
+/// The nearest the end of the video can be trimmed to and still leave `LEAST_KEPT` of it.
+pub fn earliest_to(from: f64, duration: f64, cuts: Vec<Cut>) -> f64 { kept_pieces(from, duration, cuts).recorded(LEAST_KEPT) }
