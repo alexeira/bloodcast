@@ -239,7 +239,7 @@ fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
         let z = s.project.zooms[i]
         v.row("which", ui.Box { align: .Center, gap: 10.0 }) { v =>
             stamp(mut v, "n", "ZOOM ${i + 1}", 13.0)
-            say_in(mut v, "t", "${clock(z.start)} to ${clock(z.end)}", 13.0, DIM)
+            say_in(mut v, "t", "${clock(s.place(z.start))} to ${clock(s.place(z.end))}", 13.0, DIM)
         }
         dial(mut v, "depth", "zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
         v.row("aim", ui.Box { gap: 18.0, align: .Center }) { v =>
@@ -319,21 +319,85 @@ fn lane_word(mut v: ui.View<Msg>, key: str, i: u64, a: f32, b: f32, words: str, 
     }
 }
 
-/// The words over a removed stretch, and how wide their plate is.
-const BRING_BACK: str = "click to bring back"
-const BRING_BACK_W: f32 = 150.0
+/// The pins, each over its join or its split, leaning to it when a neighbor has pushed it aside.
+fn draw_pins(s: State, mut v: ui.View<Msg>) {
+    let held = if s.grip is .None { s.over ?? .None } else { s.grip }
+    let pins = s.pins()
+    for i in 0..pins.len() {
+        let pin = pins[i]
+        let hot = held == pin.grip
+        let removed = pin.grip is .Gone(_)
+        let (wide, high) = (48.0f32, PIN_FOOT - PIN_TOP + 6.0)
+        let (mid, lean) = (wide / 2.0, pin.mark - pin.x)
+        v.stack_at("pin", i, ui.Box { w: .Fixed(s.win.w), h: .Fixed(PIN_FOOT + 6.0) }) { v =>
+            put(mut v, "at", pin.x - mid, PIN_TOP, wide, high) { v =>
+                v.canvas_static("i", ui.Size { w: wide, h: high }) { c =>
+                    let head = if removed { 13.0f32 } else { 10.0 }
+                    let ink = if removed { if hot { WHITE } else { RED } } else if hot { WHITE } else { MUTED }
+                    // A disc is a dot with a wide pen, and a ring is a disc with a smaller one on it.
+                    pin_disc(mut c, mid, 6.5, head, ink)
+                    if !removed { pin_disc(mut c, mid, 6.5, head - 2.4, PLATE) }
+                    c.line(ui.canvas.Pt.new(mid, 11.0), ui.canvas.Pt.new(mid + lean, high - 3.0), ui.canvas.StrokeStyle { width: 1.4, ink: rgb(ink), caps: ui.CAP_ROUND })
+                    scissors(mut c, mid, 6.5, head * 0.74, if !removed { ink } else if hot { RED } else { VOID }, 1.2, false)
+                }
+            }
+        }
+    }
+}
 
-/// Says under the artery what a click on the removed stretch the pointer is on does.
-fn draw_bring_back(s: State, mut v: ui.View<Msg>) {
-    if !(s.grip is .None) || s.job is .Some(_) { return }
-    let .Some(.Gone(i)) = s.over else { return }
+/// The bar that shows which edge of a piece the pointer is on, beside its join.
+fn draw_edge_handle(s: State, mut v: ui.View<Msg>) {
+    if s.cuts_shown || s.job is .Some(_) { return }
+    let held = if s.grip is .None { s.over ?? .None } else { s.grip }
+    let (i, side) = match held {
+        .CutStart(i) => (i, -4.0f32)
+        .CutEnd(i) => (i, 1.0f32)
+        _ => return
+    }
     if i >= s.project.cuts.len() { return }
+    fill(mut v, "edge", s.vein_x(s.project.cuts[i].start) + side, 22.0, 3.0, 28.0, rgb(WHITE))
+}
+
+/// The line that follows the pointer with the scissors out: a click cuts there.
+fn draw_scissors_line(s: State, mut v: ui.View<Msg>) {
+    if !s.tool { return }
+    let .Some(t) = s.peek else { return }
+    let x = s.vein_x(t)
+    fill(mut v, "line", x - 0.75, 16.0, 1.5, LANE_TOP - 18.0, rgb(WHITE))
+    put(mut v, "blades", x - 10.0, 0.0, 20.0, 18.0) { v =>
+        v.canvas_static("i", ui.Size { w: 20.0, h: 18.0 }) { c => scissors(mut c, 10.0, 9.0, 18.0, WHITE, 1.5, true) }
+    }
+}
+
+/// The words over a removed stretch shown in place.
+const BRING_BACK: str = "click to bring back"
+
+/// How long what the cut `i` took from the video is.
+fn State.removed_by(s: State, i: u64) -> f64 {
     let c = s.project.cuts[i]
-    let middle = (s.vein_x(std.num.max<f64>(c.start, s.project.from)) + s.vein_x(std.num.min<f64>(c.end, s.project.to))) / 2.0
-    let x = std.f32.clamp(middle - BRING_BACK_W / 2.0, MARGIN, s.win.w - MARGIN - BRING_BACK_W)
+    let inside = std.num.min<f64>(c.end, s.project.to) - std.num.max<f64>(c.start, s.project.from)
+    if inside > 0.0 { inside } else { c.end - c.start }
+}
+
+/// Says under the artery what a click on the pin or the removed stretch the pointer is on does.
+fn draw_click_words(s: State, mut v: ui.View<Msg>) {
+    if !(s.grip is .None) || s.job is .Some(_) { return }
+    let .Some(over) = s.over else { return }
+    let (words, middle): (str, f32) = match over {
+        .Gone(i) => {
+            if i >= s.project.cuts.len() { return }
+            let c = s.project.cuts[i]
+            let middle = (s.vein_x(std.num.max<f64>(c.start, s.project.from)) + s.vein_x(std.num.min<f64>(c.end, s.project.to))) / 2.0
+            if s.cuts_shown { (BRING_BACK.clone(), middle) } else { ("${tenth(s.removed_by(i))} s removed. $BRING_BACK", s.vein_x(c.start)) }
+        }
+        .SplitPin(t) => ("click to join", s.vein_x(t))
+        _ => return
+    }
+    let wide = text_w(words, MONO, 12.0) + 22.0
+    let x = std.f32.clamp(middle - wide / 2.0, MARGIN, s.win.w - MARGIN - wide)
     let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
-    put(mut v, "back", x, 50.0, BRING_BACK_W, 20.0) { v =>
-        v.row("plate", ui.Box { w: .Fixed(BRING_BACK_W), h: .Fixed(20.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", BRING_BACK, 12.0, WHITE) }
+    put(mut v, "back", x, 50.0, wide, 20.0) { v =>
+        v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(20.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", words, 12.0, WHITE) }
     }
 }
 
@@ -406,18 +470,21 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
         }
         v.row("run", ui.Box { h: .Fixed(FOOT - VEIN_H - 12.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(MARGIN, 0.0) }) { v =>
             link(mut v, "play", if s.player.playing() { "pause" } else { "play" }, 14.0, RED, .Play)
-            link(mut v, "split", "split", 14.0, SOFT, .Split)
+            scissors_button(mut v, "cut", s.tool, .Tool)
             link(mut v, "text", "text", 14.0, SOFT, .AddText)
             // Always there, faint while there is nothing to take, so that the rest stays put.
             if s.can_undo() { link(mut v, "undo", "undo", 14.0, SOFT, .Undo) } else { say_in(mut v, "undo", "undo", 14.0, FAINT) }
             if s.can_redo() { link(mut v, "redo", "redo", 14.0, SOFT, .Redo) } else { say_in(mut v, "redo", "redo", 14.0, FAINT) }
-            say_in(mut v, "at", clock(s.head), 14.0, WHITE)
-            say_in(mut v, "of", "/ ${clock(s.project.take.duration)}", 14.0, DIM)
+            say_in(mut v, "at", clock(s.place(s.head)), 14.0, WHITE)
+            say_in(mut v, "of", "/ ${clock(s.shown_length())}", 14.0, DIM)
             // After the times, so that they stay put when it comes and goes.
             if s.selected_piece() is .Some(_) { link(mut v, "remove", "remove piece", 14.0, RED, .Remove) }
+            let hint = s.hint()
+            if !hint.is_empty() { say_in(mut v, "hint", hint, 12.0, SOFT) }
             v.space()
             let unshown = s.texts_unshown()
             if unshown > 0 { say_in(mut v, "unshown", "$unshown more in the TEXT list ·", 13.0, AMBER) }
+            if !s.project.cuts.is_empty() { link(mut v, "shown", if s.cuts_shown { "hide cuts" } else { "show cuts" }, 13.0, SOFT, .ShowCuts) }
             let n = s.project.zooms.len()
             say_in(mut v, "sum", "${n} ${if n == 1 { "zoom" } else { "zooms" }} · keeps ${tenth(s.project.kept().length())} s", 13.0, DIM)
         }
@@ -435,7 +502,10 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                     lane_word(mut v, "z", i, a, b, words, if unseen { DIM } else { 0xfff1ee })
                 }
                 if s.ghost() is .Some((from, to)) { lane_word(mut v, "ghost", 0, s.vein_x(from), s.vein_x(to), "+ zoom", 0xf4475f) }
-                draw_bring_back(s, mut v)
+                draw_edge_handle(s, mut v)
+                draw_pins(s, mut v)
+                draw_scissors_line(s, mut v)
+                draw_click_words(s, mut v)
             }
             if lane > 0.0 { draw_text_lane(s, mut v) }
         }
@@ -459,17 +529,19 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             v.key(.Up, mods, .Arrow { dx: 0, dy: -1, big })
             v.key(.Down, mods, .Arrow { dx: 0, dy: 1, big })
         }
-        v.key(.Escape, ui.Mods {}, if s.framing.held { Msg.ReleasePicture } else { Msg.Deselect })
+        v.key(.Escape, ui.Mods {}, if s.tool { Msg.Tool } else if s.framing.held { Msg.ReleasePicture } else { Msg.Deselect })
     } else {
         v.key(.Left, ui.Mods {}, .Nudge(-1.0 / 60.0))
         v.key(.Right, ui.Mods {}, .Nudge(1.0 / 60.0))
         v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
         v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
-        v.key(.Escape, ui.Mods {}, .Deselect)
+        v.key(.Escape, ui.Mods {}, if s.tool { Msg.Tool } else { Msg.Deselect })
     }
     v.key(.Backspace, ui.Mods {}, .Remove)
     v.key(.Delete, ui.Mods {}, .Remove)
     v.key(.Char { ch: 's' }, ui.Mods {}, .Split)
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .Split)
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Split)
     v.key(.Char { ch: 't' }, ui.Mods {}, .AddText)
     v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
     v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)

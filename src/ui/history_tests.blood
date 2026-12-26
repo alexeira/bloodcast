@@ -1,7 +1,7 @@
 namespace bloodcast
 
 /// The kinds of edit the editor makes.
-const KINDS: u64 = 32
+const KINDS: u64 = 35
 
 fn point(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Env, std.sys.Fs } {
     send(mut s, .Picture { touch, x, y })
@@ -32,14 +32,18 @@ fn pick_zoom(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 fn edit_as_a_person(mut s: State, kind: u64, amount: f64) needs { Native, std.sys.Env, std.sys.Fs } {
     let share = amount.to_f32()
     match kind {
-        0 => split_there(mut s, 0.5 + amount * 19.0)
+        0 => split_there(mut s, 0.5 + amount * 11.0)
         1 => {
             split_there(mut s, 0.5 + amount * 12.0)
             click_vein(mut s, 1.0 + amount * 12.0)
             send(mut s, .Remove)
         }
-        2 => if !s.project.cuts.is_empty() { click_vein(mut s, (s.project.cuts[0].start + s.project.cuts[0].end) / 2.0) }
-        3 => if !s.project.cuts.is_empty() { drag_vein(mut s, s.project.cuts[0].end, s.project.cuts[0].end + amount * 3.0 - 1.5) }
+        2 => press_pin(mut s, .Gone(0))
+        3 => if !s.project.cuts.is_empty() {
+            // The start of the piece after the join.
+            let x = s.vein_x(s.project.cuts[0].end) + 3.0
+            drag_x(mut s, x, x + (amount * 3.0 - 1.5).to_f32() * per_second(s))
+        }
         4 => drag_vein(mut s, s.project.from, amount * 6.0)
         5 => drag_vein(mut s, s.project.to, 14.0 + amount * 6.0)
         6 => click_vein(mut s, amount * 20.0, LANE)
@@ -145,6 +149,23 @@ fn edit_as_a_person(mut s: State, kind: u64, amount: f64) needs { Native, std.sy
             ]
             send(mut s, choices[std.num.min<u64>((amount * 6.0).to_u64(), 5)].clone())
         }
+        31 => {
+            // Two splits, and one of them joined again.
+            split_there(mut s, 0.5 + amount * 11.0)
+            split_there(mut s, 1.5 + amount * 11.0)
+            if !s.splits().is_empty() { press_pin(mut s, .SplitPin(s.splits()[0])) }
+        }
+        32 => {
+            send(mut s, .Tool)
+            click_vein(mut s, 0.5 + amount * 11.0)
+            send(mut s, .Tool)
+        }
+        33 => {
+            // Looking at the cuts is no step, and dragging one there is.
+            send(mut s, .ShowCuts)
+            if !s.project.cuts.is_empty() { drag_vein(mut s, s.project.cuts[0].end, s.project.cuts[0].end + amount * 3.0 - 1.5) }
+            send(mut s, .ShowCuts)
+        }
         _ => {
             pick_a_text(mut s, amount)
             turn_dial(mut s, .TextSize, [0.9, share])
@@ -162,6 +183,7 @@ test "each kind of edit is undone and done again, saved, with the motion that go
             let before = s.snapshot()
             edit_as_a_person(mut s, kind, 0.3)
             let after = s.snapshot()
+            assert after != before
             assert after != before
             while !s.history.done.is_empty() { send(mut s, .Undo) }
             assert s.snapshot() == before && s.poses == s.project.poses()

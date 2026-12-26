@@ -59,10 +59,18 @@ pub fn stack_rows(spans: Vec<Cut>, first: Option<u64>) -> Vec<Option<u64>> {
     rows
 }
 
+/// Whether nothing of the text `i` is on the timeline.
+fn State.text_hidden(s: State, i: u64) -> bool { s.hidden(s.project.texts[i].start, s.project.texts[i].end) }
+
 /// The row of each text's bar. The selected one always has one.
 pub fn State.lane_rows(s: State) -> Vec<Option<u64>> {
     let spans: Vec<Cut> = []
-    for i in 0..s.project.texts.len() { spans.push(Cut { start: s.project.texts[i].start, end: s.project.texts[i].end }) }
+    for i in 0..s.project.texts.len() {
+        // One that is not shown is put apart from the rest, so that it takes no room from them.
+        let apart = -2.0 * (i.to_f64() + 1.0)
+        let span = if s.text_hidden(i) { Cut { start: apart, end: apart + 1.0 } } else { Cut { start: s.place(s.project.texts[i].start), end: s.place(s.project.texts[i].end) } }
+        spans.push(span)
+    }
     let rows = stack_rows(spans, .None)
     if s.picked_text() is .Some(i) && rows[i] is .None { return stack_rows(spans, .Some(i)) }
     rows
@@ -82,6 +90,7 @@ fn row_high(rows: Vec<Option<u64>>) -> (f32, f32) {
 /// Where a bar is in the lane, from its top left: left, top, width and height.
 pub fn State.bar_room(s: State, i: u64, rows: Vec<Option<u64>>) -> Option<ui.Rect> {
     let .Some(row) = rows[i] else { return .None }
+    if s.text_hidden(i) { return .None }
     let (high, _) = row_high(rows)
     let a = s.vein_x(clamp(s.project.texts[i].start, 0.0, s.project.take.duration))
     let b = s.vein_x(clamp(s.project.texts[i].end, 0.0, s.project.take.duration))
@@ -105,12 +114,17 @@ pub fn State.bar_at(s: State, x: f32, y: f32) -> Option<BarSpot> {
 fn State.drag_bar(mut s: State, g: BarHand, t: f64) {
     let i = g.spot.index
     if i >= s.project.texts.len() { return }
-    let (start, end) = drag_span(s.project.texts[i].start, s.project.texts[i].end, g.spot.part, t, g.at, s.project.take.duration)
-    s.project.texts[i].start = start
-    s.project.texts[i].end = end
+    // Dragged as the timeline shows it, so that what is under the hand stays under it across a join.
+    let was = (s.place(s.project.texts[i].start), s.place(s.project.texts[i].end))
+    let (a, b) = drag_span(was.0, was.1, g.spot.part, s.place(t), g.at, s.shown_length())
+    let new_start = std.f64.abs(a - was.0) > SAME_PLACE
+    let new_end = std.f64.abs(b - was.1) > SAME_PLACE
+    let carried = g.spot.part is .Body && (new_start || new_end)
+    if new_start || carried { s.project.texts[i].start = s.recorded_at(a) }
+    if new_end || carried { s.project.texts[i].end = s.recorded_end_at(b) }
     // The picture follows the end that moves.
-    if g.spot.part is .Start { s.seek(start) }
-    if g.spot.part is .End { s.seek(std.num.max<f64>(end - 1.0 / 60.0, start)) }
+    if g.spot.part is .Start { s.seek(s.project.texts[i].start) }
+    if g.spot.part is .End { s.seek(s.recorded_at(std.num.max<f64>(b - 1.0 / 60.0, a))) }
     s.text_changed()
 }
 
@@ -128,7 +142,7 @@ pub fn State.touch_lane(mut s: State, touch: Touch, x: f32, y: f32) needs { Nati
             if s.bar_at(x, y) is .Some(spot) {
                 s.pick_text(spot.index)
                 let start = s.project.texts[spot.index].start
-                s.desk.bar = .Some(BarHand { spot, at: t - start, from_x: x })
+                s.desk.bar = .Some(BarHand { spot, at: s.place(t) - s.place(start), from_x: x })
                 if s.head < start || s.head >= s.project.texts[spot.index].end { s.seek(t) }
             } else {
                 // The empty lane moves the playhead, as the artery does.
@@ -182,7 +196,9 @@ fn draw_text_lane(s: State, mut v: ui.View<Msg>) {
     let w = s.win.w
     let rows = s.lane_rows()
     let held: Option<BarSpot> = if s.desk.bar is .Some(g) { .Some(g.spot) } else { s.desk.over_bar }
-    let cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
+    // Only cuts shown in place have anything to dim.
+    let none: Vec<Cut> = []
+    let cuts = if s.cuts_shown { cuts_in_force(s.project.from, s.project.to, s.project.cuts) } else { none }
     let long = s.project.take.duration
     v.stack("texts", ui.Box { w: .Fixed(w), h: .Fixed(TEXT_LANE) }) { v =>
         // Each bar has a canvas of its own: one canvas does not hold the torn edges of many.

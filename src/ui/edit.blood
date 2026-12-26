@@ -28,6 +28,11 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native }
     s.zoom = .None
     s.piece = .None
     s.press = .None
+    s.tool = false
+    s.peek = .None
+    s.cuts_shown = false
+    s.cuts_made = []
+    s.edge_hand = .None
     s.turning = false
     s.grip = .None
     s.desk = TextDesk {}
@@ -50,13 +55,18 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native }
 
 fn State.seek(mut s: State, t: f64) {
     s.head = t
+    s.peek = .None
     s.player.seek(t)
     s.dirty = true
 }
 
 fn State.play(mut s: State, on: bool) needs { Native } {
-    if on { s.fit_player(true) }
+    if on {
+        if s.peek is .Some(_) { s.player.seek(s.head) }
+        s.fit_player(true)
+    }
     s.player.set_playing(on)
+    if !on && s.peek is .Some(t) { s.player.seek(t) }
     s.dirty = true
 }
 
@@ -83,11 +93,12 @@ fn State.stage_size(s: State) -> (f32, f32) {
     (std.f32.floor(w.to_f32() * k), std.f32.floor(h.to_f32() * k))
 }
 
-/// Gives the player the cuts to leave out. Paused in a removed stretch, or with an edge of one in hand, it shows
-/// the whole recording, to see what is there, until it plays again.
+/// Gives the player the cuts to leave out. With an edge of one in hand, or paused in one that the timeline shows in
+/// place, it shows the whole recording, to see what is there, until it plays again.
 pub fn State.fit_player(mut s: State, playing: bool) needs { Native } {
-    let inside = gone_at(s.project.cuts, s.head) is .Some(_) || s.grip is .CutStart(_) | .CutEnd(_)
-    s.whole = !playing && (inside || s.whole)
+    let held = s.grip is .CutStart(_) | .CutEnd(_)
+    let inside = s.cuts_shown && gone_at(s.project.cuts, s.viewed()) is .Some(_)
+    s.whole = !playing && (held || s.cuts_shown && (inside || s.whole))
     let none: Vec<Cut> = []
     let cuts = if s.whole { none } else { s.project.played_cuts() }
     if cuts == s.left_out { return }
@@ -96,9 +107,15 @@ pub fn State.fit_player(mut s: State, playing: bool) needs { Native } {
     s.dirty = true
 }
 
-/// What the preview shows with the playhead where it is.
+/// The moment the preview is of: the playhead's, or the one under the scissors.
+fn State.viewed(s: State) -> f64 {
+    if s.player.playing() { return s.head }
+    s.peek ?? s.head
+}
+
+/// What the preview shows.
 pub fn State.moment(s: State) -> Moment {
-    if s.whole { Moment { t: s.head, piece: 0, since: 0.0 } } else { s.project.moment_at(s.head) }
+    if s.whole { Moment { t: s.viewed(), piece: 0, since: 0.0 } } else { s.project.moment_at(s.viewed()) }
 }
 
 /// Where playing from the playhead begins: there, at the next kept moment when it is in a removed stretch,
