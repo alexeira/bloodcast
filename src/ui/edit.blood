@@ -15,13 +15,16 @@ pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native } {
     s.player.close()
     s.painter.load_cursors(p.take, dir)
-    s.player = Player.open(dir, p.take, s.painter, p.played_cuts())
+    s.player = Player.open(dir, p.take, s.painter, p.played_cuts(), p.paces)
     s.poses = p.poses()
     s.camera_path = p.filmed_path(s.poses)
     s.project = move p
     // A file may hold cuts the editor would not have made: from here on they are as the video has them.
     s.project.cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
     s.left_out = s.project.played_cuts()
+    s.paced = s.project.paces.clone()
+    s.project.paces = tidy_paces(s.project.paces)
+    s.held_cut = .None
     s.whole = false
     s.head = s.project.kept().pieces[0].from
     s.dir = move dir
@@ -94,16 +97,19 @@ fn State.stage_size(s: State) -> (f32, f32) {
 }
 
 /// Gives the player the cuts to leave out. With an edge of one in hand, or paused in one that the timeline shows in
-/// place, it shows the whole recording, to see what is there, until it plays again.
+/// place, it shows the whole recording, to see what is there, until it plays again. It gives it the paces too,
+/// but not while the dial that sets one is in hand: each would be a new thing to play.
 pub fn State.fit_player(mut s: State, playing: bool) needs { Native } {
+    if s.turning && !playing { return }
     let held = s.grip is .CutStart(_) | .CutEnd(_)
     let inside = s.cuts_shown && gone_at(s.project.cuts, s.viewed()) is .Some(_)
     s.whole = !playing && (held || s.cuts_shown && (inside || s.whole))
     let none: Vec<Cut> = []
     let cuts = if s.whole { none } else { s.project.played_cuts() }
-    if cuts == s.left_out { return }
-    s.player.recut(s.project.take.duration, cuts)
+    if cuts == s.left_out && s.project.paces == s.paced { return }
+    s.player.recut(s.project.take.duration, cuts, s.project.paces)
     s.left_out = cuts
+    s.paced = s.project.paces.clone()
     s.dirty = true
 }
 

@@ -1,4 +1,4 @@
-/// Cutting the video, selecting a piece of it, removing one and bringing it back, and the scissors.
+/// Cutting the video, selecting a piece of it, removing one and bringing it back, its speed, and the scissors.
 namespace bloodcast
 
 const KEEP_SOME: str = "half a second of video has to stay."
@@ -7,20 +7,66 @@ const SPLITS_FULL: str = "this video has all the splits it can hold."
 const CUT_AGAIN: str = "cut again where it ends"
 const PRESS_BACKSPACE: str = "or backspace"
 
-/// The splits as the timeline shows them.
+/// The splits as the timeline shows them, and where the pace changes without one.
 pub fn State.splits(s: State) -> Vec<f64> {
-    splits_in_force(s.project.from, s.project.to, s.project.cuts, s.project.splits)
+    marks_in_force(s.project.from, s.project.to, s.project.cuts, s.project.splits, s.project.paces)
 }
 
-/// The piece that is selected. With nothing split nor cut there are none to select.
+fn State.pieces(s: State) -> Vec<Piece> {
+    let p = s.project
+    pieces(p.from, p.to, p.cuts, p.splits, p.paces)
+}
+
+/// The piece that is selected. With nothing split nor cut it is the whole video.
 pub fn State.selected_piece(s: State) -> Option<Piece> {
     let .Some(t) = s.piece else { return .None }
-    let p = s.project
-    if p.cuts.is_empty() && s.splits().is_empty() { return .None }
-    for piece in pieces(p.from, p.to, p.cuts, p.splits) {
+    for piece in s.pieces() {
         if t >= piece.start && t < piece.end { return .Some(piece) }
     }
     .None
+}
+
+/// The selected piece when there is another to stay without it.
+pub fn State.removable_piece(s: State) -> Option<Piece> {
+    if s.pieces().len() < 2 { return .None }
+    s.selected_piece()
+}
+
+/// How fast the selected piece plays and whether it is heard.
+pub fn State.selected_pace(s: State) -> Option<Pace> {
+    let piece = s.selected_piece()?
+    .Some(pace_at(tidy_paces(s.project.paces), (piece.start + piece.end) / 2.0))
+}
+
+/// Puts `piece` at `rate`, unless less than half a second of video would be left.
+fn State.repace(mut s: State, piece: Piece, rate: f64, sound: bool) -> bool {
+    let p = s.project
+    let paces = paced_piece(p.from, p.to, p.take.duration, p.cuts, p.paces, piece, rate, sound)
+    let length = kept_pieces(p.from, p.to, p.cuts, paces).length()
+    if length < LEAST_KEPT - SAME_PLACE && length < p.kept().length() {
+        s.notice = KEEP_SOME
+        return false
+    }
+    s.project.paces = paces
+    s.dirty = true
+    true
+}
+
+/// Plays the selected piece at `rate`. Its sound goes on or off with the rate, unless it was asked otherwise.
+pub fn State.set_speed(mut s: State, rate: f64) {
+    if s.job is .Some(_) { return }
+    let .Some(piece) = s.selected_piece() else { return }
+    let .Some(was) = s.selected_pace() else { return }
+    s.forgive()
+    let _ = s.repace(piece, rate, if was.sound == heard_at(was.rate) { heard_at(rate) } else { was.sound })
+}
+
+pub fn State.set_piece_sound(mut s: State, on: bool) {
+    if s.job is .Some(_) { return }
+    let .Some(piece) = s.selected_piece() else { return }
+    let .Some(was) = s.selected_pace() else { return }
+    s.forgive()
+    let _ = s.repace(piece, was.rate, on)
 }
 
 /// Selects the piece that holds the moment `t`, if any does.
@@ -53,7 +99,7 @@ pub fn State.cut_at(mut s: State, t: f64) needs { std.sys.Fs } {
     if s.job is .Some(_) { return }
     s.forgive()
     let p = s.project
-    let .Some(at) = split_at(p.from, p.to, p.cuts, p.splits, t) else { return }
+    let .Some(at) = split_at(p.from, p.to, p.cuts, p.splits, t, p.paces) else { return }
     if s.project.splits.len() >= MAX_SPLITS {
         s.notice = SPLITS_FULL
         return
@@ -74,11 +120,18 @@ pub fn State.cut_at(mut s: State, t: f64) needs { std.sys.Fs } {
 
 /// What to do next, in the editor's voice.
 pub fn State.hint(s: State) -> str {
-    if s.selected_piece() is .Some(_) { PRESS_BACKSPACE } else if s.cuts_standing().len() == 1 { CUT_AGAIN } else { "" }
+    if s.removable_piece() is .Some(_) { PRESS_BACKSPACE } else if s.cuts_standing().len() == 1 { CUT_AGAIN } else { "" }
 }
 
-/// Takes the split at `at` away, so that its two pieces are one again.
+/// Takes the split at `at` away, so that its two pieces are one again, at the speed of the first.
 pub fn State.join_at(mut s: State, at: f64) {
+    let paces = tidy_paces(s.project.paces)
+    let first = pace_at(paces, at - 0.5 / CUT_HZ)
+    let second = pace_at(paces, at + 0.5 / CUT_HZ)
+    if first.rate != second.rate || first.sound != second.sound {
+        let .Some(i) = s.pieces().find_index { piece => std.f64.abs(piece.start - at) < SAME_PLACE } else { return }
+        if !s.repace(s.pieces()[i], first.rate, first.sound) { return }
+    }
     s.project.splits.retain { t => std.f64.abs(t - at) > SAME_PLACE }
     s.dirty = true
 }
@@ -88,12 +141,12 @@ pub fn State.remove_selected(mut s: State) needs { std.sys.Fs } {
     if s.job is .Some(_) { return }
     s.forgive()
     if s.picked_text() is .Some(_) { return s.delete_text() }
-    let .Some(piece) = s.selected_piece() else {
+    let .Some(piece) = s.removable_piece() else {
         s.cut_zoom()
         s.save()
         return
     }
-    match removal(s.project.from, s.project.to, s.project.cuts, piece, MAX_CUTS) {
+    match removal(s.project.from, s.project.to, s.project.cuts, piece, MAX_CUTS, s.project.paces) {
         .TooShort => s.notice = KEEP_SOME
         .Full => s.notice = CUTS_FULL
         .Made(cuts) => {
@@ -114,9 +167,46 @@ pub fn State.restore_cut(mut s: State, i: u64) {
     s.dirty = true
 }
 
-/// A removed stretch dragged down to its last step is none.
+/// A removed stretch dragged down to its last step is none. What is left of it goes to the piece that was
+/// drawn over it.
 fn State.drop_sliver(mut s: State, i: u64) {
-    if i < s.project.cuts.len() && s.project.cuts[i].end - s.project.cuts[i].start < 1.5 / CUT_HZ { s.restore_cut(i) }
+    if i >= s.project.cuts.len() || s.project.cuts[i].end - s.project.cuts[i].start >= 1.5 / CUT_HZ { return }
+    let c = s.project.cuts[i]
+    if s.held_cut is .Some(held) { s.project.paces = set_pace(s.project.paces, c.start, c.end, held.pace.rate, held.pace.sound) }
+    s.restore_cut(i)
+}
+
+/// A removed stretch whose edge the hand has, as it was when taken: the paces of then, and that of the piece
+/// whose edge it is, which is what the drag uncovers.
+pub struct HeldCut { pub cut: Cut, pub paces: Vec<Pace>, pub pace: Pace }
+
+fn State.hold_cut(mut s: State, i: u64, edge: CutEdge) {
+    if i >= s.project.cuts.len() { return }
+    let cut = s.project.cuts[i]
+    let paces = tidy_paces(s.project.paces)
+    let pace = pace_at(paces, if edge is .Start { cut.start - 0.5 / CUT_HZ } else { cut.end + 0.5 / CUT_HZ })
+    s.held_cut = .Some(HeldCut { cut, paces, pace })
+}
+
+/// The map along which the held edge is dragged: the recording with nothing cut, the removed stretch at the
+/// speed of the piece that would grow into it.
+fn State.held_ruler(s: State) -> Kept {
+    let none: Vec<Cut> = []
+    let paces: Vec<Pace> = []
+    if s.held_cut is .Some(held) { paces = set_pace(held.paces, held.cut.start, held.cut.end, held.pace.rate, held.pace.sound) }
+    kept_pieces(0.0, s.project.take.duration, none, paces)
+}
+
+/// Moves an edge of the removed stretch `i` to `t`; what that uncovers plays as the piece beside it.
+fn State.drag_cut(mut s: State, i: u64, edge: CutEdge, t: f64) {
+    if s.held_cut is .Some(held) { s.project.paces = held.paces.clone() }
+    s.project.cuts = drag_cut_edge(s.project.from, s.project.to, s.project.take.duration, s.project.cuts, i, edge, t, s.project.paces)
+    if i >= s.project.cuts.len() { return }
+    let c = s.project.cuts[i]
+    if s.held_cut is .Some(held) {
+        let (start, end) = if edge is .Start { (held.cut.start, c.start) } else { (c.end, held.cut.end) }
+        if end - start > SAME_PLACE { s.project.paces = set_pace(s.project.paces, start, end, held.pace.rate, held.pace.sound) }
+    }
 }
 
 /// In the folded timeline the playhead cannot rest in a removed stretch: it sits on the join.
