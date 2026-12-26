@@ -91,7 +91,8 @@ pub enum FetchStep {
     Shut
     /// Sends a GET for `url`, with a range when `from` is not 0: `Head`, or `No` when nothing answered.
     Ask { url: str, from: u64 }
-    /// Moves the next bytes of the answer into the open file: `Number`, 0 at its end, or `No` when it was cut.
+    /// Moves the next bytes of the answer into the open file: `Number`, 0 at its end, `No` when the answer was
+    /// cut, or `Yes` when the file cannot be written.
     Pull
     /// The SHA-256 of a file in hexadecimal: `Words`, or `No`.
     Hash(str)
@@ -174,7 +175,9 @@ fn download_rest(m: SpeechModel, start: u64, system: FetchStep -> FetchReply) ->
             }
             loop {
                 if system(.Stopped) == .Yes { return .Stopped }
-                let .Number(n) = system(.Pull) else { break }
+                let pulled = system(.Pull)
+                if pulled == .Yes { return .Failed("the model cannot be written. is the disk full?") }
+                let .Number(n) = pulled else { break }
                 if n == 0 { break }
                 got += n
                 if got > m.bytes { return .Wrong }
@@ -245,15 +248,6 @@ pub fn fetch_model(m: SpeechModel, dir: str, system: FetchStep -> FetchReply) ->
 @derive(Eq, Show)
 pub enum ModelState { Absent, Fetching { got: u64 }, Checking, Ready, Failed { why: str } }
 
-fn ModelState.copy_of(s: ModelState) -> ModelState {
-    match s {
-        .Absent => .Absent
-        .Fetching { got } => .Fetching { got }
-        .Checking => .Checking
-        .Ready => .Ready
-        .Failed { why } => .Failed { why: why.clone() }
-    }
-}
 
 /// How often the disk is looked at again, as a model can be removed by hand or fetched by the command line.
 const LOOK_AGAIN_NS: i64 = 1_000_000_000
@@ -304,7 +298,7 @@ fn Models.look_at(mut m: Models, i: u64) needs { Native } {
 /// Cheap: it reads only what `turn` left.
 pub fn Models.state(m: Models, id: str) -> ModelState {
     let i = m.index(id) ?? return .Absent
-    m.states[i].copy_of()
+    m.states[i].clone()
 }
 
 /// The model's file, only while it is ready.

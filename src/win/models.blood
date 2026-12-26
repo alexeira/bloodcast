@@ -22,6 +22,7 @@ pub shareable extern service Depot {
     fn header_words(request: u64, what: u32, name: u64, out: u64, mut length: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
     fn free_space(path: u64, mut available: u64, total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW";
     fn end_file(file: u64) -> i32 = "SetEndOfFile";
+    fn data_waiting(request: u64, mut bytes: u32) -> i32 = "WinHttpQueryDataAvailable";
     fn hash_new(algorithm: u64, mut hash: u64, object: u64, object_length: u32, secret: u64, secret_length: u32, flags: u32) -> i32 = "BCryptCreateHash";
     fn hash_more(hash: u64, data: u64, length: u32, flags: u32) -> i32 = "BCryptHashData";
     fn hash_end(hash: u64, out: u64, length: u32, flags: u32) -> i32 = "BCryptFinishHash";
@@ -60,8 +61,13 @@ fn write_words(path: str, words: str) -> bool needs { Kernel } {
 }
 
 fn make_folders(path: str) -> bool needs { Files, Kernel } {
-    make_parents(path, "file")
-    let _ = make_folder(path)
+    let parts = path.replace("\\", "/").split("/")
+    let at = parts[0].clone()
+    for i in 1..parts.len() {
+        at.push("/")
+        at.push(parts[i])
+        let _ = make_folder(at)
+    }
     is_folder(path)
 }
 
@@ -200,13 +206,18 @@ fn ask(mut h: Haul, url: str, from: u64) -> bloodcast.FetchReply needs { Web, Ke
     }
 }
 
-fn pull(mut h: Haul) -> bloodcast.FetchReply needs { Web, Kernel } {
+/// Asks first what has arrived, as `WinHttpReadData` may wait to fill all it is given room for.
+fn pull(mut h: Haul) -> bloodcast.FetchReply needs { Web, Depot, Kernel } {
     if h.request == 0 || h.file == 0 { return .No }
     let got: u32 = 0
-    if Web.read(h.request, mut h.chunk.items.slice_mut(0, BUFFER), BUFFER.to_u32(), mut got) == 0 { return .No }
+    let waiting: u32 = 0
+    if Depot.data_waiting(h.request, mut waiting) == 0 { return .No }
+    if waiting == 0 { return .Number(0) }
+    let room = std.num.min(waiting, BUFFER.to_u32())
+    if Web.read(h.request, mut h.chunk.items.slice_mut(0, BUFFER), room, mut got) == 0 { return .No }
     if got == 0 { return .Number(0) }
     let written: u32 = 0
-    if Kernel.write_file(h.file, h.chunk.view_of()[0..got.to_u64()], got, mut written, 0) == 0 || written != got { return .No }
+    if Kernel.write_file(h.file, h.chunk.view_of()[0..got.to_u64()], got, mut written, 0) == 0 || written != got { return .Yes }
     .Number(got.to_u64())
 }
 

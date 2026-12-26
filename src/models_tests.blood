@@ -61,7 +61,7 @@ priv fn range_start(request: str) -> u64 {
 
 priv fn answer_peer(peer: std.os.Fd, answer: Answer, body: [u8], from: u64) needs { std.sys.Net } fails { std.sys.IoError } {
     if answer is .Moved(location) {
-        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 302 Found\r\nSet-Cookie: who=you; Path=/\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
         return
     }
     let start = match answer { .Entire => 0, _ => from }
@@ -257,6 +257,7 @@ test "a server that ignores the range is read from the start, and a redirect is 
             serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "whole") }?
             assert m.state("whole") == .Ready && std.sys.Fs.read("$dir/whole.bin")? == body
             assert server.seen.len() == 2 && server.seen[1].starts_with("GET /over/there ") && server.seen[1].contains("Range: bytes=80000-")
+            assert !server.seen[1].contains("Cookie")
 
             m.remove("whole")
             let away = Server { port, answers: [.Moved("http://cdn.example/whole.bin")] }
@@ -356,4 +357,22 @@ test "one model downloads at a time, cancel is quick and keeps the part, and rem
             assert models_left(dir)? == 0
         }
     }
+}
+
+test "a file that cannot be written is not called a cut download" {
+    let m = test_model("full", 9, [1, 2, 3])
+    let asked: u64 = 0
+    let end = fetch_model(m, "/models") { step =>
+        match step {
+            .Folder(_) => .Yes
+            .Open(_) => .Yes
+            .Ask { .. } => {
+                asked += 1
+                .Head { status: 200, range: "", length: "3", location: "" }
+            }
+            .Pull => .Yes
+            _ => .No
+        }
+    }
+    assert end == .Failed("the model cannot be written. is the disk full?") && asked == 1
 }
