@@ -346,6 +346,15 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             ignores_mouse: true
         } })
     }
+    if s.sheet is .Some(_) {
+        let (sw, shh) = s.sheet_box()
+        sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+            size: ui.app.Size { w: sw, h: shh }
+            origin: .Some(seat(0.0, 0.0, shh, main.h.to_f32()))
+            focus: .Activating, visible: s.panel_ready(s.sheet_up)
+        } })
+        sh.on_close(.SheetClose)
+    }
     if busy {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: hud_width(), h: HUD_H }
@@ -451,6 +460,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let hotkey = false
     let broken = ""
     let bar_dressed = false
+    let sheet_dressed = false
     let hud_dressed = false
     let pointed = false
     let faced = ""
@@ -492,8 +502,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         s.watch_job()
         s.settle_lane()
         if s.watch_captions() { r.invalidate(.Main) }
-        s.update.turn(s.time)
-        if s.free_to_restart() { r.request_quit() }
+        s.update.turn(s.time, s.settings.auto_update)
         s.count_down()
         s.listen()
         s.turn_bar()
@@ -504,6 +513,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             r.invalidate(.Bar)
         }
         s.watch_menu(mut r)
+        if s.refocus && s.sheet is .None { s.refocus = false; if !touring { focus_own(if s.screen is .Edit { "Bloodcast" } else { "Bloodcast controls" }) } }
         if (s.level - heard).abs() > 0.04 {
             heard = s.level
             r.invalidate(.Bar)
@@ -518,11 +528,11 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
         let at: Win = match s.screen {
             .Counting | .Recording => .Hud
-            .Edit => .Main
-            .Home => if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
+            .Edit => if s.sheet is .Some(_) { .Sheet } else { .Main }
+            .Home => if s.sheet is .Some(_) { .Sheet } else if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
         }
         // A window that has just come up has none of our pictures yet.
-        if (at is .Main | .Bar) && marked != .Some(at) {
+        if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
             let _ = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(at)
         }
@@ -535,7 +545,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if !due { return }
             try {
                 match what {
-                    .Hud | .Strip | .Menu | .Devices | .Bubble => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Sheet => {}
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
@@ -594,6 +604,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         if !touring {
             bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            sheet_dressed = s.sheet is .Some(_) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, 0.0))
+            if s.sheet is .None { s.sheet_up = false } else if r.find_slot(.Sheet) is .Some(_) { s.sheet_up = true }
             hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))
             strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, BAR_ROUND.to_f64()))
             menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, BAR_ROUND.to_f64()))
@@ -624,6 +636,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 .More => {}
                 .Welcome => s.welcome = .Some(s.time)
                 .Pretend(fake) => { s.pretend(fake); strip_bound = ""; r.invalidate_all() }
+                .Resized(wide, high) => { let info = s.win; s.win = ui.WindowInfo { w: wide, h: high, scale: info.scale, focused: info.focused }; r.invalidate_all() }
                 .Done => { if s.stale { s.save() }; return 0 }
                 .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
                 .Shoot(path) => if r.find_slot(on) is .Some(ix) {
@@ -640,6 +653,6 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     }
     if s.stale { s.save() }
     s.update.settle()
-    if s.free_to_restart() { s.update.leave() }
+    s.update.leave()
     0
 }

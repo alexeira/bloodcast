@@ -41,6 +41,25 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Mic => s.toggle_mic()
         .Sound => s.toggle_sound()
         .Settings => s.toggle_menu()
+        .SettingsOpen => s.open_settings(.General, false)
+        .SettingsOpenUpdates => s.open_settings(.Updates, true)
+        .SheetClose | .SheetLater => s.shut_sheet()
+        .SheetTab(t) => { s.sheet = .Some(t); s.no_feed = false }
+        .SheetAuto => { s.settings.auto_update = !s.settings.auto_update; s.keep() }
+        .SheetCheck => {
+            if s.update.can_look() { s.no_feed = false; let _ = s.update.look() } else { s.no_feed = true }
+        }
+        .SheetDownload => s.update.download()
+        .SheetCancel => s.update.cancel_download()
+        .SheetRestart => if s.free_to_install() && s.update.restart() { s.shut_sheet(); cmds.quit() }
+        .SheetFolder => s.asking_folder = true
+        .SheetCountdown(n) => { s.settings.countdown = n; s.keep() }
+        .SheetLicences => s.sheet = .Some(.Licences)
+        .SheetNews => s.sheet = .Some(.News)
+        .SheetBackAbout => s.sheet = .Some(.About)
+        .Github => open_link("https://github.com/alexeira/bloodcast")
+        .Website => open_link("https://blood-lang.org")
+        .Releases => open_link("https://github.com/alexeira/bloodcast/releases")
         .Folder => { s.menu = .Shut; s.asking_folder = true }
         .Countdown => { s.settings.countdown = s.settings.next_countdown(); s.keep() }
         .Mics => s.show_submenu(.Mics)
@@ -82,6 +101,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             .Home => {}
         }
         .Quit => {
+            if s.free_to_install() { let _ = s.update.install_at_quit() } else { s.update.give_up() }
+            s.shut_sheet()
             if s.job is .Some(j) { j.cancel() }
             s.stop_writing()
             cmds.quit()
@@ -134,9 +155,9 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Kind(c) => s.render.codec = c
         .Render => { let _ = s.close_colour(); s.start_render() }
         .Cancel => if s.job is .Some(j) { j.cancel() }
-        .Update => s.update.accept()
-        // Once there is a newer one, the bar offers it above, or under, the menu.
-        .Version => if s.update.release() is .Some(_) { s.shut_menu() } else { let _ = s.update.look() }
+        .Update => s.on_update(mut cmds)
+        // The Version row opens Updates, where a copy with no feed explains itself.
+        .Version => s.open_settings(.Updates, true)
         .News => if s.update.release() is .Some(r) {
             open_link("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")
         }

@@ -26,7 +26,7 @@
   height. LOCK keeps the width and height in step, reset clears it and DONE keeps it. The pointer and its click splashes
   outside the crop hide; zooms stay and aim at the nearest visible edge; and the recording's own shape follows the crop,
   while Wide, Square and Tall stay as they are.
-- The settings say which version this is, and a press on it looks for a newer one.
+- Settings open in a sheet of their own from the gear in the bar or the editor, with General, Recording, Updates, About and licences; the version opens Updates, and a copy built from source says where releases are. Updates shows what it is doing: a daily look when automatic updates are off downloads nothing until you ask, automatic updates download in the background and install only when you quit or restart, downloads show progress and can be cancelled, and a bad signature, damaged download, read-only place or failed exchange leaves the copy you have whole. It never restarts on its own.
 
 ## 0.5.1-alpha
 

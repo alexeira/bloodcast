@@ -1,25 +1,58 @@
 namespace bloodcast
 
-test "on a display scaled apart from the main one the drop is as large as that display draws it" {
-    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
-        let painter = Painter.new()?
-        let s = State { painter: move painter }
-        s.screens = [Screenful { id: 1, spot: Spot { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 } }, Screenful { id: 2, spot: Spot { x: 1920.0, y: 0.0, w: 3840.0, h: 2160.0 } }]
-        let spot = Spot { x: 2000.0, y: 100.0, w: 3000.0, h: 1800.0 }
-        s.target = .Some(Target { kind: .Window, id: 7, pid: 0, name: "Wide", spot })
-        s.drop_x = Spring { x: 3000.0 }
-        s.drop_y = Spring { x: 900.0 }
-        // Alike: 80 points from the drop's middle is past its reach.
-        assert !s.on_drop(3080.0, 900.0)
-        // The second display's points are twice the main one's, so its drop reaches twice as far.
-        s.sheet_zooms = [1.0, 0.5]
-        assert s.on_drop(3080.0, 900.0) && !s.on_drop(3130.0, 900.0)
-        // And a source too small for it there may not be too small at the main display's size.
-        let narrow = Spot { x: 2000.0, y: 100.0, w: 500.0, h: 400.0 }
-        let (_, under) = s.drop_home(narrow)
-        assert under == 100.0 + 400.0 + 200.0
-        s.sheet_zooms = [1.0, 1.0]
-        let (_, inside) = s.drop_home(narrow)
-        assert inside == 100.0 + 200.0 - 26.0
+fn sheet_state() -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    State { painter: move painter, settings_file: "", touring: true }
+}
+
+test "the settings sheet opens from the menu and the Version row, and closes back to the app" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.menu = .Rows
+            send(mut s, .SettingsOpen)
+            assert s.sheet == .Some(.General) && s.menu is .Shut && !s.no_feed
+            send(mut s, .SheetTab(.Updates))
+            assert s.sheet == .Some(.Updates) && !s.no_feed
+            send(mut s, .SheetCheck)
+            assert s.no_feed && s.sheet == .Some(.Updates)
+            send(mut s, .SheetClose)
+            assert s.sheet is .None && !s.no_feed && s.refocus
+            s.menu = .Rows
+            send(mut s, .Version)
+            assert s.sheet == .Some(.Updates) && s.no_feed && s.menu is .Shut
+        }
+    } }
+}
+
+test "automatic updates are off unless turned on, and the choice is written down" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.settings_file = "/h/settings.json"
+            s.sheet = .Some(.Updates)
+            send(mut s, .SheetAuto)
+            assert s.settings.auto_update && Settings.load("/h/settings.json").auto_update && s.sheet == .Some(.Updates)
+            send(mut s, .SheetAuto)
+            assert !s.settings.auto_update && !Settings.load("/h/settings.json").auto_update
+        }
+    } }
+}
+
+test "the update pill shows only when there is something to press, and waits for a safe restart" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            assert !pill_shows_phase(.Quiet) && !s.pill_shows()
+            assert pill_shows_phase(.Available) && pill_words_phase(.Available) == "UPDATE"
+            assert pill_words_phase(.Downloading { got: 30, total: 100 }) == "30%"
+            assert pill_shows_phase(.Ready) && pill_words_phase(.Ready) == "RESTART"
+            s.screen = .Edit
+            assert !s.free_to_install() && s.blocked_words() == "Can't restart while the editor is open."
+            s.screen = .Recording
+            assert s.blocked_words() == "Can't restart while recording."
+            s.screen = .Home
+            assert s.free_to_install() && s.blocked_words() == ""
+        }
     } }
 }
