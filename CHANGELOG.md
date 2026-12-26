@@ -12,6 +12,9 @@
 - The right-hand panels live on a rail: Backdrop, Zoom, Pointer, Camera and Text. Selecting a zoom, a text, a caption,
   the camera picture or the recorded pointer opens the section it belongs to. Render settings open from a button at
   the top right, which shows the render's progress.
+- A colour picker for every hex field: its swatch opens a saturation and brightness square, a hue bar, the current
+  hex and the usual presets. Dragging shows the colour at once and undoes in one step; typing a hex still works, and
+  grey, white or black keeps the hue you were on. Escape or a click outside closes it.
 - Old recordings open unchanged, with their own zooms and backdrops.
 
 ## 0.5.1-alpha
