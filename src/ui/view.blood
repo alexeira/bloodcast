@@ -264,9 +264,11 @@ fn draw_section_head(s: State, mut v: ui.View<Msg>, w: f32) {
 }
 
 fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.cropping { draw_crop_section(s, mut v, w); return }
     v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
         v.col("body", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
             let l = s.project.look
+            draw_crop_section(s, mut v, w)
             let cell = (w - 20.0) / 3.0
             let tall = cell * 0.62
             for row in 0..3u64 {
@@ -614,35 +616,51 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 let aiming = s.aiming()
                 v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
                     picture(mut v, "p", S_STAGE, w, h)
-                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() || !s.project.texts.is_empty() || s.has_captions() || s.has_recorded_pointer() {
-                        // Before the overlays: declared after them, a press that brings one up never gets its release.
+                    if s.cropping {
                         v.on_input { move e =>
                             let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
                             match e.kind {
-                                .Down { clicks, .. } => if clicks >= 2 { .Send(.PictureTwice { x, y }) } else { .Send(.Picture { touch: .Down, x, y }) }
-                                .Move => .Send(.Picture { touch: .Move, x, y })
-                                .Up { .. } => .Send(.Picture { touch: .Up, x, y })
-                                .Leave | .Cancel => .Send(.Picture { touch: .Leave, x, y })
+                                .Down { .. } => .Send(.CropTouch { touch: .Down, x, y })
+                                .Move => .Send(.CropTouch { touch: .Move, x, y })
+                                .Up { .. } => .Send(.CropTouch { touch: .Up, x, y })
+                                .Leave | .Cancel => .Send(.CropTouch { touch: .Leave, x, y })
                                 _ => .Pass
                             }
                         }
-                        draw_framing(s, mut v, w, h)
-                    }
-                    draw_caption_overlays(s, mut v, w, h)
-                    draw_text_overlays(s, mut v, w, h)
-                }
-                if aiming is .Some(_) || s.desk.from_aim {
-                    v.on_input { move e =>
-                        let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
-                        match e.kind {
-                            .Down { .. } => .Send(.Aim { touch: .Down, x, y })
-                            .Move => .Send(.Aim { touch: .Move, x, y })
-                            .Up { .. } | .Cancel => .Send(.Aim { touch: .Up, x, y })
-                            .Leave => .Send(.Aim { touch: .Leave, x, y })
-                            _ => .Pass
+                        draw_crop_overlay(s, mut v, w, h)
+                    } else {
+                        if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() || !s.project.texts.is_empty() || s.has_captions() || s.has_recorded_pointer() {
+                            // Before the overlays: declared after them, a press that brings one up never gets its release.
+                            v.on_input { move e =>
+                                let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
+                                match e.kind {
+                                    .Down { clicks, .. } => if clicks >= 2 { .Send(.PictureTwice { x, y }) } else { .Send(.Picture { touch: .Down, x, y }) }
+                                    .Move => .Send(.Picture { touch: .Move, x, y })
+                                    .Up { .. } => .Send(.Picture { touch: .Up, x, y })
+                                    .Leave | .Cancel => .Send(.Picture { touch: .Leave, x, y })
+                                    _ => .Pass
+                                }
+                            }
+                            draw_framing(s, mut v, w, h)
                         }
+                        draw_caption_overlays(s, mut v, w, h)
+                        draw_text_overlays(s, mut v, w, h)
                     }
-                } else { v.on_click(.Screened) }
+                }
+                if !s.cropping {
+                    if aiming is .Some(_) || s.desk.from_aim {
+                        v.on_input { move e =>
+                            let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
+                            match e.kind {
+                                .Down { .. } => .Send(.Aim { touch: .Down, x, y })
+                                .Move => .Send(.Aim { touch: .Move, x, y })
+                                .Up { .. } | .Cancel => .Send(.Aim { touch: .Up, x, y })
+                                .Leave => .Send(.Aim { touch: .Leave, x, y })
+                                _ => .Pass
+                            }
+                        }
+                    } else { v.on_click(.Screened) }
+                }
             }
             let inner = SIDE - 44.0
             v.row("side", ui.Box { w: .Fixed(SIDE + RAIL_W), h: .Fill }) { v =>
@@ -718,7 +736,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
         v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
         v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
     }
-    v.key(.Escape, ui.Mods {}, if s.render_open { Msg.RenderClose } else if s.picker is .Some(_) { Msg.ColourClose } else if s.tool { Msg.Tool } else if s.framing.held { Msg.ReleasePicture } else { Msg.Deselect })
+    v.key(.Escape, ui.Mods {}, if s.render_open { Msg.RenderClose } else if s.picker is .Some(_) { Msg.ColourClose } else if s.cropping { Msg.CropDone } else if s.tool { Msg.Tool } else if s.framing.held { Msg.ReleasePicture } else { Msg.Deselect })
     v.key(.Backspace, ui.Mods {}, .Remove)
     v.key(.Delete, ui.Mods {}, .Remove)
     v.key(.Char { ch: 's' }, ui.Mods {}, .Split)

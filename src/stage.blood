@@ -16,10 +16,36 @@ pub struct Uniforms {
     /// The two colours a custom backdrop is drawn with, when `tinted` is 1.
     ground_r: f32 = 0.0, ground_g: f32 = 0.0, ground_b: f32 = 0.0, ink_r: f32 = 0.0
     ink_g: f32 = 0.0, ink_b: f32 = 0.0, splash_kind: f32 = 0.0, tinted: f32 = 0.0
+    /// The part of the source recording shown, in its own fractions.
+    crop_x: f32 = 0.0, crop_y: f32 = 0.0, crop_w: f32 = 1.0, crop_h: f32 = 1.0
 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Shape { Wide, Square, Tall, Source }
+
+/// The part of the recording shown: left, top, width and height, as fractions of the whole recording.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Crop { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 1.0, pub h: f64 = 1.0 }
+
+pub fn Crop.full() -> Crop { Crop {} }
+
+/// The crop held inside the recording, with neither side gone.
+pub fn Crop.held(c: Crop) -> Crop {
+    let w = clamp(c.w, 0.001, 1.0)
+    let h = clamp(c.h, 0.001, 1.0)
+    Crop { x: clamp(c.x, 0.0, 1.0 - w), y: clamp(c.y, 0.0, 1.0 - h), w, h }
+}
+
+pub fn Crop.is_full(c: Crop) -> bool { c.x == 0.0 && c.y == 0.0 && c.w == 1.0 && c.h == 1.0 }
+
+/// Whether a point of the whole recording, in its fractions, is inside the crop.
+pub fn Crop.inside(c: Crop, x: f64, y: f64) -> bool { x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h }
+
+/// A point of the whole recording as a fraction of the crop.
+pub fn Crop.local(c: Crop, x: f64, y: f64) -> (f64, f64) { ((x - c.x) / c.w, (y - c.y) / c.h) }
+
+/// A point of the crop as a fraction of the whole recording.
+pub fn Crop.global(c: Crop, u: f64, v: f64) -> (f64, f64) { (c.x + u * c.w, c.y + v * c.h) }
 
 /// How a click splashes. `Ring` is the ring with beads, which every recording had before there were kinds.
 @derive(Copy, Eq, Show, std.Json)
@@ -123,8 +149,12 @@ pub fn Stage.rest(s: Stage) -> (f64, f64, f64, f64) {
     (x / s.w, y / s.h, w / s.w, h / s.h)
 }
 
-pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cursor: Option<Cursor>) -> Uniforms {
-    let stage = Stage.new(look, w, h, take.w.to_f64(), take.h.to_f64())
+pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cursor: Option<Cursor>, crop: Option<Crop> = .None) -> Uniforms {
+    let shown = match crop { .Some(c) => c.held(), .None => Crop.full() }
+    let full = match crop { .Some(_) => !shown.is_full(), .None => false }
+    let st_w = if full { take.w.to_f64() * shown.w } else { take.w.to_f64() }
+    let st_h = if full { take.h.to_f64() * shown.h } else { take.h.to_f64() }
+    let stage = Stage.new(look, w, h, st_w, st_h)
     let (x, y, cw, ch) = stage.card(now)
     let (ox, oy, ow, oh) = stage.card(was)
     let short = std.num.min<f64>(w, h)
@@ -140,9 +170,11 @@ pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cu
         img_on: if image_on { 1.0 } else { 0.0 }, img_id: if image_on { image_id.to_f32() } else { 0.0 }
         ground_r: rgb_r(look.ground), ground_g: rgb_g(look.ground), ground_b: rgb_b(look.ground), ink_r: rgb_r(look.ink)
         ink_g: rgb_g(look.ink), ink_b: rgb_b(look.ink), splash_kind: splash_code(look.splash_kind), tinted: if look.colours { 1.0 } else { 0.0 }
+        crop_x: if full { shown.x.to_f32() } else { 0.0 }, crop_y: if full { shown.y.to_f32() } else { 0.0 }
+        crop_w: if full { shown.w.to_f32() } else { 1.0 }, crop_h: if full { shown.h.to_f32() } else { 1.0 }
     }
     // Points to output pixels at rest, then most of the way along with the zoom.
-    let point = take.scale * stage.rest_w / take.w.to_f64() * look.cursor * (1.0 + (now.zoom - 1.0) * 0.75)
+    let point = take.scale * stage.rest_w / st_w * look.cursor * (1.0 + (now.zoom - 1.0) * 0.75)
     if cursor is .Some(c) {
         let size = point * now.press
         let inside = now.x > -0.02 && now.x < 1.02 && now.y > -0.02 && now.y < 1.02

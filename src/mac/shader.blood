@@ -19,6 +19,7 @@ struct Frame {
     float img_w, img_h, img_on, img_id;
     float ground_r, ground_g, ground_b, ink_r;
     float ink_g, ink_b, splash_kind, tinted;
+    float crop_x, crop_y, crop_w, crop_h;
 };
 
 constexpr sampler smooth(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -190,6 +191,11 @@ static float3 recording(texture2d<float> luma, texture2d<float> chroma, constant
     float2 uv = (px - float2(f.card_x, f.card_y)) / size;
     float2 old = (px - float2(f.was_x, f.was_y)) / float2(f.was_w, f.was_h);
     float travel = length((uv - old) * size);
+    if (f.crop_w < 0.999999 || f.crop_h < 0.999999 || f.crop_x > 0.000001 || f.crop_y > 0.000001) {
+        float2 crop_lo = float2(f.crop_x, f.crop_y), crop_wh = float2(f.crop_w, f.crop_h);
+        uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+        old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+    }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + f.seed) - 0.5;
@@ -201,7 +207,7 @@ static float3 recording(texture2d<float> luma, texture2d<float> chroma, constant
         }
         return to_rgb(y / float(n), c / float(n));
     }
-    float scale = f.card_w / f.src_w;
+    float scale = f.card_w / (f.src_w * f.crop_w);
     float2 c = chroma.sample(smooth, uv).rg;
     if (scale > 1.02) { return to_rgb(sharp(luma, uv, src), c); }
     if (scale > 0.98) { return to_rgb(luma.sample(smooth, uv).r, c); }

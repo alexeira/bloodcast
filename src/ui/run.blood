@@ -16,11 +16,12 @@ pub struct Drawn {
     priv cursor: u64 = 0
     priv camera: Option<CameraInset> = .None
     priv texts: TextScene = TextScene {}
+    priv crop: Option<Crop> = .None
 }
 
 /// Whether drawing `b` would give the picture `a` gave, from the same frame of the recording.
 fn Drawn.same(a: Drawn, b: Drawn) -> bool {
-    a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts
+    a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts && a.crop == b.crop
 }
 
 /// The preview of this moment. While playing, a screen that refreshes more often than anything moves is left
@@ -29,13 +30,17 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
     let playing = s.player.playing()
     let (sw, sh) = s.stage_size()
     let (wide, high) = (px(sw, s.win.scale), px(sh, s.win.scale))
-    // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
+    // While a zoom is aimed by hand, or the picture is being cropped, the whole recording shows at rest.
     let resting: Vec<Pose> = []
     let aimed = s.aiming() is .Some(_)
+    let cropping = s.cropping
     let now = s.moment()
     let next = Drawn {
-        wide, high, pose: pose_at(if aimed { resting } else { s.poses }, now.t), cursor: s.project.take.cursor_at(now.t)
-        camera: s.picture_now(wide.to_f64(), high.to_f64()), texts: s.text_scene()
+        wide, high, pose: pose_at(if aimed || cropping { resting } else { s.poses }, now.t)
+        cursor: if cropping { 99 } else { s.project.take.cursor_at(now.t) }
+        camera: if cropping { .None } else { s.picture_now(wide.to_f64(), high.to_f64()) }
+        texts: if cropping { TextScene {} } else { s.text_scene() }
+        crop: if cropping { .None } else { s.project.crop_box() }
     }
     if playing && !fresh && !s.dirty && s.drawn.same(next) {
         s.painter.catch_up(mut w, S_STAGE)?
@@ -44,8 +49,12 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
     s.measure_texts()
     // The blur's shutter is half of the time since the picture before this one.
     let step = if playing { blur_step(std.num.min<f64>(s.clock.step / now.rate, LONGEST_SHUTTER), now.rate) } else { 0.0 }
-    let (u, cursor) = s.project.frame(if aimed { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
-    s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, next.camera, .Some(next.texts.clone()))?
+    let (u, cursor) = if cropping {
+        (s.project.still_frame(wide.to_f64(), high.to_f64()), 99u64)
+    } else {
+        s.project.frame(if aimed { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
+    }
+    s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, next.camera, if cropping { .None } else { .Some(next.texts.clone()) })?
     s.drawn = next
 }
 
@@ -149,7 +158,7 @@ fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
     let dir = s.casts[i].dir.clone()
     // A folder that is not a whole recording keeps an empty tile.
     let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return }
-    let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None)
+    let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, p.crop_box())
     s.painter.still(mut w, S_THUMB + i.to_u32(), wide, high, dir, p.kept().pieces[0].from, p.take.duration, u)?
 }
 

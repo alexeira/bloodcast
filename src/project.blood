@@ -56,6 +56,8 @@ pub struct Project {
     pub captions: Option<Captions> = .None
     /// What a new zoom starts at, and what turning its dial gives every zoom. 2.0 as before.
     pub zoom_amount: f64 = 2.0
+    /// The part of the recording to show; none shows the whole recording.
+    pub crop: Option<Crop> = .None
 }
 
 /// The general zoom amount, kept inside what a zoom can be.
@@ -72,11 +74,63 @@ pub fn Project.new(move take: Take) -> Project {
     Project { take, zooms, to }
 }
 
+/// The crop that applies, held inside the whole recording, or nothing when the whole recording shows.
+pub fn Project.crop_box(p: Project) -> Option<Crop> {
+    match p.crop {
+        .None => .None
+        .Some(c) => {
+            let k = c.held()
+            if k.is_full() { .None } else { .Some(k) }
+        }
+    }
+}
+
+/// The recording's visible source size, in its own pixels.
+pub fn Project.source_size(p: Project) -> (f64, f64) {
+    match p.crop_box() {
+        .None => (p.take.w.to_f64(), p.take.h.to_f64())
+        .Some(c) => (p.take.w.to_f64() * c.w, p.take.h.to_f64() * c.h)
+    }
+}
+
+/// The recording at rest on a canvas `w` by `h`, fitted inside the margin and the crop.
+pub fn Project.stage(p: Project, w: f64, h: f64) -> Stage {
+    let (sw, sh) = p.source_size()
+    Stage.new(p.look, w, h, sw, sh)
+}
+
 pub fn Project.poses(p: Project) -> Vec<Pose> {
-    let (w, h) = canvas(p.look, p.take, 1080)
-    let stage = Stage.new(p.look, w.to_f64(), h.to_f64(), p.take.w.to_f64(), p.take.h.to_f64())
+    let crop = p.crop_box()
+    let (w, h) = canvas(p.look, p.take, 1080, crop)
+    let stage = p.stage(w.to_f64(), h.to_f64())
     let feel = Feel.of(p.look.camera_speed, p.look.pointer_smoothing, p.look.soft_start)
-    bake(p.take.duration, p.take.samples, p.take.clicks, p.zooms, feel, stage.room())
+    match crop {
+        .None => bake(p.take.duration, p.take.samples, p.take.clicks, p.zooms, feel, stage.room())
+        .Some(c) => {
+            let samples: Vec<Sample> = []
+            for s in p.take.samples {
+                let (x, y) = c.local(s.x, s.y)
+                samples.push(Sample { t: s.t, x, y })
+            }
+            let clicks: Vec<Sample> = []
+            for s in p.take.clicks {
+                if c.inside(s.x, s.y) {
+                    let (x, y) = c.local(s.x, s.y)
+                    clicks.push(Sample { t: s.t, x, y })
+                }
+            }
+            let zooms: Vec<Zoom> = []
+            for z in p.zooms {
+                let q = z
+                if z.manual {
+                    q.x = clamp((z.x - c.x) / c.w, 0.0, 1.0)
+                    q.y = clamp((z.y - c.y) / c.h, 0.0, 1.0)
+                }
+                zooms.push(q)
+            }
+            bake(p.take.duration, samples, clicks, zooms, feel, stage.room())
+        }
+    }
 }
 
 pub fn Project.save(p: Project, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -134,12 +188,18 @@ pub fn Take.cursor_at(take: Take, t: f64) -> u64 {
 }
 
 /// Canvas pixels for a look, at the wanted short side, both even as the encoder requires.
-pub fn canvas(look: Look, take: Take, short: u64) -> (u64, u64) {
+pub fn canvas(look: Look, take: Take, short: u64, crop: Option<Crop>) -> (u64, u64) {
     let (a, b): (f64, f64) = match look.shape {
         .Wide => (16.0, 9.0)
         .Square => (1.0, 1.0)
         .Tall => (9.0, 16.0)
-        .Source => (take.w.to_f64(), take.h.to_f64())
+        .Source => match crop {
+            .None => (take.w.to_f64(), take.h.to_f64())
+            .Some(c) => {
+                let k = c.held()
+                if k.is_full() { (take.w.to_f64(), take.h.to_f64()) } else { (take.w.to_f64() * k.w, take.h.to_f64() * k.h) }
+            }
+        }
     }
     let k = short.to_f64() / std.num.min<f64>(a, b)
     ((std.f64.round(a * k / 2.0)).to_u64() * 2, (std.f64.round(b * k / 2.0)).to_u64() * 2)
@@ -153,7 +213,12 @@ pub fn Project.frame(p: Project, poses: Vec<Pose>, t: f64, step: f64, w: f64, h:
     let was = pose_at(poses, std.num.max<f64>(t - step * 0.5, since))
     let c = p.take.cursor_at(t)
     let cursor: Option<Cursor> = if c < p.take.cursors.len() { .Some(p.take.cursors[c]) } else { .None }
-    (uniforms(p.look, p.take, w, h, now, was, cursor), c)
+    (uniforms(p.look, p.take, w, h, now, was, cursor, p.crop_box()), c)
+}
+
+/// The whole recording at rest, with no zoom, pointer or splash, for crop mode.
+pub fn Project.still_frame(p: Project, w: f64, h: f64) -> Uniforms {
+    uniforms(p.look, p.take, w, h, Pose {}, Pose {}, .None, .None)
 }
 
 /// Samples a second of every mix, and of the export's sound.

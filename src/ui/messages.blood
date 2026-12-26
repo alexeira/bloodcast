@@ -10,8 +10,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
     if s.desk.typing && msg.leaves_field() { s.end_entry(); s.note_edit() }
     match msg {
-        .Split => s.split()
-        .Tool => s.toggle_tool()
+        .Split => if !s.cropping { s.split() }
+        .Tool => if !s.cropping { s.toggle_tool() }
         .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.dirty = true }
         .Speed(rate) => { s.set_speed(rate); s.save() }
         .SpeedDial(share) => {
@@ -20,9 +20,9 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.touched = s.time
         }
         .PieceSound(on) => { s.set_piece_sound(on); s.save() }
-        .Remove => if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() }
+        .Remove => if !s.cropping { if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() } }
         .Deselect => s.let_go_text()
-        .Screened => if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() }
+        .Screened => if !s.cropping { if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() } }
         .Undo => { let _ = s.close_colour(); s.forgive(); s.undo() }
         .Redo => { let _ = s.close_colour(); s.forgive(); s.redo() }
         .LetGo => s.save()
@@ -86,8 +86,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.stop_writing()
             cmds.quit()
         }
-        .Play => s.toggle_play()
-        .Nudge(by) => s.nudge(by)
+        .Play => if !s.cropping { s.toggle_play() }
+        .Nudge(by) => if !s.cropping { s.nudge(by) }
         .Vein { touch, x, y } => s.touch_vein(touch, x, y)
         .Aim { touch, x, y } => {
             s.measure_texts()
@@ -108,6 +108,11 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .TextPage(page) => { s.text_page = page; s.section = .Text; s.dirty = true }
         .RenderPop => { let _ = s.close_colour(); s.render_open = true; s.dirty = true }
         .RenderClose => if s.render_open { s.render_open = false; s.dirty = true }
+        .CropOpen => s.open_crop()
+        .CropDone => s.close_crop()
+        .CropReset => s.reset_crop()
+        .CropLock(on) => { s.crop_lock = on; s.dirty = true }
+        .CropTouch { touch, x, y } => s.touch_crop(touch, x, y)
         .ColourOpen { field, x, y, w, h } => s.open_colour(field, x, y, w, h)
         .ColourClose => if s.close_colour() { s.note_edit() }
         .ColourDrag { part, touch, x, y } => s.drag_colour(part, touch, x, y)
@@ -122,7 +127,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.rebake()
             s.save()
         }
-        .AddZoom => { s.add_zoom(s.head); s.save() }
+        .AddZoom => if !s.cropping { s.add_zoom(s.head); s.save() }
         .CutZoom => { s.cut_zoom(); s.save() }
         .Short(n) => s.render.short = n
         .Fps(n) => s.render.fps = n
@@ -147,6 +152,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if s.section != was_section || s.text_page != was_page || s.screen != was_screen {
         if s.picker is .Some(_) { let _ = s.close_colour() }
     }
+    if s.cropping && (s.section != .Backdrop || s.screen != .Edit || s.render_open) { s.close_crop() }
     if editing && s.screen is .Edit { s.glide_lane(lane, had_texts) }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
@@ -166,7 +172,7 @@ fn Msg.leaves_piece(m: Msg) -> bool {
     match m {
         .Picture { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
-        .Deselect | .Screened | .Section(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .Motion { .. } | .AddZoom | .CutZoom => true
+        .Deselect | .Screened | .Section(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .Motion { .. } | .AddZoom | .CutZoom | .CropOpen | .CropReset => true
         .BackdropImage | .GroundColour(_) | .InkColour(_) | .OriginalColours | .SplashOff | .SplashKind(_) => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
         .AddText | .PickText(_) | .Captions(_) => true

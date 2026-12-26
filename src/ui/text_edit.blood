@@ -112,7 +112,7 @@ fn State.text_moment(s: State) -> f64 {
 
 /// Adds a text, selects it and puts the caret in its field.
 fn State.add_text(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
-    if s.job is .Some(_) { return }
+    if s.job is .Some(_) || s.cropping { return }
     let at = s.text_moment()
     let text = Text.new(SAMPLE_WORDS, at)
     // As long on screen as any other, whatever the pace there.
@@ -222,6 +222,10 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
 
 /// What `field` shows.
 pub fn State.field_value(s: State, field: Field) -> str {
+    if field.is_crop() {
+        if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
+        return s.crop_field_value(field)
+    }
     if field is .Ground {
         if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
         return hex_words(s.project.look.ground_here())
@@ -239,6 +243,7 @@ pub fn State.field_value(s: State, field: Field) -> str {
 }
 
 fn State.keep_value(mut s: State, move value: str) {
+    if s.desk.entry.field.is_crop() { return s.keep_crop_value(move value) }
     if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
     if s.desk.entry.field is .Ground | .Ink {
         let changed = s.desk.hex != value
@@ -265,7 +270,7 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if field.of_captions() { if !s.can_type_caption(field) { return } } else if !(field is .Ground | .Ink) && s.picked_text() is .None { return }
+    if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if !(field is .Ground | .Ink) && s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()
@@ -274,9 +279,16 @@ pub fn State.begin_entry(mut s: State, field: Field) {
     let value = s.field_value(field)
     s.desk.entry = Entry.new(field, value)
     if field is .Caption { s.begin_caption_words() }
-    if field.is_hex() {
+    if field.is_hex() || field.is_crop() {
         s.desk.hex = value.clone()
         s.desk.entry.select_all(value)
+    }
+    if field.is_crop() {
+        s.crop_ratio = 0.0
+        if s.crop_lock {
+            let (_, _, w, h) = s.crop_px()
+            if h > 0.0 { s.crop_ratio = w / h }
+        }
     }
     s.desk.typing = true
     s.dirty = true
@@ -288,6 +300,7 @@ pub fn State.end_entry(mut s: State) {
     if field.is_hex() && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
     if field is .Caption { s.finish_caption_words() }
     s.desk.typing = false
+    s.crop_ratio = 0.0
     s.desk.pressing = false
     s.desk.entry.composing = ""
     s.dirty = true
@@ -309,8 +322,9 @@ fn State.typed(mut s: State, field: Field, words: str) {
     let clean = typed_in(field, words)
     let value = s.field_value(field)
     s.desk.entry.insert(mut value, clean, true)
-    // A colour is seven characters at the most.
+    // A colour is seven characters at the most, a crop number six.
     if field.is_hex() && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    if field.is_crop() && value.len() > 6 { return s.desk.entry.undo(mut value) }
     s.keep_value(move value)
 }
 
@@ -323,6 +337,7 @@ pub fn State.paste(mut s: State, words: str) {
     let value = s.field_value(field)
     s.desk.entry.insert(mut value, clean, false)
     if field.is_hex() && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    if field.is_crop() && value.len() > 6 { return s.desk.entry.undo(mut value) }
     s.keep_value(move value)
 }
 
@@ -439,7 +454,7 @@ pub fn State.turn_text(mut s: State, k: Knob, share: f64) {
 fn State.set_attached(mut s: State, on: bool) needs { std.sys.Fs } {
     let .Some(i) = s.picked_text() else { return }
     if s.project.texts[i].attached == on { return }
-    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE)
+    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE, s.project.crop_box())
     let (w, h) = (cw.to_f64(), ch.to_f64())
     let poses = s.shown_poses()
     let t = s.moment().t
@@ -481,6 +496,7 @@ fn Msg.leaves_field(m: Msg) -> bool {
         .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => false
         .Vein { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
+        .CropTouch { touch, .. } => touch is .Down
         .Picture { touch, .. } => touch is .Down
         .Bubble { touch, .. } => touch is .Down
         .Carry { touch, .. } => touch is .Down
@@ -543,7 +559,7 @@ pub fn clear_middle(room: TextRect, taken: Vec<TextRect>, h: f64, margin: f64, g
 
 /// Moves the text `i`, just added, clear of the texts on screen while it is.
 fn State.seat_clear(mut s: State, i: u64) needs { Native } {
-    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE)
+    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE, s.project.crop_box())
     let (w, h) = (cw.to_f64(), ch.to_f64())
     let poses = s.shown_poses()
     let start = s.project.texts[i].start
