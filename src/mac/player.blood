@@ -8,6 +8,7 @@ pub extern service Reel {
     @objc_class("AVPlayerItemVideoOutput") fn AVPlayerItemVideoOutput() -> Class
     @objc("playerItemWithURL:") fn item_new(c: Class, url: Obj) -> Obj
     @objc("playerWithPlayerItem:") fn player_new(c: Class, item: Obj) -> Obj
+    @objc("replaceCurrentItemWithPlayerItem:") fn replace(p: Obj, item: Obj)
     @objc("initWithPixelBufferAttributes:") fn output_init(o: Obj, attrs: Obj) -> Obj
     @objc("addOutput:") fn item_output(i: Obj, o: Obj)
     @objc("play") fn play(p: Obj)
@@ -37,12 +38,31 @@ pub struct Player {
     /// The camera's file, and its picture to show with `frame`.
     priv roll: Roll = Roll.none()
     priv eye: Obj = NONE
+    /// The recording as it is played: all of it, without the cuts. AVPlayer keeps the video's time; what
+    /// comes in and goes out of here is the recording's.
+    priv kept: bloodcast.Kept = bloodcast.Kept { pieces: [], to: 0.0 }
+    /// The item is new, and its pictures are not wanted until it has been sent to its place.
+    priv moving: bool = false
 }
 
 /// No recording yet.
 pub fn Player.none() -> Player { Player {} }
 
-pub fn Player.open(dir: str) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+/// What AVPlayer plays: the movie itself when there is nothing to lay beside it or take out of it, or else a
+/// composition of the kept pieces, with the sound of each.
+fn played_item(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) -> (Obj, Vec<Obj>) needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+    if sounds.is_empty() && kept.uncut() {
+        let lanes: Vec<Obj> = []
+        return (Reel.item_new(Reel.AVPlayerItem(), file_url("$dir/${bloodcast.MOVIE}")), lanes)
+    }
+    let (whole, lanes) = composed(dir, sounds, kept)
+    let item = Mixer.item_of(Reel.AVPlayerItem(), whole)
+    if !lanes.is_empty() { set_volumes(item, lanes, [t.file.clone() for t in sounds], sounds, kept) }
+    (item, lanes)
+}
+
+/// The recording in `dir`, `duration` seconds long, to be played without `cuts`.
+pub fn Player.open(dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = []) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
     let saved = saved_project(dir)
     // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
     // A camera that cannot be read leaves the preview without it.
@@ -50,22 +70,36 @@ pub fn Player.open(dir: str) -> Player needs { Mac, Cinema, Mixer, Reel, std.Uns
     let track: Option<bloodcast.Track> = if filmed is .Some(i) { .Some(saved.tracks[i].clone()) } else { .None }
     let roll = try { Roll.open(dir, track)? } catch { bloodcast.Fault { .. } => Roll.none() }
     let sounds = saved_sounds(dir)
-    let lanes: Vec<Obj> = []
-    let item = NONE
-    if sounds.is_empty() {
-        item = Reel.item_new(Reel.AVPlayerItem(), file_url("$dir/${bloodcast.MOVIE}"))
-    } else {
-        let (whole, found) = composed(dir, sounds)
-        lanes = found
-        item = Mixer.item_of(Reel.AVPlayerItem(), whole)
-        set_volumes(item, lanes, [t.file.clone() for t in sounds], sounds)
-    }
+    let kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    roll.follow(kept)
+    let (item, lanes) = played_item(dir, sounds, kept)
     let output = Reel.output_init(Mac.alloc(Reel.AVPlayerItemVideoOutput()), planar())
     Reel.item_output(item, output)
     let player = Mac.retain(Reel.player_new(Reel.AVPlayer(), item))
     Reel.may_wait(player, false)
     Reel.at_end(player, 1)
-    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds], roll: move roll }
+    Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds], roll: move roll, kept }
+}
+
+/// Plays without `cuts` from now on, from where it was.
+pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>) needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+    if p.player == NONE { return }
+    let place = p.time()
+    p.kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    p.roll.follow(p.kept)
+    let sounds = saved_sounds(p.dir)
+    let (item, lanes) = played_item(p.dir, sounds, p.kept)
+    let output = Reel.output_init(Mac.alloc(Reel.AVPlayerItemVideoOutput()), planar())
+    Reel.item_output(item, output)
+    Reel.replace(p.player, item)
+    Mac.release(p.output)
+    p.output = output
+    p.item = item
+    p.lanes = lanes
+    p.files = [t.file.clone() for t in sounds]
+    p.wanted = .Some(place)
+    p.moving = true
+    if p.playing { Reel.play(p.player) }
 }
 
 pub fn Player.close(p: Player) needs { Mac, Cinema, Reel } {
@@ -81,19 +115,22 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Mac, Mixer, Reel } {
     if on == p.playing || p.player == NONE { return }
     p.playing = on
     // What was changed about the tracks since is heard from here on.
-    if on && !p.lanes.is_empty() { set_volumes(p.item, p.lanes, p.files, saved_sounds(p.dir)) }
+    if on && !p.lanes.is_empty() { set_volumes(p.item, p.lanes, p.files, saved_sounds(p.dir), p.kept) }
     if on { Reel.play(p.player) } else {
         Reel.pause(p.player)
-        p.at = Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0
+        p.at = p.reel_at()
     }
 }
+
+/// The recording's moment AVPlayer is at.
+fn Player.reel_at(p: Player) -> f64 needs { Reel } { p.kept.played_at(Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0) }
 
 /// Moves to `t`. While dragging, a new target waits for the running seek instead of cancelling it.
 pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(t) }
 
 pub fn Player.time(p: Player) -> f64 needs { Reel } {
     if p.wanted is .Some(t) { return t }
-    if p.playing { Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0 } else { p.at }
+    if p.playing { p.reel_at() } else { p.at }
 }
 
 /// The frame of the recording to show now, and whether it is new.
@@ -105,12 +142,17 @@ pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Cinema, Reel, std.
         let busy = p.busy
         busy.write(1)
         let b = Reel.sought() { _ => busy.write(0) }
-        Reel.seek(p.player, CMTime.seconds(t), CMTime.ns(0), CMTime.ns(0), b)
+        // In a composition the joins are whole samples, so that a seek to one lands after it.
+        let to = if p.kept.uncut() { CMTime.seconds(t) } else { samples(bloodcast.mix_sample(p.kept.place_of(t)).cast_unsigned()) }
+        Reel.seek(p.player, to, CMTime.ns(0), CMTime.ns(0), b)
         objc.once_block_release(move b)
     }
     // The camera's file is read by the time shown, so it keeps to the screen through seeks and pauses.
-    let (eye, seen) = try { p.roll.frame(p.time())? } catch { bloodcast.Fault { .. } => (NONE, false) }
+    let shown = if p.kept.uncut() { p.time() } else { p.kept.shown(p.time()) }
+    let (eye, seen) = try { p.roll.frame(shown, p.kept.place_of(shown))? } catch { bloodcast.Fault { .. } => (NONE, false) }
     p.eye = eye
+    if p.moving && p.busy.read() != 0 { return (p.frame, seen) }
+    p.moving = false
     match Reel.frame(p.output, Reel.time(p.player), .None) {
         .Some(f) => {
             if p.frame != NONE { Mac.release(p.frame) }
