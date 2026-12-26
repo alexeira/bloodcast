@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1-alpha
+
+- Rendering on a Mac no longer stops half way, sometimes, when the recording has sound.
+- Only the Mac changes: the app for Windows is still 0.4.0.
+
 ## 0.4.0-alpha
 
 - Cuts: take the scissors, click where the part you do not want begins and where it ends, and Backspace removes it. The
