@@ -1,0 +1,153 @@
+/// Sound played faster or slower at its own pitch, by overlapping stretches of it (WSOLA): each is taken near
+/// where the rate says, at the offset where it best goes on from the one before. Nominal places are counted
+/// from the start, so that nothing drifts however long it runs.
+namespace bloodcast
+
+/// What each step adds to the output, in stereo frames: 16 ms, half of what is overlapped.
+const HOP: i64 = 768
+/// How far either side of its nominal place a stretch may be taken: 10 ms.
+const SEEK: i64 = 480
+/// The search for the offset compares one frame in this many, and tries every other place.
+const SPARSE: i64 = 4
+/// Source that will not be read again is let go in lots of at least this many frames.
+const LET_GO: i64 = 16_384
+
+pub struct Stretch {
+    priv rate: f64
+    /// Stereo source, from its frame `base` on.
+    priv source: Vec<f32> = []
+    priv base: i64 = 0
+    /// The step to make next, and where in the source the one before was taken.
+    priv step: i64 = 0
+    priv taken: i64 = 0
+    /// The output of the last step made.
+    priv made: [f32; 1536] = [0.0f32; 1536]
+    priv fade: [f32; 768] = [0.0f32; 768]
+}
+
+/// A stretcher at `rate`, giving its output from frame `from` on.
+pub fn Stretch.new(rate: f64, from: i64 = 0) -> Stretch {
+    let s = Stretch { rate, step: from / HOP }
+    if s.step > 0 { s.taken = s.nominal(s.step - 1) }
+    s.base = std.num.max<i64>(0, s.taken - SEEK)
+    for i in 0..768u64 { s.fade[i] = (0.5 - 0.5 * std.f64.cos(3.14159265358979 * (i.to_f64() + 0.5) / 768.0)).to_f32() }
+    s
+}
+
+/// Where the source is taken for `step` with no search: what puts its middle where the rate puts that moment.
+fn Stretch.nominal(s: Stretch, step: i64) -> i64 {
+    if step == 0 { return 0 }
+    std.num.max<i64>(0, std.f64.round(step.to_f64() * HOP.to_f64() * s.rate + HOP.to_f64() * (s.rate - 1.0)).to_i64())
+}
+
+/// The earliest of the source still needed: what to decode from.
+pub fn Stretch.needs_from(s: Stretch) -> i64 { s.base }
+
+/// How far the source must have been heard before output frame `at` can be had.
+pub fn Stretch.wants(s: Stretch, at: i64) -> i64 { s.nominal(at / HOP) + SEEK + 2 * HOP }
+
+/// How far it has been heard.
+pub fn Stretch.heard(s: Stretch) -> i64 { s.base + s.source.len().to_i64() / 2 }
+
+/// Takes frame `at` of the source. They come in order; what is skipped is silence.
+pub fn Stretch.hear(mut s: Stretch, at: i64, left: f32, right: f32) {
+    if at < s.heard() { return }
+    while s.heard() < at {
+        s.source.push(0.0)
+        s.source.push(0.0)
+    }
+    s.source.push(left)
+    s.source.push(right)
+}
+
+/// Frame `at` of the output. Each is asked for in order, once the source has been heard as far as it `wants`;
+/// what has not been heard by then is silence.
+pub fn Stretch.frame(mut s: Stretch, at: i64) -> (f32, f32) {
+    while at >= s.step * HOP { s.advance() }
+    let i = (at - (s.step - 1) * HOP).to_u64()
+    (s.made[i * 2], s.made[i * 2 + 1])
+}
+
+fn Stretch.sample(s: Stretch, frame: i64, side: i64) -> f32 {
+    let i = (frame - s.base) * 2 + side
+    if i < 0 || i >= s.source.len().to_i64() { 0.0 } else { s.source[i.to_u64()] }
+}
+
+fn Stretch.mono(s: Stretch, frame: i64) -> f64 { (s.sample(frame, 0) + s.sample(frame, 1)).to_f64() }
+
+/// How alike the stretch at `from` is to the one at `goal`, over one step.
+fn Stretch.likeness(s: Stretch, from: i64, goal: i64, sparse: i64) -> f64 {
+    let product = 0.0
+    let energy = 0.000000001
+    loop (i: i64 = 0) {
+        if i >= HOP { break }
+        let x = s.mono(from + i)
+        product += x * s.mono(goal + i)
+        energy += x * x
+        continue(i + sparse)
+    }
+    product / std.f64.sqrt(energy)
+}
+
+/// Where the next stretch is best taken: it goes on from `goal`, which is used as it is when it is in reach and
+/// nothing is better.
+fn Stretch.best(s: Stretch, nominal: i64, goal: i64) -> i64 {
+    let low = std.num.max<i64>(0, nominal - SEEK)
+    let high = nominal + SEEK
+    let place = if goal >= low && goal <= high { goal } else { std.num.max<i64>(low, nominal) }
+    let score = s.likeness(place, goal, SPARSE)
+    loop (from: i64 = low) {
+        if from > high { break }
+        let here = s.likeness(from, goal, SPARSE)
+        if here > score + 0.000001 {
+            score = here
+            place = from
+        }
+        continue(from + 2)
+    }
+    // Then every frame around the best, comparing them all.
+    let near = place
+    let fine = s.likeness(near, goal, 1)
+    for from in std.num.max<i64>(low, near - 3)..std.num.min<i64>(high, near + 3) + 1 {
+        let here = s.likeness(from, goal, 1)
+        if here > fine + 0.000001 {
+            fine = here
+            place = from
+        }
+    }
+    place
+}
+
+/// Makes the output of one more step: the stretch taken now comes in as the one before goes out.
+fn Stretch.advance(mut s: Stretch) {
+    if s.step == 0 {
+        for i in 0..HOP {
+            let k = i.to_u64()
+            s.made[k * 2] = s.sample(i, 0)
+            s.made[k * 2 + 1] = s.sample(i, 1)
+        }
+    } else {
+        let goal = s.taken + HOP
+        let place = s.best(s.nominal(s.step), goal)
+        for i in 0..HOP {
+            let k = i.to_u64()
+            let comes = s.fade[k]
+            for side in 0..2i64 {
+                s.made[k * 2 + side.to_u64()] = s.sample(place + i, side) * comes + s.sample(goal + i, side) * (1.0 - comes)
+            }
+        }
+        s.taken = place
+    }
+    s.step += 1
+    s.let_go()
+}
+
+fn Stretch.let_go(mut s: Stretch) {
+    let done = std.num.min<i64>(s.taken + HOP, s.nominal(s.step) - SEEK)
+    let dead = std.num.min<i64>(done - s.base, s.source.len().to_i64() / 2)
+    if dead < LET_GO { return }
+    let kept: Vec<f32> = Vec.with_capacity(s.source.len() - dead.to_u64() * 2)
+    for i in dead.to_u64() * 2..s.source.len() { kept.push(s.source[i]) }
+    s.source = move kept
+    s.base += dead
+}
