@@ -53,6 +53,91 @@ pub fn read_png(path: str) -> (u64, u64, u64) needs { Dx, Com, Kernel, std.Unsaf
     (pixels, w, h)
 }
 
+/// The EXIF orientation (1 to 8) of `frame`, or 1 when the file does not say.
+fn orientation_of(frame: u64) -> u32 needs { Com, Kernel, std.Unsafe } {
+    let reader: u64 = 0
+    if Com.o0(method(frame, 8), frame, mut reader) < 0 { return 1 }
+    defer release(reader)
+    for name in ["/app1/ifd/{ushort=274}", "/ifd/{ushort=274}"] {
+        let query = wide(name)
+        let prop = block(24)
+        let result = Com.i2(method(reader, 5), reader, query, prop)
+        Kernel.free(query)
+        if result >= 0 && peek16(prop) == 18 {
+            let value = peek16(prop + 8).to_u32()
+            Kernel.free(prop)
+            if value >= 1 && value <= 8 { return value }
+        } else { Kernel.free(prop) }
+    }
+    1
+}
+
+/// The flip and rotation WIC applies to make a picture of this EXIF orientation upright.
+fn upright(options: u32) -> u64 {
+    match options {
+        2 => 8, 3 => 2, 4 => 16, 5 => 11, 6 => 1, 7 => 9, 8 => 3, _ => 0
+    }
+}
+
+/// The picture at `path` as premultiplied RGBA, upright by its EXIF orientation, with no side longer than
+/// 4096 pixels. The caller frees the pixels.
+pub fn read_picture(path: str) -> (u64, u64, u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let factory = imaging()?
+    defer release(factory)
+    let file = wide(path)
+    defer Kernel.free(file)
+    let decoder: u64 = 0
+    let read_access: u64 = 0x8000_0000
+    check(Com.o4(method(factory, 3), factory, file, 0, read_access, 0, mut decoder), "read $path")?
+    defer release(decoder)
+    let frame: u64 = 0
+    check(Com.o1(method(decoder, 13), decoder, 0, mut frame), "read $path")?
+    defer release(frame)
+    let orientation = orientation_of(frame)
+    let size = block(8)
+    check(Com.i2(method(frame, 3), frame, size, size + 4), "read $path")?
+    let src_w = peek32(size).to_u64()
+    let src_h = peek32(size + 4).to_u64()
+    Kernel.free(size)
+    if src_w == 0 || src_h == 0 { fail bloodcast.Fault { why: "read $path: it has no pixels" } }
+    let source = frame
+    if src_w > 4096 || src_h > 4096 {
+        let k = 4096.0 / std.num.max<u64>(src_w, src_h).to_f64()
+        let w = std.num.max<u64>(1, std.f64.round(src_w.to_f64() * k).to_u64())
+        let h = std.num.max<u64>(1, std.f64.round(src_h.to_f64() * k).to_u64())
+        let scaler: u64 = 0
+        check(Com.o0(method(factory, 11), factory, mut scaler), "read $path")?
+        defer release(scaler)
+        check(Com.i4(method(scaler, 8), scaler, frame, w, h, 3), "read $path")?
+        source = scaler
+    }
+    if orientation != 1 {
+        let rotator: u64 = 0
+        check(Com.o0(method(factory, 13), factory, mut rotator), "read $path")?
+        defer release(rotator)
+        check(Com.i2(method(rotator, 8), rotator, source, upright(orientation)), "read $path")?
+        source = rotator
+    }
+    let converter: u64 = 0
+    check(Com.o0(method(factory, 10), factory, mut converter), "read $path")?
+    defer release(converter)
+    let format = guid(PREMULTIPLIED_RGBA)
+    let converting = Com.i6(method(converter, 8), converter, source, format, 0, 0, 0, 0)
+    Kernel.free(format)
+    check(converting, "read $path")?
+    let out = block(8)
+    let sized = Com.i2(method(converter, 3), converter, out, out + 4)
+    let w = peek32(out).to_u64()
+    let h = peek32(out + 4).to_u64()
+    Kernel.free(out)
+    check(sized, "read $path")?
+    let pixels = Kernel.calloc(w * h, 4)
+    let copied = Com.i4(method(converter, 7), converter, 0, w * 4, w * h * 4, pixels)
+    if copied < 0 { Kernel.free(pixels) }
+    check(copied, "read $path")?
+    (pixels, w, h)
+}
+
 /// Writes `pixels`, rows of `w` pixels in `format`, as a PNG.
 pub fn write_png(path: str, pixels: u64, w: u64, h: u64, format: str, bytes: u64) needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let factory = imaging()?

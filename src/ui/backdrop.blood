@@ -1,0 +1,113 @@
+/// Backdrops: choosing an image for this recording, and the two colours of a pattern.
+namespace bloodcast
+
+/// Images are kept beside the recording as `backdrop-1`, `backdrop-2` and so on, so nothing has to name a format.
+const BACKDROP_PREFIX: str = "backdrop-"
+
+pub fn backdrop_path(dir: str, n: u64) -> str { "$dir/backdrop-$n" }
+
+fn bytes_are(b: Vec<u8>, at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if b[at + i] != word.byte(i) { return false } }
+    true
+}
+
+/// Whether these bytes start as a picture the system's decoder may read.
+fn looks_like_image(b: Vec<u8>) -> bool {
+    if b.len() >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47 && b[4] == 0x0d && b[5] == 0x0a && b[6] == 0x1a && b[7] == 0x0a { return true }
+    if b.len() >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return true }
+    if b.len() >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' { return true }
+    if b.len() >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return true }
+    if b.len() >= 2 && b[0] == 'B' && b[1] == 'M' { return true }
+    if b.len() >= 4 && ((b[0] == 'I' && b[1] == 'I' && b[2] == 42 && b[3] == 0) || (b[0] == 'M' && b[1] == 'M' && b[2] == 0 && b[3] == 42)) { return true }
+    // HEIF and AVIF are ISO base media files, with the brand after `ftyp`.
+    if b.len() >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' {
+        for brand in ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis"] {
+            if bytes_are(b, 8, brand) { return true }
+        }
+    }
+    false
+}
+
+/// The next image number this recording's folder has not used. Past `current` too, so an undo cannot reuse one.
+pub fn next_backdrop(dir: str, current: u64) -> u64 needs { std.sys.Fs } {
+    let high = std.num.min<u64>(current, 1_000_000)
+    let list = std.sys.Fs.list(dir) ?? []
+    for e in list {
+        if !e.name.starts_with(BACKDROP_PREFIX) { continue }
+        let tail = e.name[BACKDROP_PREFIX.len()..]
+        let n = std.num.parse_u64(tail) ?? 0
+        if n > high && n <= 1_000_000 { high = n }
+    }
+    high + 1
+}
+
+/// Copies the chosen picture into the recording's folder as a new backdrop and selects it. Anything that goes
+/// wrong leaves the backdrop that was there, with the reason in `notice`.
+pub fn State.take_backdrop_image(mut s: State, src: str) needs { std.sys.Fs } {
+    if s.screen != .Edit || s.job is .Some(_) { return }
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => { s.notice = "could not read that image"; return }
+    }
+    if !looks_like_image(bytes) { s.notice = "that file is not an image"; return }
+    let next = next_backdrop(s.dir, s.project.look.image)
+    let dest = backdrop_path(s.dir, next)
+    std.sys.Fs.write_atomic(dest, bytes) catch {
+        std.sys.IoError { .. } => { s.notice = "could not copy that image into this recording"; return }
+    }
+    s.notice = ""
+    s.project.look.image = next
+    s.project.look.background = 7
+    s.swatches = false
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+    s.note_edit()
+    s.save()
+}
+
+/// Makes the pattern's own colours explicit before one of them is changed.
+fn State.materialise_colours(mut s: State) {
+    if s.project.look.colours { return }
+    s.project.look.ground = default_ground(s.project.look.background)
+    s.project.look.ink = default_ink(s.project.look.background)
+    s.project.look.colours = true
+}
+
+fn State.colours_changed(mut s: State) {
+    s.swatches = false
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+}
+
+pub fn State.set_ground_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.materialise_colours()
+    s.project.look.ground = color
+    s.colours_changed()
+}
+
+pub fn State.set_ink_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.materialise_colours()
+    s.project.look.ink = color
+    s.colours_changed()
+}
+
+pub fn State.original_colours(mut s: State) {
+    if s.project.look.background == 7 { return }
+    s.project.look.colours = false
+    s.colours_changed()
+}
+
+pub fn State.set_splash_kind(mut s: State, kind: SplashKind) {
+    s.project.look.splash = true
+    s.project.look.splash_kind = kind
+    s.dirty = true
+}
+
+pub fn State.splash_off(mut s: State) {
+    s.project.look.splash = false
+    s.dirty = true
+}

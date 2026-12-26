@@ -203,37 +203,66 @@ fn choice<T: std.Eq>(mut v: ui.View<Msg>, key: str, word: str, value: T, now: T,
 }
 
 fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
-    let cell = (w - 20.0) / 3.0
-    let tall = cell * 0.62
-    for row in 0..2u64 {
-        v.row_at("r", row, ui.Box { gap: 10.0 }) { v =>
-            for col in 0..3u64 {
-                let i = row * 3 + col
-                let on = s.project.look.background == i
-                let hot = v.is_hovered(v.id_at("b", i))
-                v.col_at("b", i, ui.Box { w: .Fixed(cell), gap: 6.0 }) { v =>
-                    v.on_click(.Backdrop(i))
-                    let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on { RED } else if hot { 0x767676 } else { LINE })) })
-                    v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
-                        picture(mut v, "p", S_SWATCH + i.to_u32(), cell, tall)
-                        v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
+    v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
+            let l = s.project.look
+            let cell = (w - 20.0) / 3.0
+            let tall = cell * 0.62
+            for row in 0..3u64 {
+                v.row_at("r", row, ui.Box { gap: 10.0 }) { v =>
+                    for col in 0..3u64 {
+                        let i = row * 3 + col
+                        if i >= 8 { continue }
+                        let image_cell = i == 7
+                        let on = if image_cell { l.background == 7 && l.image > 0 } else { l.background == i }
+                        let hot = v.is_hovered(v.id_at("b", i))
+                        let pick: Msg = if image_cell { if l.image == 0 { .BackdropImage } else { .Backdrop(7) } } else { .Backdrop(i) }
+                        v.col_at("b", i, ui.Box { w: .Fixed(cell), gap: 6.0 }) { v =>
+                            v.on_click(move pick)
+                            let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on { RED } else if hot { 0x767676 } else { LINE })) })
+                            v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
+                                if image_cell {
+                                    if l.image > 0 { picture(mut v, "p", S_BACKDROP_IMAGE, cell, tall) } else {
+                                        v.col("ph", ui.Box { w: .Fixed(cell), h: .Fixed(tall), align: .Center, justify: .Center }) { v => say_in(mut v, "t", "IMAGE", 11.0, DIM) }
+                                    }
+                                } else { picture(mut v, "p", S_SWATCH + i.to_u32(), cell, tall) }
+                                v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
+                            }
+                            say_in(mut v, "n", if image_cell { "image" } else { BACKDROPS[i] }, 12.0, if on || hot { WHITE } else { DIM })
+                        }
                     }
-                    say_in(mut v, "n", BACKDROPS[i], 12.0, if on || hot { WHITE } else { DIM })
                 }
             }
+            if l.image > 0 {
+                v.row("another", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                    say_in(mut v, "n", "image ${l.image}", 12.0, DIM)
+                    v.space()
+                    link(mut v, "pick", "choose another image", 12.0, if l.background == 7 { RED } else { SOFT }, .BackdropImage)
+                }
+            }
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            dial(mut v, "pad", "margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32(), .LetGo) { x => .Turn { knob: .Padding, share: x } }
+            dial(mut v, "rad", "corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32(), .LetGo) { x => .Turn { knob: .Radius, share: x } }
+            dial(mut v, "sha", "shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32(), .LetGo) { x => .Turn { knob: .Shadow, share: x } }
+            v.row("shape", ui.Box { gap: 18.0 }) { v =>
+                choice(mut v, "wide", "16:9", l.shape, Shape.Wide, .Canvas(.Wide))
+                choice(mut v, "square", "1:1", l.shape, Shape.Square, .Canvas(.Square))
+                choice(mut v, "tall", "9:16", l.shape, Shape.Tall, .Canvas(.Tall))
+                choice(mut v, "same", "ORIGINAL", l.shape, Shape.Source, .Canvas(.Source))
+            }
+            // An image keeps its own colours: the colour controls would do nothing to it, so they are hidden.
+            if !(l.background == 7) {
+                v.row("ground", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                    say_in(mut v, "l", "ground", 12.0, SOFT)
+                    v.space()
+                    link(mut v, "original", "original colours", 12.0, if l.colours { RED } else { DIM }, .OriginalColours)
+                }
+                draw_colours(s, mut v, "groundc", .Ground, l.ground_here(), w)
+                v.row("ink", ui.Box { w: .Fixed(w), align: .Center }) { v => say_in(mut v, "l", "ink", 12.0, SOFT) }
+                draw_colours(s, mut v, "inkc", .Ink, l.ink_here(), w)
+            }
         }
-    }
-    v.spacer("x", .Fill, .Fixed(2.0))
-    let l = s.project.look
-    dial(mut v, "pad", "margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32(), .LetGo) { x => .Turn { knob: .Padding, share: x } }
-    dial(mut v, "rad", "corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32(), .LetGo) { x => .Turn { knob: .Radius, share: x } }
-    dial(mut v, "sha", "shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32(), .LetGo) { x => .Turn { knob: .Shadow, share: x } }
-    v.spacer("y", .Fill, .Fixed(2.0))
-    v.row("shape", ui.Box { gap: 18.0 }) { v =>
-        choice(mut v, "wide", "16:9", l.shape, Shape.Wide, .Canvas(.Wide))
-        choice(mut v, "square", "1:1", l.shape, Shape.Square, .Canvas(.Square))
-        choice(mut v, "tall", "9:16", l.shape, Shape.Tall, .Canvas(.Tall))
-        choice(mut v, "same", "ORIGINAL", l.shape, Shape.Source, .Canvas(.Source))
     }
 }
 
@@ -259,7 +288,7 @@ fn draw_zoom_controls(s: State, mut v: ui.View<Msg>, w: f32) {
             v.space()
             link(mut v, "cut", "remove", 13.0, RED, .CutZoom)
         }
-        dial(mut v, "depth", "zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
+        dial(mut v, "depth", "this zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
         v.row("aim", ui.Box { gap: 18.0, align: .Center }) { v =>
             say_in(mut v, "l", "camera", 13.0, SOFT)
             v.space()
@@ -293,13 +322,19 @@ fn draw_recording_controls(s: State, mut v: ui.View<Msg>, w: f32) {
         v.on_drag { ev => if ev.kind is .End | .Cancel { .Some(.LetGo) } else { .Some(.Turn { knob: .CameraSpeed, share: ev.ratio_x() }) } }
     }
     dial(mut v, "glide", "pointer smoothing", "${std.f64.round(s.share(.Smoothing) * 100.0).to_u64()}%", w, s.share(.Smoothing).to_f32(), .LetGo) { x => .Turn { knob: .Smoothing, share: x } }
+    dial(mut v, "amount", "amount (all zooms)", "${tenth(s.project.zoom_scale())}×", w, s.share(.Amount).to_f32(), .LetGo) { x => .Turn { knob: .Amount, share: x } }
     dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
     dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
-    v.row("splash", ui.Box { gap: 18.0, align: .Center }) { v =>
+    v.col("splash", ui.Box { w: .Fixed(w), gap: 5.0 }) { v =>
         say_in(mut v, "l", "splash on click", 13.0, SOFT)
-        v.space()
-        tab(mut v, "on", "ON", l.splash, .Splash)
-        tab(mut v, "off", "OFF", !l.splash, .Splash)
+        v.row("kinds", ui.Box { w: .Fixed(w), gap: 5.0, align: .Center }) { v =>
+            tab(mut v, "off", "OFF", !l.splash, .SplashOff, 0.0, 12.0)
+            tab(mut v, "ring", "RING", l.splash && l.splash_kind is .Ring, .SplashKind(.Ring), 0.0, 12.0)
+            tab(mut v, "ripple", "RIPPLE", l.splash && l.splash_kind is .Ripple, .SplashKind(.Ripple), 0.0, 12.0)
+            tab(mut v, "pulse", "PULSE", l.splash && l.splash_kind is .Pulse, .SplashKind(.Pulse), 0.0, 12.0)
+            tab(mut v, "streaks", "STREAKS", l.splash && l.splash_kind is .Streaks, .SplashKind(.Streaks), 0.0, 12.0)
+            tab(mut v, "splatter", "SPLATTER", l.splash && l.splash_kind is .Splatter, .SplashKind(.Splatter), 0.0, 12.0)
+        }
     }
 }
 

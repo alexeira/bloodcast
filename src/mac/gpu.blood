@@ -44,6 +44,7 @@ pub extern service Gpu {
 
     fn image_source(url: Obj, options: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateWithURL"
     fn image_at(s: Obj, i: u64, options: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateImageAtIndex"
+    fn image_thumb(s: Obj, i: u64, options: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateThumbnailAtIndex"
     fn image_width(i: Obj) -> u64 = "CGImageGetWidth"
     fn image_height(i: Obj) -> u64 = "CGImageGetHeight"
     fn rgb_space() -> Obj = "CGColorSpaceCreateDeviceRGB"
@@ -79,7 +80,10 @@ pub struct Drawing {
 struct Sprite { texture: Obj, w: f64, h: f64, hot_x: f64, hot_y: f64 }
 
 @derive(Copy, Eq)
-struct Backdrop { kind: u64 = 99, w: u64 = 0, h: u64 = 0 }
+struct Backdrop { kind: u64 = 99, w: u64 = 0, h: u64 = 0, image: u64 = 0, epoch: u64 = 0, ground: u32 = 0, ink: u32 = 0, tinted: bool = false }
+
+@derive(Copy)
+struct BackdropPicture { image: Obj, w: u64, h: u64 }
 
 pub struct Renderer {
     pub device: Obj
@@ -102,6 +106,12 @@ pub struct Renderer {
     priv inks: Vec<Ink> = []
     priv faces: Vec<OpenFace> = []
     priv captions: CaptionCache = CaptionCache {}
+    priv image: Obj = NONE
+    priv image_w: u64 = 0
+    priv image_h: u64 = 0
+    priv image_id: u64 = 0
+    priv image_dir: str = ""
+    priv image_epoch: u64 = 0
 }
 
 pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -162,6 +172,58 @@ fn Renderer.load_png(r: Renderer, path: str) -> Option<Obj> needs { Mac, Gpu, st
     .Some(t)
 }
 
+/// A picture file as an RGBA texture with all its smaller copies, upright by its EXIF orientation and no
+/// more than 4096 pixels on its long side. A file that cannot be read is `.None`.
+fn load_picture(device: Obj, queue: Obj, path: str) -> Option<BackdropPicture> needs { Mac, Gpu, std.Unsafe } {
+    let source = Gpu.image_source(file_url(path), .None) ?? return .None
+    defer Mac.release(source)
+    let options = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailFromImageAlways"))
+    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailWithTransform"))
+    Mac.dict_set(options, int(4096), constant(c"kCGImageSourceThumbnailMaxPixelSize"))
+    let image = Gpu.image_thumb(source, 0, .Some(options)) ?? return .None
+    defer Mac.release(image)
+    let w = Gpu.image_width(image)
+    let h = Gpu.image_height(image)
+    if w == 0 || h == 0 { return .None }
+    let pixels = Mac.calloc(w * h, 4)
+    defer Mac.free(pixels)
+    let space = Gpu.rgb_space()
+    defer Mac.release(space)
+    let data = std.ffi.Ptr.from_raw<u8>(pixels)
+    let ctx = Gpu.bitmap(data, w, h, 8, w * 4, space, 1) ?? return .None
+    Gpu.draw_image(ctx, objc.CgRect.new(0.0, 0.0, w.to_f64(), h.to_f64()), image)
+    Mac.release(ctx)
+    let t = Gpu.texture(device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, w, h, true))
+    Gpu.upload(t, Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, data, w * 4)
+    let c = Gpu.commands(queue)
+    let b = Gpu.blitter(c)
+    Gpu.mipmaps(b, t)
+    Gpu.end(b)
+    Gpu.commit(c)
+    .Some(BackdropPicture { image: t, w, h })
+}
+
+fn Renderer.use_image(mut r: Renderer, dir: str, id: u64) -> bool needs { Mac, Gpu, std.Unsafe } {
+    if id == 0 { return false }
+    if r.image_id == id && r.image_dir == dir { return r.image != NONE }
+    if r.image != NONE { Mac.release(r.image); r.image = NONE }
+    r.image_id = id
+    r.image_dir = dir.clone()
+    r.image_w = 0
+    r.image_h = 0
+    r.image_epoch += 1
+    if dir.is_empty() { return false }
+    let .Some(p) = load_picture(r.device, r.queue, "$dir/backdrop-$id") else { return false }
+    r.image = p.image
+    r.image_w = p.w
+    r.image_h = p.h
+    true
+}
+
+fn channel(v: f32) -> u32 { std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u32() }
+fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8) | channel(b) }
+
 /// A pixel buffer the GPU, the encoder and the window server can all read without copying.
 pub fn surface(w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let attrs = Mac.dict_new(Mac.NSMutableDictionary())
@@ -195,13 +257,35 @@ fn run(e: Obj, p: Obj, u: bloodcast.Uniforms, w: u64, h: u64) needs { Gpu } {
 /// Starts drawing `u` into `target`: a BGRA surface, or the encoder's own planes when `planar`.
 /// `video` is a frame of the recording, or `NONE` for the backdrop alone.
 pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool, over: Option<Overlay> = .None,
-    lettering: Option<Lettering> = .None) -> Drawing
+    lettering: Option<Lettering> = .None, dir: str = "") -> Drawing
     needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let w = Gpu.buffer_width(target)
     let h = Gpu.buffer_height(target)
     let commands = Mac.retain(Gpu.commands(r.queue))
     let e = Gpu.encoder(commands)
-    let key = Backdrop { kind: u.background.to_u64(), w, h }
+    let shown = u
+    let image_id: u64 = 0
+    let epoch: u64 = 0
+    if u.img_on > 0.5 {
+        let id = u.img_id.to_u64()
+        if r.use_image(dir, id) {
+            shown.img_w = r.image_w.to_f32()
+            shown.img_h = r.image_h.to_f32()
+            image_id = id
+        } else {
+            // A picture that has gone or cannot be read leaves the plain colour behind it.
+            shown.img_on = 0.0
+            shown.img_id = 0.0
+            shown.background = 6.0
+        }
+        epoch = r.image_epoch
+    } else {
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let key = Backdrop { kind: shown.background.to_u64(), w, h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
     if r.backdrop_key != key {
         if r.backdrop != NONE { Mac.release(r.backdrop) }
         let d = Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA16F, w, h, false)
@@ -209,10 +293,10 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         r.backdrop = Gpu.texture(r.device, d)
         r.backdrop_key = key
         Gpu.use_texture(e, .Some(r.backdrop), 0)
-        run(e, r.paint, u, w, h)
+        Gpu.use_texture(e, .Some(if image_id != 0 && r.image != NONE { r.image } else { r.blank }), 1)
+        run(e, r.paint, shown, w, h)
     }
     let holds: [Obj; 8] = [NONE; 8]
-    let shown = u
     if video == NONE {
         shown.has_video = 0.0
         Gpu.use_texture(e, .Some(r.blank), 0)

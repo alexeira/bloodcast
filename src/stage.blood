@@ -11,10 +11,19 @@ pub struct Uniforms {
     cwas_x: f32 = 0.0, cwas_y: f32 = 0.0, cur_alpha: f32 = 0.0, radius: f32 = 0.0
     shadow: f32 = 0.0, splash_x: f32 = 0.0, splash_y: f32 = 0.0, splash: f32 = -1.0
     splash_size: f32 = 0.0, background: f32 = 0.0, seed: f32 = 0.0, has_video: f32 = 1.0
+    /// The chosen backdrop image and its size in pixels.
+    img_w: f32 = 0.0, img_h: f32 = 0.0, img_on: f32 = 0.0, img_id: f32 = 0.0
+    /// The two colours a custom backdrop is drawn with, when `tinted` is 1.
+    ground_r: f32 = 0.0, ground_g: f32 = 0.0, ground_b: f32 = 0.0, ink_r: f32 = 0.0
+    ink_g: f32 = 0.0, ink_b: f32 = 0.0, splash_kind: f32 = 0.0, tinted: f32 = 0.0
 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Shape { Wide, Square, Tall, Source }
+
+/// How a click splashes. `Ring` is the ring with beads, which every recording had before there were kinds.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SplashKind { Ring, Ripple, Pulse, Streaks, Splatter }
 
 /// How the finished video looks. Sizes are fractions of the canvas's short side.
 @derive(Copy, Eq, Show, std.Json)
@@ -34,7 +43,32 @@ pub struct Look {
     pub pointer_smoothing: f64 = 1.0
     /// Zooms gather speed from rest.
     pub soft_start: bool = false
+    /// The backdrop image copied into this recording's folder: `0` for none, else the n-th `backdrop-n`.
+    pub image: u64 = 0
+    /// The colours chosen for the backdrop's ground and ink. `colours` is false until one is chosen.
+    pub ground: u32 = 0x0a0a0a
+    pub ink: u32 = 0xdc1f3a
+    pub colours: bool = false
+    pub splash_kind: SplashKind = .Ring
 }
+
+/// The ground colour of backdrop `kind` before any choice is made.
+pub fn default_ground(kind: u64) -> u32 { if kind == 3 { 0xedece7 } else { 0x0a0a0a } }
+
+/// The ink colour of backdrop `kind` before any choice is made.
+pub fn default_ink(kind: u64) -> u32 { if kind == 5 { 0x2d2d2d } else { 0xdc1f3a } }
+
+pub fn Look.ground_here(l: Look) -> u32 { if l.colours { l.ground } else { default_ground(l.background) } }
+pub fn Look.ink_here(l: Look) -> u32 { if l.colours { l.ink } else { default_ink(l.background) } }
+
+/// The number the shader reads for the kind of click splash.
+pub fn splash_code(k: SplashKind) -> f32 {
+    match k { .Ring => 0.0, .Ripple => 1.0, .Pulse => 2.0, .Streaks => 3.0, .Splatter => 4.0 }
+}
+
+fn rgb_r(c: u32) -> f32 { (((c >> 16) & 255).to_f64() / 255.0).to_f32() }
+fn rgb_g(c: u32) -> f32 { (((c >> 8) & 255).to_f64() / 255.0).to_f32() }
+fn rgb_b(c: u32) -> f32 { ((c & 255).to_f64() / 255.0).to_f32() }
 
 /// A finished frame that the GPU may still be drawing, with everything it reads.
 /// One axis of the zoomed recording, which grows around `focus` from where it rests in the middle of `room`.
@@ -86,12 +120,18 @@ pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cu
     let (x, y, cw, ch) = stage.card(now)
     let (ox, oy, ow, oh) = stage.card(was)
     let short = std.num.min<f64>(w, h)
+    let image_on = look.background == 7 && look.image > 0
+    let image_id = std.num.min<u64>(look.image, 1_000_000)
+    let kind: f64 = if image_on || look.background >= 6 { 6.0 } else { look.background.to_f64() }
     let u = Uniforms {
         out_w: w.to_f32(), out_h: h.to_f32(), src_w: take.w.to_f32(), src_h: take.h.to_f32()
         card_x: x.to_f32(), card_y: y.to_f32(), card_w: cw.to_f32(), card_h: ch.to_f32()
         was_x: mix(x, ox, look.blur).to_f32(), was_y: mix(y, oy, look.blur).to_f32()
         was_w: mix(cw, ow, look.blur).to_f32(), was_h: mix(ch, oh, look.blur).to_f32()
-        radius: (look.radius * short * now.zoom).to_f32(), shadow: look.shadow.to_f32(), background: look.background.to_f32()
+        radius: (look.radius * short * now.zoom).to_f32(), shadow: look.shadow.to_f32(), background: kind.to_f32()
+        img_on: if image_on { 1.0 } else { 0.0 }, img_id: if image_on { image_id.to_f32() } else { 0.0 }
+        ground_r: rgb_r(look.ground), ground_g: rgb_g(look.ground), ground_b: rgb_b(look.ground), ink_r: rgb_r(look.ink)
+        ink_g: rgb_g(look.ink), ink_b: rgb_b(look.ink), splash_kind: splash_code(look.splash_kind), tinted: if look.colours { 1.0 } else { 0.0 }
     }
     // Points to output pixels at rest, then most of the way along with the zoom.
     let point = take.scale * stage.rest_w / take.w.to_f64() * look.cursor * (1.0 + (now.zoom - 1.0) * 0.75)

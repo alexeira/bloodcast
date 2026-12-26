@@ -167,7 +167,7 @@ pub fn parse_hex(words: str) -> Option<u32> {
     .Some(out)
 }
 
-fn State.remember_colour(mut s: State, color: u32) {
+pub fn State.remember_colour(mut s: State, color: u32) {
     for c in SWATCHES { if c == color { return } }
     let kept: Vec<u32> = [color]
     for c in s.desk.recent {
@@ -194,6 +194,8 @@ pub fn State.remember_colours(mut s: State) {
 }
 
 pub fn State.set_colour(mut s: State, field: Field, color: u32) {
+    if field is .Ground { s.set_ground_colour(color); return }
+    if field is .Ink { s.set_ink_colour(color); return }
     if field.of_captions() { return s.set_caption_colour(field, color) }
     let .Some(i) = s.picked_text() else { return }
     if field is .BoxColour {
@@ -210,6 +212,8 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
 
 /// What `field` shows.
 pub fn State.field_value(s: State, field: Field) -> str {
+    if field is .Ground { return hex_words(s.project.look.ground_here()) }
+    if field is .Ink { return hex_words(s.project.look.ink_here()) }
     if field.of_captions() { return s.caption_field_value(field) }
     let .Some(i) = s.picked_text() else { return "" }
     if field is .Words { return s.project.texts[i].words.clone() }
@@ -220,6 +224,15 @@ pub fn State.field_value(s: State, field: Field) -> str {
 
 fn State.keep_value(mut s: State, move value: str) {
     if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
+    if s.desk.entry.field is .Ground | .Ink {
+        let changed = s.desk.hex != value
+        s.desk.hex = move value
+        s.dirty = true
+        if changed && parse_hex(s.desk.hex) is .Some(c) { s.set_colour(s.desk.entry.field, c) }
+        s.stale = true
+        s.touched = s.time
+        return
+    }
     let .Some(i) = s.picked_text() else { return }
     if s.desk.entry.field is .Words {
         if s.project.texts[i].words == value { s.dirty = true; return }
@@ -236,7 +249,7 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if field.of_captions() { if !s.can_type_caption(field) { return } } else if s.picked_text() is .None { return }
+    if field.of_captions() { if !s.can_type_caption(field) { return } } else if !(field is .Ground | .Ink) && s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()

@@ -1,0 +1,145 @@
+namespace bloodcast
+
+const BACKDROP_TEST_DIR: str = "/backdrop.cast"
+
+fn backdrop_state() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(BACKDROP_TEST_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: BACKDROP_TEST_DIR.clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+fn backdrop_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+fn png_bytes(n: u8) -> Vec<u8> { [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, n, n] }
+
+test "a chosen image never overwrites an old number and undo and redo bring the earlier one back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = backdrop_state()?
+        s.swatches = true
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("$BACKDROP_TEST_DIR/backdrop-1", [1, 1, 1])?
+        std.sys.Fs.write("$BACKDROP_TEST_DIR/backdrop-3", [3, 3, 3])?
+        std.sys.Fs.write("/src/one.png", png_bytes(1))?
+        s.take_backdrop_image("/src/one.png")
+        assert s.project.look.image == 4 && s.project.look.background == 7 && s.notice.is_empty() && !s.swatches
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-4")? == png_bytes(1)
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-1")? == [1, 1, 1]
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-3")? == [3, 3, 3]
+        // While it is shown, the colour controls do nothing to it.
+        backdrop_send(mut s, .GroundColour(0x123456))
+        assert !s.project.look.colours && s.project.look.ground == 0x0a0a0a
+        std.sys.Fs.write("/src/two.png", png_bytes(2))?
+        s.take_backdrop_image("/src/two.png")
+        assert s.project.look.image == 5
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-5")? == png_bytes(2)
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-4")? == png_bytes(1)
+        backdrop_send(mut s, .Undo)
+        assert s.project.look.image == 4 && s.project.look.background == 7
+        backdrop_send(mut s, .Redo)
+        assert s.project.look.image == 5
+        backdrop_send(mut s, .Undo)
+        backdrop_send(mut s, .Undo)
+        assert s.project.look.image == 0 && s.project.look.background == 0
+        // A new choice after undo gets a fresh number, not one an old file holds.
+        std.sys.Fs.write("/src/three.png", png_bytes(3))?
+        s.take_backdrop_image("/src/three.png")
+        assert s.project.look.image == 6
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-6")? == png_bytes(3)
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-4")? == png_bytes(1)
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-5")? == png_bytes(2)
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-1")? == [1, 1, 1]
+        assert std.sys.Fs.read("$BACKDROP_TEST_DIR/backdrop-3")? == [3, 3, 3]
+    } } }
+}
+
+test "an unreadable, non-image or uncopyable choice leaves the backdrop alone and says why" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = backdrop_state()?
+        std.sys.Fs.make_dir_all("/src")?
+        let before = s.snapshot()
+        s.take_backdrop_image("/src/missing.png")
+        assert s.notice == "could not read that image" && s.snapshot() == before && !(std.sys.Fs.exists("$BACKDROP_TEST_DIR/backdrop-1") ?? false)
+        std.sys.Fs.write("/src/notes.txt", std.bytes.of_str("not a picture"))?
+        s.take_backdrop_image("/src/notes.txt")
+        assert s.notice == "that file is not an image" && s.snapshot() == before && !(std.sys.Fs.exists("$BACKDROP_TEST_DIR/backdrop-1") ?? false)
+        std.sys.Fs.write("/src/one.png", png_bytes(1))?
+        s.dir = "/nowhere/a.cast"
+        s.take_backdrop_image("/src/one.png")
+        assert s.notice == "could not copy that image into this recording" && s.snapshot() == before
+        // Asking for one and cancelling the dialog changes nothing.
+        s.dir = BACKDROP_TEST_DIR.clone()
+        backdrop_send(mut s, .BackdropImage)
+        assert s.asking_image && s.snapshot() == before && !(std.sys.Fs.exists("$BACKDROP_TEST_DIR/backdrop-1") ?? false)
+    } } }
+}
+
+test "ground and ink colours are saved, undo and the original colours come back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = backdrop_state()?
+        backdrop_send(mut s, .Backdrop(3))
+        s.begin_history()
+        s.swatches = true
+        backdrop_send(mut s, .GroundColour(0x123456))
+        assert s.project.look.colours && s.project.look.ground == 0x123456
+        assert s.project.look.ink == default_ink(3) && !s.swatches
+        backdrop_send(mut s, .InkColour(0xabcdef))
+        assert s.project.look.ink == 0xabcdef
+        // The selected colours survive a save and load.
+        assert Project.load(BACKDROP_TEST_DIR)?.look == s.project.look
+        backdrop_send(mut s, .OriginalColours)
+        assert !s.project.look.colours && s.project.look.ground_here() == default_ground(3)
+        assert s.project.look.ink_here() == default_ink(3)
+        backdrop_send(mut s, .Undo)
+        assert s.project.look.colours && s.project.look.ground == 0x123456 && s.project.look.ink == 0xabcdef
+        backdrop_send(mut s, .Undo)
+        assert s.project.look.colours && s.project.look.ground == 0x123456 && s.project.look.ink == default_ink(3)
+        backdrop_send(mut s, .Undo)
+        assert !s.project.look.colours && s.project.look.ground_here() == default_ground(3)
+    } } }
+}
+
+test "the general zoom amount sets new zooms and turning it changes every existing one, while this zoom stays apart" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = backdrop_state()?
+        s.project.zooms = [Zoom { start: 2.0, end: 4.0, scale: 3.0 }, Zoom { start: 6.0, end: 8.0, scale: 2.5 }]
+        assert s.project.zoom_amount == 2.0 && s.project.zooms[0].scale == 3.0 && s.project.zooms[1].scale == 2.5
+        s.add_zoom(12.0)
+        assert s.project.zooms.len() == 3 && s.project.zooms[2].scale == 2.0
+        assert s.project.zooms[0].scale == 3.0 && s.project.zooms[1].scale == 2.5
+        let amount_share = ((2.8 - SMALLEST_ZOOM) / (LARGEST_ZOOM - SMALLEST_ZOOM)).to_f32()
+        backdrop_send(mut s, .Turn { knob: .Amount, share: amount_share })
+        assert s.project.zoom_amount == 2.8
+        for z in s.project.zooms { assert z.scale == 2.8 }
+        s.zoom = .Some(0)
+        let depth_share = ((1.8 - SMALLEST_ZOOM) / (LARGEST_ZOOM - SMALLEST_ZOOM)).to_f32()
+        backdrop_send(mut s, .Turn { knob: .Depth, share: depth_share })
+        assert s.project.zooms[0].scale == 1.8 && s.project.zooms[1].scale == 2.8 && s.project.zooms[2].scale == 2.8
+        s.add_zoom(16.0)
+        assert s.project.zooms.len() == 4 && s.project.zooms[3].scale == 2.8
+    } } }
+}
+
+test "the ground and ink colours can be typed as hex in their own fields" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = backdrop_state()?
+        backdrop_send(mut s, .FieldFocus(.Ground))
+        backdrop_send(mut s, .Typed { field: .Ground, text: "#102030" })
+        backdrop_send(mut s, .FieldKey { field: .Ground, key: .Enter, mods: ui.Mods {} })
+        assert s.desk.typing == false && s.project.look.colours && s.project.look.ground == 0x102030
+        assert s.field_value(.Ground) == "#102030"
+        backdrop_send(mut s, .FieldFocus(.Ink))
+        backdrop_send(mut s, .Typed { field: .Ink, text: "#F0A020" })
+        backdrop_send(mut s, .FieldKey { field: .Ink, key: .Enter, mods: ui.Mods {} })
+        assert !s.desk.typing && s.project.look.ink == 0xf0a020 && s.field_value(.Ink) == "#F0A020"
+    } } }
+}
