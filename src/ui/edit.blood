@@ -15,12 +15,14 @@ pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native } {
     s.player.close()
     s.painter.load_cursors(p.take, dir)
-    s.player = Player.open(dir, p.take, s.painter)
+    s.player = Player.open(dir, p.take, s.painter, p.played_cuts())
     s.poses = p.poses()
     s.camera_path = p.filmed_path(s.poses)
     s.project = move p
     // A file may hold cuts the editor would not have made: from here on they are as the video has them.
     s.project.cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
+    s.left_out = s.project.played_cuts()
+    s.whole = false
     s.head = s.project.kept().pieces[0].from
     s.dir = move dir
     s.zoom = .None
@@ -53,6 +55,7 @@ fn State.seek(mut s: State, t: f64) {
 }
 
 fn State.play(mut s: State, on: bool) needs { Native } {
+    if on { s.fit_player(true) }
     s.player.set_playing(on)
     s.dirty = true
 }
@@ -80,9 +83,22 @@ fn State.stage_size(s: State) -> (f32, f32) {
     (std.f32.floor(w.to_f32() * k), std.f32.floor(h.to_f32() * k))
 }
 
-/// The one place the preview is told that what the video leaves out has changed.
-fn State.recut(mut s: State) {
+/// Gives the player the cuts to leave out. Paused in a removed stretch, or with an edge of one in hand, it shows
+/// the whole recording, to see what is there, until it plays again.
+pub fn State.fit_player(mut s: State, playing: bool) needs { Native } {
+    let inside = gone_at(s.project.cuts, s.head) is .Some(_) || s.grip is .CutStart(_) | .CutEnd(_)
+    s.whole = !playing && (inside || s.whole)
+    let none: Vec<Cut> = []
+    let cuts = if s.whole { none } else { s.project.played_cuts() }
+    if cuts == s.left_out { return }
+    s.player.recut(s.project.take.duration, cuts)
+    s.left_out = cuts
     s.dirty = true
+}
+
+/// What the preview shows with the playhead where it is.
+pub fn State.moment(s: State) -> Moment {
+    if s.whole { Moment { t: s.head, piece: 0, since: 0.0 } } else { s.project.moment_at(s.head) }
 }
 
 /// Where playing from the playhead begins: there, at the next kept moment when it is in a removed stretch,
@@ -90,7 +106,7 @@ fn State.recut(mut s: State) {
 pub fn State.play_from(s: State) -> f64 {
     let kept = s.project.kept()
     let after = if gone_at(s.project.cuts, s.head) is .Some(i) { s.project.cuts[i].end } else { s.head }
-    if after >= kept.end() - 0.05 { kept.pieces[0].from } else { after }
+    if after >= s.project.playing_ends() - 0.05 { kept.pieces[0].from } else { after }
 }
 
 fn State.toggle_play(mut s: State) needs { Native } {
@@ -102,8 +118,9 @@ fn State.toggle_play(mut s: State) needs { Native } {
     s.play(start)
 }
 
-/// Pauses and steps `by` seconds.
+/// Pauses and steps `by` seconds of video, over what is cut.
 fn State.nudge(mut s: State, by: f64) needs { Native } {
     s.play(false)
-    s.seek(clamp(s.head + by, 0.0, s.project.take.duration))
+    let played = s.project.played()
+    s.seek(clamp(played.played_at(played.place_of(s.head) + by), 0.0, s.project.take.duration))
 }

@@ -413,6 +413,33 @@ pub struct Roll {
     priv reader: Reader = Reader { reader: NONE, output: NONE }
     priv at: f64 = 0.0
     priv image: Obj = NONE
+    /// For a preview that plays over cuts: the kept pieces of the file in a row, read by the video's time,
+    /// and how long they are. A reader that had to move at each join would stall it.
+    priv row: Obj = NONE
+    priv row_length: f64 = 0.0
+}
+
+/// Reads the camera by the time of the video that `kept` describes from now on.
+pub fn Roll.follow(mut r: Roll, kept: bloodcast.Kept) needs { Mac, Cinema, Mixer, std.Unsafe } {
+    r.reader.close()
+    r.reader = Reader { reader: NONE, output: NONE }
+    r.image = NONE
+    if r.row != NONE { Mac.release(r.row) }
+    r.row = NONE
+    if r.path.is_empty() || kept.uncut() { return }
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url(r.path), .None)
+    let source = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeVideo"))) ?? return
+    let whole = Mixer.composition(Mixer.AVMutableComposition())
+    let lane = Mixer.add_lane(whole, constant(c"AVMediaTypeVideo"), 0)
+    let err: u64 = 0
+    for piece in kept.pieces {
+        let from = std.num.max<f64>(piece.from, r.track.offset)
+        let to = std.num.min<f64>(piece.to, r.track.offset + r.length)
+        if to <= from { continue }
+        let _ = Mixer.insert(lane, span(from - r.track.offset, to - r.track.offset), source, moment(piece.at + (from - piece.from)), mut err)
+    }
+    r.row = Mac.retain(whole)
+    r.row_length = Cinema.length(whole).to_ns().to_f64() / 1_000_000_000.0
 }
 
 pub fn Roll.none() -> Roll { Roll { track: bloodcast.Track { kind: .Camera, file: "" } } }
@@ -427,20 +454,24 @@ pub fn Roll.open(dir: str, found: Option<bloodcast.Track>) -> Roll needs { Mac, 
 }
 
 /// The camera's picture at `t` of the recording, or `NONE` before its first, and whether it changed.
-/// The last one is held after the file ends.
-pub fn Roll.frame(mut r: Roll, t: f64) -> (Obj, bool) needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
-    let moment: Option<f64> = if r.path.is_empty() { .None } else { r.track.moment(t) }
-    let .Some(into) = moment else {
+/// The last one is held after the file ends. `place` is where `t` falls in the video, for a roll that follows one.
+pub fn Roll.frame(mut r: Roll, t: f64, place: f64 = 0.0) -> (Obj, bool) needs { Mac, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let filmed: Option<f64> = if r.path.is_empty() { .None } else { r.track.moment(t) }
+    let .Some(in_file) = filmed else {
         let changed = r.image != NONE
         r.image = NONE
         return (NONE, changed)
     }
+    let into = if r.row == NONE { in_file } else { place }
+    let long = if r.row == NONE { r.length } else { r.row_length }
     // The reader only goes forward: going back, or far ahead, needs a new one.
     if r.reader.reader == NONE || into < r.at - 0.001 || into > r.at + 1.0 {
         r.reader.close()
         r.reader = Reader { reader: NONE, output: NONE }
         r.image = NONE
-        r.reader = Reader.of(r.path, "could not read ${r.track.file}", bloodcast.clamp(into, 0.0, std.num.max<f64>(0.0, r.length - 0.05)), r.length, FULL_RANGE)?
+        let start = bloodcast.clamp(into, 0.0, std.num.max<f64>(0.0, long - 0.05))
+        let none = "could not read ${r.track.file}"
+        r.reader = if r.row == NONE { Reader.of(r.path, none, start, long, FULL_RANGE)? } else { Reader.over(r.row, none, start, long, FULL_RANGE)? }
     }
     r.at = into
     let (image, fresh) = r.reader.at(into)
@@ -449,4 +480,7 @@ pub fn Roll.frame(mut r: Roll, t: f64) -> (Obj, bool) needs { Mac, Cinema, std.U
     (image, changed)
 }
 
-pub fn Roll.close(r: Roll) needs { Mac, Cinema } { r.reader.close() }
+pub fn Roll.close(r: Roll) needs { Mac, Cinema } {
+    r.reader.close()
+    if r.row != NONE { Mac.release(r.row) }
+}
