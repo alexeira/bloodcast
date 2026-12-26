@@ -1,4 +1,5 @@
-/// The pieces of the artery: what splits and cuts leave of the kept part, in seconds of the recording.
+/// The pieces of the artery: what splits, cuts and changes of pace leave of the kept part, in seconds of the
+/// recording.
 namespace bloodcast
 
 /// No split falls closer than this to another edge of a piece.
@@ -44,20 +45,35 @@ pub fn splits_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> 
     out
 }
 
+/// Where the artery is divided without anything removed: the splits in force and where the pace changes.
+pub fn marks_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace>) -> Vec<f64> {
+    let out = splits_in_force(from, to, cuts, splits)
+    if paces.is_empty() { return out }
+    let kept = kept_pieces(from, to, cuts, paces)
+    for i in 1..kept.pieces.len() {
+        let t = kept.pieces[i].from
+        if !kept.joins_before(i) && (out.find_index { other => std.f64.abs(other - t) < ROUNDING }) is .None { out.push(t) }
+    }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
 /// Where a split asked for at `t` falls, or `.None` when there is no room for one.
-pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64) -> Option<f64> {
+pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64, paces: Vec<Pace> = []) -> Option<f64> {
     let at = on_cut_grid(t)
     if !has_room(at, from, to, cuts) { return .None }
-    for other in splits {
-        if std.f64.abs(at - other) < SPLIT_ROOM - ROUNDING { return .None }
+    for marks in [splits.clone(), marks_in_force(from, to, cuts, [], paces)] {
+        for other in marks {
+            if std.f64.abs(at - other) < SPLIT_ROOM - ROUNDING { return .None }
+        }
     }
     .Some(at)
 }
 
-pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> Vec<Piece> {
+pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace> = []) -> Vec<Piece> {
     let marks = splits_in_force(from, to, cuts, splits)
     let out: Vec<Piece> = []
-    for kept in kept_pieces(from, to, cuts).pieces {
+    for kept in kept_pieces(from, to, cuts, paces).pieces {
         let start = kept.from
         for t in marks {
             if t > start && t < kept.to {
@@ -73,18 +89,40 @@ pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> Vec<Piece
 pub enum Removal { Made(Vec<Cut>), TooShort, Full }
 
 /// `cuts` once `piece` is out of the video from `from` to `to`. `most` is how many cuts there may be.
-pub fn removal(from: f64, to: f64, cuts: Vec<Cut>, piece: Piece, most: u64) -> Removal {
-    if kept_pieces(from, to, cuts).length() - (piece.end - piece.start) < LEAST_KEPT - ROUNDING { return .TooShort }
+pub fn removal(from: f64, to: f64, cuts: Vec<Cut>, piece: Piece, most: u64, paces: Vec<Pace> = []) -> Removal {
+    let kept = kept_pieces(from, to, cuts, paces)
+    if kept.length() - (kept.edited(piece.end).0 - kept.edited(piece.start).0) < LEAST_KEPT - ROUNDING { return .TooShort }
     // The trims are not on the cuts' steps: a piece that reaches one is cut past it, or a sliver would stay.
     let start = if piece.start <= from + ROUNDING { std.f64.floor(from * CUT_HZ) / CUT_HZ } else { piece.start }
     let end = if piece.end >= to - ROUNDING { std.f64.ceil(to * CUT_HZ) / CUT_HZ } else { piece.end }
-    let out = add_cut(from, to, cuts, Cut { start, end })
+    let out = add_cut(from, to, cuts, Cut { start, end }, paces)
     if out.len() > most { .Full } else { .Made(move out) }
 }
 
+/// `paces` with `piece` at `rate`, heard or not. A piece that reaches a trim takes what lies past it, up to the
+/// next cut, so that moving the trim finds more of the same.
+pub fn paced_piece(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, paces: Vec<Pace>, piece: Piece, rate: f64, sound: bool) -> Vec<Pace> {
+    let start = piece.start
+    let end = piece.end
+    if start <= from + ROUNDING {
+        start = 0.0
+        for c in cuts { if c.end <= from + ROUNDING { start = c.end } }
+    }
+    if end >= to - ROUNDING {
+        end = std.f64.ceil(duration * CUT_HZ) / CUT_HZ
+        for c in cuts {
+            if c.start >= to - ROUNDING {
+                end = c.start
+                break
+            }
+        }
+    }
+    set_pace(paces, start, end, rate, sound)
+}
+
 /// `move_cut_edge`, with an edge that comes within a step of a trim taken past it.
-pub fn drag_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, edge: CutEdge, t: f64) -> Vec<Cut> {
-    let out = move_cut_edge(from, to, duration, cuts, i, edge, t)
+pub fn drag_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, edge: CutEdge, t: f64, paces: Vec<Pace> = []) -> Vec<Cut> {
+    let out = move_cut_edge(from, to, duration, cuts, i, edge, t, paces)
     if i >= out.len() { return out }
     let step = 1.0 / CUT_HZ
     match edge {
@@ -95,10 +133,10 @@ pub fn drag_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, 
 }
 
 /// The furthest the start of the video can be trimmed to and still leave `LEAST_KEPT` of it.
-pub fn latest_from(to: f64, cuts: Vec<Cut>) -> f64 {
-    let kept = kept_pieces(0.0, to, cuts)
+pub fn latest_from(to: f64, cuts: Vec<Cut>, paces: Vec<Pace> = []) -> f64 {
+    let kept = kept_pieces(0.0, to, cuts, paces)
     kept.recorded(std.num.max<f64>(kept.length() - LEAST_KEPT, 0.0))
 }
 
 /// The nearest the end of the video can be trimmed to and still leave `LEAST_KEPT` of it.
-pub fn earliest_to(from: f64, duration: f64, cuts: Vec<Cut>) -> f64 { kept_pieces(from, duration, cuts).recorded(LEAST_KEPT) }
+pub fn earliest_to(from: f64, duration: f64, cuts: Vec<Cut>, paces: Vec<Pace> = []) -> f64 { kept_pieces(from, duration, cuts, paces).recorded(LEAST_KEPT) }

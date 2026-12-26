@@ -1,5 +1,5 @@
-/// Stretches removed from a recording without touching its files. Everything stored stays in the recording's
-/// time; only the video made from it runs in its own.
+/// Stretches removed from a recording without touching its files, and the map between its time and the video's,
+/// which `paces` bend too. Everything stored stays in the recording's time; only the video runs in its own.
 namespace bloodcast
 
 /// A stretch removed from the video, in seconds of the recording.
@@ -70,11 +70,15 @@ pub fn cuts_in_force(from: f64, to: f64, cuts: Vec<Cut>) -> Vec<Cut> {
     tidy_cuts(out)
 }
 
-/// A stretch of the recording that the video shows, starting `at` seconds into the video.
+/// A stretch of the recording that the video shows at one rate, starting `at` seconds into the video.
 @derive(Copy, Eq, Show)
-pub struct KeptPiece { pub from: f64, pub to: f64, pub at: f64 }
+pub struct KeptPiece { pub from: f64, pub to: f64, pub at: f64, pub rate: f64 = 1.0, pub sound: bool = true }
 
-/// The video of a recording: its kept pieces, in order.
+/// How long the piece is in the video.
+pub fn KeptPiece.lasts(p: KeptPiece) -> f64 { (p.to - p.from) / p.rate }
+
+/// The video of a recording: its kept pieces, in order. Where one does not begin at the end of the one
+/// before, the video joins two stretches.
 @derive(Eq, Show)
 pub struct Kept {
     pub pieces: Vec<KeptPiece>
@@ -82,8 +86,31 @@ pub struct Kept {
     pub to: f64
 }
 
-/// The video of the recording from `from` to `to` without `cuts`.
-pub fn kept_pieces(from: f64, to: f64, cuts: Vec<Cut>) -> Kept {
+/// Adds the stretch from `from` to `to` of the recording at `at` of the video, in as many pieces as it has
+/// paces, and returns where the video is after it.
+fn lay(mut pieces: Vec<KeptPiece>, from: f64, to: f64, at: f64, paces: Vec<Pace>) -> f64 {
+    let marks: Vec<f64> = []
+    for p in paces {
+        for edge in [p.start, p.end] {
+            if edge - from > SAME && to - edge > SAME && (marks.is_empty() || edge - marks[marks.len() - 1] > SAME) { marks.push(edge) }
+        }
+    }
+    marks.push(to)
+    let start = from
+    let here = at
+    for end in marks {
+        let pace = pace_at(paces, (start + end) / 2.0)
+        let piece = KeptPiece { from: start, to: end, at: here, rate: pace.rate, sound: pace.sound }
+        pieces.push(piece)
+        here += piece.lasts()
+        start = end
+    }
+    here
+}
+
+/// The video of the recording from `from` to `to` without `cuts`, at its `paces`.
+pub fn kept_pieces(from: f64, to: f64, cuts: Vec<Cut>, paces: Vec<Pace> = []) -> Kept {
+    let paced = tidy_paces(paces)
     let pieces: Vec<KeptPiece> = []
     let start = from
     let at = 0.0
@@ -91,20 +118,29 @@ pub fn kept_pieces(from: f64, to: f64, cuts: Vec<Cut>) -> Kept {
         let lo = std.num.max<f64>(c.start, from)
         let hi = std.num.min<f64>(c.end, to)
         if hi <= lo { continue }
-        if lo - start > SAME {
-            pieces.push(KeptPiece { from: start, to: lo, at })
-            at += lo - start
-        }
+        if lo - start > SAME { at = lay(mut pieces, start, lo, at, paced) }
         start = hi
     }
-    if to - start > SAME || pieces.is_empty() { pieces.push(KeptPiece { from: start, to, at }) }
+    if to - start > SAME || pieces.is_empty() { let _ = lay(mut pieces, start, to, at, paced) }
     Kept { pieces, to }
 }
 
 /// How long the video is.
 pub fn Kept.length(k: Kept) -> f64 {
     let last = k.pieces[k.pieces.len() - 1]
-    last.at + (last.to - last.from)
+    last.at + last.lasts()
+}
+
+/// Whether something was taken out of the recording just before piece `i`.
+pub fn Kept.joins_before(k: Kept, i: u64) -> bool { i > 0 && k.pieces[i].from - k.pieces[i - 1].to > SAME }
+
+/// The stretches the video joins, whatever their paces: where each begins and ends, and when in the video.
+pub fn Kept.stretches(k: Kept) -> Vec<KeptPiece> {
+    let out: Vec<KeptPiece> = []
+    for i in 0..k.pieces.len() {
+        if i == 0 || k.joins_before(i) { out.push(k.pieces[i]) } else { out[out.len() - 1].to = k.pieces[i].to }
+    }
+    out
 }
 
 /// Where the video ends in the recording: `to`, or where a cut that reaches it begins.
@@ -122,16 +158,27 @@ pub fn Kept.piece_at(k: Kept, edited: f64) -> u64 {
 pub struct Moment {
     /// The recording's time.
     pub t: f64
+    /// Which of the `stretches` the video joins it is in.
     pub piece: u64
     /// The earliest of the recording that motion blur may look back to: the join before, if there is one.
     pub since: f64
+    /// How fast the video plays here.
+    pub rate: f64 = 1.0
 }
 
 pub fn Kept.moment(k: Kept, edited: f64) -> Moment {
     let i = k.piece_at(edited)
     let p = k.pieces[i]
-    let t = clamp(p.from + (edited - p.at), p.from, p.to)
-    Moment { t, piece: i, since: if i > 0 { p.from } else { 0.0 } }
+    let t = clamp(p.from + (edited - p.at) * p.rate, p.from, p.to)
+    let stretch: u64 = 0
+    let since = 0.0
+    for j in 1..i + 1 {
+        if k.joins_before(j) {
+            stretch += 1
+            since = k.pieces[j].from
+        }
+    }
+    Moment { t, piece: stretch, since, rate: p.rate }
 }
 
 /// The recording's moment that the video shows `edited` seconds in.
@@ -143,7 +190,7 @@ pub fn Kept.edited(k: Kept, t: f64) -> (f64, bool) {
     for i in 0..k.pieces.len() {
         let p = k.pieces[i]
         if t < p.from { return (p.at, true) }
-        if t < p.to || i + 1 == k.pieces.len() && t <= p.to { return (p.at + (t - p.from), false) }
+        if t < p.to || i + 1 == k.pieces.len() && t <= p.to { return (p.at + (t - p.from) / p.rate, false) }
     }
     (k.length(), true)
 }
@@ -151,8 +198,11 @@ pub fn Kept.edited(k: Kept, t: f64) -> (f64, bool) {
 /// The moment the video shows when sent to `t`: `t` itself, or the first kept after it.
 pub fn Kept.shown(k: Kept, t: f64) -> f64 { k.recorded(k.edited(t).0) }
 
-/// Whether the video is the recording up to `to` with nothing taken out.
-pub fn Kept.uncut(k: Kept) -> bool { k.pieces.len() == 1 && k.pieces[0].from == 0.0 && k.pieces[0].to == k.to }
+/// Whether the video is the recording up to `to` with nothing taken out, sped up, slowed or silenced.
+pub fn Kept.uncut(k: Kept) -> bool { k.pieces.len() == 1 && k.pieces[0].from == 0.0 && k.pieces[0].to == k.to && k.pieces[0].rate == 1.0 && k.pieces[0].sound }
+
+/// How fast the video plays where the recording's moment `t` is.
+pub fn Kept.rate_at(k: Kept, t: f64) -> f64 { k.moment(k.edited(t).0).rate }
 
 /// The recording's moment a player is at when its clock reads `edited`. A clock runs on past the end, and with
 /// nothing cut it is left as it reads.
@@ -173,14 +223,17 @@ pub struct SoundSlot {
     pub last: i64 = 0
     pub fade_in: bool = false
     pub fade_out: bool = false
+    /// How many samples of the recording pass in one of the mix, and whether they are heard at all.
+    pub rate: f64 = 1.0
+    pub sound: bool = true
 }
 
-/// The place of piece `i` in the sound. The last one has no end of its own unless a cut gives it one.
+/// The place of piece `i` in the sound. The last one has no end of its own unless a cut or its pace gives it one.
 pub fn Kept.slot(k: Kept, i: u64) -> SoundSlot {
     let p = k.pieces[i]
     let followed = i + 1 < k.pieces.len()
-    let last = if followed { mix_sample(k.pieces[i + 1].at) } else if k.to - p.to > SAME { mix_sample(k.length()) } else { std.i64.MAX }
-    SoundSlot { from: p.from, first: mix_sample(p.at), last, fade_in: i > 0, fade_out: followed }
+    let last = if followed { mix_sample(k.pieces[i + 1].at) } else if k.to - p.to > SAME || p.rate != 1.0 { mix_sample(k.length()) } else { std.i64.MAX }
+    SoundSlot { from: p.from, first: mix_sample(p.at), last, fade_in: i > 0, fade_out: followed, rate: p.rate, sound: p.sound }
 }
 
 /// What the sample `at` of the mix, within this slot, is multiplied by to fade at the joins.
@@ -192,11 +245,11 @@ pub fn SoundSlot.gain(s: SoundSlot, at: i64) -> f64 {
 }
 
 /// `cuts` and one more, merged with those it overlaps or touches. The new one is cut short where it would
-/// leave less than `LEAST_KEPT` of the video from `from` to `to`.
-pub fn add_cut(from: f64, to: f64, cuts: Vec<Cut>, cut: Cut) -> Vec<Cut> {
+/// leave less than `LEAST_KEPT` of the video from `from` to `to`, played at `paces`.
+pub fn add_cut(from: f64, to: f64, cuts: Vec<Cut>, cut: Cut, paces: Vec<Pace> = []) -> Vec<Cut> {
     let new = settled(cut)
     let all = tidy_cuts(cuts)
-    let now = kept_pieces(from, to, all)
+    let now = kept_pieces(from, to, all, paces)
     let (a, _) = now.edited(new.start)
     let (b, _) = now.edited(new.end)
     let spare = std.num.max<f64>(now.length() - LEAST_KEPT, 0.0)
@@ -218,26 +271,28 @@ pub enum CutEdge { Start, End }
 /// Moves one edge of the cut at `i` of the tidy order to `t`, within the recording's `duration`. It stops one
 /// step short of its neighbors and of its other edge, so that `i` stays the same cut, and where less than
 /// `LEAST_KEPT` of the video from `from` to `to` would be left.
-pub fn move_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, edge: CutEdge, t: f64) -> Vec<Cut> {
+pub fn move_cut_edge(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, i: u64, edge: CutEdge, t: f64, paces: Vec<Pace> = []) -> Vec<Cut> {
     let all = tidy_cuts(cuts)
     if i >= all.len() { return all }
     let step = 1.0 / CUT_HZ
     let c = all[i]
-    let others = kept_pieces(from, to, remove_cut(all, i))
+    let others = kept_pieces(from, to, remove_cut(all, i), paces)
     let spare = std.num.max<f64>(others.length() - LEAST_KEPT, 0.0)
     match edge {
         .Start => {
             let low = if i > 0 { all[i - 1].end + step } else { 0.0 }
             let start = std.num.max<f64>(on_cut_grid(t), low)
             let end = std.num.min<f64>(c.end, to)
-            if end - std.num.max<f64>(start, from) > spare + SAME { start = grid_above(end - spare) }
+            let (until, _) = others.edited(end)
+            if until - others.edited(std.num.max<f64>(start, from)).0 > spare + SAME { start = grid_above(others.recorded(until - spare)) }
             all[i].start = on_cut_grid(std.num.min<f64>(start, c.end - step))
         }
         .End => {
             let high = if i + 1 < all.len() { all[i + 1].start - step } else { grid_below(duration) }
             let end = std.num.min<f64>(on_cut_grid(t), high)
             let start = std.num.max<f64>(c.start, from)
-            if std.num.min<f64>(end, to) - start > spare + SAME { end = grid_below(start + spare) }
+            let (since, _) = others.edited(start)
+            if others.edited(std.num.min<f64>(end, to)).0 - since > spare + SAME { end = grid_below(others.recorded(since + spare)) }
             all[i].end = on_cut_grid(std.num.max<f64>(end, c.start + step))
         }
     }

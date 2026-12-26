@@ -1,0 +1,122 @@
+namespace bloodcast
+
+test "paces are tidied: on the grid, in order, none over another or idle, neighbors alike made one" {
+    let tidy = tidy_paces([
+        Pace { start: 6.0, end: 5.0, rate: 2.0 }, Pace { start: 1.004, end: 2.0, rate: 99.0 }, Pace { start: 1.5, end: 3.0, rate: 0.001 }
+        Pace { start: 6.0, end: 7.0, rate: 2.0 }, Pace { start: 8.0, end: 9.0, rate: 1.0 }, Pace { start: 9.0, end: 9.0, rate: 4.0 }
+    ])
+    assert tidy == [Pace { start: 1.0, end: 2.0, rate: 16.0 }, Pace { start: 2.0, end: 3.0, rate: 0.25 }, Pace { start: 5.0, end: 7.0, rate: 2.0 }]
+    // Without its sound, a piece at its own speed is not idle.
+    assert tidy_paces([Pace { start: 1.0, end: 2.0, rate: 1.0, sound: false }]).len() == 1
+    assert pace_at(tidy, 5.0).rate == 2.0 && pace_at(tidy, 7.0).rate == 1.0 && pace_at(tidy, 0.0).sound
+    assert set_pace(tidy, 5.5, 6.0, 4.0, false) == [tidy[0], tidy[1], Pace { start: 5.0, end: 5.5, rate: 2.0 }, Pace { start: 5.5, end: 6.0, rate: 4.0, sound: false }, Pace { start: 6.0, end: 7.0, rate: 2.0 }]
+    assert set_pace(tidy, 0.0, 10.0, 1.0, true).is_empty()
+}
+
+test "a piece at another rate is as long as it plays, and both maps go through it" {
+    let k = kept_pieces(0.0, 12.0, [Cut { start: 6.0, end: 8.0 }], [Pace { start: 2.0, end: 4.0, rate: 2.0 }, Pace { start: 8.0, end: 10.0, rate: 0.5 }])
+    assert k.pieces.len() == 5 && near(k.length(), 2.0 + 1.0 + 2.0 + 4.0 + 2.0)
+    assert k.edited(3.0) == (2.5, false) && k.edited(9.0) == (7.0, false) && k.edited(7.0) == (5.0, true)
+    assert k.recorded(2.5) == 3.0 && k.recorded(7.0) == 9.0 && k.recorded(5.0) == 8.0
+    assert k.rate_at(3.0) == 2.0 && k.rate_at(5.0) == 1.0 && k.rate_at(9.0) == 0.5
+    // A change of pace is no join: blur looks back over it, and no further than the cut.
+    let fast = k.moment(2.5)
+    assert fast.piece == 0 && fast.since == 0.0 && fast.rate == 2.0
+    let after = k.moment(6.5)
+    assert after.piece == 1 && after.since == 8.0 && after.rate == 0.5 && after.t == 8.75
+    assert k.stretches().len() == 2 && k.stretches()[1].from == 8.0 && k.stretches()[1].to == 12.0
+    assert !kept_pieces(0.0, 12.0, [], [Pace { start: 0.0, end: 12.0, rate: 2.0 }]).uncut()
+    assert !kept_pieces(0.0, 12.0, [], [Pace { start: 0.0, end: 12.0, rate: 1.0, sound: false }]).uncut()
+}
+
+test "for any cuts and paces the map grows, goes there and back, and the length is the sum of its parts" (seed: u64, mut random: std.Tape) {
+    for _ in 0..30u64 {
+        let from = random.pick(600).to_f64() / 97.0
+        let to = from + 1.0 + random.pick(2000).to_f64() / 89.0
+        let cuts: Vec<Cut> = []
+        for _ in 0..random.pick(6) {
+            let start = random.pick(3000).to_f64() / 101.0 - 3.0
+            cuts.push(Cut { start, end: start + random.pick(600).to_f64() / 103.0 })
+        }
+        let paces: Vec<Pace> = []
+        for _ in 0..random.pick(8) {
+            let start = random.pick(3000).to_f64() / 101.0 - 3.0
+            let rate = dial_rate(random.pick(1001).to_f64() / 1000.0)
+            paces.push(Pace { start, end: start + random.pick(900).to_f64() / 103.0, rate, sound: random.pick(2) == 0 })
+        }
+        let k = kept_pieces(from, to, cuts, paces)
+        let plain = kept_pieces(from, to, cuts)
+        let sum = 0.0
+        let recorded = 0.0
+        for i in 0..k.pieces.len() {
+            let p = k.pieces[i]
+            assert p.to >= p.from && p.rate >= SLOWEST && p.rate <= FASTEST && near(p.at, sum)
+            assert i == 0 || p.from >= k.pieces[i - 1].to
+            sum += (p.to - p.from) / p.rate
+            recorded += p.to - p.from
+        }
+        // The paces take and give nothing of the recording.
+        assert near(k.length(), sum) && near(recorded, plain.length())
+        let before = -1.0
+        for step in 0..200u64 {
+            let e = k.length() * step.to_f64() / 200.0
+            let t = k.recorded(e)
+            assert t > before
+            before = t
+            let (back, gone) = k.edited(t)
+            assert near(back, e) && !gone
+        }
+        before = -1.0
+        for step in 0..200u64 {
+            let t = from - 1.0 + (to - from + 2.0) * step.to_f64() / 200.0
+            let (e, gone) = k.edited(t)
+            assert e >= before - 0.000001
+            before = e
+            if !gone { assert near(k.recorded(e), t) }
+        }
+    }
+}
+
+test "over ten minutes of paces every piece starts on its own sample of the mix" {
+    let rates: [f64; 4] = [0.5, 2.0, 8.0, 3.0]
+    // Half a second at each of those, in quarters of a step of the grid: 200 samples each.
+    let quarters: [i64; 4] = [240, 60, 15, 40]
+    let paces: Vec<Pace> = []
+    for i in 0..1200u64 { paces.push(Pace { start: i.to_f64() * 0.5, end: i.to_f64() * 0.5 + 0.5, rate: rates[i % 4] }) }
+    let k = kept_pieces(0.0, 600.0, [], paces)
+    assert k.pieces.len() == 1200
+    let exact: i64 = 0
+    for i in 0..1200u64 {
+        let slot = k.slot(i)
+        assert slot.first == exact * 200
+        exact += quarters[i % 4]
+        assert slot.last == exact * 200
+    }
+    assert mix_sample(k.length()) == exact * 200
+}
+
+test "blur sees what passes of the recording in a frame, up to four times a frame's own" {
+    assert blur_step(0.016, 1.0) == 0.016 && blur_step(0.016, 0.25) == 0.004 && blur_step(0.016, 2.0) == 0.032
+    assert blur_step(0.016, 16.0) == 0.064
+}
+
+test "the dial runs by ratios from the slowest to the fastest and gives back what it shows" {
+    assert dial_rate(0.0) == SLOWEST && dial_rate(1.0) == FASTEST && near(dial_rate(1.0 / 3.0), 1.0) && near(dial_rate(2.0 / 3.0), 4.0)
+    for rate in [0.25f64, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0, 16.0] { assert near(dial_rate(dial_share(rate)), rate) }
+    assert heard_at(0.5) && heard_at(2.0) && !heard_at(0.45) && !heard_at(2.05)
+}
+
+test "the fades of a text last in the video what they would with nothing sped up" {
+    let p = Project.blank()
+    p.take.duration = 30.0
+    p.to = 30.0
+    p.texts = [Text { words: "hi", start: 4.0, end: 20.0, animation: .Rise }]
+    let at_rest = p.texts_at([], 4.1).shown[0].motion
+    let leaving = p.texts_at([], 19.9).shown[0].motion
+    p.paces = [Pace { start: 0.0, end: 30.0, rate: 4.0 }]
+    assert p.paced_place(8.0) == 2.0 && p.paced_recorded(2.0) == 8.0
+    // Four times the recording in the same time of video.
+    let fast = p.texts_at([], 4.4).shown[0].motion
+    let out = p.texts_at([], 19.6).shown[0].motion
+    assert near(fast.opacity, at_rest.opacity) && near(fast.rise, at_rest.rise) && near(out.opacity, leaving.opacity)
+}
