@@ -9,6 +9,7 @@
 - Five click splashes: the ring with beads as before, a ripple, a soft pulse, a burst of streaks or a splatter whose
   drops drip. OFF and the kinds sit together in the ZOOM panel.
 - One amount for all zooms: new zooms take it, turning it sets every zoom, and a selected zoom still has its own amount.
+- The timeline no longer moves when captions arrive: a recording with sound keeps room for them from the start.
 - Old recordings open unchanged, with their own zooms and backdrops.
 
 ## 0.5.0-alpha
