@@ -453,8 +453,8 @@ pub fn choose_folder(start: str) -> Option<str> needs { Services, std.Unsafe } {
     } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); .None } }
 }
 
-/// The system's dialog for a picture, set to start at `start` and offer only images.
-pub fn image_dialog(start: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+/// The system's dialog for a picture, offering only images and opening where the system last did.
+pub fn image_dialog() -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let class = guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")
     let interface = guid("d57c7288-d4ad-4768-be02-9d969532d960")
     let dialog: u64 = 0
@@ -462,36 +462,30 @@ pub fn image_dialog(start: str) -> u64 needs { Services, std.Unsafe } fails { bl
     Kernel.free(class)
     Kernel.free(interface)
     check(made, "open the image dialog")?
+    errdefer release(dialog)
     let options: u64 = 0
     check(Com.o0(method(dialog, 10), dialog, mut options), "open the image dialog")?
     let images_of_the_file_system: u64 = 0x1840
     check(Com.i1(method(dialog, 9), dialog, (options & 0xFFFF_FFFF) | images_of_the_file_system), "open the image dialog")?
     let label = wide("Images")
+    errdefer Kernel.free(label)
     let spec = wide("*.png;*.jpg;*.jpeg;*.jfif;*.heic;*.heif;*.gif;*.bmp;*.tif;*.tiff;*.webp")
+    errdefer Kernel.free(spec)
     let filters = block(16)
+    errdefer Kernel.free(filters)
     poke64(filters, label)
     poke64(filters + 8, spec)
     check(Com.i2(method(dialog, 4), dialog, 1, filters), "open the image dialog")?
     Kernel.free(label)
     Kernel.free(spec)
     Kernel.free(filters)
-    let path = wide(start.replace("/", "\\"))
-    let item_interface = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
-    let item: u64 = 0
-    // A folder that is gone leaves the dialog where the system would open it.
-    if Shell.item_of_path(path, 0, item_interface, mut item) >= 0 {
-        let _ = Com.i1(method(dialog, 12), dialog, item)
-        release(item)
-    }
-    Kernel.free(path)
-    Kernel.free(item_interface)
     dialog
 }
 
 /// Waits for the answer; nothing means it was cancelled.
-pub fn choose_image(start: str) -> Option<str> needs { Services, std.Unsafe } {
+pub fn choose_image() -> Option<str> needs { Services, std.Unsafe } {
     try {
-        let dialog = image_dialog(start)?
+        let dialog = image_dialog()?
         defer release(dialog)
         if Com.i1(method(dialog, 3), dialog, User.active_window()) < 0 { return .None }
         let item: u64 = 0

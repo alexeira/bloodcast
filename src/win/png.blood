@@ -95,26 +95,28 @@ pub fn read_picture(path: str) -> (u64, u64, u64) needs { Dx, Com, Kernel, std.U
     defer release(frame)
     let orientation = orientation_of(frame)
     let size = block(8)
-    check(Com.i2(method(frame, 3), frame, size, size + 4), "read $path")?
+    let sized = Com.i2(method(frame, 3), frame, size, size + 4)
     let src_w = peek32(size).to_u64()
     let src_h = peek32(size + 4).to_u64()
     Kernel.free(size)
+    check(sized, "read $path")?
     if src_w == 0 || src_h == 0 { fail bloodcast.Fault { why: "read $path: it has no pixels" } }
     let source = frame
+    // Both live until the converter has copied the pixels, so they are held at function scope.
+    let scaler: u64 = 0
+    let rotator: u64 = 0
+    defer { if scaler != 0 { release(scaler) } }
+    defer { if rotator != 0 { release(rotator) } }
     if src_w > 4096 || src_h > 4096 {
         let k = 4096.0 / std.num.max<u64>(src_w, src_h).to_f64()
         let w = std.num.max<u64>(1, std.f64.round(src_w.to_f64() * k).to_u64())
         let h = std.num.max<u64>(1, std.f64.round(src_h.to_f64() * k).to_u64())
-        let scaler: u64 = 0
         check(Com.o0(method(factory, 11), factory, mut scaler), "read $path")?
-        defer release(scaler)
         check(Com.i4(method(scaler, 8), scaler, frame, w, h, 3), "read $path")?
         source = scaler
     }
     if orientation != 1 {
-        let rotator: u64 = 0
         check(Com.o0(method(factory, 13), factory, mut rotator), "read $path")?
-        defer release(rotator)
         check(Com.i2(method(rotator, 8), rotator, source, upright(orientation)), "read $path")?
         source = rotator
     }
@@ -136,6 +138,13 @@ pub fn read_picture(path: str) -> (u64, u64, u64) needs { Dx, Com, Kernel, std.U
     if copied < 0 { Kernel.free(pixels) }
     check(copied, "read $path")?
     (pixels, w, h)
+}
+
+/// Whether `path` is a picture the Windows decoder can read all the way through.
+pub fn image_ok(path: str) -> bool needs { Dx, Com, Kernel, std.Unsafe } {
+    let (pixels, w, h) = read_picture(path) catch { bloodcast.Fault { .. } => return false }
+    Kernel.free(pixels)
+    w > 0 && h > 0
 }
 
 /// Writes `pixels`, rows of `w` pixels in `format`, as a PNG.

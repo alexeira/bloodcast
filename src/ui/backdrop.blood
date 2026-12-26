@@ -6,29 +6,6 @@ const BACKDROP_PREFIX: str = "backdrop-"
 
 pub fn backdrop_path(dir: str, n: u64) -> str { "$dir/backdrop-$n" }
 
-fn bytes_are(b: Vec<u8>, at: u64, word: str) -> bool {
-    if at + word.len() > b.len() { return false }
-    for i in 0..word.len() { if b[at + i] != word.byte(i) { return false } }
-    true
-}
-
-/// Whether these bytes start as a picture the system's decoder may read.
-fn looks_like_image(b: Vec<u8>) -> bool {
-    if b.len() >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47 && b[4] == 0x0d && b[5] == 0x0a && b[6] == 0x1a && b[7] == 0x0a { return true }
-    if b.len() >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return true }
-    if b.len() >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' { return true }
-    if b.len() >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return true }
-    if b.len() >= 2 && b[0] == 'B' && b[1] == 'M' { return true }
-    if b.len() >= 4 && ((b[0] == 'I' && b[1] == 'I' && b[2] == 42 && b[3] == 0) || (b[0] == 'M' && b[1] == 'M' && b[2] == 0 && b[3] == 42)) { return true }
-    // HEIF and AVIF are ISO base media files, with the brand after `ftyp`.
-    if b.len() >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' {
-        for brand in ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis"] {
-            if bytes_are(b, 8, brand) { return true }
-        }
-    }
-    false
-}
-
 /// The next image number this recording's folder has not used. Past `current` too, so an undo cannot reuse one.
 pub fn next_backdrop(dir: str, current: u64) -> u64 needs { std.sys.Fs } {
     let high = std.num.min<u64>(current, 1_000_000)
@@ -44,12 +21,12 @@ pub fn next_backdrop(dir: str, current: u64) -> u64 needs { std.sys.Fs } {
 
 /// Copies the chosen picture into the recording's folder as a new backdrop and selects it. Anything that goes
 /// wrong leaves the backdrop that was there, with the reason in `notice`.
-pub fn State.take_backdrop_image(mut s: State, src: str) needs { std.sys.Fs } {
+pub fn State.take_backdrop_image(mut s: State, src: str) needs { Native, std.sys.Fs } {
     if s.screen != .Edit || s.job is .Some(_) { return }
     let bytes = std.sys.Fs.read(src) catch {
         std.sys.IoError { .. } => { s.notice = "could not read that image"; return }
     }
-    if !looks_like_image(bytes) { s.notice = "that file is not an image"; return }
+    if !image_ok(src) { s.notice = "that file is not an image"; return }
     let next = next_backdrop(s.dir, s.project.look.image)
     let dest = backdrop_path(s.dir, next)
     std.sys.Fs.write_atomic(dest, bytes) catch {

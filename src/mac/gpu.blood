@@ -172,16 +172,29 @@ fn Renderer.load_png(r: Renderer, path: str) -> Option<Obj> needs { Mac, Gpu, st
     .Some(t)
 }
 
+fn thumbnail_options(max: u64) -> Obj needs { Mac, Gpu, std.Unsafe } {
+    let options = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailFromImageAlways"))
+    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailWithTransform"))
+    Mac.dict_set(options, int(max), constant(c"kCGImageSourceThumbnailMaxPixelSize"))
+    options
+}
+
+/// Whether the picture at `path` can be decoded, read through a small bounded preview.
+pub fn image_ok(path: str) -> bool needs { Mac, Gpu, std.Unsafe } {
+    let source = Gpu.image_source(file_url(path), .None) ?? return false
+    defer Mac.release(source)
+    let image = Gpu.image_thumb(source, 0, .Some(thumbnail_options(128))) ?? return false
+    defer Mac.release(image)
+    Gpu.image_width(image) > 0 && Gpu.image_height(image) > 0
+}
+
 /// A picture file as an RGBA texture with all its smaller copies, upright by its EXIF orientation and no
 /// more than 4096 pixels on its long side. A file that cannot be read is `.None`.
 fn load_picture(device: Obj, queue: Obj, path: str) -> Option<BackdropPicture> needs { Mac, Gpu, std.Unsafe } {
     let source = Gpu.image_source(file_url(path), .None) ?? return .None
     defer Mac.release(source)
-    let options = Mac.dict_new(Mac.NSMutableDictionary())
-    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailFromImageAlways"))
-    Mac.dict_set(options, yes(true), constant(c"kCGImageSourceCreateThumbnailWithTransform"))
-    Mac.dict_set(options, int(4096), constant(c"kCGImageSourceThumbnailMaxPixelSize"))
-    let image = Gpu.image_thumb(source, 0, .Some(options)) ?? return .None
+    let image = Gpu.image_thumb(source, 0, .Some(thumbnail_options(4096))) ?? return .None
     defer Mac.release(image)
     let w = Gpu.image_width(image)
     let h = Gpu.image_height(image)
@@ -223,6 +236,12 @@ fn Renderer.use_image(mut r: Renderer, dir: str, id: u64) -> bool needs { Mac, G
 
 fn channel(v: f32) -> u32 { std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u32() }
 fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8) | channel(b) }
+
+/// Lets go of the textures a render keeps between its frames.
+pub fn Renderer.close(r: Renderer) needs { Mac } {
+    if r.backdrop != NONE { Mac.release(r.backdrop) }
+    if r.image != NONE { Mac.release(r.image) }
+}
 
 /// A pixel buffer the GPU, the encoder and the window server can all read without copying.
 pub fn surface(w: u64, h: u64) -> Obj needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
