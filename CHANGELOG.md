@@ -16,6 +16,10 @@
   hex and the usual presets. Dragging shows the colour at once and undoes in one step; typing a hex still works, and
   grey, white or black keeps the hue you were on. Escape or a click outside closes it.
 - Old recordings open unchanged, with their own zooms and backdrops.
+- Crop the recorded picture: in Backdrop choose crop, then drag its frame on the picture or type its left, top, width and
+  height. LOCK keeps the width and height in step, reset clears it and DONE keeps it. The pointer and its click splashes
+  outside the crop hide; zooms stay and aim at the nearest visible edge; and the recording's own shape follows the crop,
+  while Wide, Square and Tall stay as they are.
 
 ## 0.5.1-alpha
 

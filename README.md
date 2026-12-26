@@ -28,6 +28,9 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   a ripple, a soft pulse, streaks or a splatter, or none.
 - **Backdrops of your own.** Choose a pattern, a plain solid, ground and ink colours for any pattern, or an image that
   fills the canvas without stretching. An image is copied into the recording's folder and stays with it.
+- **Crops the picture.** Trim the recording to the part you want: drag the frame on the picture or type its numbers,
+  lock width and height together, and reset whenever. The pointer and its click splashes outside hide; zooms stay and
+  aim at the nearest visible edge; and the recording's own shape follows the crop while the other shapes stay put.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
@@ -118,6 +121,7 @@ On Windows, Ctrl takes the place of Cmd.
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
 | Set the zoom amount | select a zoom for its own amount, or turn "amount (all zooms)" to set every zoom and new ones |
 | Change the backdrop | Backdrop on the rail: choose a pattern, a solid, or an image; ground and ink colour the patterns, and original colours brings them back |
+| Crop the recording | Backdrop on the rail: crop, drag the frame on the picture or type left, top, width and height; LOCK keeps the ratio, reset clears it, DONE keeps it |
 | Choose the click splash | Pointer on the rail: OFF, RING, RIPPLE, PULSE, STREAKS or SPLATTER |
 | Open what a selection belongs to | click a zoom, a text, a caption, the camera picture or the recorded pointer on the picture; the matching section opens on the rail |
 | Change the pointer | Pointer on the rail: cursor size, smoothing, motion blur and the click splash |
