@@ -11,8 +11,11 @@ commit. Only the latest version gets fixes.
 - Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`, `Videos\Bloodcast` on Windows, or the
   folder you choose. They are not encrypted.
 - It does not read the keyboard: only its own shortcuts.
-- The app you download makes one kind of connection: once a day it fetches a small file from this repository's releases,
-  and the new version if you ask for it. GitHub sees that request like any download. Builds from source make none.
+- The app you download fetches a small file from this repository's releases once a day, and the new version if you ask for
+  it. GitHub sees that request like any download. Builds from source do not.
+- When you ask for a speech model, it comes from huggingface.co and the storage it points to, over HTTPS, and is kept only
+  if its size and SHA-256 are the expected ones. The request carries no account, cookie or identifier, but those servers
+  see your address, as with any download. The voice is written down by a program beside the app that never connects.
 
 ## Updates
 

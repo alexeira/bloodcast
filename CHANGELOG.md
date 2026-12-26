@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0-alpha
+
+- Captions from your voice, with the word being said in blood red. You choose the speech model from three, it is
+  downloaded once, and it listens on your own computer: the voice never leaves it. Correct the words, choose how they
+  look, drag them where you want, and save them as `.srt` too.
+- Speed: click a piece of the video and choose from 0.25× to 16×. A voice keeps its pitch, and very fast or very slow
+  pieces are silent unless you turn their sound on.
+- The camera moves as you like: calm, smooth, quick or eased, with its speed and the smoothing of the pointer.
+- Renders at 30, 60 or 120 frames a second.
+- The preview moves more evenly while it plays.
+- A recording with captions or speeds that is opened and changed in an earlier version loses them.
+
 ## 0.4.1-alpha
 
 - Rendering on a Mac no longer stops half way, sometimes, when the recording has sound.
