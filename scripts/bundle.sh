@@ -17,6 +17,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood pkg fetch
 BLOOD_CPU=$any_apple_silicon blood build -o "$app/Contents/MacOS/Bloodcast"
 cp -R assets/fonts assets/mark.png "$app/Contents/Resources/"
+cp NOTICE "$app/Contents/Resources/"
+helper=$app/Contents/MacOS/bloodcast-ears
+if [ -z "${BLOODCAST_WITHOUT_EARS:-}" ]; then
+  scripts/ears.sh "$helper"
+fi
 
 icons=$(mktemp -d)/Bloodcast.iconset
 mkdir -p "$icons"
@@ -47,11 +52,17 @@ if [ -n "$update_feed_only_in_official_builds" ]; then
   set_plist BloodcastFeed string "$update_feed_only_in_official_builds"
 fi
 
-if [ -n "$signing_keychain" ]; then
-  codesign --force --sign "$signing_identity" --keychain "$signing_keychain" "$app"
-else
-  codesign --force --sign "$signing_identity" "$app"
+sign() {
+  if [ -n "$signing_keychain" ]; then
+    codesign --force --sign "$signing_identity" --keychain "$signing_keychain" "$@"
+  else
+    codesign --force --sign "$signing_identity" "$@"
+  fi
+}
+if [ -f "$helper" ]; then
+  sign --identifier dev.bloodcast.app.ears "$helper"
 fi
+sign "$app"
 echo "built $app"
 if [ "$signing_identity" = "$ad_hoc" ]; then
   echo "signed ad hoc: macOS will ask for the screen recording permission again"

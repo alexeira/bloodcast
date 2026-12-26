@@ -29,7 +29,7 @@ refuse_to_publish_half_done_work() {
 sign_the_app() {
   security unlock-keychain -p "$(cat "$keys/keychain-password")" "$keys/signing.keychain-db"
   identity=$(openssl x509 -in "$keys/app-cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
-  BLOODCAST_FEED=$feed BLOODCAST_BUILD=$build BLOODCAST_KEYCHAIN=$keys/signing.keychain-db scripts/bundle.sh "$identity"
+  BLOODCAST_WITHOUT_EARS= BLOODCAST_FEED=$feed BLOODCAST_BUILD=$build BLOODCAST_KEYCHAIN=$keys/signing.keychain-db scripts/bundle.sh "$identity"
   codesign --verify --deep --strict Bloodcast.app
 }
 
@@ -65,7 +65,7 @@ notes_of_versions_nobody_received() {
 add_the_app_for_windows() {
   [ -f "$windows_zip" ] || stop "build the app for Windows with scripts/windows-app.ps1 and leave its zip in $windows_zip"
   unzip -p "$windows_zip" Bloodcast/RELEASE.json >"$out/windows.json" || stop "the app for Windows does not say what it is"
-  git diff --quiet "$(plutil -extract commit raw "$out/windows.json")" HEAD -- src assets package.blood package.lock scripts/windows-app.ps1 ||
+  git diff --quiet "$(plutil -extract commit raw "$out/windows.json")" HEAD -- src assets ears NOTICE package.blood package.lock scripts/windows-app.ps1 scripts/ears.ps1 ||
     stop "the app for Windows was built from other code"
   [ "$(plutil -extract feed raw "$out/windows.json")" = "$feed" ] || stop "the app for Windows looks for updates in another place"
   cp "$windows_zip" "$out/Bloodcast-windows.zip"
