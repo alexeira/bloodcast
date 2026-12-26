@@ -1,50 +1,121 @@
-/// The artery under the pointer: the playhead, the trims and the zooms.
+/// The artery under the pointer: the playhead, the trims, the pieces and the zooms. It is drawn folded over what
+/// is removed, unless the cuts are asked to be shown.
 namespace bloodcast
+
+/// The hand has to travel this far before a press on the artery is a drag.
+const CLICK_SLOP: f32 = 3.0
+/// How near a join, on either side, the pointer takes the edge of the piece there.
+const EDGE_REACH: f32 = 8.0
+
+/// An edge of the folded timeline held by the hand: where the pointer took it, the moment it was at, and how
+/// long the timeline was then. The scale stays that of then until the hand lets go.
+@derive(Copy)
+pub struct EdgeHand { pub x: f32, pub t: f64, pub span: f64, pub dragging: bool = false }
+
+/// Where the recording's moment `t` falls on the timeline, in seconds of it.
+pub fn State.place(s: State, t: f64) -> f64 { if s.cuts_shown { t } else { folded_place(s.project.cuts, t) } }
+
+/// How long the timeline is.
+pub fn State.shown_length(s: State) -> f64 {
+    if s.cuts_shown { s.project.take.duration } else { folded_length(s.project.cuts, s.project.take.duration) }
+}
+
+/// The recording's moment at `x` seconds of the timeline, for a playhead or for what starts there.
+fn State.recorded_at(s: State, x: f64) -> f64 {
+    if s.cuts_shown { x } else { folded_recorded(s.project.cuts, s.project.take.duration, x) }
+}
+
+/// The recording's moment at `x` seconds of the timeline, for what ends there.
+fn State.recorded_end_at(s: State, x: f64) -> f64 { if s.cuts_shown { x } else { folded_recorded_end(s.project.cuts, x) } }
+
+/// Whether the timeline has nothing to show of what lasts from `start` to `end`.
+pub fn State.hidden(s: State, start: f64, end: f64) -> bool { s.place(end) - s.place(start) < SAME_PLACE }
+
+/// The seconds from one end of the artery to the other.
+pub fn State.span(s: State) -> f64 { if s.edge_hand is .Some(h) { h.span } else { s.shown_length() } }
+
+/// While the start of a piece is dragged, what comes after it stays where it is and what comes before moves.
+fn State.lead(s: State) -> f64 {
+    if s.edge_hand is .Some(h) && s.grip is .CutEnd(_) { h.span - s.shown_length() } else { 0.0 }
+}
+
+/// Where the moment `t` is on the artery, in seconds from its left end.
+pub fn State.on_artery(s: State, t: f64) -> f64 { s.place(t) + s.lead() }
 
 fn State.vein_time(s: State, x: f32) -> f64 {
     let share = clamp(((x - MARGIN) / (s.win.w - 2.0 * MARGIN)).to_f64(), 0.0, 1.0)
-    share * s.project.take.duration
+    s.recorded_at(clamp(share * s.span() - s.lead(), 0.0, s.shown_length()))
 }
 
-fn State.vein_x(s: State, t: f64) -> f32 { MARGIN + (t / s.project.take.duration).to_f32() * (s.win.w - 2.0 * MARGIN) }
+fn State.vein_x(s: State, t: f64) -> f32 { MARGIN + (s.on_artery(t) / s.span()).to_f32() * (s.win.w - 2.0 * MARGIN) }
 
-/// What the pointer would take hold of at `x`, `y`.
+/// What the pointer would take hold of at `x`, `y`. With the scissors out, nothing.
 pub fn State.grip_at(s: State, x: f32, y: f32) -> Grip {
+    if s.tool { return .None }
     let p = s.project
     if y < LANE_TOP {
+        // The round head of the playhead comes before a pin under it, and a pin before the rest of the playhead.
+        if y < PIN_TOP && s.near_x(s.head, x, 9.0) { return .Head }
+        if s.pin_at(x, y) is .Some(pin) { return pin }
         if y < PIN_H && s.near_x(s.head, x, 9.0) { return .Head }
+        if y >= PIN_H && s.edge_grip(x) is .Some(edge) { return edge }
         if s.near_x(p.from, x, 8.0) { return .From }
         if s.near_x(p.to, x, 8.0) { return .To }
-        return .None
+        return s.cut_grip(x) ?? .None
     }
     let t = s.vein_time(x)
     let .Some(i) = zoom_at(p.zooms, t) else { return .None }
+    if s.hidden(p.zooms[i].start, p.zooms[i].end) { return .None }
     let a = s.vein_x(p.zooms[i].start)
     let b = s.vein_x(p.zooms[i].end)
     // Short zooms keep a middle to be moved by.
     let reach = std.num.min<f32>(14.0, (b - a) / 3.0)
     if x - a < reach { return .Start(i) }
     if b - x < reach { return .End(i) }
-    .Body { zoom: i, at: t - p.zooms[i].start }
+    .Body { zoom: i, at: s.place(t) - s.place(p.zooms[i].start) }
+}
+
+/// The edge of a piece beside a join of the folded timeline. Short pieces keep a middle to be clicked.
+fn State.edge_grip(s: State, x: f32) -> Option<Grip> {
+    if s.cuts_shown { return .None }
+    let p = s.project
+    for i in 0..p.cuts.len() {
+        let c = p.cuts[i]
+        let before = std.num.max<f64>(p.from, if i > 0 { p.cuts[i - 1].end } else { 0.0 })
+        let after = std.num.min<f64>(p.to, if i + 1 < p.cuts.len() { p.cuts[i + 1].start } else { p.take.duration })
+        let join = s.vein_x(c.start)
+        if c.start - before > SAME_PLACE {
+            let reach = std.num.min<f32>(EDGE_REACH, (join - s.vein_x(before)) / 3.0)
+            if x >= join - reach && x < join { return .Some(.CutStart(i)) }
+        }
+        if after - c.end > SAME_PLACE {
+            let reach = std.num.min<f32>(EDGE_REACH, (s.vein_x(after) - join) / 3.0)
+            if x >= join && x <= join + reach { return .Some(.CutEnd(i)) }
+        }
+    }
+    .None
 }
 
 /// Where a click on the empty lane would open a zoom.
 pub fn State.ghost(s: State) -> Option<(f64, f64)> {
-    if !(s.over == .Some(.None)) || !s.in_lane || !(s.grip is .None) || s.job is .Some(_) { return .None }
+    if s.tool || !(s.over == .Some(.None)) || !s.in_lane || !(s.grip is .None) || s.job is .Some(_) { return .None }
     let .Some(t) = s.hover else { return .None }
     let (_, start, end) = s.gap_at(t)?
     .Some((start, end))
 }
 
-/// Room for a two second zoom around `t`: its place in the list, its start and its end.
+/// Room for a zoom that shows for two seconds around `t`: its place in the list, its start and its end.
 fn State.gap_at(s: State, t: f64) -> Option<(u64, f64, f64)> {
+    let zooms = s.project.zooms
     let at: u64 = 0
-    while at < s.project.zooms.len() && s.project.zooms[at].start < t { at += 1 }
-    let high = if at < s.project.zooms.len() { s.project.zooms[at].start } else { s.project.take.duration }
-    let low = if at > 0 { s.project.zooms[at - 1].end } else { 0.0 }
+    while at < zooms.len() && zooms[at].start < t { at += 1 }
+    let high = if at < zooms.len() { s.place(zooms[at].start) } else { s.shown_length() }
+    let low = if at > 0 { s.place(zooms[at - 1].end) } else { 0.0 }
     if high - low < MIN_ZOOM { return .None }
-    let start = clamp(t - 1.0, low, std.num.max<f64>(low, high - 2.0))
-    .Some((at, start, std.num.min<f64>(start + 2.0, high)))
+    let start = clamp(s.place(t) - 1.0, low, std.num.max<f64>(low, high - 2.0))
+    let after = if at > 0 { zooms[at - 1].end } else { 0.0 }
+    let before = if at < zooms.len() { zooms[at].start } else { s.project.take.duration }
+    .Some((at, std.num.max<f64>(s.recorded_at(start), after), std.num.min<f64>(s.recorded_end_at(std.num.min<f64>(start + 2.0, high)), before)))
 }
 
 fn State.near_x(s: State, t: f64, x: f32, slack: f32) -> bool { std.f32.abs(s.vein_x(t) - x) <= slack }
@@ -55,17 +126,51 @@ pub fn State.pull(mut s: State, t: f64) {
     match s.grip {
         .None => {}
         .Head => s.seek(clamp(t, 0.0, long))
-        .From => { s.project.from = clamp(t, 0.0, s.project.to - 0.5); s.seek(s.project.from) }
-        .To => { s.project.to = clamp(t, s.project.from + 0.5, long); s.seek(s.project.to) }
-        g => {
-            drag_zoom(mut s.project.zooms, g, t, long)
-            s.rebake()
+        .From => { s.project.from = clamp(t, 0.0, latest_from(s.project.to, s.project.cuts)); s.seek(s.project.from) }
+        .To => { s.project.to = clamp(t, earliest_to(s.project.from, long, s.project.cuts), long); s.seek(s.project.to) }
+        .Gone(_) | .SplitPin(_) => {}
+        .CutStart(i) => {
+            s.project.cuts = drag_cut_edge(s.project.from, s.project.to, long, s.project.cuts, i, .Start, t)
+            if i < s.project.cuts.len() { s.seek(s.project.cuts[i].start) }
         }
+        .CutEnd(i) => {
+            s.project.cuts = drag_cut_edge(s.project.from, s.project.to, long, s.project.cuts, i, .End, t)
+            if i < s.project.cuts.len() { s.seek(std.num.min<f64>(s.project.cuts[i].end, long)) }
+        }
+        g => s.pull_zoom(g, t)
     }
+}
+
+/// Drags a zoom as the timeline shows it, so that what is under the hand stays under it across a join.
+fn State.pull_zoom(mut s: State, grip: Grip, t: f64) {
+    let i = match grip {
+        .Start(i) | .End(i) => i
+        .Body { zoom, .. } => zoom
+        _ => return
+    }
+    if i >= s.project.zooms.len() { return }
+    let shown: Vec<Zoom> = [Zoom { start: s.place(z.start), end: s.place(z.end), scale: z.scale, manual: z.manual, x: z.x, y: z.y } for z in s.project.zooms]
+    let was = shown[i]
+    drag_zoom(mut shown, grip, s.place(t), s.shown_length())
+    let new_start = std.f64.abs(shown[i].start - was.start) > SAME_PLACE
+    let new_end = std.f64.abs(shown[i].end - was.end) > SAME_PLACE
+    // A zoom carried whole is as long as it looks where it lands.
+    let carried = grip is .Body { .. } && (new_start || new_end)
+    if new_start || carried {
+        let low = if i > 0 { s.project.zooms[i - 1].end } else { 0.0 }
+        s.project.zooms[i].start = std.num.max<f64>(s.recorded_at(shown[i].start), low)
+    }
+    if new_end || carried {
+        let high = if i + 1 < s.project.zooms.len() { s.project.zooms[i + 1].start } else { s.project.take.duration }
+        s.project.zooms[i].end = std.num.min<f64>(s.recorded_end_at(shown[i].end), high)
+    }
+    s.rebake()
 }
 
 /// Opens a two second zoom at `t` where there is room for one.
 pub fn State.add_zoom(mut s: State, t: f64) {
+    s.piece = .None
+    s.let_go_text()
     if zoom_at(s.project.zooms, t) is .Some(i) { s.zoom = .Some(i); return }
     let .Some((at, start, end)) = s.gap_at(t) else { return }
     let _ = try s.project.zooms.insert(at, Zoom { start, end, scale: 2.0 })
@@ -81,15 +186,27 @@ pub fn State.cut_zoom(mut s: State) {
     s.rebake()
 }
 
+/// A click on the artery: with something split or cut, it selects the piece there.
+fn State.click_piece(mut s: State, t: f64) {
+    if !s.project.cuts.is_empty() || !s.splits().is_empty() { s.select_piece(t) }
+}
+
 /// The pointer touched the artery and its lane at `x`, `y`.
 fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Fs } {
     let t = s.vein_time(x)
+    if s.tool { return s.touch_scissors(touch, t, y) }
+    if s.desk.bar is .Some(_) || y >= VEIN_H && s.grip is .None && !s.project.texts.is_empty() { return s.touch_lane(touch, x, y - VEIN_H) }
     match touch {
         .Down => {
             if s.job is .Some(_) { return }
             s.was_playing = s.player.playing()
             s.play(false)
             s.grip = s.grip_at(x, y)
+            s.press = .None
+            s.edge_hand = .None
+            s.piece = .None
+            s.forgive()
+            if !(s.grip is .From | .To | .CutStart(_) | .CutEnd(_)) { s.let_go_text() }
             match s.grip {
                 .Start(i) | .End(i) => { s.zoom = .Some(i); s.panel = 1 }
                 .Body { zoom, .. } => {
@@ -97,22 +214,89 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
                     s.panel = 1
                     if zoom_at(s.project.zooms, s.head) != .Some(zoom) { s.seek(t) }
                 }
-                .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.seek(t) } else { s.add_zoom(t); s.seek(t) }
+                .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.press = .Some(x); s.seek(t) } else { s.add_zoom(t); s.seek(t) }
+                .Gone(_) | .SplitPin(_) => { s.zoom = .None; s.press = .Some(x) }
+                .CutStart(i) => if !s.cuts_shown { s.edge_hand = .Some(EdgeHand { x, t: s.project.cuts[i].start, span: s.shown_length() }) }
+                .CutEnd(i) => if !s.cuts_shown { s.edge_hand = .Some(EdgeHand { x, t: s.project.cuts[i].end, span: s.shown_length() }) }
                 _ => {}
             }
         }
         .Move => {
             s.hover = .Some(t)
-            s.over = .Some(s.grip_at(x, y))
-            s.in_lane = y >= LANE_TOP
-            s.pull(t)
+            s.over = .Some(if y >= VEIN_H { Grip.None } else { s.grip_at(x, y) })
+            s.in_lane = y >= LANE_TOP && y < VEIN_H
+            s.desk.over_bar = .None
+            if s.press is .Some(from) && std.f32.abs(x - from) > CLICK_SLOP {
+                s.press = .None
+                // Dragging across a removed stretch or a pin moves the playhead, to see what is there.
+                if s.grip is .Gone(_) | .SplitPin(_) { s.grip = .Head }
+            }
+            if s.edge_hand is .Some(h) {
+                if h.dragging || std.f32.abs(x - h.x) > CLICK_SLOP {
+                    let held = h
+                    held.dragging = true
+                    s.edge_hand = .Some(held)
+                    s.pull(h.t + ((x - h.x) / (s.win.w - 2.0 * MARGIN)).to_f64() * h.span)
+                }
+            } else {
+                s.pull(t)
+            }
         }
         .Up => {
-            if s.grip is .Head && s.was_playing { s.play(true) }
+            let watched = s.grip is .Head | .Gone(_) | .SplitPin(_)
+            if s.press is .Some(_) {
+                match s.grip {
+                    // On the folded timeline it is a pin that was clicked, and the playhead stays.
+                    .Gone(i) => { s.restore_cut(i); if s.cuts_shown { s.seek(t) } }
+                    .SplitPin(at) => s.join_at(at)
+                    .Head => s.click_piece(t)
+                    _ => {}
+                }
+            }
+            let clicked_edge = if s.edge_hand is .Some(h) { !h.dragging } else { false }
+            let held = s.grip
+            s.edge_hand = .None
             s.grip = .None
+            match held {
+                // An edge pressed and not dragged is a click on the artery.
+                .CutStart(i) | .CutEnd(i) => if clicked_edge { s.seek(t); s.click_piece(t) } else { s.drop_sliver(i) }
+                _ => {}
+            }
+            // A stretch brought back moves the others down the list, so what is under the pointer is asked again.
+            if s.over is .Some(_) { s.over = .Some(s.grip_at(x, y)) }
+            if (watched || clicked_edge) && s.was_playing { s.play(true) }
+            s.press = .None
             s.save()
         }
-        .Leave => { s.hover = .None; s.over = .None }
+        .Leave => { s.hover = .None; s.over = .None; s.desk.over_bar = .None }
     }
     s.dirty = true
+}
+
+/// The zooms, the clicks and the marks as the artery is drawn from them: in seconds of the timeline, with the
+/// zooms in the order the project has them.
+pub fn State.artery_marks(s: State) -> (Vec<Zoom>, Vec<Sample>, Marks) {
+    // One with nothing to show is put far to the left of the artery, to keep the places of the others.
+    let off = -s.span()
+    let zooms: Vec<Zoom> = []
+    for z in s.project.zooms {
+        let shown = z
+        let hidden = s.hidden(z.start, z.end)
+        shown.start = if hidden { off } else { s.on_artery(z.start) }
+        shown.end = if hidden { off } else { s.on_artery(z.end) }
+        zooms.push(shown)
+    }
+    let clicks: Vec<Sample> = []
+    for c in s.project.take.clicks {
+        if !s.cuts_shown && gone_at(s.project.cuts, c.t) is .Some(_) { continue }
+        clicks.push(Sample { t: s.on_artery(c.t), x: c.x, y: c.y })
+    }
+    // Folded, each join is a slit like that of a split, and nothing is hatched in place.
+    let cuts: Vec<Cut> = []
+    let splits: Vec<f64> = []
+    if s.cuts_shown { cuts = s.project.cuts.clone() } else {
+        for c in s.project.cuts { splits.push(s.on_artery(c.start)) }
+    }
+    for t in s.splits() { splits.push(s.on_artery(t)) }
+    (zooms, clicks, Marks { cuts, splits })
 }

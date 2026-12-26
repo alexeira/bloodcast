@@ -4,14 +4,19 @@ namespace bloodcast.win
 
 /// How long one turn of the interface may spend reaching the frame it was sent to, in 100 ns units.
 const SEEK_TICKS: i64 = 80_000
+/// And how much of a turn goes to getting the next kept piece ready while this one plays.
+const AHEAD_TICKS: i64 = 40_000
+/// How long before a join that begins, in seconds.
+const AHEAD: f64 = 1.0
 
 pub struct Player {
-    /// None when the movie cannot be read.
+    /// None when the movie cannot be read. With cuts there is a second, which waits on the first frame of
+    /// the next kept piece: a decoder that had to seek at the join would hold the picture there.
     priv reader: Vec<Reader>
     pub playing: bool = false
     /// Where it rests, in seconds.
     priv at: f64 = 0.0
-    /// The clock's reading at the recording's start, while playing.
+    /// The clock's reading at the video's start, while playing.
     priv since_ns: i64 = 0
     priv wanted: Option<f64> = .None
     /// The frame sent for has not been decoded yet.
@@ -22,6 +27,15 @@ pub struct Player {
     priv roll: Roll
     /// The camera's picture to show with the frame.
     priv seen: Option<Eyeful> = .None
+    /// The recording as it is played: all of it, without `cuts`. The clock keeps the video's time; what comes
+    /// in and goes out of here is the recording's.
+    priv kept: bloodcast.Kept
+    priv cuts: Vec<bloodcast.Cut> = []
+    /// The kept piece the picture is in, while playing.
+    priv piece: u64 = 0
+    /// The piece the second reader was sent to, or 0, and whether it has its first frame.
+    priv ready: u64 = 0
+    priv there: bool = false
 }
 
 /// The camera's track as `cast.json` in `dir` lists it.
@@ -36,7 +50,7 @@ fn camera_track(dir: str) -> Option<bloodcast.Track> needs { Kernel, std.Unsafe 
 }
 
 /// `w` by `h` is the recording's picture. The decoder's own frames are padded past it, so the size is not asked of the movie.
-pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64) -> Player needs { Services, std.Unsafe } {
+pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = []) -> Player needs { Services, std.Unsafe } {
     let reader: Vec<Reader> = []
     try {
         reader.push(Reader.open(gpu, dir, w, h, 0.0)?)
@@ -47,8 +61,36 @@ pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64) -> Player needs { Service
         say_error("bloodcast: $why\n")
         Roll.none()
     } }
-    Player { reader, roll: move roll, dir: dir.clone() }
+    let p = Player { reader, roll: move roll, dir: dir.clone(), kept: bloodcast.kept_pieces(0.0, duration, cuts), cuts: cuts.clone() }
+    p.stock()
+    p
 }
+
+/// Opens the second reader that playing over cuts takes, before it is wanted.
+fn Player.stock(mut p: Player) needs { Services, std.Unsafe } {
+    if p.reader.len() != 1 || p.kept.pieces.len() < 2 { return }
+    let (gpu, w, h) = (p.reader[0].gpu, p.reader[0].w, p.reader[0].h)
+    try {
+        p.reader.push(Reader.open(gpu, p.dir, w, h, p.kept.pieces[1].from)?)
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+}
+
+/// Plays without `cuts` from now on, from where it was.
+pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>) needs { Services, std.Unsafe } {
+    let on = p.playing
+    let place = p.time()
+    p.set_playing(false)
+    p.kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    p.cuts = cuts.clone()
+    p.ready = 0
+    p.stock()
+    p.at = place
+    p.wanted = .Some(place)
+    p.set_playing(on)
+}
+
+/// The moment to show for the recording's `t`: none of what is cut.
+fn Player.shown(p: Player, t: f64) -> f64 { if p.kept.uncut() { t } else { p.kept.shown(t) } }
 
 pub fn Player.close(p: Player) needs { Services, std.Unsafe } {
     if p.speaker is .Some(s) { s.stop() }
@@ -62,8 +104,10 @@ fn ns_ago(seconds: f64) -> i64 needs { Kernel } { now_ns() - (seconds * 1_000_00
 pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe } {
     if on == p.playing || p.reader.len() == 0 { return }
     if on {
-        p.since_ns = ns_ago(p.at)
-        p.speaker = .Some(Speaker.start(p.dir, p.since_ns))
+        let place = p.kept.place_of(p.at)
+        p.since_ns = ns_ago(place)
+        p.piece = p.kept.piece_at(place)
+        p.speaker = .Some(Speaker.start(p.dir, p.since_ns, "", 1.0, p.cuts))
     } else {
         p.at = p.time()
         if p.speaker is .Some(s) { s.stop() }
@@ -76,7 +120,7 @@ pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(std.num.max<f64>(t,
 
 pub fn Player.time(p: Player) -> f64 needs { Kernel } {
     if p.wanted is .Some(t) { return t }
-    if p.playing { std.num.max<f64>(seconds_since(p.since_ns), 0.0) } else { p.at }
+    if p.playing { p.kept.played_at(std.num.max<f64>(seconds_since(p.since_ns), 0.0)) } else { p.at }
 }
 
 /// Follows the clock or a seek. Says whether there is a frame, and whether it is new.
@@ -88,24 +132,60 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
             p.wanted = .None
             p.at = t
             if p.playing {
-                p.since_ns = ns_ago(t)
+                let place = p.kept.place_of(t)
+                p.since_ns = ns_ago(place)
+                p.piece = p.kept.piece_at(place)
                 if p.speaker is .Some(s) { s.follow(p.since_ns) }
             }
-            p.reader[0].jump(t)?
+            p.reader[0].jump(p.shown(t))?
             p.seeking = true
+            p.ready = 0
         }
-        let t = if p.seeking { p.at } else { p.time() }
+        if p.playing && !p.seeking { fresh = p.cross()? }
+        let t = p.shown(if p.seeking { p.at } else { p.time() })
         let (reached, new) = p.reader[0].reach(t, now_ticks() + SEEK_TICKS)?
         if reached { p.seeking = false }
-        fresh = new
+        fresh = fresh || new
     } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); p.seeking = false } }
     // The camera's file is read by the time shown, so it keeps to the screen through seeks and pauses.
     try {
-        let (eye, changed) = p.roll.frame(p.time())?
+        let (eye, changed) = p.roll.frame(p.shown(p.time()))?
         p.seen = eye
         fresh = fresh || changed
     } catch { bloodcast.Fault { .. } => p.seen = .None }
     (p.reader[0].shown, fresh)
+}
+
+/// Moves to the next kept piece when the clock gets there, and gets its first frame ready before that. Says
+/// whether the picture changed by it.
+fn Player.cross(mut p: Player) -> bool needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let now = std.num.max<f64>(seconds_since(p.since_ns), 0.0)
+    let piece = p.kept.piece_at(now)
+    if piece != p.piece {
+        p.piece = piece
+        let waiting = p.ready == piece && p.there
+        p.ready = 0
+        if !waiting {
+            p.reader[0].jump(p.kept.pieces[piece].from)?
+            return false
+        }
+        let next = p.reader.pop() catch { std.NotFound => return false }
+        let last = std.mem.replace(mut p.reader[0], move next)
+        p.reader.push(move last)
+        return true
+    }
+    if p.reader.len() < 2 || piece + 1 >= p.kept.pieces.len() || p.kept.pieces[piece + 1].at - now > AHEAD { return false }
+    let from = p.kept.pieces[piece + 1].from
+    if p.ready != piece + 1 {
+        p.reader[1].jump(from)?
+        p.ready = piece + 1
+        p.there = false
+    }
+    if !p.there {
+        let (reached, _) = p.reader[1].reach(from, now_ticks() + AHEAD_TICKS)?
+        p.there = reached
+    }
+    false
 }
 
 pub fn Player.settling(p: Player) -> bool {

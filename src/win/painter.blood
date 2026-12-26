@@ -88,6 +88,8 @@ struct Living {
     drips: u64
     drop_values: u64
     fall_values: u64
+    gones: u64
+    slits: u64
 }
 
 fn living(gpu: Gpu) -> Living needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
@@ -96,6 +98,7 @@ fn living(gpu: Gpu) -> Living needs { Dx, Com, Kernel, std.Unsafe } fails { bloo
         vein_values: constants(gpu, std.mem.size_of<bloodcast.Vein>())?
         swells: constants(gpu, MAX_SWELLS * 16)?, drips: constants(gpu, MAX_DRIPS * 4)?
         drop_values: constants(gpu, std.mem.size_of<bloodcast.Drop>())?, fall_values: constants(gpu, std.mem.size_of<bloodcast.Fall>())?
+        gones: constants(gpu, bloodcast.MAX_CUTS * 8)?, slits: constants(gpu, bloodcast.MAX_SPLITS * 4)?
     }
 }
 
@@ -206,6 +209,12 @@ pub fn Painter.show_mark(mut p: Painter, mut w: ui.Window, slot: u32) needs { Se
     }
 }
 
+/// Where the texts of `scene` are, measured as they are drawn.
+pub fn Painter.text_places(mut p: Painter, scene: bloodcast.TextScene, card: bloodcast.TextCard, w: f64, h: f64) -> Vec<bloodcast.TextPlace>
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    p.renderer.text_places(scene, card, w, h)?
+}
+
 /// A backdrop alone.
 pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: bloodcast.Uniforms)
     needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
@@ -217,10 +226,12 @@ pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, 
 
 /// The frame the player last took, composed.
 pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: bloodcast.Uniforms, cursor: u64,
-    camera: Option<bloodcast.CameraInset> = .None) needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    camera: Option<bloodcast.CameraInset> = .None,
+    texts: Option<bloodcast.TextScene> = .None) needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
     p.moving = player.playing
     p.stage.fit(p.gpu, wide, high)?
-    p.renderer.draw(player.frame(), .Rgb { write: p.stage.target.write }, wide, high, u, cursor, overlay(player.eye(), camera))?
+    let lettering: Option<Lettering> = if texts is .Some(s) { p.renderer.letter(s, u, wide, high)? } else { .None }
+    p.renderer.draw(player.frame(), .Rgb { write: p.stage.target.write }, wide, high, u, cursor, overlay(player.eye(), camera), lettering)?
     p.stage.send(p.gpu)
     p.stage.show(p.gpu, mut w, slot, p.moving)?
 }
@@ -264,7 +275,7 @@ pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, hig
 }
 
 /// Draws a project's timeline: the artery, and its zooms on the lane below. `lit` is the selected zoom.
-pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>)
+pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>, marks: bloodcast.Marks)
     needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
     let shown = v
     let zoom_count = std.num.min<u64>(zooms.len(), MAX_SWELLS)
@@ -281,11 +292,27 @@ pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, hi
     let drips = block(MAX_DRIPS * 4)
     defer Kernel.free(drips)
     for i in 0..click_count { std.ffi.MutPtr.from_raw<f32>(drips).write_at(i, clicks[i].t.to_f32()) }
+    let cut_count = std.num.min<u64>(marks.cuts.len(), bloodcast.MAX_CUTS)
+    let split_count = std.num.min<u64>(marks.splits.len(), bloodcast.MAX_SPLITS)
+    shown.cuts = cut_count.to_f32()
+    shown.splits = split_count.to_f32()
+    let gones = block(bloodcast.MAX_CUTS * 8)
+    defer Kernel.free(gones)
+    for i in 0..cut_count {
+        std.ffi.MutPtr.from_raw<f32>(gones).write_at(i * 2, marks.cuts[i].start.to_f32())
+        std.ffi.MutPtr.from_raw<f32>(gones).write_at(i * 2 + 1, marks.cuts[i].end.to_f32())
+    }
+    let slits = block(bloodcast.MAX_SPLITS * 4)
+    defer Kernel.free(slits)
+    for i in 0..split_count { std.ffi.MutPtr.from_raw<f32>(slits).write_at(i, marks.splits[i].to_f32()) }
     p.vein.fit(p.gpu, wide, high)?
     set_vein(p.gpu, p.living.vein_values, shown)
     update(p.gpu, p.living.swells, swells, 0)
     update(p.gpu, p.living.drips, drips, 0)
+    update(p.gpu, p.living.gones, gones, 0)
+    update(p.gpu, p.living.slits, slits, 0)
     bind(p.gpu.context, 71, 1, [p.living.swells, p.living.drips, 0, 0], 2)
+    bind(p.gpu.context, 71, 5, [p.living.gones, p.living.slits, 0, 0], 2)
     paint(p.gpu, p.living.vein, p.living.vein_values, 0, p.vein.target)
     p.vein.send(p.gpu)
     p.vein.show(p.gpu, mut w, slot, p.moving)?

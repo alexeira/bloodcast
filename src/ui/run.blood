@@ -7,13 +7,16 @@ fn px(points: f32, scale: f32) -> u64 { std.num.max<u64>(2, (points * scale).to_
 fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.WindowHost } fails { Fault } {
     let scale = s.win.scale
     if s.screen is .Edit {
+        s.fit_player(s.player.playing())
         let (pictured, fresh) = s.player.pump()
+        let kept = s.project.kept()
         if s.player.playing() {
             s.head = s.player.time()
             s.flow += s.dt
-            if s.head >= s.project.to {
+            let ends = s.project.playing_ends()
+            if s.head >= ends {
                 s.play(false)
-                s.seek(s.project.to)
+                s.seek(ends)
             }
         }
         if !s.swatches {
@@ -25,27 +28,38 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
             s.swatches = true
         }
         if pictured && (fresh || s.dirty || s.player.playing()) {
+            s.measure_texts()
             let (sw, sh) = s.stage_size()
             let (wide, high) = (px(sw, scale), px(sh, scale))
             let step = if s.player.playing() { 1.0 / 60.0 } else { 0.0 }
             // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
             let resting: Vec<Pose> = []
-            let (u, cursor) = s.project.frame(if s.aiming() is .Some(_) { resting } else { s.poses }, s.head, step, wide.to_f64(), high.to_f64())
+            let now = s.moment()
+            let (u, cursor) = s.project.frame(if s.aiming() is .Some(_) { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
             let camera = s.picture_now(wide.to_f64(), high.to_f64())
-            s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, camera)?
+            s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, camera, .Some(s.text_scene()))?
         }
-        let fill: f32 = if s.job is .Some(_) { if s.job_state is .Some(.Running { share, .. }) { share.to_f32() } else { 0.0 } } else { -1.0 }
+        // The render's progress is a share of the video, which the cuts make shorter than the artery.
+        let fill: f32 = if s.job is .Some(_) {
+            let done = if s.job_state is .Some(.Running { share, .. }) { share } else { 0.0 }
+            let from = s.on_artery(s.project.from)
+            ((s.on_artery(kept.recorded(done * kept.length())) - from) / (s.on_artery(s.project.to) - from)).to_f32()
+        } else { -1.0 }
         let beat = if s.player.playing() { 0.55 + 0.45 * std.f64.sin(s.flow * 7.4) } else { 0.5 }
         let held = if s.grip is .None { s.over ?? .None } else { s.grip }
-        let ghost = s.ghost() ?? (0.0, 0.0)
+        let (ghost_from, ghost_to): (f64, f64) = if s.ghost() is .Some((from, to)) { (s.on_artery(from), s.on_artery(to)) } else { (0.0, 0.0) }
+        let (picked_from, picked_to): (f64, f64) = if s.selected_piece() is .Some(piece) { (s.on_artery(piece.start), s.on_artery(piece.end)) } else { (0.0, 0.0) }
+        let gone: f32 = match held { .Gone(i) | .CutStart(i) | .CutEnd(i) => i.to_f32(), _ => -1.0 }
+        let (zooms, clicks, marks) = s.artery_marks()
         s.painter.artery(mut w, S_VEIN, px(s.win.w, scale), px(VEIN_H, scale), Vein {
             w: s.win.w, h: VEIN_H, scale, margin: MARGIN, time: if calm { 0.0 } else { s.time.to_f32() }
-            from: s.project.from.to_f32(), to: s.project.to.to_f32(), head: s.head.to_f32(), duration: s.project.take.duration.to_f32()
-            beat: beat.to_f32(), fill, flow: (s.flow + s.time * 0.12).to_f32(), hover: if s.hover is .Some(t) { t.to_f32() } else { -1.0 }
+            from: s.on_artery(s.project.from).to_f32(), to: s.on_artery(s.project.to).to_f32(), head: s.on_artery(s.head).to_f32(), duration: s.span().to_f32()
+            beat: beat.to_f32(), fill, flow: (s.flow + s.time * 0.12).to_f32(), hover: if s.hover is .Some(t) { s.on_artery(t).to_f32() } else { -1.0 }
             hot: match held { .Start(i) | .End(i) => i.to_f32(), .Body { zoom, .. } => zoom.to_f32(), _ => -1.0 }
-            edge: match held { .Start(_) => 1.0, .End(_) => 2.0, .From => 3.0, .To => 4.0, .Head => 5.0, _ => 0.0 }
-            ghost_from: ghost.0.to_f32(), ghost_to: ghost.1.to_f32()
-        }, s.project.zooms, s.project.take.clicks, s.zoom)?
+            edge: match held { .Start(_) => 1.0, .End(_) => 2.0, .From => 3.0, .To => 4.0, .Head => 5.0, .CutStart(_) => 6.0, .CutEnd(_) => 7.0, _ => 0.0 }
+            ghost_from: ghost_from.to_f32(), ghost_to: ghost_to.to_f32()
+            gone, picked_from: picked_from.to_f32(), picked_to: picked_to.to_f32()
+        }, zooms, clicks, s.zoom, marks)?
     }
     s.dirty = false
 }
@@ -85,7 +99,7 @@ fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
     // A folder that is not a whole recording keeps an empty tile.
     let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return }
     let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None)
-    s.painter.still(mut w, S_THUMB + i.to_u32(), wide, high, dir, p.from, p.take.duration, u)?
+    s.painter.still(mut w, S_THUMB + i.to_u32(), wide, high, dir, p.kept().pieces[0].from, p.take.duration, u)?
 }
 
 /// What the strip shows, so that its pictures are bound again only when that changes. Empty while it is hidden.
@@ -405,6 +419,18 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             // The line under the camera in the bar has its colour.
             if face != faced { r.invalidate(.Bar) }
             faced = face
+        }
+        // A field asked for the clipboard, which only a window reaches. A tour leaves the real one alone.
+        if s.desk.pasting || s.desk.clip_out is .Some(_) {
+            let out = std.mem.replace(mut s.desk.clip_out, .None)
+            let _ = r.with_window(.Main) { mut w =>
+                if !touring {
+                    if out is .Some(words) { let _ = w.clipboard_write(words) }
+                    if s.desk.pasting && w.clipboard_read() is .Some(words) { s.paste(words) }
+                }
+            }
+            s.desk.pasting = false
+            r.invalidate(.Main)
         }
         if broken.len() > 0 { fail Fault { why: broken } }
         if s.pick is .Some(_) && s.screen is .Home { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }

@@ -57,7 +57,8 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let r = Renderer.new(gpu)?
     defer r.close()
     r.load_cursors(p.take, dir)
-    let reader = Reader.open(gpu, dir, p.take.w, p.take.h, p.from)?
+    let kept = p.kept()
+    let reader = Reader.open(gpu, dir, p.take.w, p.take.h, kept.pieces[0].from)?
     defer reader.close()
     let path = p.filmed_path(poses)
     let roll = Roll.open(gpu, dir, p.filmed())?
@@ -75,11 +76,11 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     defer clock.close()
 
     let step = 1.0 / how.fps.to_f64()
-    let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
     let score = Score {}
     defer score.close()
     if !heard.is_empty() {
-        score.mixer.push(Mixer.open(dir, heard, p.from)?)
+        score.mixer.push(Mixer.open(dir, heard, kept)?)
         score.total = count * bloodcast.MIX_RATE / how.fps
     }
     let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
@@ -88,23 +89,34 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let last_cursor: u64 = 0
     let last_at: u64 = 0
     let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let piece: u64 = 0
     for i in 0..count {
-        let t = p.from + i.to_f64() * step
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        // The first frame after a join is always drawn: nothing before it tells what it shows.
+        let joined = moment.piece != piece
+        piece = moment.piece
+        // Read through a short cut, or from the key frame before the end of a long one.
+        if joined { reader.jump(moment.since)? }
         let (shot, fresh) = reader.at(t)?
         let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
         let (eye, seen) = roll.frame(t)?
         let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
         let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
-        if how.skip && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        let texts = p.texts_at(poses, t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
         last_inset = inset
         last = pose
         last_cursor = cursor
         last_at = i
-        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
+        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64(), moment.since)
         let blank = free_frame(movie)?
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
         clock.start()
-        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor, overlay(eye, inset))?
+        r.draw(shot, .Planar { luma: blank.luma, chroma: blank.chroma }, w, h, u, cursor, overlay(eye, inset), lettering)?
         clock.stop()
         movie.submit(blank, frame_ticks(i, how.fps))?
         score.feed(movie, i * bloodcast.MIX_RATE / how.fps + SOUND_LEAD)?
@@ -125,11 +137,13 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     let r = Renderer.new(gpu)?
     defer r.close()
     r.load_cursors(p.take, dir)
+    let moment = p.moment_at(t)
+    let t = moment.t
     let reader = Reader.open(gpu, dir, p.take.w, p.take.h, t)?
     defer reader.close()
     let (shot, _) = reader.at(t)?
     let poses = p.poses()
-    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64(), moment.since)
     let roll = Roll.open(gpu, dir, p.filmed())?
     defer roll.close()
     let (eye, _) = roll.frame(t)?
@@ -138,8 +152,9 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     defer release_image(target)
     let clock = Stopwatch.new(gpu)?
     defer clock.close()
+    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
     clock.start()
-    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset))?
+    r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset), lettering)?
     clock.stop()
     let took = clock.total()
     save(gpu, target, out)?

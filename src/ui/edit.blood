@@ -15,16 +15,32 @@ pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native } {
     s.player.close()
     s.painter.load_cursors(p.take, dir)
-    s.player = Player.open(dir, p.take, s.painter)
+    s.player = Player.open(dir, p.take, s.painter, p.played_cuts())
     s.poses = p.poses()
     s.camera_path = p.filmed_path(s.poses)
-    s.head = p.from
     s.project = move p
+    // A file may hold cuts the editor would not have made: from here on they are as the video has them.
+    s.project.cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
+    s.left_out = s.project.played_cuts()
+    s.whole = false
+    s.head = s.project.kept().pieces[0].from
     s.dir = move dir
     s.zoom = .None
+    s.piece = .None
+    s.press = .None
+    s.tool = false
+    s.peek = .None
+    s.cuts_shown = false
+    s.cuts_made = []
+    s.edge_hand = .None
+    s.turning = false
+    s.grip = .None
+    s.desk = TextDesk {}
+    s.remember_colours()
+    s.begin_history()
     s.job_state = .None
     s.notice = ""
-    s.remark = ""
+    s.remark = if s.project.cuts.len() > MAX_CUTS || s.project.splits.len() > MAX_SPLITS { "the timeline cannot show all of its cuts and splits." } else { "" }
     s.panel = 0
     s.over = .None
     s.over_frame = .None
@@ -39,12 +55,18 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native }
 
 fn State.seek(mut s: State, t: f64) {
     s.head = t
+    s.peek = .None
     s.player.seek(t)
     s.dirty = true
 }
 
 fn State.play(mut s: State, on: bool) needs { Native } {
+    if on {
+        if s.peek is .Some(_) { s.player.seek(s.head) }
+        s.fit_player(true)
+    }
     s.player.set_playing(on)
+    if !on && s.peek is .Some(t) { s.player.seek(t) }
     s.dirty = true
 }
 
@@ -65,20 +87,57 @@ fn State.rebake(mut s: State) {
 /// Where the preview sits: the largest canvas that fits the room left by the panels.
 fn State.stage_size(s: State) -> (f32, f32) {
     let room_w = std.num.max<f32>(s.win.w - SIDE - 56.0, 80.0)
-    let room_h = std.num.max<f32>(s.win.h - TOP - FOOT - 28.0, 80.0)
+    let room_h = std.num.max<f32>(s.win.h - TOP - FOOT - s.lane_h() - 28.0, 80.0)
     let (w, h) = canvas(s.project.look, s.project.take, 1080)
     let k = std.num.min<f32>(room_w / w.to_f32(), room_h / h.to_f32())
     (std.f32.floor(w.to_f32() * k), std.f32.floor(h.to_f32() * k))
 }
 
+/// Gives the player the cuts to leave out. With an edge of one in hand, or paused in one that the timeline shows in
+/// place, it shows the whole recording, to see what is there, until it plays again.
+pub fn State.fit_player(mut s: State, playing: bool) needs { Native } {
+    let held = s.grip is .CutStart(_) | .CutEnd(_)
+    let inside = s.cuts_shown && gone_at(s.project.cuts, s.viewed()) is .Some(_)
+    s.whole = !playing && (held || s.cuts_shown && (inside || s.whole))
+    let none: Vec<Cut> = []
+    let cuts = if s.whole { none } else { s.project.played_cuts() }
+    if cuts == s.left_out { return }
+    s.player.recut(s.project.take.duration, cuts)
+    s.left_out = cuts
+    s.dirty = true
+}
+
+/// The moment the preview is of: the playhead's, or the one under the scissors.
+fn State.viewed(s: State) -> f64 {
+    if s.player.playing() { return s.head }
+    s.peek ?? s.head
+}
+
+/// What the preview shows.
+pub fn State.moment(s: State) -> Moment {
+    if s.whole { Moment { t: s.viewed(), piece: 0, since: 0.0 } } else { s.project.moment_at(s.viewed()) }
+}
+
+/// Where playing from the playhead begins: there, at the next kept moment when it is in a removed stretch,
+/// or back at the start when the video has nothing left to show.
+pub fn State.play_from(s: State) -> f64 {
+    let kept = s.project.kept()
+    let after = if gone_at(s.project.cuts, s.head) is .Some(i) { s.project.cuts[i].end } else { s.head }
+    if after >= s.project.playing_ends() - 0.05 { kept.pieces[0].from } else { after }
+}
+
 fn State.toggle_play(mut s: State) needs { Native } {
     let start = !s.player.playing()
-    if start && s.head >= s.project.to - 0.05 { s.seek(s.project.from) }
+    if start {
+        let at = s.play_from()
+        if at != s.head { s.seek(at) }
+    }
     s.play(start)
 }
 
-/// Pauses and steps `by` seconds.
+/// Pauses and steps `by` seconds of video, over what is cut.
 fn State.nudge(mut s: State, by: f64) needs { Native } {
     s.play(false)
-    s.seek(clamp(s.head + by, 0.0, s.project.take.duration))
+    let played = s.project.played()
+    s.seek(clamp(played.played_at(played.place_of(s.head) + by), 0.0, s.project.take.duration))
 }

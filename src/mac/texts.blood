@@ -1,0 +1,215 @@
+/// Lays a frame's texts over everything, the camera included, as dispatches of their own under their boxes:
+/// a frame without texts runs none of this. Each dispatch composes its pixels again and puts on them every
+/// text of the frame, so those that overlap come out the same whichever draws last.
+namespace bloodcast.mac
+
+/// Bitmaps kept before all are let go.
+const INKS_KEPT: u64 = 64
+
+/// A text's bitmap on the graphics card, kept while its words and look stay.
+struct Ink {
+    key: bloodcast.InkKey
+    layout: bloodcast.TextLayout
+    shape: bloodcast.InkShape
+    texture: Obj
+}
+
+/// A face kept open: reading its file again would cost most of what a change may.
+@derive(Copy)
+struct OpenFace { font: bloodcast.TextFont, size: f64, face: Face }
+
+/// The texts of one frame as the GPU is given them.
+pub struct Lettering {
+    priv sheet: bloodcast.TextSheet
+    priv textures: [Obj; 32]
+}
+
+fn Renderer.face(mut r: Renderer, font: bloodcast.TextFont, size: f64) -> Face needs { Mac, Glyphs } fails { bloodcast.Fault } {
+    for f in r.faces { if f.font == font && f.size == size { return f.face } }
+    if r.faces.len() >= INKS_KEPT { r.forget_faces() }
+    let face = Face.open(font, size)?
+    r.faces.push(OpenFace { font, size, face })
+    face
+}
+
+fn Renderer.forget_faces(mut r: Renderer) needs { Mac } {
+    for f in r.faces { f.face.close() }
+    r.faces.clear()
+}
+
+fn Renderer.ink(mut r: Renderer, key: bloodcast.InkKey, text: bloodcast.Text) -> u64 needs { Mac, Gpu, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
+    for i in 0..r.inks.len() { if r.inks[i].key == key { return i } }
+    let face = r.face(text.font, text.em())?
+    let layout = bloodcast.lay_out(text, key.page_w) { words => face.width(text.font, words) }
+    let shape = bloodcast.ink_shape(layout, key.scale)
+    let pixels = face.letters(bloodcast.ink_lines(text, layout, shape), shape, text.color)?
+    bloodcast.add_shadow(mut pixels, shape.w, shape.h, layout.em * shape.scale, text.shadow)
+    let texture = Gpu.texture(r.device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, shape.w, shape.h, false))
+    Gpu.upload_pixels(texture, Region { x: 0, y: 0, z: 0, w: shape.w, h: shape.h, d: 1 }, 0, std.buf.slice_u8(pixels, 0, shape.w * shape.h * 4), shape.w * 4)
+    r.inks.push(Ink { key: key.clone(), layout: move layout, shape, texture })
+    r.inks.len() - 1
+}
+
+fn Renderer.forget_inks(mut r: Renderer) needs { Mac } {
+    for i in r.inks { Mac.release(i.texture) }
+    r.inks.clear()
+}
+
+/// What `draw` needs to lay the texts of `scene` on the `w` by `h` frame that `u` draws, or `.None` without any.
+/// A bitmap is made only for words or a look not seen before.
+pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast.Uniforms, w: u64, h: u64) -> Option<Lettering>
+    needs { Mac, Gpu, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
+    if scene.shown.is_empty() { return .None }
+    // A frame still on the GPU holds what it reads, so its bitmaps can be let go of here.
+    if r.inks.len() > INKS_KEPT { r.forget_inks() }
+    let made = Lettering { sheet: bloodcast.TextSheet {}, textures: [NONE; 32] }
+    let card = u.card()
+    let n: u64 = 0
+    for shown in scene.shown {
+        let i = r.ink(bloodcast.ink_key(shown, scene.page_w, w.to_f64(), h.to_f64()), shown.text)?
+        let seat = bloodcast.text_seat(shown.text, w.to_f64(), h.to_f64(), card, scene.rest)
+        made.sheet.quads[n] = bloodcast.text_quad(shown, r.inks[i].layout, r.inks[i].shape, seat)
+        made.textures[n] = r.inks[i].texture
+        n += 1
+    }
+    made.sheet.count = n.to_u32()
+    .Some(made)
+}
+
+/// Where the texts of `scene` are on a `w` by `h` canvas whose recording is at `card`.
+pub fn Renderer.text_places(mut r: Renderer, scene: bloodcast.TextScene, card: bloodcast.TextCard, w: f64, h: f64) -> Vec<bloodcast.TextPlace>
+    needs { Mac, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
+    let layouts: Vec<bloodcast.TextLayout> = []
+    for shown in scene.shown {
+        let face = r.face(shown.text.font, shown.text.em())?
+        layouts.push(bloodcast.lay_out(shown.text, scene.page_w) { said => face.width(shown.text.font, said) })
+    }
+    scene.places(layouts, card, w, h)
+}
+
+fn Renderer.build_texts(mut r: Renderer) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    if r.text_bgra != NONE { return }
+    let err: u64 = 0
+    let library = Gpu.library(r.device, text("$SHADER$INSET_SHADER$TEXT_SHADER"), .None, mut err)
+        ?? fail fault("the texts' shader does not compile", .Some(Obj { raw: err }))
+    defer Mac.release(library)
+    r.text_bgra = pipeline(r.device, library, "texts_bgra")?
+    r.text_nv12 = pipeline(r.device, library, "texts_nv12")?
+}
+
+/// Lays `l` onto the frame that `e` is drawing, whose textures are bound. `camera` is what was laid on it
+/// before, when a camera was; without one the shader is given a picture that covers nothing.
+fn Renderer.inscribe(mut r: Renderer, e: Obj, l: Lettering, camera: Option<Glazing>, w: u64, h: u64, planar: bool)
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_texts()?
+    if camera is .None {
+        Gpu.use_texture(e, .Some(r.blank), 6)
+        Gpu.use_texture(e, .Some(r.blank), 7)
+    }
+    let k = camera ?? Glazing { opacity: 0.0, shadow: 0.0 }
+    Gpu.use_glazing(e, k, std.mem.size_of<Glazing>(), 1)
+    for i in 0..32u64 {
+        Gpu.use_texture(e, .Some(if i < l.sheet.count.to_u64() { l.textures[i] } else { r.blank }), 8 + i)
+    }
+    Gpu.use_sheet(e, l.sheet, std.mem.size_of<bloodcast.TextSheet>(), 2)
+    Gpu.use_pipeline(e, if planar { r.text_nv12 } else { r.text_bgra })
+    let per = if planar { 2u64 } else { 1u64 }
+    for i in 0..l.sheet.count.to_u64() {
+        let .Some((left, top, right, bottom)) = bloodcast.quad_region(l.sheet.quads[i], w, h) else { continue }
+        Gpu.use_corner(e, Corner { x: (left / per).to_u32(), y: (top / per).to_u32() }, std.mem.size_of<Corner>(), 3)
+        Gpu.dispatch(e, GridSize { w: (right - left) / per, h: (bottom - top) / per, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
+    }
+}
+
+/// Lets go of what drawing texts built, for a renderer that is about to be dropped.
+pub fn Renderer.close_texts(mut r: Renderer) needs { Mac } {
+    r.forget_inks()
+    r.forget_faces()
+    for p in [r.text_bgra, r.text_nv12] {
+        if p != NONE { Mac.release(p) }
+    }
+}
+
+/// The first of the grid's places a dispatch covers: pixels, or blocks of four of them.
+@derive(Copy) @repr(C)
+pub struct Corner { x: u32 = 0, y: u32 = 0 }
+
+/// Follows `SHADER` and `INSET_SHADER`, whose `inset_over` composes the pixel the texts go on.
+const TEXT_SHADER: str = r##"
+struct Quad {
+    float x, y, w, h;
+    float ground_x, ground_y, ground_w, ground_h;
+    float radius, red, green, blue;
+    float ground_alpha, alpha, line_top, line_bottom;
+    float word_from, word_to, word_alpha, side;
+    float taps, unused_a, unused_b, unused_c;
+};
+
+struct Sheet {
+    uint count, unused_a, unused_b, unused_c;
+    Quad quads[32];
+};
+
+constexpr sampler lettering(coord::normalized, address::clamp_to_zero, filter::linear);
+
+// `ink` is premultiplied, and so stays right however it is filtered or faded.
+static float3 lettered(float3 rgb, float2 px, constant Sheet &t, array<texture2d<float>, 32> inks) {
+    for (uint i = 0; i < t.count; i++) {
+        constant Quad &q = t.quads[i];
+        if (q.ground_alpha > 0.0) {
+            float2 half_size = 0.5 * float2(q.ground_w, q.ground_h);
+            float edge = rounded(px, float2(q.ground_x, q.ground_y) + half_size, half_size, q.radius);
+            rgb = mix(rgb, float3(q.red, q.green, q.blue), q.ground_alpha * saturate(0.5 - edge));
+        }
+        float2 at = px - float2(q.x, q.y), size = float2(q.w, q.h);
+        if (any(at < -1.0) || any(at > size + 1.0)) { continue; }
+        float shown = 1.0;
+        if (px.y >= q.line_top) {
+            if (px.y >= q.line_bottom) { shown = 0.0; }
+            else if (px.x >= q.word_from && px.x < q.word_to) { shown = q.word_alpha; }
+            else if (q.side > 0.0 ? px.x >= q.word_to : px.x < q.word_from) { shown = 0.0; }
+        }
+        int n = int(q.taps);
+        float4 ink = 0.0;
+        for (int a = 0; a < n; a++) for (int b = 0; b < n; b++) {
+            ink += inks[i].sample(lettering, (at + (float2(a, b) + 0.5) / float(n) - 0.5) / size);
+        }
+        ink *= q.alpha * shown / float(n * n);
+        rgb = rgb * (1.0 - ink.a) + ink.rgb;
+    }
+    return saturate(rgb);
+}
+
+kernel void texts_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                       texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
+                       texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       array<texture2d<float>, 32> inks [[texture(8)]],
+                       constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], constant Sheet &t [[buffer(2)]],
+                       constant uint2 &corner [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
+    uint2 at = id + corner;
+    float2 px = float2(at) + 0.5;
+    float3 rgb = inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c);
+    out.write(float4(lettered(rgb, px, t, inks), 1.0), at);
+}
+
+kernel void texts_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
+                       texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out_y [[texture(4)]],
+                       texture2d<float, access::write> out_c [[texture(5)]],
+                       texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       array<texture2d<float>, 32> inks [[texture(8)]],
+                       constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], constant Sheet &t [[buffer(2)]],
+                       constant uint2 &corner [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
+    uint2 block = id + corner;
+    float3 sum = 0.0;
+    for (uint i = 0; i < 4; i++) {
+        uint2 at = block * 2 + uint2(i & 1, i >> 1);
+        float2 px = float2(at) + 0.5;
+        float3 rgb = lettered(inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c), px, t, inks);
+        sum += rgb;
+        out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
+    }
+    sum *= 0.25;
+    float y = dot(sum, float3(0.2126, 0.7152, 0.0722));
+    out_c.write(float4((128.0 + 224.0 * float2((sum.b - y) / 1.8556, (sum.r - y) / 1.5748)) / 255.0, 0, 0), block);
+}
+"##

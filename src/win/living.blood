@@ -7,13 +7,17 @@ cbuffer Vein : register(b0) {
     float v_from, v_to, v_head, v_duration;
     float v_beat, v_fill, v_hover, v_margin;
     float v_zooms, v_clicks, v_flow, v_hot;
-    float v_edge, v_ghost_from, v_ghost_to, v_unused;
+    float v_edge, v_ghost_from, v_ghost_to, v_cuts;
+    float v_splits, v_gone, v_picked_from, v_picked_to;
 };
 // Each zoom is its start, end, scale and whether it is lit.
 cbuffer Swells : register(b1) { float4 swells[64]; };
 cbuffer Drips : register(b2) { float4 drips[128]; };
 cbuffer Drop : register(b3) { float d_w, d_h, d_scale, d_time, d_px, d_py, d_near, d_press, d_bare; };
 cbuffer Fall : register(b4) { float f_w, f_h, f_scale, f_t, f_bar_w, f_bar_h, f_middle, f_unused; };
+// Two cuts a register, each its start and end.
+cbuffer Gones : register(b5) { float4 gones[64]; };
+cbuffer Slits : register(b6) { float4 slits[32]; };
 
 RWTexture2D<unorm float4> result : register(u0);
 
@@ -104,6 +108,15 @@ float2 cell(float from, float to, float scale, float2 p) {
     return float2(length(p - float2(x, LANE)) - r * live, r);
 }
 
+float2 gone_cut(int i) { return (i & 1) == 0 ? gones[i >> 1].xy : gones[i >> 1].zw; }
+
+// An upright bar across the artery, to take hold of an end.
+float3 bar_across(float3 c, float2 p, float at_x, float2 half_size, float held) {
+    float2 q = abs(p - float2(at_x, ARTERY)) - half_size;
+    float grip = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
+    return lerp(c, lerp(float3(0.62, 0.62, 0.62), BONE, held), saturate(0.5 - grip * v_scale));
+}
+
 [numthreads(16, 16, 1)]
 void draw_vein(uint3 id : SV_DispatchThreadID) {
     float2 p = (float2(id.xy) + 0.5) / v_scale;
@@ -118,9 +131,20 @@ void draw_vein(uint3 id : SV_DispatchThreadID) {
     float2 f = vessel(p);
     float cover = saturate(0.5 - f.x * v_scale);
     float glow = exp(-max(f.x, 0.0) / 11.0) * 0.16;
-    bool alive = at >= v_from && at <= v_to;
+    int gone = -1;
+    [loop] for (int i = 0; i < int(v_cuts); i++) {
+        float2 cut = gone_cut(i);
+        if (at >= cut.x && at < cut.y) { gone = i; }
+    }
+    bool alive = at >= v_from && at <= v_to && gone < 0;
     if (v_fill >= 0.0) { alive = alive && at <= lerp(v_from, v_to, v_fill); }
-    if (alive) { c += RED * glow; }
+    // The glow dies away into a removed stretch instead of stopping at its edge.
+    float lit_by = alive ? 1.0 : 0.0;
+    if (gone >= 0 && at >= v_from && at <= v_to) {
+        float2 cut = gone_cut(gone);
+        lit_by = saturate(1.0 - min(p.x - to_x(cut.x), to_x(cut.y) - p.x) / 14.0);
+    }
+    c += RED * glow * lit_by;
 
     float inside_lane = step(v_margin, p.x) * step(p.x, v_w - v_margin);
     c = lerp(c, float3(0.15, 0.15, 0.15), inside_lane * saturate(1.0 - abs(p.y - LANE) * v_scale + 0.25));
@@ -130,7 +154,9 @@ void draw_vein(uint3 id : SV_DispatchThreadID) {
         if (p.x < ax - 30.0 || p.x > bx + 30.0 || p.y < LANE - 40.0) { continue; }
         float2 g = cell(z.x, z.y, z.z, p);
         float hot = float(int(v_hot) == i);
-        c += RED * exp(-max(g.x, 0.0) / 8.0) * (0.10 + 0.14 * hot) * (1.0 - z.w * 0.5);
+        // What a cut has of a zoom is dimmed.
+        float unseen = float(gone >= 0);
+        c += RED * exp(-max(g.x, 0.0) / 8.0) * (0.10 + 0.14 * hot) * (1.0 - z.w * 0.5) * (1.0 - 0.85 * unseen);
         c = lerp(c, BONE, z.w * smoothstep(1.1, 0.4, abs(g.x - 3.0)));
         float skin = saturate(0.5 - g.x * v_scale);
         if (skin > 0.0) {
@@ -146,7 +172,7 @@ void draw_vein(uint3 id : SV_DispatchThreadID) {
             float tall = step(abs(p.y - LANE), 5.5) * step(34.0, bx - ax);
             float wide = 0.9 + 0.6 * hot * float(int(v_edge) == (left < right ? 1 : 2));
             body = lerp(body, BONE, show * tall * 0.92 * saturate((wide - min(left, right)) * v_scale + 0.5));
-            c = lerp(c, body, skin);
+            c = lerp(c, lerp(body, VOID_INK, 0.68 * unseen), skin);
         }
     }
     if (v_ghost_to > v_ghost_from) {
@@ -170,18 +196,43 @@ void draw_vein(uint3 id : SV_DispatchThreadID) {
             inside = wet(slope, k, (0.72 + 0.52 * cells) * played);
         } else {
             float hatch = smoothstep(0.30, 0.42, abs(frac((p.x + p.y) / 5.0) - 0.5));
-            inside = lerp(VOID_INK, float3(0.17, 0.17, 0.17), hatch);
-            inside = lerp(inside, float3(0.36, 0.36, 0.36), smoothstep(-1.5, -0.6, f.x));
+            float under = float(gone >= 0 && gone == int(v_gone));
+            float stripe = 0.17 + 0.17 * under, rim = 0.36 + 0.30 * under;
+            inside = lerp(VOID_INK, float3(stripe, stripe, stripe), hatch);
+            inside = lerp(inside, float3(rim, rim, rim), smoothstep(-1.5, -0.6, f.x));
         }
         c = lerp(c, inside, cover);
+    }
+
+    // Where the video is split: a slit through the artery.
+    [loop] for (int i = 0; i < int(v_splits); i++) {
+        float sx = to_x(slits[i >> 2][i & 3]);
+        if (abs(p.x - sx) > 4.0) { continue; }
+        float tall = step(abs(p.y - spine(sx)), 15.0);
+        c = lerp(c, VOID_INK, tall * saturate((1.6 - abs(p.x - sx)) * v_scale + 0.5));
+        c = lerp(c, BONE, tall * 0.75 * saturate((0.5 - abs(p.x - sx)) * v_scale + 0.5));
+    }
+
+    // The selected piece has the outline a selected zoom has.
+    if (v_picked_to > v_picked_from) {
+        float a = to_x(v_picked_from), b = to_x(v_picked_to);
+        float g = max(max(f.x - 3.0, a + 1.0 - p.x), p.x - max(b - 1.0, a + 3.0));
+        c = lerp(c, BONE, smoothstep(1.1, 0.4, abs(g)));
+    }
+
+    // The ends of the removed stretch under the pointer.
+    if (v_gone >= 0.0 && int(v_gone) < int(v_cuts)) {
+        float2 cut = clamp(gone_cut(int(v_gone)), v_from, v_to);
+        for (int i = 0; i < 2; i++) {
+            float held = float(int(v_edge) == 6 + i);
+            c = bar_across(c, p, to_x(i == 0 ? cut.x : cut.y), float2(0.3 + 0.9 * held, 11.0 + 3.0 * held), held);
+        }
     }
 
     for (int i = 0; i < 2; i++) {
         float at_x = to_x(i == 0 ? v_from : v_to) + (i == 0 ? -1.0 : 1.0);
         float held = float(int(v_edge) == 3 + i);
-        float2 q = abs(p - float2(at_x, ARTERY)) - float2(1.4 + 0.8 * held, 14.0 + 2.0 * held);
-        float grip = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
-        c = lerp(c, lerp(float3(0.62, 0.62, 0.62), BONE, held), saturate(0.5 - grip * v_scale));
+        c = bar_across(c, p, at_x, float2(1.4 + 0.8 * held, 14.0 + 2.0 * held), held);
     }
 
     float hx = to_x(v_head);

@@ -41,6 +41,12 @@ pub struct Project {
     pub from: f64 = 0.0
     pub to: f64 = 0.0
     pub tracks: Vec<Track> = []
+    /// Stretches left out of the video, in seconds of the recording. Read them through `kept`.
+    pub cuts: Vec<Cut> = []
+    /// Where the editor divides the video into pieces. The video is the same with or without them.
+    pub splits: Vec<f64> = []
+    /// Words written over the video.
+    pub texts: Vec<Text> = []
 }
 
 /// What the editor holds before anything is open.
@@ -68,6 +74,30 @@ pub fn Project.load(dir: str) -> Project needs { std.sys.Fs } fails { std.sys.Io
     std.json.decode<Project>(std.sys.Fs.read_text("$dir/$PROJECT")?)?
 }
 
+/// The finished video: the kept part of the recording without its cuts.
+pub fn Project.kept(p: Project) -> Kept { kept_pieces(p.from, p.to, p.cuts) }
+
+/// The cuts as a player is given them.
+pub fn Project.played_cuts(p: Project) -> Vec<Cut> { cuts_in_force(p.from, p.to, p.cuts) }
+
+/// The recording as the preview plays it: all of it, without the cuts the video has.
+pub fn Project.played(p: Project) -> Kept { kept_pieces(0.0, p.take.duration, p.played_cuts()) }
+
+/// Where playing stops: at `to`, or a frame short of a cut that reaches it.
+pub fn Project.playing_ends(p: Project) -> f64 {
+    let end = p.kept().end()
+    if end < p.to { end - 1.0 / CUT_HZ } else { p.to }
+}
+
+/// What a picture of the recording's moment `t` shows: that moment, or the first kept after a cut that has it.
+pub fn Project.moment_at(p: Project, t: f64) -> Moment {
+    let played = p.played()
+    let (edited, removed) = played.edited(t)
+    let now = played.moment(edited)
+    if !removed || t < 0.0 || t > p.take.duration { now.t = t }
+    now
+}
+
 /// The pointer image showing at `t`.
 pub fn Take.cursor_at(take: Take, t: f64) -> u64 {
     let c: u64 = 0
@@ -92,9 +122,10 @@ pub fn canvas(look: Look, take: Take, short: u64) -> (u64, u64) {
 
 /// The drawing instructions for the recording's moment `t` on a `w` by `h` canvas.
 /// `step` is the time between output frames; half of it is the shutter that motion blur sees.
-pub fn Project.frame(p: Project, poses: Vec<Pose>, t: f64, step: f64, w: f64, h: f64) -> (Uniforms, u64) {
+/// The blur does not look back past `since`, where the video joins two stretches.
+pub fn Project.frame(p: Project, poses: Vec<Pose>, t: f64, step: f64, w: f64, h: f64, since: f64 = 0.0) -> (Uniforms, u64) {
     let now = pose_at(poses, t)
-    let was = pose_at(poses, t - step * 0.5)
+    let was = pose_at(poses, std.num.max<f64>(t - step * 0.5, since))
     let c = p.take.cursor_at(t)
     let cursor: Option<Cursor> = if c < p.take.cursors.len() { .Some(p.take.cursors[c]) } else { .None }
     (uniforms(p.look, p.take, w, h, now, was, cursor), c)

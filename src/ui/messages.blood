@@ -5,7 +5,18 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { Native, std.sys.Env, std.sys.Fs } {
     if s.framing.held && msg.turns_away() { s.release_picture() }
     if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
+    if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
+    if s.desk.typing && msg.leaves_field() { s.end_entry(); s.note_edit() }
     match msg {
+        .Split => s.split()
+        .Tool => s.toggle_tool()
+        .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.dirty = true }
+        .Remove => s.remove_selected()
+        .Deselect => s.let_go_text()
+        .Screened => if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() }
+        .Undo => { s.forgive(); s.undo() }
+        .Redo => { s.forgive(); s.redo() }
+        .LetGo => s.save()
         .Tick => {}
         .Size(info) => { s.win = info; s.dirty = true }
         .Choose(kind) => {
@@ -31,9 +42,10 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .MenuLeft { sub } => s.pane.news.push(PointerNews { sub, at: .None })
         .MenuKey(key) => if s.menu_key(key) is .Some(chosen) { cmds.send(chosen) }
         .Bubble { touch, x, y } => s.touch_bubble(touch, x, y)
-        .Picture { touch, x, y } => s.touch_picture(touch, x, y)
+        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) { s.touch_picture(touch, x, y) }
+        .PictureTwice { x, y } => s.press_twice(x, y, mut cmds)
         .Carry { touch, x, y, grip, twice } => s.touch_bar(touch, x, y, grip, twice)
-        .Arrow { dx, dy, big } => s.arrow_picture(dx, dy, big)
+        .Arrow { dx, dy, big } => if s.framing.held { s.arrow_picture(dx, dy, big) } else { s.arrow_text(dx, dy, big) }
         .ReleasePicture => {}
         .Shown(on) => { s.project.look.camera.on = on; s.recamera(); s.save() }
         .Mirror(on) => { s.project.look.camera.mirror = on; s.dirty = true; s.save() }
@@ -67,7 +79,17 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Play => s.toggle_play()
         .Nudge(by) => s.nudge(by)
         .Vein { touch, x, y } => s.touch_vein(touch, x, y)
-        .Aim { touch, x, y } => s.touch_frame(touch, x, y)
+        .Aim { touch, x, y } => {
+            s.measure_texts()
+            // A text is drawn over the frame that aims a zoom, and takes the pointer before it.
+            if s.desk.from_aim || touch is .Down && s.text_at_point(x, y) is .Some(_) {
+                s.desk.from_aim = !(touch is .Up | .Leave)
+                let _ = s.touch_text(touch, x, y)
+            } else {
+                if !s.project.texts.is_empty() { s.framing.pointer = if touch is .Leave { .None } else { .Some((x, y)) } }
+                s.touch_frame(touch, x, y)
+            }
+        }
         .Manual(on) => { s.set_manual(on); s.over_frame = .None; s.dirty = true; s.save() }
         .Panel(i) => { s.panel = i; s.dirty = true }
         .Turn { knob, share } => s.turn(knob, share.to_f64())
@@ -86,5 +108,31 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             open_link("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")
         }
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
+        .AddText | .PickText(_) | .DeleteText | .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => s.on_text(msg, mut cmds)
+        .Font(_) | .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
+    }
+    // A dial's drag lasts from its first turn until it is let go, or something else is done.
+    match msg {
+        .Turn { .. } => s.turning = true
+        .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) => {}
+        _ => s.turning = false
+    }
+    if !(msg is .Tick | .Size(_)) { s.note_edit(msg is .Arrow { .. }) }
+    if !(msg is .Tick) {
+        s.settle_head()
+        s.measure_texts()
+    }
+}
+
+/// Whether this is something done elsewhere than on the artery, which lets go of the selected piece.
+fn Msg.leaves_piece(m: Msg) -> bool {
+    match m {
+        .Picture { touch, .. } => touch is .Down
+        .Aim { touch, .. } => touch is .Down
+        .Deselect | .Screened | .Panel(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .AddZoom | .CutZoom => true
+        .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
+        .AddText | .PickText(_) => true
+        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
+        _ => false
     }
 }
