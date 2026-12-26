@@ -4,7 +4,7 @@
 /// routing as a person's, so a check can press every button and look at the result.
 namespace bloodcast
 
-enum Step { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up { x: f32, y: f32 }, Key(i32), Wait(f64), Shot(str), Hotkey, Say, On(Option<Win>), Welcome, Pretend(Fake) }
+enum Step { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up { x: f32, y: f32 }, Key { code: i32, mods: u32 }, Size { w: f32, h: f32 }, Wait(f64), Shot(str), Hotkey, Say, On(Option<Win>), Welcome, Pretend(Fake) }
 
 /// State a tour invents. `desk` must come after the choice it fills.
 @derive(Eq, Show)
@@ -74,7 +74,11 @@ pub fn Tour.new(script: str) -> Tour fails { Fault } {
                 }
                 steps.push(.Up { x: u, y: w })
             }
-            "key" => steps.push(.Key(num(words, 1)?.to_i32()))
+            "key" => {
+                let mods: u32 = (if words.contains("cmd") { 1u32 } else { 0u32 }) | (if words.contains("shift") { 2u32 } else { 0u32 })
+                steps.push(.Key { code: num(words, 1)?.to_i32(), mods })
+            }
+            "size" => steps.push(.Size { w: num(words, 1)?, h: num(words, 2)? })
             "wait" => steps.push(.Wait(num(words, 1)?.to_f64()))
             "shot" => steps.push(.Shot(words[1].clone()))
             "say" => steps.push(.Say)
@@ -100,7 +104,8 @@ pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHos
         .Move { x, y } => post(w, ui.engine.EV_MOVE, x, y)
         .Down { x, y } => post(w, ui.engine.EV_DOWN, x, y)
         .Up { x, y } => post(w, ui.engine.EV_UP, x, y)
-        .Key(code) => { let _ = w.post_event(ui.engine.EV_KEY, 0, code, 0) }
+        .Key { code, mods } => { let _ = w.post_event(ui.engine.EV_KEY, mods, code, 0) }
+        .Size { w: wide, h: high } => post(w, ui.engine.EV_RESIZE, wide, high)
         .On(on) => t.on = on
         .Pretend(fake) => {
             t.at += 1
@@ -127,7 +132,10 @@ pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHos
                 say("${s.menu} bar=${tenth(bar.x)},${tenth(bar.y)} menu=${tenth(menu.x)},${tenth(menu.y)} ${tenth(menu.w)}x${tenth(menu.h)} sub=${tenth(sub.x)},${tenth(sub.y)} ${tenth(sub.w)}x${tenth(sub.h)}")
             }
             let zooms = std.text.join(["${tenth(z.start)}-${tenth(z.end)}@${tenth(z.scale)}${if z.manual { "!" } else { "" }}" for z in s.project.zooms], " ")
-            say("${s.screen} head=${tenth(s.head)} playing=${s.player.playing()} keep=${tenth(s.project.from)}-${tenth(s.project.to)} zooms=[$zooms] picked=${s.zoom} panel=${s.panel} backdrop=${s.project.look.background} out=${s.job_out} ${s.job_state} pointer=${s.pointer} pick=${s.pick} target=${if s.target is .Some(g) { g.name.clone() } else { "-" }} locked=${s.locked} tray=${s.tray}")
+            let cuts = std.text.join(["${tenth(c.start)}-${tenth(c.end)}" for c in s.project.cuts], " ")
+            let splits = std.text.join(["${tenth(t)}" for t in s.project.splits], " ")
+            let piece = if s.selected_piece() is .Some(p) { "${tenth(p.start)}-${tenth(p.end)}" } else { "-" }
+            say("${s.screen} head=${tenth(s.head)} playing=${s.player.playing()} keep=${tenth(s.project.from)}-${tenth(s.project.to)} zooms=[$zooms] cuts=[$cuts] splits=[$splits] picked=${s.zoom} piece=$piece panel=${s.panel} backdrop=${s.project.look.background} out=${s.job_out} ${s.job_state} pointer=${s.pointer} pick=${s.pick} target=${if s.target is .Some(g) { g.name.clone() } else { "-" }} locked=${s.locked} tray=${s.tray}")
         }
     }
     t.at += 1
