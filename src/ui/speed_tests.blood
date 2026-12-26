@@ -1,0 +1,228 @@
+namespace bloodcast
+
+fn rates(s: State) -> Vec<f64> { [s.project.kept().pieces[i].rate for i in 0..s.project.kept().pieces.len()] }
+
+fn rate_of(s: State) -> f64 { if s.selected_pace() is .Some(p) { p.rate } else { 0.0 } }
+
+/// Presses at `from`, drags to `to` and holds, to see the artery as it is under the hand.
+fn hold_x(mut s: State, from: f32, to: f32) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Vein { touch: .Down, x: from, y: 36.0 })
+    for k in 1..9u64 { send(mut s, .Vein { touch: .Move, x: from + (to - from) * k.to_f32() / 8.0, y: 36.0 }) }
+}
+
+fn let_go_x(mut s: State, x: f32) needs { Native, std.sys.Env, std.sys.Fs } { send(mut s, .Vein { touch: .Up, x, y: 36.0 }) }
+
+/// Selects the piece at `t` and plays it at `rate`.
+fn speed_there(mut s: State, t: f64, rate: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    click_vein(mut s, t)
+    send(mut s, .Speed(rate))
+}
+
+test "with nothing split, the speed is that of the whole video, and trimming further finds more of it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.from = 2.0
+        s.project.to = 18.0
+        speed_there(mut s, 8.0, 2.0)
+        assert s.project.paces == [Pace { start: 0.0, end: 20.0, rate: 2.0 }]
+        assert s.project.kept().length() == 8.0 && s.shown_length() == 10.0 && s.place(8.0) == 4.0
+        assert Project.load(CUTTING_DIR)?.paces == s.project.paces && rate_of(s) == 2.0
+        drag_vein(mut s, 2.0, 0.0)
+        assert s.project.from < 0.1 && s.project.kept().pieces.len() == 1
+    } } }
+}
+
+test "the sound of a piece is on until it is turned off, whatever its speed" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        speed_there(mut s, 8.0, 4.0)
+        assert s.project.paces[0].sound
+        send(mut s, .Speed(16.0))
+        assert s.project.paces[0].sound
+        send(mut s, .PieceSound(false))
+        send(mut s, .Speed(2.0))
+        assert s.project.paces[0] == Pace { start: 0.0, end: 20.0, rate: 2.0, sound: false }
+        send(mut s, .Speed(1.0))
+        send(mut s, .PieceSound(true))
+        assert s.project.paces.is_empty()
+    } } }
+}
+
+test "the middle of two cuts takes a speed, keeps it through more cuts, and gives it up when joined" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        split_there(mut s, 6.0)
+        split_there(mut s, 12.0)
+        assert s.selected_piece() == .Some(Piece { start: 6.0, end: 12.0 })
+        send(mut s, .Speed(2.0))
+        assert s.project.paces == [Pace { start: 6.0, end: 12.0, rate: 2.0 }] && s.project.kept().length() == 17.0
+        // Cutting inside it leaves both halves as fast.
+        split_there(mut s, 9.0)
+        assert rates(s) == [1.0, 2.0, 1.0] && s.splits() == [6.0, 9.0, 12.0]
+        click_vein(mut s, 10.0)
+        assert s.selected_piece() == .Some(Piece { start: 9.0, end: 12.0 }) && rate_of(s) == 2.0
+        // Removed and brought back, it is as fast as it was.
+        send(mut s, .Remove)
+        assert s.project.cuts == [Cut { start: 9.0, end: 12.0 }] && s.project.kept().length() == 15.5
+        press_pin(mut s, .Gone(0))
+        assert s.project.cuts.is_empty() && s.project.kept().length() == 17.0 && rates(s) == [1.0, 2.0, 1.0]
+        // Joined, the whole takes the speed of the first part.
+        press_pin(mut s, .SplitPin(12.0))
+        assert s.project.paces == [Pace { start: 6.0, end: 20.0, rate: 2.0 }] && !s.splits().contains(12.0)
+        press_pin(mut s, .SplitPin(6.0))
+        // The split at nine is still there, and past it nothing changes.
+        assert s.project.paces == [Pace { start: 9.0, end: 20.0, rate: 2.0 }]
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.paces == [Pace { start: 6.0, end: 12.0, rate: 2.0 }] && s.project.splits.contains(6.0)
+    } } }
+}
+
+test "where the pace changes there is a pin even with no split, and it joins" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.paces = [Pace { start: 8.0, end: 12.0, rate: 4.0 }]
+        assert s.splits() == [8.0, 12.0] && s.pins().len() == 2
+        click_vein(mut s, 9.0)
+        assert s.selected_piece() == .Some(Piece { start: 8.0, end: 12.0 })
+        press_pin(mut s, .SplitPin(8.0))
+        assert s.project.paces.is_empty()
+    } } }
+}
+
+test "a speed that would leave less than half a second is refused and said" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 4.0, end: 20.0 }]
+        speed_there(mut s, 2.0, 16.0)
+        assert s.project.paces.is_empty() && s.notice == KEEP_SOME
+        send(mut s, .Speed(8.0))
+        assert s.project.kept().length() == 0.5 && s.notice == ""
+    } } }
+}
+
+test "dragging an edge of a fast piece by some points moves it by them, and what comes out is as fast" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 8.0, end: 12.0 }]
+        s.project.paces = [Pace { start: 0.0, end: 8.0, rate: 2.0 }, Pace { start: 12.0, end: 20.0, rate: 0.5 }]
+        s.begin_history()
+        // Four seconds, then sixteen: the end of the first piece is dragged into what was removed.
+        assert s.shown_length() == 20.0
+        let join = s.vein_x(8.0)
+        let points = per_second(s)
+        hold_x(mut s, join - 4.0, join - 4.0 + points)
+        assert about(s.project.cuts[0].start, 10.0) && about(s.shown_length(), 21.0) && std.f32.abs(s.vein_x(s.project.cuts[0].start) - join - points) < 1.5
+        let_go_x(mut s, join - 4.0 + points)
+        assert s.project.paces == [Pace { start: 0.0, end: 10.0, rate: 2.0 }, Pace { start: 12.0, end: 20.0, rate: 0.5 }]
+        send(mut s, .Undo)
+        assert s.project.cuts == [Cut { start: 8.0, end: 12.0 }] && s.project.paces[0].end == 8.0
+        // And the start of the slow one, a second of the timeline: half a second of the recording.
+        let join = s.vein_x(8.0)
+        let points = per_second(s)
+        hold_x(mut s, join + 4.0, join + 4.0 - points)
+        // What is before stays put, and the start of the piece comes back by the points.
+        assert std.f32.abs(s.vein_x(s.project.cuts[0].end) - join + points) < 1.5
+        let_go_x(mut s, join + 4.0 - points)
+        assert about(s.project.cuts[0].end, 11.5) && about(s.shown_length(), 21.0)
+        assert s.project.paces == [Pace { start: 0.0, end: 8.0, rate: 2.0 }, Pace { start: 11.5, end: 20.0, rate: 0.5 }]
+    } } }
+}
+
+test "the pointer, a zoom and a trim stay under the hand inside paced pieces" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.zooms = [Zoom { start: 2.0, end: 4.0, scale: 2.0 }]
+        s.project.paces = [Pace { start: 0.0, end: 8.0, rate: 4.0 }]
+        s.project.take.clicks = [Sample { t: 4.0, x: 0.5, y: 0.5 }, Sample { t: 12.0, x: 0.5, y: 0.5 }]
+        let (zooms, clicks, marks) = s.artery_marks()
+        assert zooms[0].start == 0.5 && zooms[0].end == 1.0 && clicks[0].t == 1.0 && clicks[1].t == 6.0 && marks.splits == [2.0f64]
+        for t in [1.0f64, 7.9, 8.0, 15.0] { assert about(s.vein_time(s.vein_x(t)), t) }
+        let points = per_second(s)
+        // A zoom carried one second of the timeline along is four of the recording further on.
+        drag_x(mut s, s.vein_x(3.0), s.vein_x(3.0) + points, LANE)
+        assert about(s.project.zooms[0].start, 6.0) && about(s.place(s.project.zooms[0].start), 1.5)
+        drag_vein(mut s, 20.0, 6.0)
+        assert about(s.project.to, 6.0)
+        s.head = 0.0
+        drag_vein(mut s, 2.0, 4.0)
+        assert about(s.head, 4.0) && about(s.place(s.head), 1.0)
+        send(mut s, .ShowCuts)
+        assert s.shown_length() == 14.0
+    } } }
+}
+
+test "the player is given the paces, though not while the dial is in hand" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 9.0)
+        send(mut s, .SpeedDial(dial_share(3.0).to_f32()))
+        assert s.project.paces.len() == 1 && std.f64.abs(s.project.paces[0].rate - 3.0) < 0.01 && s.turning
+        s.fit_player(false)
+        assert s.paced.is_empty()
+        send(mut s, .LetGo)
+        s.fit_player(false)
+        assert s.paced == s.project.paces && !s.turning && s.can_undo()
+        send(mut s, .Undo)
+        assert s.project.paces.is_empty()
+    } } }
+}
+
+test "a new text in a fast piece is as long on screen as any other" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.paces = [Pace { start: 0.0, end: 20.0, rate: 4.0 }]
+        s.head = 4.0
+        send(mut s, .AddText)
+        assert about(s.project.texts[0].end - s.project.texts[0].start, 4.0 * (Text.new("", 0.0).end))
+    } } }
+}
+
+/// The rates the window offers to click now.
+fn on_offer(s: State) -> Vec<f64> {
+    let v: ui.View<Msg> = ui.View.new(4096, s.win.w, s.win.h)
+    v.begin()
+    draw(.Main, s, mut v)
+    let out: Vec<f64> = []
+    for msg in v.msgs { if msg is .Speed(rate) { out.push(rate) } }
+    out
+}
+
+test "every control stands apart from the next, inside the window, and none depends on what is selected" {
+    let order: Vec<Tool> = [.Cut, .Text, .Undo, .Redo, .Played, .Play, .Total, .Rate(0), .Rate(1), .Rate(2), .Rate(3), .Rate(4), .Rate(5), .Dial, .Sound, .Remove, .Cuts]
+    for w in [1080.0f32, 1240.0, 1440.0, 2560.0] {
+        let from: f32 = 0.0
+        for tool in order {
+            let (x, wide) = tool_place(tool, w)
+            assert x >= from && wide > 0.0
+            from = x + wide
+        }
+        assert from <= w
+    }
+    let (x, wide) = tool_place(.Play, 1440.0)
+    assert x + wide / 2.0 == 720.0
+}
+
+test "a control with nothing to do says what it is waiting for" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        assert s.tool_words(.Remove) == NO_PIECE && s.tool_words(.Rate(3)) == NO_PIECE
+        click_vein(mut s, 9.0)
+        assert s.tool_words(.Remove) == ONE_PIECE && s.tool_words(.Rate(3)).contains("2×")
+        split_there(mut s, 12.0)
+        click_vein(mut s, 9.0)
+        assert s.tool_words(.Remove).contains("Backspace")
+    } } }
+}
+
+test "the row offers the speeds of a selected piece, and only then" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        assert on_offer(s).is_empty()
+        click_vein(mut s, 9.0)
+        assert on_offer(s) == [0.5f64, 1.0, 1.5, 2.0, 4.0, 8.0]
+        send(mut s, .Deselect)
+        assert on_offer(s).is_empty()
+        assert rate_name(0.25) == "0.25×" && rate_name(1.0) == "1×" && rate_name(1.5) == "1.5×" && rate_name(3.05) == "3.05×" && rate_name(16.0) == "16×"
+    } } }
+}

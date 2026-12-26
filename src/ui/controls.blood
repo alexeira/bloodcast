@@ -1,0 +1,202 @@
+/// The row of controls over the timeline: the tools, the clock around play, and what the selected piece takes.
+/// Where each one stands depends on the window's width alone, so nothing moves as a piece is selected, a cut is
+/// made or a sound goes off. What has nothing to do for now is faint in its place.
+namespace bloodcast
+
+/// The row where there is room for it, and in a low window, where the panel over it needs that more.
+const RUN_H: f32 = 54.0
+const RUN_LOW: f32 = 42.0
+const LOW_WINDOW: f32 = 780.0
+/// Under the artery and its lanes.
+const RUN_END: f32 = 12.0
+const TOOL_W: f32 = 40.0
+const TOOL_GAP: f32 = 4.0
+const TOOLS_APART: f32 = 14.0
+const PLAY_W: f32 = 46.0
+const TIME_W: f32 = 62.0
+const TIME_GAP: f32 = 7.0
+const DIAL_BAR: f32 = 58.0
+const DIAL_W: f32 = 112.0
+/// The buttons begin before the margin, so that their icons stand on it.
+const RUN_EDGE: f32 = 12.0
+
+/// The rates offered with a click.
+const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 4.0, 8.0]
+
+const NO_PIECE: str = "click a piece of the timeline first"
+const ONE_PIECE: str = "cut the video first: a piece has to stay"
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Cut, Text, Undo, Redo, Played, Play, Total, Rate(u64), Dial, Sound, Remove, Cuts }
+
+pub fn State.run_h(s: State) -> f32 { if s.win.h < LOW_WINDOW { RUN_LOW } else { RUN_H } }
+
+/// What is under the preview, without the lanes.
+pub fn State.foot(s: State) -> f32 { s.run_h() + VEIN_H + RUN_END }
+
+fn rate_w(i: u64) -> f32 { text_w(rate_name(SPEEDS[i]), MONO, 14.0) + 16.0 }
+
+/// Where a control starts and how wide it is, in a window `w` points wide.
+pub fn tool_place(tool: Tool, w: f32) -> (f32, f32) {
+    let step = TOOL_W + TOOL_GAP
+    let cuts = w - RUN_EDGE - TOOL_W
+    let remove = cuts - TOOLS_APART - TOOL_W
+    let sound = remove - step
+    let dial = sound - TOOLS_APART - DIAL_W
+    let rates = dial - TOOLS_APART
+    for i in 0..SPEEDS.len() { rates -= rate_w(i) }
+    // In the middle of the window, or as near it as a narrow one leaves.
+    let play = std.f32.min(w / 2.0, rates - TOOLS_APART - TIME_W - TIME_GAP - PLAY_W / 2.0) - PLAY_W / 2.0
+    match tool {
+        .Cut => (RUN_EDGE, TOOL_W)
+        .Text => (RUN_EDGE + step, TOOL_W)
+        .Undo => (RUN_EDGE + 2.0 * step + TOOLS_APART, TOOL_W)
+        .Redo => (RUN_EDGE + 3.0 * step + TOOLS_APART, TOOL_W)
+        .Played => (play - TIME_GAP - TIME_W, TIME_W)
+        .Play => (play, PLAY_W)
+        .Total => (play + PLAY_W + TIME_GAP, TIME_W)
+        .Rate(i) => {
+            let x = rates
+            for k in 0..i { x += rate_w(k) }
+            (x, rate_w(i))
+        }
+        .Dial => (dial, DIAL_W)
+        .Sound => (sound, TOOL_W)
+        .Remove => (remove, TOOL_W)
+        .Cuts => (cuts, TOOL_W)
+    }
+}
+
+/// `0.5×`, `2×`, `3.25×`.
+pub fn rate_name(rate: f64) -> str {
+    let n = std.f64.round(rate * 100.0).to_u64()
+    let part = n % 100
+    if part == 0 { "${n / 100}×" } else if part % 10 == 0 { "${n / 100}.${part / 10}×" } else { "${n / 100}.${part / 10}${part % 10}×" }
+}
+
+/// What a control does, and its key.
+fn State.tool_words(s: State, tool: Tool) -> str {
+    let cmd = if std.os.target() is .Windows { "Ctrl" } else { "Cmd" }
+    let piece = s.selected_piece() is .Some(_)
+    match tool {
+        .Cut => if s.tool { "put the scissors away   Esc" } else { "cut with the scissors   C cuts at the playhead" }
+        .Text => "add a text   T"
+        .Undo => "undo   $cmd Z"
+        .Redo => "redo   $cmd Shift Z"
+        .Play => if s.player.playing() { "pause   Space" } else { "play   Space" }
+        .Rate(i) => if piece { "play this piece at ${rate_name(SPEEDS[i])}" } else { NO_PIECE.clone() }
+        .Dial => if piece { "any speed, from 0.25× to 16×" } else { NO_PIECE.clone() }
+        .Sound => if s.selected_pace() is .Some(p) { if p.sound { "mute this piece" } else { "hear this piece" } } else { NO_PIECE.clone() }
+        .Remove => if s.removable_piece() is .Some(_) { "remove this piece   Backspace" } else if piece { ONE_PIECE.clone() } else { NO_PIECE.clone() }
+        .Cuts => if s.project.cuts.is_empty() { "nothing has been cut" } else if s.cuts_shown { "hide what was cut" } else { "show what was cut" }
+        .Played | .Total => ""
+    }
+}
+
+/// A square to press at `x`, `y`, with `icon` in it. Without `msg` it is faint and does nothing. Says whether the
+/// pointer is on it.
+fn tool_button(mut v: ui.View<Msg>, key: str, x: f32, y: f32, icon: Icon, tint: u32, struck: bool, move msg: Option<Msg>, held: bool = false) -> bool {
+    let hot = v.hover_within(v.scope_id().child(key).child("b"))
+    let live = msg is .Some(_)
+    let color = if !live { FAINT } else if held { VOID } else if hot { WHITE } else { tint }
+    let st = v.style(ui.Style { radius: 8.0, bg: if held { .Some(rgb(RED)) } else if hot && live { .Some(rgb(HOVER)) } else { .None } })
+    put(mut v, key, x, y, TOOL_W, TOOL_W) { v =>
+        v.stack("b", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(TOOL_W), style: st }) { v =>
+            if msg is .Some(m) { v.on_click(m.clone()) } else { v.on_click(.Nothing) }
+            v.canvas_static("i", ui.Size { w: TOOL_W, h: TOOL_W }) { c =>
+                draw_icon(mut c, icon, (TOOL_W - 20.0) / 2.0, color)
+                if struck { seg(mut c, (TOOL_W - 20.0) / 2.0, 3.0, 17.0, 17.0, 3.0, pen(1.7, color)) }
+            }
+        }
+    }
+    hot
+}
+
+/// Draws the row in the stack of the whole window, and over it the words of the control under the pointer.
+fn draw_run(s: State, mut v: ui.View<Msg>) {
+    let w = s.win.w
+    let high = s.run_h()
+    let top = s.win.h - s.foot() - s.lane_h()
+    let y = top + (high - TOOL_W) / 2.0
+    let line = top + (high - 24.0) / 2.0
+    let over: Option<Tool> = .None
+    let pace = s.selected_pace()
+    let none: Option<Msg> = .None
+
+    if tool_button(mut v, "cut", tool_place(.Cut, w).0, y, .Scissors, SOFT, false, .Some(.Tool), s.tool) { over = .Some(.Cut) }
+    if tool_button(mut v, "text", tool_place(.Text, w).0, y, .Text, SOFT, false, .Some(.AddText)) { over = .Some(.Text) }
+    if tool_button(mut v, "undo", tool_place(.Undo, w).0, y, .StepBack, SOFT, false, if s.can_undo() { .Some(.Undo) } else { .None }) { over = .Some(.Undo) }
+    if tool_button(mut v, "redo", tool_place(.Redo, w).0, y, .StepForward, SOFT, false, if s.can_redo() { .Some(.Redo) } else { .None }) { over = .Some(.Redo) }
+
+    put(mut v, "at", tool_place(.Played, w).0, line, TIME_W, 24.0) { v =>
+        v.row("r", ui.Box { w: .Fixed(TIME_W), h: .Fixed(24.0), align: .Center, justify: .End }) { v => say_in(mut v, "t", clock(s.place(s.head)), 14.0, WHITE) }
+    }
+    let hot = v.hover_within(v.scope_id().child("play").child("b"))
+    if hot { over = .Some(.Play) }
+    put(mut v, "play", tool_place(.Play, w).0, top + (high - PLAY_W) / 2.0, PLAY_W, PLAY_W) { v =>
+        v.stack("b", ui.Box { w: .Fixed(PLAY_W), h: .Fixed(PLAY_W) }) { v =>
+            v.on_click(.Play)
+            let playing = s.player.playing()
+            v.canvas_static("i", ui.Size { w: PLAY_W, h: PLAY_W }) { c =>
+                let color = if hot { 0xf4475f } else { RED }
+                c.arc(ui.canvas.Pt.new(PLAY_W / 2.0, PLAY_W / 2.0), 17.0, 0.0, 2.0 * PI, pen(1.7, color))
+                draw_icon(mut c, if playing { .Pause } else { .Play }, (PLAY_W - 20.0) / 2.0, color)
+            }
+        }
+    }
+    let kept = s.project.kept().length()
+    put(mut v, "of", tool_place(.Total, w).0, line, TIME_W, 24.0) { v =>
+        v.row("r", ui.Box { w: .Fixed(TIME_W), h: .Fixed(24.0), align: .Center }) { v => say_in(mut v, "t", clock(s.shown_length()), 14.0, DIM) }
+    }
+    // With its ends trimmed the video is shorter than the timeline.
+    if s.shown_length() - kept > 0.05 && !s.cuts_shown {
+        put(mut v, "keeps", tool_place(.Total, w).0, line + 21.0, 110.0, 14.0) { v => say_in(mut v, "t", "keeps ${tenth(kept)} s", 11.0, DIM) }
+    }
+
+    for i in 0..SPEEDS.len() {
+        let (x, wide) = tool_place(.Rate(i), w)
+        let on = if pace is .Some(p) { p.rate == SPEEDS[i] } else { false }
+        let live = pace is .Some(_)
+        let hot = v.hover_within(v.scope_id().child("rate$i").child("b"))
+        if hot { over = .Some(.Rate(i)) }
+        let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(RED)) } else if hot && live { .Some(rgb(HOVER)) } else { .None } })
+        put(mut v, "rate$i", x, line - 2.0, wide, 28.0) { v =>
+            v.row("b", ui.Box { w: .Fixed(wide), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { v =>
+                if live { v.on_click(.Speed(SPEEDS[i])) } else { v.on_click(.Nothing) }
+                say_in(mut v, "t", rate_name(SPEEDS[i]), 14.0, if !live { FAINT } else if on { VOID } else if hot { WHITE } else { SOFT })
+            }
+        }
+    }
+    let hot = v.hover_within(v.scope_id().child("dial").child("b"))
+    if hot { over = .Some(.Dial) }
+    put(mut v, "dial", tool_place(.Dial, w).0, line, DIAL_W, 24.0) { v =>
+        v.row("b", ui.Box { w: .Fixed(DIAL_W), h: .Fixed(24.0), align: .Center, gap: 8.0 }) { v =>
+            let share = if pace is .Some(p) { dial_share(p.rate).to_f32() } else { 0.0 }
+            v.row("turn", ui.Box { w: .Fixed(DIAL_BAR), h: .Fixed(24.0), align: .Center }) { v =>
+                bar(mut v, "bar", DIAL_BAR, 10.0, share, hot)
+                if pace is .Some(_) { v.on_drag { ev => if ev.kind is .End | .Cancel { .Some(.LetGo) } else { .Some(.SpeedDial(ev.ratio_x())) } } } else { v.on_click(.Nothing) }
+            }
+            say_in(mut v, "t", if pace is .Some(p) { rate_name(p.rate) } else { "1×" }, 14.0, if pace is .Some(_) { WHITE } else { FAINT })
+        }
+    }
+    let muted = if pace is .Some(p) { !p.sound } else { false }
+    if tool_button(mut v, "sound", tool_place(.Sound, w).0, y, .Sound, if muted { AMBER } else { SOFT }, muted, if pace is .Some(p) { .Some(.PieceSound(!p.sound)) } else { .None }) { over = .Some(.Sound) }
+    if tool_button(mut v, "remove", tool_place(.Remove, w).0, y, .Bin, RED, false, if s.removable_piece() is .Some(_) { .Some(.Remove) } else { .None }) { over = .Some(.Remove) }
+    if tool_button(mut v, "shown", tool_place(.Cuts, w).0, y, .Eye, if s.cuts_shown { WHITE } else { SOFT }, false, if s.project.cuts.is_empty() { none } else { .Some(.ShowCuts) }) { over = .Some(.Cuts) }
+
+    let .Some(tool) = over else { return }
+    if !(s.grip is .None) || s.turning { return }
+    let words = s.tool_words(tool)
+    let (x, wide) = tool_place(tool, w)
+    let long = text_w(words, MONO, 12.0) + 22.0
+    let left = std.f32.clamp(x + wide / 2.0 - long / 2.0, MARGIN, w - MARGIN - long)
+    draw_plate(mut v, "tip", left, top - 20.0, long, words)
+}
+
+/// Words on a plate of their own, over whatever is there.
+fn draw_plate(mut v: ui.View<Msg>, key: str, x: f32, y: f32, wide: f32, words: str) {
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), blocks_input: false })
+    put(mut v, key, x, y, wide, 22.0) { v =>
+        v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", words, 12.0, WHITE) }
+    }
+}

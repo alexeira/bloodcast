@@ -237,6 +237,40 @@ test "an unpacked release with a link, a junction or something beside it is refu
     }
 }
 
+test "an update brings the speech helper to a copy that had none, and the next one replaces it" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let dir = scratch("helper")
+                defer remove_tree(dir)
+                for build in [11u64, 12] {
+                    if build == 11 {
+                        installation(dir, build)
+                    } else {
+                        remove_tree("$dir/.update-11")
+                        folder("$dir/.update-$build")
+                        folder("$dir/.update-$build/Bloodcast")
+                        folder("$dir/.update-$build/Bloodcast/assets")
+                        write("$dir/.update-$build/Bloodcast/Bloodcast.exe", "new")
+                        folder("$dir/.old-$build")
+                    }
+                    let fresh = "$dir/.update-$build/Bloodcast"
+                    write("$fresh/vcruntime140.dll", "new")
+                    write("$fresh/RELEASE.json", "{\"build\":$build}")
+                    write("$fresh/bloodcast-ears.exe", "ears $build")
+                    write("$fresh/bloodcast-ears-avx2.exe", "fast ears $build")
+                    let entries = try { staged_files("$dir/.update-$build", build)? } catch { bloodcast.Fault { .. } => [] }
+                    assert entries.contains("bloodcast-ears.exe") && entries.contains("bloodcast-ears-avx2.exe")
+                    let none: Vec<str> = []
+                    assert bloodcast.exchange(entries, none, ".old-$build", ".update-$build/Bloodcast", { step => on_disk(dir, step) }) == .Done
+                    assert read("$dir/bloodcast-ears.exe") == "ears $build" && read("$dir/bloodcast-ears-avx2.exe") == "fast ears $build"
+                }
+                assert read("$dir/.old-12/bloodcast-ears.exe") == "ears 11"
+            }
+        }
+    }
+}
+
 test "a copy without RELEASE.json or a feed, or told to skip, never goes looking" {
     if std.os.target() is .Windows {
         provide { std.Unsafe } {

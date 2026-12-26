@@ -1,0 +1,67 @@
+/// Stretches of a recording that the video plays faster or slower, in seconds of the recording. They know
+/// nothing of cuts and splits, so a stretch that is cut and brought back has the speed it had.
+namespace bloodcast
+
+/// A stretch played `rate` times as fast as it was recorded, and whether it is heard.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pace { pub start: f64, pub end: f64, pub rate: f64, pub sound: bool = true }
+
+pub const SLOWEST: f64 = 0.25
+pub const FASTEST: f64 = 16.0
+/// The most that recorded time may pass in one frame of the shutter, as a multiple: past it a fast piece smears.
+const MOST_BLUR: f64 = 4.0
+
+/// The paces as they count: on the grid of the cuts, in order, none empty or over another, none that changes
+/// nothing, and neighbors alike made one.
+pub fn tidy_paces(paces: Vec<Pace>) -> Vec<Pace> {
+    let sorted: Vec<Pace> = []
+    for p in paces {
+        let a = on_cut_grid(p.start)
+        let b = on_cut_grid(p.end)
+        sorted.push(Pace { start: std.num.min<f64>(a, b), end: std.num.max<f64>(a, b), rate: clamp(p.rate, SLOWEST, FASTEST), sound: p.sound })
+    }
+    sorted.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    let out: Vec<Pace> = []
+    for p in sorted {
+        let n = out.len()
+        let next = p
+        if n > 0 { next.start = std.num.max<f64>(next.start, out[n - 1].end) }
+        if next.end <= next.start || next.rate == 1.0 && next.sound { continue }
+        if n > 0 && next.start <= out[n - 1].end && out[n - 1].rate == next.rate && out[n - 1].sound == next.sound { out[n - 1].end = next.end } else { out.push(next) }
+    }
+    out
+}
+
+/// The pace of the recording's moment `t`, as tidy `paces` have it. Its ends mean nothing.
+pub fn pace_at(paces: Vec<Pace>, t: f64) -> Pace {
+    for p in paces {
+        if t >= p.start && t < p.end { return p }
+    }
+    Pace { start: t, end: t, rate: 1.0 }
+}
+
+/// `paces` with all from `start` to `end` at `rate`.
+pub fn set_pace(paces: Vec<Pace>, start: f64, end: f64, rate: f64, sound: bool) -> Vec<Pace> {
+    let a = on_cut_grid(start)
+    let b = on_cut_grid(end)
+    let out: Vec<Pace> = []
+    for p in tidy_paces(paces) {
+        if p.start < a { out.push(Pace { start: p.start, end: std.num.min<f64>(p.end, a), rate: p.rate, sound: p.sound }) }
+        if p.end > b { out.push(Pace { start: std.num.max<f64>(p.start, b), end: p.end, rate: p.rate, sound: p.sound }) }
+    }
+    out.push(Pace { start: a, end: b, rate, sound })
+    tidy_paces(out)
+}
+
+/// The time between two frames as motion blur sees it, where the video plays at `rate`: what passes of the
+/// recording from one to the next, within reason.
+pub fn blur_step(step: f64, rate: f64) -> f64 { step * std.num.min<f64>(rate, MOST_BLUR) }
+
+/// The rate `share` of the way along the dial, which runs by ratios, and where `rate` stands on it.
+pub fn dial_rate(share: f64) -> f64 {
+    let rate = SLOWEST * std.f64.exp(clamp(share, 0.0, 1.0) * std.f64.ln(FASTEST / SLOWEST))
+    let step = if rate < 2.0 { 0.05 } else if rate < 4.0 { 0.25 } else { 0.5 }
+    std.f64.round(rate / step) * step
+}
+
+pub fn dial_share(rate: f64) -> f64 { std.f64.ln(clamp(rate, SLOWEST, FASTEST) / SLOWEST) / std.f64.ln(FASTEST / SLOWEST) }

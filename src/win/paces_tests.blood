@@ -1,0 +1,117 @@
+namespace bloodcast.win
+
+test "a paced export is as long as its paces make it, and each stretch passes at its own" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-paced-export-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                still_recording(gpu, dir)?
+                let p = bloodcast.Project.blank()
+                p.take.w = 640
+                p.take.h = 360
+                p.take.duration = 10.0
+                p.to = 10.0
+                // One second, seven in 1.75, and two: the change at nine falls 3.75 s into the video.
+                p.paces = [bloodcast.Pace { start: 1.0, end: 8.0, rate: 4.0 }]
+                let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360, codec: .H264 }) { _ => true }?
+                assert made.frames == 285
+                let out = Reader.open_file(gpu, "$dir/out.mp4", 640, 360, 0.0)?
+                let at: Vec<u64> = []
+                while out.ahead is .Some(shot) {
+                    at.push(std.f64.round(shot.t * 60.0).to_u64())
+                    release(shot.sample)
+                    out.ahead = out.pull()?
+                }
+                out.close()
+                close_gpu(gpu)
+                assert at.contains(225)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}
+
+test "a faster stretch is mixed at its pitch from its first frame, and a muted one not at all" {
+    // Needs Media Foundation, so it says something only on Windows. Nothing is played.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let _ = Dx.initialize_runtime(1)
+                assert Mf.startup(0x0002_0070, 0) >= 0
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-paced-mix-test"
+                std.sys.Fs.make_dir_all(dir)?
+                // Five seconds: silence, two of a square wave of 1 kHz, a second of silence, and the wave again.
+                let frames: u64 = 5 * 48_000
+                let data = Kernel.calloc(frames, 8)
+                let wave = std.ffi.MutPtr.from_raw<f32>(data)
+                for n in 0..frames {
+                    let second = n / 48_000
+                    let v: f32 = if second == 0 || second == 3 { 0.0 } else if n % 48 < 24 { 0.5 } else { -0.5 }
+                    wave.write_at(n * 2, v)
+                    wave.write_at(n * 2 + 1, v)
+                }
+                let path = "$dir/${bloodcast.SOUND_FILE}"
+                let file = Aac.open(path, 2)?
+                for i in 0..500u64 { file.write(data + i * 480 * 8, 480)? }
+                assert file.finish(path)
+                Kernel.free(data)
+                let kept = bloodcast.kept_pieces(0.0, 5.0, [], [
+                    bloodcast.Pace { start: 1.0, end: 3.0, rate: 2.0 }, bloodcast.Pace { start: 3.0, end: 4.0, rate: 0.5 }
+                    bloodcast.Pace { start: 4.0, end: 5.0, rate: 1.0, sound: false }
+                ])
+                let mixer = Mixer.open(dir, [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }], kept)?
+                let heard: Vec<f64> = []
+                while heard.len() < 5 * 48_000 {
+                    let block = std.ffi.MutPtr.from_raw<f32>(mixer.next()?)
+                    for i in 0..BLOCK { heard.push(block.read_at(i * 2).to_f64()) }
+                }
+                mixer.close()
+                let first: u64 = 0
+                while first < heard.len() && std.f64.abs(heard[first]) < 0.2 { first += 1 }
+                let rises: u64 = 0
+                for i in 50_400..86_400u64 { if heard[i - 1] < 0.0 && heard[i] >= 0.0 { rises += 1 } }
+                dbg("onset $first, rises $rises in 0.75 s")
+                assert first + 480 > 48_000 && first < 48_480
+                assert rises > 740 && rises < 760
+                for i in 98_400..5 * 48_000u64 { assert std.f64.abs(heard[i]) < 0.05 }
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}
+
+test "the player plays each stretch at its rate, and says which" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows. No track: nothing sounds.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-paced-player-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                still_recording(gpu, dir)?
+                // Half a second, eight of them in one, one in two, and half a second.
+                let p = Player.open(gpu, dir, 640, 360, 10.0, [], [bloodcast.Pace { start: 0.5, end: 8.5, rate: 8.0 }, bloodcast.Pace { start: 8.5, end: 9.5, rate: 0.5 }])
+                pump_until(mut p, 3.0) { _ => true }
+                p.seek(4.0)
+                pump_until(mut p, 3.0) { _ => true }
+                assert p.time() == 4.0 && p.rate() == 8.0
+                p.seek(0.0)
+                pump_until(mut p, 3.0) { _ => true }
+                let began = now_ns()
+                p.set_playing(true)
+                pump_until(mut p, 6.0) { t => t >= 9.0 }
+                let took = seconds_since(began)
+                p.set_playing(false)
+                // 2.5 s of video.
+                dbg("paced player took $took s")
+                assert p.time() >= 9.0 && took > 2.0 && took < 3.5
+                p.close()
+                close_gpu(gpu)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

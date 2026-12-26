@@ -32,6 +32,8 @@ pub enum Screen { Home, Counting, Recording, Edit }
 pub enum Knob {
     Padding, Radius, Shadow, Cursor, Blur, Depth, CameraSize, CameraRound, CameraShadow, CameraInZoom
     TextSize, TextShadow, TextOpacity, TextWrap, BoxOpacity, BoxRound, BoxPadding
+    CaptionSize, CaptionShadow
+    CameraSpeed, Smoothing
 }
 
 @derive(Copy, Eq, Show)
@@ -108,6 +110,8 @@ pub enum Msg {
     Backdrop(u64)
     Canvas(Shape)
     Splash
+    /// A named feel of the camera: how quick it is, and whether its zooms start softly.
+    Motion { speed: f64, soft: bool }
     AddZoom
     CutZoom
     Split
@@ -115,6 +119,11 @@ pub enum Msg {
     Tool
     /// Shows the removed stretches in place, or folds the timeline over them again.
     ShowCuts
+    /// Plays the selected piece this many times as fast as it was recorded.
+    Speed(f64)
+    /// The same from the dial, `share` of the way along it.
+    SpeedDial(f32)
+    PieceSound(bool)
     /// Removes what is selected, a piece or a zoom.
     Remove
     Deselect
@@ -144,6 +153,7 @@ pub enum Msg {
     StartHere
     EndHere
     More
+    Captions(CaptionMsg)
     Undo
     Redo
     /// A drag on a dial ended.
@@ -157,6 +167,8 @@ pub enum Msg {
     Update
     News
     Tick
+    /// A press on a control with nothing to do for now.
+    Nothing
 }
 
 pub struct Cast { pub name: str, pub dir: str }
@@ -267,6 +279,10 @@ pub struct State {
     pub turning: bool = false
     /// The texts' selection, field and hands.
     pub desk: TextDesk = TextDesk {}
+    /// The captions' panel, and the speech models on this computer.
+    pub caps: CaptionDesk = CaptionDesk {}
+    /// One, made as the app starts or as a recording is first opened.
+    pub models: Vec<Models> = []
     pub history: History = History {}
     pub hover: Option<f64> = .None
     pub grip: Grip = .None
@@ -294,6 +310,15 @@ pub struct State {
     pub update: Updates = Updates {}
     /// When the welcome began, on the app's clock.
     pub welcome: Option<f64> = .None
+    /// The paces the player plays.
+    pub paced: Vec<Pace> = []
+    pub held_cut: Option<HeldCut> = .None
+    pub held_pin: Option<HeldPin> = .None
+    /// The preview's moment while playing.
+    pub clock: Clock = Clock {}
+    pub drawn: Drawn = Drawn {}
+    /// When the artery was last drawn, on the app's clock.
+    pub vein_at: f64 = 0.0
 }
 
 /// The source under the pointer, and where it is.
@@ -304,6 +329,7 @@ pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fa
     let painter = Painter.new()?
     let settings = Settings.load(settings_file())
     let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: settings_file() }
+    s.ready_models()
     s.check_folder()
     s.allowed = screen_allowed()
     s.screens = screens()

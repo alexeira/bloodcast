@@ -28,7 +28,7 @@ priv fn still_recording(dir: str) needs { Mac, Gpu, Cinema, std.Unsafe, objc.Blo
 }
 
 test "an export with cuts is as long as what is kept, and draws the first frame after each join" {
-    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
         let dir = std.r#test.TempDir.with_prefix("bloodcast-cut-export")?.keep()
         still_recording(dir)?
         let p = bloodcast.Project.blank()
@@ -53,8 +53,33 @@ test "an export with cuts is as long as what is kept, and draws the first frame 
     }
 }
 
+test "an export with paces is as long as they make it, and each stretch passes at its own" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-paced-export")?.keep()
+        still_recording(dir)?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        // One second, seven in 1.75, and two: the change at nine falls 3.75 s into the video.
+        p.paces = [bloodcast.Pace { start: 1.0, end: 8.0, rate: 4.0 }]
+        let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360 }) { _ => true }?
+        assert made.frames == 285
+        let out = Reader.of("$dir/out.mp4", "nothing was written", 0.0, 6.0)?
+        let at: Vec<u64> = []
+        while out.ahead is .Some(shot) {
+            at.push(std.f64.round(shot.t * 60.0).to_u64())
+            Mac.release(shot.sample)
+            out.ahead = out.pull()
+        }
+        out.close()
+        assert at.contains(225)
+    }
+}
+
 test "the writer hears that the sound is over with its last sample, not after the last frame" {
-    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
         let dir = std.r#test.TempDir.with_prefix("bloodcast-sound-end")?.keep()
         let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
         let data = Mac.calloc(PIECE * 2, 4)
@@ -78,5 +103,50 @@ test "the writer hears that the sound is over with its last sample, not after th
         mix.finish(writer)?
         finish(writer)?
         mix.close()
+    }
+}
+
+test "an export at 120 draws the moving camera between the recording's frames, and its sound ends with it" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-120-export")?.keep()
+        still_recording(dir)?
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        // Three seconds, loud all along.
+        for i in 0..300u64 {
+            fill(data, true)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 2.0
+        p.zooms = [bloodcast.Zoom { start: 0.25, end: 1.5, scale: 2.0, manual: true, x: 0.8, y: 0.3 }]
+        p.tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+        let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360, fps: 120 }) { _ => true }?
+        assert made.frames == 240
+        let out = Reader.of("$dir/out.mp4", "nothing was written", 0.0, 2.0)?
+        let at: Vec<u64> = []
+        while out.ahead is .Some(shot) {
+            at.push(std.f64.round(shot.t * 120.0).to_u64())
+            Mac.release(shot.sample)
+            out.ahead = out.pull()
+        }
+        out.close()
+        // While the zoom moves, every one of the 120 is its own picture.
+        for i in 36..66u64 { assert at.contains(i) }
+        let total = 3 * RATE
+        let voice = Voice.open(dir, bloodcast.Track { kind: .SystemAudio, file: "out.mp4" }, bloodcast.SoundSlot { last: total.to_i64() })? ?? fail bloodcast.Fault { why: "no sound" }
+        let read = Mac.calloc(total * 2, 4)
+        voice.add(read, 0, total)
+        let samples = std.ffi.MutPtr.from_raw<f32>(read)
+        let last: u64 = 0
+        for i in 0..total { if samples.read_at(i * 2) > 0.2 || samples.read_at(i * 2) < -0.2 { last = i } }
+        assert last + 2_400 > 2 * RATE && last < 2 * RATE + 2_400
+        Mac.free(read)
+        voice.close()
     }
 }

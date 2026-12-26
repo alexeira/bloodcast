@@ -1,0 +1,39 @@
+namespace bloodcast.mac
+
+fn big_number(at: u64, length: u64) -> u64 needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    let n: u64 = 0
+    for i in 0..length { n = (n << 8) | p.read_at(i).to_u64() }
+    n
+}
+
+/// Adds `full_rate_box` to the movie at `path`, and says whether it did. Only its end is written.
+pub fn declare_full_rate(path: str) -> bool needs { Mac, Depot, std.Unsafe } {
+    let file = open_file(path, c"r+b")
+    if file == 0 { return false }
+    defer { let _ = Depot.file_close(file) }
+    if Depot.file_seek(file, 0, 2) != 0 { return false }
+    let size = Depot.file_position(file).to_u64()
+    let head = Mac.calloc(1, 256)
+    defer Mac.free(head)
+    let at: u64 = 0
+    while at + 16 <= size {
+        if Depot.file_seek(file, at.to_i64(), 0) != 0 || Depot.file_read(head, 1, 16, file) != 16 { return false }
+        let short = big_number(head, 4)
+        let length = if short == 1 { big_number(head + 8, 8) } else { short }
+        let index: u64 = 0x6D6F6F76
+        if big_number(head + 4, 4) == index {
+            if short == 1 || at + length != size { return false }
+            let mark = bloodcast.full_rate_box()
+            let out = std.ffi.MutPtr.from_raw<u8>(head)
+            for i in 0..mark.len() { out.write_at(i, mark[i]) }
+            if Depot.file_seek(file, 0, 2) != 0 || Depot.file_write(head, 1, mark.len(), file) != mark.len() { return false }
+            let grown = length + mark.len()
+            for i in 0..4u64 { out.write_at(i, ((grown >> (24 - i * 8)) & 255).to_u8()) }
+            return Depot.file_seek(file, at.to_i64(), 0) == 0 && Depot.file_write(head, 1, 4, file) == 4 && Depot.file_flush(file) == 0
+        }
+        if length < 8 { return false }
+        at += length
+    }
+    false
+}

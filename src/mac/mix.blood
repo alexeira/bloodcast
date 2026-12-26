@@ -15,6 +15,8 @@ pub extern service Mixer {
     @objc("composition") fn composition(c: Class) -> Obj
     @objc("addMutableTrackWithMediaType:preferredTrackID:") fn add_lane(c: Obj, media: Obj, id: i32) -> Obj
     @objc("insertTimeRange:ofTrack:atTime:error:") fn insert(lane: Obj, move range: CMTimeRange, track: Obj, move at: CMTime, mut err: u64) -> bool
+    @objc("scaleTimeRange:toDuration:") fn scale(lane: Obj, move range: CMTimeRange, move long: CMTime)
+    @objc("setAudioTimePitchAlgorithm:") fn keep_pitch(target: Obj, algorithm: Obj)
     @objc("timeRange") fn time_range(track: Obj) -> CMTimeRange
     @objc("playerItemWithAsset:") fn item_of(c: Class, asset: Obj) -> Obj
     @objc_class("AVMutableAudioMix") fn AVMutableAudioMix() -> Class
@@ -56,13 +58,24 @@ struct Voice {
     priv at: i64 = 0
     priv len: u64 = 0
     priv ended: bool = false
+    /// For a slot at another rate: what makes its sound, from a source counted from the slot's start.
+    priv stretch: Vec<bloodcast.Stretch> = []
 }
 
 /// Opens `track` for one piece of the video, or `.None` when it is not heard in it. `slot` ends where the video does.
 fn Voice.open(dir: str, track: bloodcast.Track, slot: bloodcast.SoundSlot) -> Option<Voice> needs { Mac, Cinema, Mixer, std.Unsafe } fails { bloodcast.Fault } {
+    if !slot.sound { return .None }
+    // What is added to a frame of the track to place it: in the mix, or at another rate from the slot's start.
     let shift = slot.first + track.shift(slot.from)
     let start = std.num.max<i64>(0, slot.first - shift)
     let length = slot.last - shift - start
+    let stretch: Vec<bloodcast.Stretch> = []
+    if slot.rate != 1.0 {
+        stretch.push(bloodcast.Stretch.new(slot.rate, 0, std.f64.round((slot.last - slot.first).to_f64() * slot.rate).to_i64()))
+        shift = track.shift(slot.from)
+        start = std.num.max<i64>(0, -shift)
+        length = stretch[0].wants(slot.last - slot.first) - shift - start
+    }
     if length <= 0 { return .None }
     let unreadable = "could not read ${track.file}"
     let asset = Cinema.asset(Cinema.AVURLAsset(), file_url("$dir/${track.file}"), .None)
@@ -83,7 +96,7 @@ fn Voice.open(dir: str, track: bloodcast.Track, slot: bloodcast.SoundSlot) -> Op
     Cinema.reader_add(reader, output)
     Cinema.reader_range(reader, CMTimeRange { start: samples(start.to_u64()), duration: samples(length.to_u64()) })
     if !Cinema.reader_start(reader) { fail fault(unreadable, Mac.error(reader)) }
-    .Some(Voice { reader, output, gain: std.num.max<f64>(0.0, track.gain), shift, slot })
+    .Some(Voice { reader, output, gain: std.num.max<f64>(0.0, track.gain), shift, slot, stretch: move stretch })
 }
 
 /// Decodes the next buffer, or notes that there is none.
@@ -106,6 +119,7 @@ fn Voice.pull(mut v: Voice) needs { Mac, Cinema, Audio, std.Unsafe } {
 
 /// Adds what this track has between `from` and `frames` later to the stereo block at `out`. Time only moves forward.
 fn Voice.add(mut v: Voice, out: u64, from: i64, frames: u64) needs { Mac, Cinema, Audio, std.Unsafe } {
+    if !v.stretch.is_empty() { return v.add_stretched(out, from, frames) }
     let to = std.ffi.MutPtr.from_raw<f32>(out)
     let until = from + frames.to_i64()
     loop {
@@ -132,6 +146,27 @@ fn Voice.add(mut v: Voice, out: u64, from: i64, frames: u64) needs { Mac, Cinema
         }
         if end > until { return }
         v.len = 0
+    }
+}
+
+/// `add` for a slot at another rate: the track is heard by the stretcher, which gives the slot's frames.
+fn Voice.add_stretched(mut v: Voice, out: u64, from: i64, frames: u64) needs { Mac, Cinema, Audio, std.Unsafe } {
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    let lo = std.num.max<i64>(from, v.slot.first)
+    let hi = std.num.min<i64>(from + frames.to_i64(), v.slot.last)
+    for at in lo..hi {
+        let wants = v.stretch[0].wants(at - v.slot.first)
+        while v.stretch[0].heard() < wants && !v.ended {
+            v.pull()
+            if v.len == 0 { continue }
+            let data = std.ffi.MutPtr.from_raw<f32>(v.data)
+            for i in 0..v.len { v.stretch[0].hear(v.at + i.to_i64(), data.read_at(i * 2), data.read_at(i * 2 + 1)) }
+        }
+        let (left, right) = v.stretch[0].frame(at - v.slot.first)
+        let gain = v.gain * v.slot.gain(at)
+        let into = (at - from).to_u64() * 2
+        to.write_at(into, to.read_at(into) + (left.to_f64() * gain).to_f32())
+        to.write_at(into + 1, to.read_at(into + 1) + (right.to_f64() * gain).to_f32())
     }
 }
 
@@ -240,9 +275,13 @@ pub fn Mix.feed(mut m: Mix, until: u64) needs { Mac, Cinema, Audio, Mixer, std.U
 /// Writes the sound that is left, after the last frame.
 pub fn Mix.finish(mut m: Mix, writer: Obj) needs { Mac, Cinema, Audio, Mixer, std.Unsafe } fails { bloodcast.Fault } {
     if m.input == NONE { return }
+    let since = now_ns()
     while !m.ended {
         if Mac.status(writer) != 1 { fail fault("the encoder stopped", Mac.error(writer)) }
+        if now_ns() - since > LONGEST_WAIT_NS { fail bloodcast.Fault { why: "the encoder stopped answering. render it again" } }
+        let before = m.done
         m.feed(m.total)?
+        if m.done != before { since = now_ns() }
         let _ = Mac.usleep(150)
     }
 }
@@ -267,7 +306,17 @@ pub fn saved_sounds(dir: str) -> Vec<bloodcast.Track> needs { Mac, Mixer } {
     [t.clone() for t in saved_project(dir).tracks if !(t.kind is .Camera)]
 }
 
-/// The kept pieces of the movie in `dir`, with `sounds` beside them, and the lane each sound plays in.
+/// Puts `from..to` of `source` in `lane` at `at` seconds of the video, played `rate` times as fast.
+fn lay_in(lane: Obj, source: Obj, from: f64, to: f64, at: f64, rate: f64) needs { Mac, Mixer } {
+    let err: u64 = 0
+    let range = span(from, to)
+    let long = range.duration
+    if !Mixer.insert(lane, range, source, moment(at), mut err) || rate == 1.0 { return }
+    Mixer.scale(lane, CMTimeRange { start: moment(at), duration: long }, span(at, at + (to - from) / rate).duration)
+}
+
+/// The kept pieces of the movie in `dir`, each at its pace, with `sounds` beside them, and the lane each sound
+/// plays in.
 pub fn composed(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) -> (Obj, Vec<Obj>) needs { Mac, Cinema, Mixer, std.Unsafe } {
     let whole = Mixer.composition(Mixer.AVMutableComposition())
     let lanes: Vec<Obj> = []
@@ -283,7 +332,7 @@ pub fn composed(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) ->
     } else {
         for piece in kept.pieces {
             let end = std.num.min<f64>(piece.to, length)
-            if end > piece.from { let _ = Mixer.insert(screen, span(piece.from, end), picture, moment(piece.at), mut err) }
+            if end > piece.from { lay_in(screen, picture, piece.from, end, piece.at, piece.rate) }
         }
     }
     for t in sounds {
@@ -297,7 +346,7 @@ pub fn composed(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) ->
             let end = if piece.to >= kept.to { length } else { std.num.min<f64>(piece.to, length) }
             let from = std.num.max<f64>(piece.from, t.offset)
             let to = std.num.min<f64>(end, t.offset + lasts)
-            if to > from { let _ = Mixer.insert(lane, span(from - t.offset, to - t.offset), source, moment(piece.at + (from - piece.from)), mut err) }
+            if to > from && piece.sound { lay_in(lane, source, from - t.offset, to - t.offset, piece.at + (from - piece.from) / piece.rate, piece.rate) }
         }
     }
     (whole, lanes)
@@ -317,8 +366,8 @@ pub fn set_volumes(item: Obj, lanes: Vec<Obj>, files: Vec<str>, sounds: Vec<bloo
                 let before = kept.pieces[k - 1]
                 let after = kept.pieces[k]
                 // Ramps may not overlap, so a short piece gives each of its joins half of itself at most.
-                let out = std.num.min<f64>(JOIN_SECONDS, (before.to - before.from) / 2.0)
-                let back = std.num.min<f64>(JOIN_SECONDS, (after.to - after.from) / 2.0)
+                let out = std.num.min<f64>(JOIN_SECONDS, before.lasts() / 2.0)
+                let back = std.num.min<f64>(JOIN_SECONDS, after.lasts() / 2.0)
                 Mixer.ramp(params, gain, 0.0, span(after.at - out, after.at))
                 Mixer.ramp(params, 0.0, gain, span(after.at, after.at + back))
             }

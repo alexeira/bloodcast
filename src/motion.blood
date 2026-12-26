@@ -26,6 +26,101 @@ pub struct Feel {
     pub zoom_rate: f64 = 6.0
     pub pan_rate: f64 = 6.5
     pub cursor_rate: f64 = 24.0
+    /// A zoom gathers speed from rest instead of starting at its hardest, and arrives at about the same time.
+    pub soft_start: bool = false
+}
+
+/// The bounds of the speed and smoothing a project may ask for.
+pub const SLOWEST_CAMERA: f64 = 0.4
+pub const QUICKEST: f64 = 2.5
+pub const MOST_SMOOTHING: f64 = 3.0
+/// A soft start is two filters in a row, which need this much more rate to arrive with the spring alone.
+const SOFT_START_RATE: f64 = 1.4
+
+/// The camera `speed` times as quick as `Feel {}`, with the pointer smoothed `smoothing` times as much.
+pub fn Feel.of(speed: f64, smoothing: f64, soft_start: bool) -> Feel {
+    let k = clamp(speed, SLOWEST_CAMERA, QUICKEST)
+    let base = Feel {}
+    Feel { zoom_rate: base.zoom_rate * k, pan_rate: base.pan_rate * k, cursor_rate: base.cursor_rate / clamp(smoothing, 1.0 / MOST_SMOOTHING, MOST_SMOOTHING), soft_start }
+}
+
+/// How many gaps between pictures tell how long a refresh of the screen lasts.
+const GAPS: u64 = 32
+/// The share of its distance to the player that the preview's clock closes with each picture.
+const LEAN: f64 = 0.05
+/// A player this far from where the clock expects it has been moved, in seconds.
+const MOVED: f64 = 0.25
+
+/// The moment the preview shows while playing. The player is read when a picture is made, never quite when the
+/// screen shows it, so this moves by whole refreshes and only leans toward the player. It is never more than a
+/// refresh from it, and so from the sound.
+@derive(Copy)
+pub struct Clock {
+    /// The moment last shown, or `-1` before the first reading.
+    shown: f64 = -1.0
+    /// How far the last reading moved it.
+    pub step: f64 = 0.0
+    /// Seconds a refresh lasts, or `0` while too few pictures have been seen to tell.
+    pub period: f64 = 0.0
+    read_at: f64 = 0.0
+    gaps: [f64; 32] = [0.0; 32]
+    count: u64 = 0
+}
+
+/// The next reading is taken as it is. The length of a refresh is kept: it is the screen's.
+pub fn Clock.restart(mut c: Clock) {
+    c.shown = -1.0
+    c.step = 0.0
+}
+
+fn Clock.note(mut c: Clock, gap: f64) {
+    // Two readings in one turn, or a pause, say nothing of the screen.
+    if gap < 0.002 || gap > 0.1 { return }
+    c.gaps[c.count % GAPS] = gap
+    c.count += 1
+    let n = std.num.min<u64>(c.count, GAPS)
+    if n < 8 { return }
+    let sorted = c.gaps
+    for i in 1..n {
+        let j = i
+        while j > 0 && sorted[j - 1] > sorted[j] {
+            let held = sorted[j]
+            sorted[j] = sorted[j - 1]
+            sorted[j - 1] = held
+            j -= 1
+        }
+    }
+    // Longer gaps are pictures that missed a refresh, so one refresh is among the short ones. All the time
+    // over all the refreshes in it then measures one finely, however unevenly the pictures were made.
+    let short = sorted[n * 3 / 10]
+    let long = 0.0
+    let refreshes = 0.0
+    for i in 0..n {
+        long += sorted[i]
+        refreshes += std.f64.round(sorted[i] / short)
+    }
+    c.period = long / refreshes
+}
+
+/// What to show at `now`, both in seconds, when the player says it is at `player` and runs `rate` times as fast
+/// as the wall clock. It never goes back unless the player is moved.
+pub fn Clock.read(mut c: Clock, now: f64, player: f64, rate: f64 = 1.0) -> f64 {
+    let gap = now - c.read_at
+    c.read_at = now
+    if c.shown < 0.0 || player < c.shown - MOVED {
+        c.shown = player
+        c.step = 0.0
+        return player
+    }
+    c.note(gap)
+    let refreshes = if c.period > 0.0 { std.f64.round(gap / c.period) } else { 0.0 }
+    let guess = c.shown + (if refreshes >= 1.0 { refreshes * c.period } else { gap }) * rate
+    let room = c.period * rate
+    let next = if std.f64.abs(player - guess) > MOVED { player } else { clamp(guess + (player - guess) * LEAN, player - room, player + room) }
+    next = std.num.max<f64>(next, c.shown)
+    c.step = next - c.shown
+    c.shown = next
+    next
 }
 
 @derive(Copy, Eq, Show)
@@ -171,6 +266,7 @@ pub fn bake(duration: f64, samples: Vec<Sample>, clicks: Vec<Sample>, zooms: Vec
     let sx = Spring { x: x0 }
     let sy = Spring { x: y0 }
     let depth = Spring { x: 0.0 }
+    let eased = 0.0
     let center: (f64, f64) = (0.5, 0.5)
     let focus: (f64, f64) = (0.5, 0.5)
     let path: Vec<(f64, f64)> = Vec.with_capacity(count)
@@ -235,7 +331,16 @@ pub fn bake(duration: f64, samples: Vec<Sample>, clicks: Vec<Sample>, zooms: Vec
         path.push(focus)
         open = now
         // Springing the logarithm makes zooming in and out feel equally fast.
-        if i > 0 { depth.step(std.f64.ln(target), feel.zoom_rate, dt) }
+        if i > 0 {
+            let goal = std.f64.ln(target)
+            if feel.soft_start {
+                let rate = feel.zoom_rate * SOFT_START_RATE
+                eased += (goal - eased) * (1.0 - std.f64.exp(-rate * dt))
+                depth.step(eased, rate, dt)
+            } else {
+                depth.step(goal, feel.zoom_rate, dt)
+            }
+        }
         pose.zoom = std.num.max<f64>(1.0, std.f64.exp(depth.x))
         out.push(pose)
     }

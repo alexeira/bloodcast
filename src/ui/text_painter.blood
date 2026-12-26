@@ -7,7 +7,9 @@ namespace bloodcast
 /// is written, or it would vanish on being let go of.
 pub fn State.text_scene(s: State) -> TextScene {
     let t = s.moment().t
-    let scene = s.project.texts_at(s.shown_poses(), t)
+    // Borrowed, not `shown_poses`: this is asked for with every picture, and a long recording has many poses.
+    let resting: Vec<Pose> = []
+    let scene = s.project.texts_at(if s.aiming() is .Some(_) { resting } else { s.poses }, t)
     if s.player.playing() { return scene }
     for i in 0..scene.shown.len() {
         if s.desk.picked == .Some(scene.shown[i].index) || t - scene.shown[i].text.start < 1.0 / 60.0 {
@@ -20,6 +22,7 @@ pub fn State.text_scene(s: State) -> TextScene {
 /// Measures where the texts on screen are on the preview, in its points, the topmost last. Everything that
 /// asks reads `desk.places`: drawing the interface cannot measure.
 pub fn State.measure_texts(mut s: State) needs { Native } {
+    s.measure_caption()
     if s.screen != .Edit || s.project.texts.is_empty() { s.desk.places = []; return }
     let (w, h) = s.preview_points()
     let poses = s.shown_poses()
@@ -29,5 +32,17 @@ pub fn State.measure_texts(mut s: State) needs { Native } {
             s.desk.places = []
             s.notice = why.clone()
         }
+    }
+}
+
+/// Measures where the caption is on the preview, and turns its list to the playhead: both change when what is
+/// on screen does.
+pub fn State.measure_caption(mut s: State) needs { Native } {
+    s.caps.place = .None
+    if s.screen != .Edit || !s.has_captions() { return }
+    s.follow_captions()
+    let (w, h) = s.preview_points()
+    try { s.caps.place = s.painter.caption_place(s.project, s.shown_poses(), s.moment().t, w, h)? } catch {
+        Fault { why } => { s.notice = why.clone() }
     }
 }

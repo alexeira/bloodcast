@@ -1,0 +1,83 @@
+namespace bloodcast
+
+/// A sine of 440 Hz at half of full, silent before frame `from`.
+priv fn sine(at: i64, from: i64 = 0) -> f32 {
+    if at < from { return 0.0 }
+    (0.5 * std.f64.sin((at - from).to_f64() * 2.0 * 3.14159265358979 * 440.0 / 48000.0)).to_f32()
+}
+
+/// `long` frames of that tone at `rate`.
+priv fn stretched(rate: f64, long: i64, from: i64 = 0, start: i64 = 0) -> Vec<f32> {
+    let s = Stretch.new(rate, start)
+    let out: Vec<f32> = []
+    let heard = s.needs_from()
+    for at in start..long {
+        while s.heard() < s.wants(at) {
+            s.hear(heard, sine(heard, from), sine(heard, from))
+            heard += 1
+        }
+        let (left, right) = s.frame(at)
+        assert left == right
+        out.push(left)
+    }
+    out
+}
+
+/// Times a second the sound rises through zero between `from` and `to` seconds.
+priv fn pitch(sound: Vec<f32>, from: u64, to: u64) -> f64 {
+    let rises: u64 = 0
+    for i in from * 48000 + 1..to * 48000 { if sound[i - 1] < 0.0 && sound[i] >= 0.0 { rises += 1 } }
+    rises.to_f64() / (to - from).to_f64()
+}
+
+/// The largest step from one frame to the next: a click is a jump.
+priv fn steepest(sound: Vec<f32>) -> f64 {
+    let most = 0.0
+    for i in 1..sound.len() { most = std.num.max<f64>(most, std.f64.abs((sound[i] - sound[i - 1]).to_f64())) }
+    most
+}
+
+test "faster and slower keep the pitch, with no click at any step" {
+    // The tone itself steps by this much at most.
+    let smooth = 0.5 * 2.0 * 3.14159265358979 * 440.0 / 48000.0
+    for rate in [0.25f64, 0.5, 1.5, 2.0, 4.0] {
+        let sound = stretched(rate, 3 * 48000)
+        assert sound.len() == 3 * 48000
+        let heard = pitch(sound, 1, 3)
+        assert std.f64.abs(heard - 440.0) <= 2.0
+        assert steepest(sound) < smooth * 1.2
+    }
+}
+
+test "at its own rate the sound is the source, frame for frame" {
+    let sound = stretched(1.0, 48000)
+    for i in 0..48000u64 { assert std.f64.abs((sound[i] - sine(i.to_i64())).to_f64()) < 0.000001 }
+}
+
+test "a tone starts where the rate puts it: on its frame at the start, and close in the middle" {
+    for rate in [0.5f64, 2.0, 8.0] {
+        // At the start of the source it is exact.
+        let first = stretched(rate, 2000)
+        for i in 0..700u64 { assert first[i] == sine(i.to_i64()) }
+        // One second in, within half a window and the search, both seen from the output.
+        let sound = stretched(rate, (2.0 / rate * 48000.0).to_u64().to_i64(), 48000)
+        let at: u64 = 0
+        while at < sound.len() && std.f64.abs(sound[at].to_f64()) < 0.05 { at += 1 }
+        let want = 48000.0 / rate
+        assert std.f64.abs(at.to_f64() - want) <= 768.0 * std.f64.abs(1.0 - 1.0 / rate) + 480.0 / rate + 20.0
+    }
+}
+
+test "a stretcher started midway gives the frames from there" {
+    let sound = stretched(2.0, 96000, 0, 48000)
+    assert sound.len() == 48000 && std.f64.abs(pitch(sound, 0, 1) - 440.0) <= 2.0
+}
+
+test "over ten minutes nothing drifts: each step is counted from the start" {
+    for rate in [0.3f64, 0.5, 1.7, 2.0, 16.0] {
+        let s = Stretch.new(rate)
+        // 600 s of output is 37500 steps exactly.
+        let want = std.f64.round(37500.0 * 768.0 * rate + 768.0 * (rate - 1.0)).to_i64()
+        assert s.wants(600 * 48000) == want + 480 + 2 * 768
+    }
+}

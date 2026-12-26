@@ -11,13 +11,20 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Split => s.split()
         .Tool => s.toggle_tool()
         .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.dirty = true }
-        .Remove => s.remove_selected()
+        .Speed(rate) => { s.set_speed(rate); s.save() }
+        .SpeedDial(share) => {
+            s.set_speed(dial_rate(share.to_f64()))
+            s.stale = true
+            s.touched = s.time
+        }
+        .PieceSound(on) => { s.set_piece_sound(on); s.save() }
+        .Remove => if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() }
         .Deselect => s.let_go_text()
         .Screened => if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() }
         .Undo => { s.forgive(); s.undo() }
         .Redo => { s.forgive(); s.redo() }
         .LetGo => s.save()
-        .Tick => {}
+        .Tick | .Nothing => {}
         .Size(info) => { s.win = info; s.dirty = true }
         .Choose(kind) => {
             s.menu = .Shut
@@ -42,7 +49,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .MenuLeft { sub } => s.pane.news.push(PointerNews { sub, at: .None })
         .MenuKey(key) => if s.menu_key(key) is .Some(chosen) { cmds.send(chosen) }
         .Bubble { touch, x, y } => s.touch_bubble(touch, x, y)
-        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) { s.touch_picture(touch, x, y) }
+        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) && !s.touch_caption(touch, x, y) { s.touch_picture(touch, x, y) }
         .PictureTwice { x, y } => s.press_twice(x, y, mut cmds)
         .Carry { touch, x, y, grip, twice } => s.touch_bar(touch, x, y, grip, twice)
         .Arrow { dx, dy, big } => if s.framing.held { s.arrow_picture(dx, dy, big) } else { s.arrow_text(dx, dy, big) }
@@ -74,6 +81,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Quit => {
             if s.job is .Some(j) { j.cancel() }
+            s.stop_writing()
             cmds.quit()
         }
         .Play => s.toggle_play()
@@ -96,6 +104,12 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Backdrop(i) => { s.project.look.background = i; s.dirty = true; s.save() }
         .Canvas(shape) => { s.project.look.shape = shape; s.rebake(); s.save() }
         .Splash => { s.project.look.splash = !s.project.look.splash; s.dirty = true; s.save() }
+        .Motion { speed, soft } => {
+            s.project.look.camera_speed = speed
+            s.project.look.soft_start = soft
+            s.rebake()
+            s.save()
+        }
         .AddZoom => { s.add_zoom(s.head); s.save() }
         .CutZoom => { s.cut_zoom(); s.save() }
         .Short(n) => s.render.short = n
@@ -110,10 +124,11 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
         .AddText | .PickText(_) | .DeleteText | .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => s.on_text(msg, mut cmds)
         .Font(_) | .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
+        .Captions(m) => s.on_captions(m)
     }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
-        .Turn { .. } => s.turning = true
+        .Turn { .. } | .SpeedDial(_) => s.turning = true
         .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) => {}
         _ => s.turning = false
     }
@@ -129,9 +144,9 @@ fn Msg.leaves_piece(m: Msg) -> bool {
     match m {
         .Picture { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
-        .Deselect | .Screened | .Panel(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .AddZoom | .CutZoom => true
+        .Deselect | .Screened | .Panel(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .Motion { .. } | .AddZoom | .CutZoom => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
-        .AddText | .PickText(_) => true
+        .AddText | .PickText(_) | .Captions(_) => true
         .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
         _ => false
     }

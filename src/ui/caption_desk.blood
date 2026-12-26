@@ -1,0 +1,544 @@
+/// Captions in the editor: the model and language chosen, the writing under way, the phrase that is selected
+/// and every change made to the captions.
+namespace bloodcast
+
+/// The colours offered for the words, the word being said and the box.
+pub const CAPTION_SWATCHES: [u32; 6] = [0xffffff, 0xffd60a, 0xe8a33d, 0xdc1f3a, 0xf4475f, 0x0a0a0a]
+pub const LANGUAGE_CODES: [str; 12] = ["auto", "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "zh"]
+pub const LANGUAGE_WORDS: [str; 12] = ["AUTO", "ENGLISH", "SPANISH", "FRENCH", "GERMAN", "ITALIAN", "PORTUGUESE", "DUTCH", "POLISH", "RUSSIAN", "JAPANESE", "CHINESE"]
+/// The height of a row of the list.
+pub const CAPTION_ROW: f32 = 20.0
+/// The sizes of letters the dial gives, as shares of the canvas's short side.
+const CAPTION_SMALLEST: f64 = 0.03
+const CAPTION_LARGEST: f64 = 0.14
+const NOTHING_HEARD: str = "no speech was heard in this recording."
+
+/// What the captions' panel shows.
+@derive(Copy, Eq, Show)
+pub enum CaptionPane { Silent, Choosing, Working, Failed, Done }
+
+pub enum CaptionMsg {
+    /// Row `i` of the models: choosing it, getting it, giving up on that, and removing it.
+    Model(u64)
+    Fetch(u64)
+    Unfetch(u64)
+    Unload(u64)
+    Languages
+    Language(u64)
+    Write
+    Stop
+    /// From a failure back to the choices.
+    Choose
+    /// The list of words, or how they look.
+    Look(bool)
+    Show(bool)
+    /// A phrase of the list, and one of its row.
+    Pick(u64)
+    Join
+    Split
+    Delete
+    /// `write again`: asking for it, and taking that back.
+    Again
+    Keep
+    Font(TextFont)
+    Colour(u32)
+    Highlight(Option<u32>)
+    Boxed(bool)
+    BoxColour(u32)
+    Group(CaptionGroup)
+    Save
+    Reveal
+    Wheel(f32)
+}
+
+/// What the pointer holds of the caption on the preview: from the pointer to its middle, down.
+@derive(Copy)
+pub struct CaptionHand { pub dy: f64, pub from_x: f64, pub from_y: f64, pub dragging: bool = false }
+
+pub struct CaptionDesk {
+    pub chosen: str = ""
+    /// The languages are all shown, to pick one.
+    pub languages: bool = false
+    /// Choosing again while there are captions, and being asked whether to lose the changes to them.
+    pub again: bool = false
+    pub asking: bool = false
+    pub look: bool = false
+    pub picked: Option<u64> = .None
+    /// The words of the field while it has the caret, the phrase they are of and how that was before.
+    pub typed: str = ""
+    pub typed_in: u64 = 0
+    priv before: Caption = Caption { words: [] }
+    /// The first row the list shows, and the phrase it last moved to.
+    pub first: u64 = 0
+    priv followed: Option<u64> = .None
+    priv wheel: f32 = 0.0
+    pub failed: str = ""
+    /// Where the subtitles were last saved.
+    pub saved: str = ""
+    pub hearing: Vec<Hearing> = []
+    pub share: f64 = 0.0
+    priv states: Vec<ModelState> = []
+    pub hand: Option<CaptionHand> = .None
+    /// The line a dragged caption snapped to, down the canvas, and where the caption is on the preview.
+    pub level: Option<f64> = .None
+    pub place: Option<TextRect> = .None
+}
+
+pub fn Field.of_captions(f: Field) -> bool { f is .Caption | .CaptionColour | .CaptionLit | .CaptionBox }
+
+pub fn State.has_captions(s: State) -> bool { if s.project.captions is .Some(c) { !c.phrases.is_empty() } else { false } }
+
+/// Whether the recording has sound that could hold speech.
+pub fn State.has_voice(s: State) -> bool { (s.project.tracks.find_index { t => !(t.kind is .Camera) }) is .Some(_) }
+
+pub fn State.caption_pane(s: State) -> CaptionPane {
+    if !s.caps.hearing.is_empty() { return .Working }
+    if !s.caps.failed.is_empty() { return .Failed }
+    if s.has_captions() && !s.caps.again { return .Done }
+    if !s.has_voice() { return .Silent }
+    .Choosing
+}
+
+/// The style of the captions, or the one new ones would have.
+pub fn State.caption_style(s: State) -> CaptionStyle { if s.project.captions is .Some(c) { c.style.clone() } else { CaptionStyle {} } }
+
+pub fn State.ready_models(mut s: State) needs { Native } {
+    if s.models.is_empty() { s.models.push(Models.new()) }
+}
+
+/// The models that can be chosen.
+pub fn State.catalog(s: State) -> Vec<SpeechModel> { if s.models.is_empty() { [] } else { s.models[0].catalog.clone() } }
+
+pub fn State.model_state(s: State, id: str) -> ModelState { if s.models.is_empty() { .Absent } else { s.models[0].state(id) } }
+
+/// Whether the model can be told which language to hear.
+pub fn takes_language(model: SpeechModel) -> bool { model.engine != "parakeet" && model.languages > 1 }
+
+/// The row of the model to use: the one picked, else the one used last, else the one recommended.
+pub fn State.chosen_model(s: State, models: Vec<SpeechModel>) -> u64 {
+    for id in [s.caps.chosen.clone(), s.settings.speech_model.clone()] {
+        if (models.find_index { m => m.id == id }) is .Some(i) { return i }
+    }
+    (models.find_index { m => m.recommended }) ?? 0
+}
+
+/// Every phrase of which the video has something, in the video's time.
+pub fn State.caption_list(s: State) -> Vec<CaptionSpan> {
+    if s.project.captions is .Some(c) { caption_spans(c.phrases, s.project.kept()) } else { [] }
+}
+
+/// The phrase at the moment on screen.
+pub fn State.lit_phrase(s: State) -> Option<u64> {
+    let .Some(c) = s.project.captions else { return .None }
+    if c.phrases.is_empty() { return .None }
+    if caption_shown(c.phrases, c.style, s.project.kept(), s.moment().t) is .Some(shown) { .Some(shown.index) } else { .None }
+}
+
+/// The rows of the list the panel has room for.
+pub fn State.caption_rows(s: State) -> u64 {
+    let room = s.win.h - TOP - s.foot() - s.lane_h()
+    // Everything of the panel and around it that is not a row: with and without the field of a picked phrase.
+    let used: f32 = (if s.caps.picked is .Some(_) { 262.0 } else { 186.0 }) + (if s.caps.asking { 40.0 } else { 0.0 })
+    std.num.clamp<u64>(((room - used) / CAPTION_ROW).to_u64(), 3, 40)
+}
+
+/// Turns the list to the phrase at the playhead when that changes, and keeps it within what there is.
+pub fn State.follow_captions(mut s: State) {
+    if !s.has_captions() { return }
+    let spans = s.caption_list()
+    let rows = s.caption_rows()
+    let lit = s.lit_phrase()
+    if lit != s.caps.followed {
+        s.caps.followed = lit
+        if lit is .Some(i) && (spans.find_index { sp => sp.index == i }) is .Some(k) {
+            if k < s.caps.first { s.caps.first = k } else if k >= s.caps.first + rows { s.caps.first = k + 2 - std.num.min<u64>(rows, k + 2) }
+        }
+    }
+    let last = if spans.len() > rows { spans.len() - rows } else { 0 }
+    s.caps.first = std.num.min<u64>(s.caps.first, last)
+}
+
+fn State.scroll_captions(mut s: State, by: f32) {
+    // A handler is told how far to go down the list, the reverse of how the system's event says it.
+    s.caps.wheel += by
+    let step: f32 = 12.0
+    while s.caps.wheel >= step { s.caps.wheel -= step; s.caps.first += 1 }
+    while s.caps.wheel <= -step { s.caps.wheel += step; if s.caps.first > 0 { s.caps.first -= 1 } }
+    let spans = s.caption_list().len()
+    let rows = s.caption_rows()
+    s.caps.first = std.num.min<u64>(s.caps.first, if spans > rows { spans - rows } else { 0 })
+    s.dirty = true
+}
+
+/// Selects the phrase `i`, and nothing else.
+pub fn State.pick_phrase(mut s: State, i: u64) {
+    let .Some(c) = s.project.captions else { return }
+    if i >= c.phrases.len() { return }
+    s.let_go_text()
+    s.zoom = .None
+    s.piece = .None
+    s.over_frame = .None
+    s.release_picture()
+    s.caps.picked = .Some(i)
+    s.caps.look = false
+    s.panel = 5
+    s.dirty = true
+}
+
+/// Selects a phrase and moves the playhead to where it starts.
+pub fn State.go_to_phrase(mut s: State, i: u64) needs { Native } {
+    s.pick_phrase(i)
+    let .Some(c) = s.project.captions else { return }
+    if s.caps.picked != .Some(i) { return }
+    let kept = s.project.kept()
+    let heard = heard_words(c.phrases[i], kept)
+    if heard.is_empty() { return }
+    s.play(false)
+    s.seek(kept.shown(heard[0].start))
+}
+
+fn State.choose_model(mut s: State, i: u64) needs { std.sys.Fs } {
+    let models = s.catalog()
+    if i >= models.len() { return }
+    s.caps.chosen = models[i].id.clone()
+    s.settings.speech_model = models[i].id.clone()
+    s.keep()
+}
+
+fn State.write_captions(mut s: State) needs { Native, std.sys.Fs } {
+    if !s.caps.hearing.is_empty() || s.job is .Some(_) || !s.has_voice() { return }
+    let models = s.catalog()
+    if models.is_empty() { return }
+    let model = models[s.chosen_model(models)].clone()
+    let .Some(path) = s.models[0].path(model.id) else { return }
+    let language = if takes_language(model) { s.settings.speech_language.clone() } else { "auto" }
+    s.caps.failed = ""
+    s.caps.share = 0.0
+    s.caps.asking = false
+    s.caps.hearing = [if s.models[0].rigged { Hearing.pretend_speech(s.project) } else { Hearing.start(s.project.clone(), s.dir, path, language) }]
+}
+
+/// Gives up the writing under way, for a cancel or for leaving the recording.
+pub fn State.stop_writing(mut s: State) needs { Native, std.sys.Fs } {
+    for h in s.caps.hearing { h.stop() }
+    s.caps.hearing = []
+}
+
+/// Takes the words that were heard as the captions, in the style there was.
+fn State.take_words(mut s: State, words: Vec<Word>) needs { std.sys.Fs } {
+    let style = s.caption_style()
+    let phrases = captions_from(words, caption_per_line(style, s.project.page_width()))
+    if phrases.is_empty() {
+        s.caps.failed = NOTHING_HEARD
+        return
+    }
+    s.project.captions = .Some(Captions { phrases, style })
+    s.caps.again = false
+    s.caps.picked = .None
+    s.caps.first = 0
+    s.caps.saved = ""
+    s.dirty = true
+    s.note_edit()
+    s.save()
+}
+
+/// Moves on with downloads and with the writing. Says whether the screen shows something new.
+pub fn State.watch_captions(mut s: State) -> bool needs { Native, std.sys.Fs } {
+    for m in mut s.models { m.turn() }
+    if s.screen != .Edit || s.panel != 5 && s.caps.hearing.is_empty() { return false }
+    let states = [s.model_state(m.id) for m in s.catalog()]
+    let changed = states != s.caps.states
+    s.caps.states = move states
+    if !s.caps.hearing.is_empty() {
+        match s.caps.hearing[0].look() {
+            .Working { share } => {
+                changed = changed || share != s.caps.share
+                s.caps.share = share
+            }
+            .Done { words } => {
+                s.caps.hearing = []
+                s.take_words(words.clone())
+                s.measure_texts()
+                changed = true
+            }
+            .Failed { why } => {
+                s.caps.failed = why.clone()
+                s.caps.hearing = []
+                changed = true
+            }
+        }
+    }
+    if changed { s.dirty = true }
+    changed
+}
+
+fn State.change_captions(mut s: State) {
+    s.caps.saved = ""
+    s.text_changed()
+}
+
+fn State.restyle(mut s: State, move style: CaptionStyle) {
+    let .Some(was) = s.project.captions else { return }
+    if was.style == style { return }
+    let c = was.clone()
+    c.style = move style
+    s.project.captions = .Some(move c)
+    s.change_captions()
+}
+
+/// The words or the phrases were changed by hand.
+fn State.rephrase(mut s: State, move phrases: Vec<Caption>) {
+    let .Some(was) = s.project.captions else { return }
+    let c = was.clone()
+    c.phrases = move phrases
+    c.edited = true
+    s.project.captions = .Some(move c)
+    s.change_captions()
+}
+
+fn State.join_picked(mut s: State) needs { std.sys.Fs } {
+    let .Some(c) = s.project.captions else { return }
+    let .Some(i) = s.caps.picked else { return }
+    let spans = s.caption_list()
+    let .Some(k) = spans.find_index { sp => sp.index == i } else { return }
+    if k + 1 >= spans.len() { return }
+    let phrases = c.phrases.clone()
+    join_captions(mut phrases, i, spans[k + 1].index)
+    s.rephrase(move phrases)
+    s.save()
+}
+
+/// The heard word of the picked phrase that a split goes before: where the caret was left in its field, else
+/// the word being said, else the middle one.
+fn State.split_place(s: State, heard: Vec<Word>) -> u64 {
+    let n = heard.len()
+    if s.desk.entry.field is .Caption && s.caps.picked == .Some(s.caps.typed_in) {
+        let value = s.caps.typed.clone()
+        let caret = std.num.min<u64>(s.desk.entry.caret, value.len())
+        let before = value[0..value.floor_char_boundary(caret)].clone()
+        let words: u64 = 0
+        for w in before.split(" ") { if !w.is_empty() { words += 1 } }
+        if words > 0 && words < n { return words }
+    }
+    let t = s.moment().t
+    let said: u64 = 0
+    for i in 0..n { if heard[i].start <= t + 0.000001 { said = i } }
+    if said > 0 && t < heard[n - 1].end { said } else { (n + 1) / 2 }
+}
+
+fn State.split_picked(mut s: State) needs { std.sys.Fs } {
+    let .Some(c) = s.project.captions else { return }
+    let .Some(i) = s.caps.picked else { return }
+    if i >= c.phrases.len() { return }
+    let kept = s.project.kept()
+    let heard = heard_words(c.phrases[i], kept)
+    if heard.len() < 2 { return }
+    let first = heard[s.split_place(heard)].clone()
+    let .Some(at) = c.phrases[i].words.find_index { w => w == first } else { return }
+    let phrases = c.phrases.clone()
+    split_caption(mut phrases, i, at)
+    s.rephrase(move phrases)
+    s.desk.entry = Entry.new(.Words, "")
+    s.save()
+}
+
+pub fn State.delete_phrase(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.end_entry()
+    let .Some(c) = s.project.captions else { return }
+    let .Some(i) = s.caps.picked else { return }
+    if i >= c.phrases.len() { return }
+    let phrases = c.phrases.clone()
+    let _ = try phrases.remove(i)
+    s.caps.picked = .None
+    s.rephrase(move phrases)
+    s.save()
+}
+
+/// The selected phrase, when there is one.
+pub fn State.picked_phrase(s: State) -> Option<Caption> {
+    let .Some(c) = s.project.captions else { return .None }
+    let .Some(i) = s.caps.picked else { return .None }
+    if i < c.phrases.len() { .Some(c.phrases[i].clone()) } else { .None }
+}
+
+/// Whether Backspace is for the selected phrase: nothing else is selected over it.
+pub fn State.phrase_to_remove(s: State) -> bool {
+    s.panel == 5 && s.caption_pane() is .Done && s.caps.picked is .Some(_) && s.zoom is .None && s.piece is .None && s.desk.picked is .None
+}
+
+fn State.save_srt(mut s: State) needs { std.sys.Fs } {
+    let name = std.path.normalize(s.dir)
+    // Named as the video of that size would be, so that a player finds it.
+    let out = "${name[0..name.len() - 5]} ${s.render.short}p.srt"
+    try {
+        std.sys.Fs.write_atomic(out, std.bytes.of_str(s.project.srt()))?
+        s.caps.saved = out
+    } catch { std.sys.IoError { path, .. } => { s.notice = "could not write to $path" } }
+}
+
+/// What a field of the captions shows.
+pub fn State.caption_field_value(s: State, field: Field) -> str {
+    let .Some(c) = s.project.captions else { return "" }
+    let typing = s.desk.typing && s.desk.entry.field == field
+    if field is .Caption {
+        if typing { return s.caps.typed.clone() }
+        let .Some(i) = s.caps.picked else { return "" }
+        return if i < c.phrases.len() { joined_words([w.text.clone() for w in heard_words(c.phrases[i], s.project.kept())]) } else { "" }
+    }
+    if typing { return s.desk.hex.clone() }
+    let ground: TextBacking = if c.style.backing is .Some(b) { b } else { TextBacking {} }
+    hex_words(match field {
+        .CaptionColour => c.style.color
+        .CaptionLit => c.style.highlight ?? CaptionStyle {}.highlight ?? 0
+        _ => ground.color
+    })
+}
+
+pub fn State.can_type_caption(s: State, field: Field) -> bool {
+    let .Some(c) = s.project.captions else { return false }
+    if !(field is .Caption) { return true }
+    if s.caps.picked is .Some(i) { i < c.phrases.len() } else { false }
+}
+
+/// Keeps how the phrase was before the caret came to its words.
+pub fn State.begin_caption_words(mut s: State) {
+    let .Some(c) = s.project.captions else { return }
+    let .Some(i) = s.caps.picked else { return }
+    s.caps.typed = s.caption_field_value(.Caption)
+    s.caps.typed_in = i
+    s.caps.before = c.phrases[i].clone()
+}
+
+/// A phrase left without words goes.
+pub fn State.finish_caption_words(mut s: State) {
+    let .Some(was) = s.project.captions else { return }
+    let i = s.caps.typed_in
+    if i >= was.phrases.len() || !was.phrases[i].words.is_empty() { return }
+    let c = was.clone()
+    let _ = try c.phrases.remove(i)
+    s.project.captions = .Some(move c)
+    s.caps.picked = .None
+    s.change_captions()
+}
+
+pub fn State.keep_caption_value(mut s: State, move value: str) {
+    let .Some(c) = s.project.captions else { return }
+    if s.desk.entry.field is .Caption {
+        let i = s.caps.typed_in
+        s.dirty = true
+        if s.caps.typed == value || i >= c.phrases.len() { return }
+        s.caps.typed = move value
+        let next = reworded(s.caps.before, s.project.kept(), s.caps.typed)
+        if next == c.phrases[i] { return }
+        let phrases = c.phrases.clone()
+        phrases[i] = next
+        s.rephrase(move phrases)
+        return
+    }
+    let changed = s.desk.hex != value
+    s.desk.hex = move value
+    s.dirty = true
+    if changed && parse_hex(s.desk.hex) is .Some(color) { s.set_caption_colour(s.desk.entry.field, color) }
+}
+
+pub fn State.set_caption_colour(mut s: State, field: Field, color: u32) {
+    let style = s.caption_style()
+    match field {
+        .CaptionColour => style.color = color
+        .CaptionLit => style.highlight = .Some(color)
+        .CaptionBox => if style.backing is .Some(b) {
+            let ground = b
+            ground.color = color
+            style.backing = .Some(ground)
+        }
+        _ => return
+    }
+    s.restyle(move style)
+}
+
+pub fn State.caption_share(s: State, k: Knob) -> f64 {
+    let style = s.caption_style()
+    match k {
+        .CaptionSize => (style.size - CAPTION_SMALLEST) / (CAPTION_LARGEST - CAPTION_SMALLEST)
+        .CaptionShadow => style.shadow
+        _ => 0.0
+    }
+}
+
+pub fn State.turn_caption(mut s: State, k: Knob, share: f64) {
+    let style = s.caption_style()
+    match k {
+        .CaptionSize => style.size = std.f64.round((CAPTION_SMALLEST + share * (CAPTION_LARGEST - CAPTION_SMALLEST)) * 1080.0) / 1080.0
+        .CaptionShadow => style.shadow = std.f64.round(share * 100.0) / 100.0
+        _ => return
+    }
+    s.restyle(move style)
+}
+
+/// The messages of the captions.
+pub fn State.on_captions(mut s: State, msg: CaptionMsg) needs { Native, std.sys.Fs } {
+    s.dirty = true
+    match msg {
+        .Model(i) => s.choose_model(i)
+        .Fetch(i) => {
+            s.choose_model(i)
+            let models = s.catalog()
+            if i < models.len() { s.models[0].fetch(models[i].id) }
+        }
+        .Unfetch(i) => {
+            let models = s.catalog()
+            if i < models.len() { s.models[0].cancel(models[i].id) }
+        }
+        .Unload(i) => {
+            let models = s.catalog()
+            // Windows keeps a file that is being read.
+            s.stop_writing()
+            if i < models.len() { s.models[0].remove(models[i].id) }
+        }
+        .Languages => s.caps.languages = !s.caps.languages
+        .Language(i) => if i < 12 {
+            s.settings.speech_language = LANGUAGE_CODES[i].clone()
+            s.caps.languages = false
+            s.keep()
+        }
+        .Write => s.write_captions()
+        .Stop => s.stop_writing()
+        .Choose => s.caps.failed = ""
+        .Look(on) => s.caps.look = on
+        .Show(on) => if s.project.captions is .Some(was) && was.hidden == on {
+            let c = was.clone()
+            c.hidden = !on
+            s.project.captions = .Some(move c)
+            s.change_captions()
+            s.save()
+        }
+        .Pick(i) => s.go_to_phrase(i)
+        .Join => s.join_picked()
+        .Split => s.split_picked()
+        .Delete => s.delete_phrase()
+        .Again => if s.project.captions is .Some(c) && c.edited && !s.caps.asking {
+            s.caps.asking = true
+        } else {
+            s.caps.asking = false
+            s.caps.again = true
+        }
+        .Keep => { s.caps.asking = false; s.caps.again = false }
+        .Font(font) => { let style = s.caption_style(); style.font = font; s.restyle(move style); s.save() }
+        .Colour(color) => { s.set_caption_colour(.CaptionColour, color); s.save() }
+        .Highlight(color) => { let style = s.caption_style(); style.highlight = color; s.restyle(move style); s.save() }
+        .Boxed(on) => {
+            let style = s.caption_style()
+            if style.backing.is_some() != on {
+                style.backing = if on { .Some(TextBacking { round: 0.25, padding: 0.25 }) } else { .None }
+                s.restyle(move style)
+                s.save()
+            }
+        }
+        .BoxColour(color) => { s.set_caption_colour(.CaptionBox, color); s.save() }
+        .Group(group) => { let style = s.caption_style(); style.group = group; s.restyle(move style); s.save() }
+        .Save => s.save_srt()
+        .Reveal => if !s.caps.saved.is_empty() { reveal_file(s.caps.saved) }
+        .Wheel(by) => s.scroll_captions(by)
+    }
+}

@@ -1,0 +1,197 @@
+/// A caption's way onto the picture, by the means of the texts: the system rasterises its letters twice, in
+/// their colour and in the highlight's, and the bitmap shown takes the word being said from the second. One
+/// layout serves every word of it, so the line cannot reflow as the word changes.
+namespace bloodcast
+
+/// Where lines wrap, as a fraction of the canvas's width, and the most of them on screen.
+pub const CAPTION_WRAP: f64 = 0.86
+pub const CAPTION_LINES: u64 = 2
+/// The words on screen at a time when only a few are.
+pub const CAPTION_FEW: u64 = 3
+/// The dark edge around the letters: how far its blur reaches, in sizes of the letters, and how soon it is solid.
+const EDGE_BLUR: f64 = 0.04
+const EDGE_GAIN: u64 = 6
+/// How far below a baseline the next line's share of the bitmap begins, in sizes of the letters.
+const LINE_FOOT: f64 = 0.27
+
+/// The text that the words of a caption are drawn as.
+pub fn caption_text(style: CaptionStyle, words: str) -> Text {
+    Text {
+        words: words.clone()
+        x: 0.5
+        y: style.y
+        size: style.size
+        font: style.font
+        color: style.color
+        wrap: CAPTION_WRAP
+        backing: style.backing
+        shadow: style.shadow
+        animation: .Cut
+    }
+}
+
+/// The words of a phrase that are on screen together with the word `word`: from, and one past the last.
+pub fn caption_page(words: Vec<str>, word: u64, group: CaptionGroup, room: f64, width: str -> f64) -> (u64, u64) {
+    let n = words.len()
+    let most = if group is .Few { CAPTION_FEW } else { std.u64.MAX }
+    let from: u64 = 0
+    let to = n
+    while from < n {
+        to = from + 1
+        while to < n && to - from < most {
+            let longer = joined_words([words[i].clone() for i in from..to + 1])
+            if wrap_text(longer, room, width).len() > CAPTION_LINES { break }
+            to += 1
+        }
+        // A last word alone takes one along.
+        if to == n - 1 && to - from >= 3 { to -= 1 }
+        if word < to { break }
+        from = to
+    }
+    (from, to)
+}
+
+/// What is drawn of a caption at one moment: the words on screen, laid out, and the bytes of the one being said.
+/// `from..to` are the phrase's words that it holds.
+@derive(Eq, Show)
+pub struct CaptionPlate {
+    pub text: Text
+    pub layout: TextLayout
+    pub lit: TextToken
+    pub from: u64
+    pub to: u64
+}
+
+/// Lays out `shown` for a page `page_w` wide, measuring with `width` in the face and size of its style.
+pub fn caption_plate(shown: CaptionShown, page_w: f64, width: str -> f64) -> CaptionPlate {
+    let (from, to) = caption_page(shown.words, shown.word, shown.style.group, CAPTION_WRAP * page_w, width)
+    let words = [shown.words[i].clone() for i in from..to]
+    let text = caption_text(shown.style, joined_words(words))
+    let lit = word_bytes(words, if shown.word >= from { shown.word - from } else { 0 })
+    CaptionPlate { layout: lay_out(text, page_w, width), text, lit, from, to }
+}
+
+/// `plate` with the word `shown` is at lit, when it holds that word: nothing has to be measured again, and a
+/// page is measured at most once however many words it has.
+pub fn CaptionPlate.relit(plate: CaptionPlate, shown: CaptionShown) -> Option<CaptionPlate> {
+    if shown.word < plate.from || shown.word >= plate.to || plate.to > shown.words.len() { return .None }
+    let next = plate.clone()
+    next.lit = word_bytes([shown.words[i].clone() for i in plate.from..plate.to], shown.word - plate.from)
+    .Some(next)
+}
+
+/// The letters a bitmap of a caption is made of, and the pixels to one of the page it is made for.
+@derive(Eq, Show)
+pub struct CaptionKey { pub ink: InkKey, pub highlight: Option<u32> }
+
+pub fn caption_key(plate: CaptionPlate, highlight: Option<u32>, page_w: f64, w: f64, h: f64) -> CaptionKey {
+    let shown = ShownText { index: 0, text: plate.text.clone(), motion: TextMotion { opacity: 1.0 } }
+    CaptionKey { ink: ink_key(shown, page_w, w, h), highlight }
+}
+
+/// A rectangle of a bitmap, in its pixels.
+@derive(Copy, Eq, Show)
+pub struct InkRect { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+fn line_foot(layout: TextLayout, shape: InkShape, i: u64) -> f64 {
+    shape.margin + (i.to_f64() * layout.advance + layout.baseline + LINE_FOOT * layout.em) * shape.scale
+}
+
+/// The parts of a bitmap of `shape` that hold the word being said: one, or one a line for a word broken across
+/// lines. Each reaches half way to its neighbours, and above and below to the next line's share.
+pub fn lit_rects(plate: CaptionPlate, shape: InkShape, width: str -> f64) -> Vec<InkRect> {
+    let layout = plate.layout
+    let words = plate.text.words
+    let lit = plate.lit
+    let out: Vec<InkRect> = []
+    let after: u64 = 0
+    for i in 0..layout.lines.len() {
+        let line = layout.lines[i].words.clone()
+        if line.is_empty() { continue }
+        let at = try { after + words[after..words.len()].find(line)? } catch { std.NotFound { .. } => after }
+        after = at + line.len()
+        let from = std.num.max<u64>(lit.from, at)
+        let to = std.num.min<u64>(lit.to, at + line.len())
+        if to <= from { continue }
+        let (a, b) = (from - at, to - at)
+        let left = if a > 0 { width(line[0..a].clone()) } else { 0.0 }
+        let right = width(line[0..b].clone())
+        if reads_leftward(line) {
+            let wide = layout.lines[i].width
+            let mirrored = wide - right
+            right = wide - left
+            left = mirrored
+        }
+        let half = width(" ") / 2.0
+        let start = shape.margin + (layout.indent(.Centre, i) + left - half) * shape.scale
+        let end = shape.margin + (layout.indent(.Centre, i) + right + half) * shape.scale
+        let x0 = if a == 0 { 0.0 } else { start }
+        let x1 = if b == line.len() { shape.w.to_f64() } else { end }
+        let y0 = if i == 0 { 0.0 } else { line_foot(layout, shape, i - 1) }
+        let y1 = if i + 1 == layout.lines.len() { shape.h.to_f64() } else { line_foot(layout, shape, i) }
+        let x = std.f64.round(clamp(x0, 0.0, shape.w.to_f64())).to_u64()
+        let y = std.f64.round(clamp(y0, 0.0, shape.h.to_f64())).to_u64()
+        let r = std.f64.round(clamp(x1, 0.0, shape.w.to_f64())).to_u64()
+        let d = std.f64.round(clamp(y1, 0.0, shape.h.to_f64())).to_u64()
+        if r > x && d > y { out.push(InkRect { x, y, w: r - x, h: d - y }) }
+    }
+    out
+}
+
+/// Takes `rects` of the bitmap `lit`, `w` pixels wide, into `pixels`. The two hold the same letters in two
+/// colours under the same edge and shadow, so nothing shows where they meet but the colour.
+pub fn light_word(mut pixels: buf<u8>, lit: buf<u8>, w: u64, rects: Vec<InkRect>) {
+    for r in rects {
+        for y in r.y..r.y + r.h {
+            for i in (y * w + r.x) * 4..(y * w + r.x + r.w) * 4 { pixels[i] = lit[i] }
+        }
+    }
+}
+
+/// Lays a dark edge around the premultiplied RGBA `pixels`, `w` by `h`, of letters `em` pixels big.
+pub fn add_edge(mut pixels: buf<u8>, w: u64, h: u64, em: f64, strength: f64) {
+    let dark = std.f64.round(clamp(strength, 0.0, 1.0) * 256.0).to_u64()
+    if dark == 0 || w == 0 || h == 0 { return }
+    let radius = std.num.max<u64>(1, std.f64.round(EDGE_BLUR * em).to_u64())
+    let cover: buf<u8> = std.buf.filled<u8>(w * h, 0)
+    let spare: buf<u8> = std.buf.filled<u8>(w * h, 0)
+    for i in 0..w * h { cover[i] = pixels[i * 4 + 3] }
+    for _ in 0..2u64 {
+        blur_runs(cover, mut spare, h, w, 1, w, radius)
+        blur_runs(spare, mut cover, w, h, w, 1, radius)
+    }
+    // Black adds nothing to the colour of a premultiplied pixel, only to its cover.
+    for i in 0..w * h {
+        let edge = std.num.min<u64>(cover[i].to_u64() * EDGE_GAIN, 255) * dark >> 8
+        if edge == 0 { continue }
+        let a = pixels[i * 4 + 3].to_u64()
+        pixels[i * 4 + 3] = (a + edge * (255 - a) / 255).to_u8()
+    }
+}
+
+/// The edge and the shadow of a caption's bitmap, the same for both colours of it.
+pub fn finish_caption(mut pixels: buf<u8>, plate: CaptionPlate, shape: InkShape) {
+    let em = plate.layout.em * shape.scale
+    add_edge(mut pixels, shape.w, shape.h, em, plate.text.shadow)
+    add_shadow(mut pixels, shape.w, shape.h, em, plate.text.shadow)
+}
+
+/// Gives `lit`, the same letters in the highlight's colour, the edge and shadow that `finished` has, so that
+/// they are worked out once. A pixel keeps its own cover where that is the greater.
+pub fn finish_as(mut lit: buf<u8>, finished: buf<u8>, shape: InkShape) {
+    for i in 0..shape.w * shape.h {
+        let k = i * 4 + 3
+        if finished[k] > lit[k] { lit[k] = finished[k] }
+    }
+}
+
+/// Where the block of a caption is on a `w` by `h` canvas: it stays put on it while the camera zooms.
+pub fn caption_rect(plate: CaptionPlate, w: f64, h: f64) -> TextRect {
+    text_rect(plate.text, plate.layout, text_seat(plate.text, w, h, TextCard {}, TextCard {}))
+}
+
+/// What the shader is told of a caption drawn in a bitmap of `shape` on a `w` by `h` canvas.
+pub fn caption_quad(plate: CaptionPlate, shape: InkShape, w: f64, h: f64) -> TextQuad {
+    let shown = ShownText { index: 0, text: plate.text.clone(), motion: TextMotion { opacity: 1.0 } }
+    text_quad(shown, plate.layout, shape, text_seat(plate.text, w, h, TextCard {}, TextCard {}))
+}

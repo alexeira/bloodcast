@@ -20,10 +20,14 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Cuts and writes.** Take out any part with two clicks and bring it back with one, put titles over the video, and undo
   anything. The recording itself is never touched.
+- **Captions from your voice**, with the word being said in red. You choose the speech model, and it runs on your
+  computer.
+- **Speeds up the slow parts.** Any piece from 0.25× to 16×, and a voice keeps its pitch.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
-- **Stays on your computer.** No account and no telemetry. The app you download asks GitHub once a day whether
-  there is a newer version, and you can [turn that off](#updates). The one you build never connects to anything.
+- **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
+  GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
+  from Hugging Face only when you ask for it.
 
 ## Try it
 
@@ -112,6 +116,8 @@ On Windows, Ctrl takes the place of Cmd.
 | Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
 | Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
 | Write on the video | T, then drag the text on the picture |
+| Change the speed | click a piece of the artery, or all of it when nothing is cut, and choose |
+| Write captions | CAPTIONS, get a model, then WRITE CAPTIONS. Click one to correct its words |
 | Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
 | Render | Cmd E |
 

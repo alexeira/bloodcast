@@ -31,9 +31,11 @@ pub struct Player {
     /// in and goes out of here is the recording's.
     priv kept: bloodcast.Kept
     priv cuts: Vec<bloodcast.Cut> = []
-    /// The kept piece the picture is in, while playing.
+    priv paces: Vec<bloodcast.Pace> = []
+    /// The stretches of `kept` that the video joins, and the one the picture is in, while playing.
+    priv stretches: Vec<bloodcast.KeptPiece> = []
     priv piece: u64 = 0
-    /// The piece the second reader was sent to, or 0, and whether it has its first frame.
+    /// The stretch the second reader was sent to, or 0, and whether it has its first frame.
     priv ready: u64 = 0
     priv there: bool = false
 }
@@ -50,7 +52,7 @@ fn camera_track(dir: str) -> Option<bloodcast.Track> needs { Kernel, std.Unsafe 
 }
 
 /// `w` by `h` is the recording's picture. The decoder's own frames are padded past it, so the size is not asked of the movie.
-pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = []) -> Player needs { Services, std.Unsafe } {
+pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [], paces: Vec<bloodcast.Pace> = []) -> Player needs { Services, std.Unsafe } {
     let reader: Vec<Reader> = []
     try {
         reader.push(Reader.open(gpu, dir, w, h, 0.0)?)
@@ -61,27 +63,31 @@ pub fn Player.open(gpu: Gpu, dir: str, w: u64, h: u64, duration: f64 = 0.0, cuts
         say_error("bloodcast: $why\n")
         Roll.none()
     } }
-    let p = Player { reader, roll: move roll, dir: dir.clone(), kept: bloodcast.kept_pieces(0.0, duration, cuts), cuts: cuts.clone() }
+    let kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
+    let stretches = kept.stretches()
+    let p = Player { reader, roll: move roll, dir: dir.clone(), kept, cuts: cuts.clone(), paces: paces.clone(), stretches }
     p.stock()
     p
 }
 
 /// Opens the second reader that playing over cuts takes, before it is wanted.
 fn Player.stock(mut p: Player) needs { Services, std.Unsafe } {
-    if p.reader.len() != 1 || p.kept.pieces.len() < 2 { return }
+    if p.reader.len() != 1 || p.stretches.len() < 2 { return }
     let (gpu, w, h) = (p.reader[0].gpu, p.reader[0].w, p.reader[0].h)
     try {
-        p.reader.push(Reader.open(gpu, p.dir, w, h, p.kept.pieces[1].from)?)
+        p.reader.push(Reader.open(gpu, p.dir, w, h, p.stretches[1].from)?)
     } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
 }
 
-/// Plays without `cuts` from now on, from where it was.
-pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>) needs { Services, std.Unsafe } {
+/// Plays without `cuts` and at `paces` from now on, from where it was.
+pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace> = []) needs { Services, std.Unsafe } {
     let on = p.playing
     let place = p.time()
     p.set_playing(false)
-    p.kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    p.kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
+    p.stretches = p.kept.stretches()
     p.cuts = cuts.clone()
+    p.paces = paces.clone()
     p.ready = 0
     p.stock()
     p.at = place
@@ -106,8 +112,8 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe 
     if on {
         let place = p.kept.place_of(p.at)
         p.since_ns = ns_ago(place)
-        p.piece = p.kept.piece_at(place)
-        p.speaker = .Some(Speaker.start(p.dir, p.since_ns, "", 1.0, p.cuts))
+        p.piece = p.kept.moment(place).piece
+        p.speaker = .Some(Speaker.start(p.dir, p.since_ns, "", 1.0, p.cuts, p.paces))
     } else {
         p.at = p.time()
         if p.speaker is .Some(s) { s.stop() }
@@ -115,6 +121,9 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe 
     }
     p.playing = on
 }
+
+/// How many seconds of the recording pass in one of playing, where the player is.
+pub fn Player.rate(p: Player) -> f64 needs { Kernel } { p.kept.rate_at(p.time()) }
 
 pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(std.num.max<f64>(t, 0.0)) }
 
@@ -134,7 +143,7 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
             if p.playing {
                 let place = p.kept.place_of(t)
                 p.since_ns = ns_ago(place)
-                p.piece = p.kept.piece_at(place)
+                p.piece = p.kept.moment(place).piece
                 if p.speaker is .Some(s) { s.follow(p.since_ns) }
             }
             p.reader[0].jump(p.shown(t))?
@@ -143,6 +152,8 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
         }
         if p.playing && !p.seeking { fresh = p.cross()? }
         let t = p.shown(if p.seeking { p.at } else { p.time() })
+        // A fast piece asks for more frames than can all be read: from far behind it is shorter to jump.
+        if p.playing && !p.seeking && p.kept.rate_at(t) > 1.0 && p.reader[0].behind(t) > 1.0 { p.reader[0].jump(t)? }
         let (reached, new) = p.reader[0].reach(t, now_ticks() + SEEK_TICKS)?
         if reached { p.seeking = false }
         fresh = fresh || new
@@ -160,13 +171,13 @@ pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe }
 /// whether the picture changed by it.
 fn Player.cross(mut p: Player) -> bool needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let now = std.num.max<f64>(seconds_since(p.since_ns), 0.0)
-    let piece = p.kept.piece_at(now)
+    let piece = p.kept.moment(now).piece
     if piece != p.piece {
         p.piece = piece
         let waiting = p.ready == piece && p.there
         p.ready = 0
         if !waiting {
-            p.reader[0].jump(p.kept.pieces[piece].from)?
+            p.reader[0].jump(p.stretches[piece].from)?
             return false
         }
         let next = p.reader.pop() catch { std.NotFound => return false }
@@ -174,8 +185,8 @@ fn Player.cross(mut p: Player) -> bool needs { Com, Kernel, std.Unsafe } fails {
         p.reader.push(move last)
         return true
     }
-    if p.reader.len() < 2 || piece + 1 >= p.kept.pieces.len() || p.kept.pieces[piece + 1].at - now > AHEAD { return false }
-    let from = p.kept.pieces[piece + 1].from
+    if p.reader.len() < 2 || piece + 1 >= p.stretches.len() || p.stretches[piece + 1].at - now > AHEAD { return false }
+    let from = p.stretches[piece + 1].from
     if p.ready != piece + 1 {
         p.reader[1].jump(from)?
         p.ready = piece + 1

@@ -3,6 +3,52 @@ namespace bloodcast
 
 fn px(points: f32, scale: f32) -> u64 { std.num.max<u64>(2, (points * scale).to_u64() / 2 * 2) }
 
+/// The longest shutter the preview blurs over, for the first picture after a jump.
+const LONGEST_SHUTTER: f64 = 1.0 / 30.0
+/// While playing, the artery is drawn at most this often: every other refresh at 120 Hz.
+const ARTERY_REST: f64 = 0.0125
+
+/// Everything the preview was last drawn from.
+pub struct Drawn {
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    priv pose: Pose = Pose {}
+    priv cursor: u64 = 0
+    priv camera: Option<CameraInset> = .None
+    priv texts: TextScene = TextScene {}
+}
+
+/// Whether drawing `b` would give the picture `a` gave, from the same frame of the recording.
+fn Drawn.same(a: Drawn, b: Drawn) -> bool {
+    a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts
+}
+
+/// The preview of this moment. While playing, a screen that refreshes more often than anything moves is left
+/// with the picture it has.
+fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Native, ui.WindowHost } fails { Fault } {
+    let playing = s.player.playing()
+    let (sw, sh) = s.stage_size()
+    let (wide, high) = (px(sw, s.win.scale), px(sh, s.win.scale))
+    // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
+    let resting: Vec<Pose> = []
+    let aimed = s.aiming() is .Some(_)
+    let now = s.moment()
+    let next = Drawn {
+        wide, high, pose: pose_at(if aimed { resting } else { s.poses }, now.t), cursor: s.project.take.cursor_at(now.t)
+        camera: s.picture_now(wide.to_f64(), high.to_f64()), texts: s.text_scene()
+    }
+    if playing && !fresh && !s.dirty && s.drawn.same(next) {
+        s.painter.catch_up(mut w, S_STAGE)?
+        return
+    }
+    s.measure_texts()
+    // The blur's shutter is half of the time since the picture before this one.
+    let step = if playing { blur_step(std.num.min<f64>(s.clock.step / now.rate, LONGEST_SHUTTER), now.rate) } else { 0.0 }
+    let (u, cursor) = s.project.frame(if aimed { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
+    s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, next.camera, .Some(next.texts.clone()))?
+    s.drawn = next
+}
+
 /// Draws whatever the main window's pictures need for this moment.
 fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.WindowHost } fails { Fault } {
     let scale = s.win.scale
@@ -11,7 +57,7 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
         let (pictured, fresh) = s.player.pump()
         let kept = s.project.kept()
         if s.player.playing() {
-            s.head = s.player.time()
+            s.head = s.clock.read(now_ns().to_f64() / 1_000_000_000.0, s.player.time(), s.player.rate())
             s.flow += s.dt
             let ends = s.project.playing_ends()
             if s.head >= ends {
@@ -27,18 +73,7 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
             }
             s.swatches = true
         }
-        if pictured && (fresh || s.dirty || s.player.playing()) {
-            s.measure_texts()
-            let (sw, sh) = s.stage_size()
-            let (wide, high) = (px(sw, scale), px(sh, scale))
-            let step = if s.player.playing() { 1.0 / 60.0 } else { 0.0 }
-            // While a zoom is aimed by hand the whole recording shows, with the frame drawn over it.
-            let resting: Vec<Pose> = []
-            let now = s.moment()
-            let (u, cursor) = s.project.frame(if s.aiming() is .Some(_) { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
-            let camera = s.picture_now(wide.to_f64(), high.to_f64())
-            s.painter.preview(mut w, S_STAGE, s.player, wide, high, u, cursor, camera, .Some(s.text_scene()))?
-        }
+        if pictured && (fresh || s.dirty || s.player.playing()) { s.paint_preview(mut w, fresh)? }
         // The render's progress is a share of the video, which the cuts make shorter than the artery.
         let fill: f32 = if s.job is .Some(_) {
             let done = if s.job_state is .Some(.Running { share, .. }) { share } else { 0.0 }
@@ -50,6 +85,12 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
         let (ghost_from, ghost_to): (f64, f64) = if s.ghost() is .Some((from, to)) { (s.on_artery(from), s.on_artery(to)) } else { (0.0, 0.0) }
         let (picked_from, picked_to): (f64, f64) = if s.selected_piece() is .Some(piece) { (s.on_artery(piece.start), s.on_artery(piece.end)) } else { (0.0, 0.0) }
         let gone: f32 = match held { .Gone(i) | .CutStart(i) | .CutEnd(i) => i.to_f32(), _ => -1.0 }
+        if s.player.playing() && !s.dirty && s.time - s.vein_at < ARTERY_REST {
+            s.painter.catch_up(mut w, S_VEIN)?
+            s.dirty = false
+            return
+        }
+        s.vein_at = s.time
         let (zooms, clicks, marks) = s.artery_marks()
         s.painter.artery(mut w, S_VEIN, px(s.win.w, scale), px(VEIN_H, scale), Vein {
             w: s.win.w, h: VEIN_H, scale, margin: MARGIN, time: if calm { 0.0 } else { s.time.to_f32() }
@@ -130,7 +171,7 @@ fn State.paint_strip(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
 }
 
 /// What a tour puts in place of the desktop, a recording or the system, none of which it may touch.
-fn State.pretend(mut s: State, fake: Fake) {
+fn State.pretend(mut s: State, fake: Fake) needs { Native } {
     match fake {
         .Desk(n) => {
             let apps = ["Safari", "Terminal", "Notes", "Figma", "Mail", "Xcode", "Music", "Calendar", "Preview", "Maps"]
@@ -158,6 +199,7 @@ fn State.pretend(mut s: State, fake: Fake) {
         .Pictured => s.see_picture()
         .Starting => s.await_picture()
         .Trouble(trouble) => s.fail_camera(trouble)
+            .Speech(voice) => s.pretend_voice(voice)
     }
 }
 
@@ -346,6 +388,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         s.forget_question()
         if asked && s.sure is .None { r.invalidate(.Hud) }
         s.watch_job()
+        if s.watch_captions() { r.invalidate(.Main) }
         s.update.turn(s.time)
         if s.free_to_restart() { r.request_quit() }
         s.count_down()

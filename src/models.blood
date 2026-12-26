@@ -1,0 +1,451 @@
+/// The speech models: which there are, which are on this computer, and how one is downloaded. Nothing here
+/// connects to anything until a download is asked for. `src/{mac,win}/models.blood` do the system's part.
+namespace bloodcast
+
+@derive(Eq, Show, std.Json)
+pub struct SpeechModel {
+    pub id: str
+    pub name: str
+    pub about: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub engine: str
+    pub languages: u64
+    pub recommended: bool
+}
+
+/// The catalog. Every address is pinned to a revision, so what it holds never changes.
+pub fn speech_models() -> Vec<SpeechModel> {
+    let whisper = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+    let parakeet = "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079"
+    [
+        SpeechModel {
+            id: "whisper-base", name: "Whisper Base", about: "Small download, fine for a clear voice; more mistakes"
+            url: "$whisper/ggml-base-q8_0.bin", bytes: 81_768_585
+            sha256: "c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9"
+            engine: "whisper", languages: 99, recommended: false
+        },
+        SpeechModel {
+            id: "parakeet-v3", name: "Parakeet v3", about: "Fast and accurate in English, Spanish and other European languages"
+            url: "$parakeet/ggml-parakeet-tdt-0.6b-v3-q4_k.bin", bytes: 415_611_879
+            sha256: "8b205b8b39c6535e153de6fb11c51db46125d45c4f16ba496fe41a0fe71b885e"
+            engine: "parakeet", languages: 25, recommended: true
+        },
+        SpeechModel {
+            id: "whisper-turbo", name: "Whisper Turbo", about: "Fewest mistakes and the most languages; slow on Windows"
+            url: "$whisper/ggml-large-v3-turbo-q5_0.bin", bytes: 574_041_195
+            sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+            engine: "whisper", languages: 100, recommended: false
+        },
+    ]
+}
+
+/// Whether `url` is on this computer, where only tests serve models.
+pub fn on_this_computer(url: str) -> bool {
+    if parse_link(url) is .Some(l) { !l.secure && l.host == "127.0.0.1" } else { false }
+}
+
+/// Whether the download that began at `first` may ask for `url`: always over HTTPS, and on this computer when
+/// it also began there.
+pub fn fetchable(url: str, first: str) -> bool {
+    url.starts_with("https://") && parse_link(url) is .Some(_) || on_this_computer(first) && on_this_computer(url)
+}
+
+/// Where a redirect from `from` to `location` leads, when it may be followed.
+pub fn redirected(from: str, location: str, first: str) -> Option<str> {
+    let to = if location.starts_with("/") && !location.starts_with("//") {
+        let after = (from.find("://") ?? return .None) + 3
+        let path = from.find_from("/", after) ?? from.len()
+        "${from[0..path]}$location"
+    } else {
+        location.clone()
+    }
+    if fetchable(to, first) { .Some(to) } else { .None }
+}
+
+/// The catalog a test serves, which may only name addresses on this computer.
+pub fn local_models(words: str) -> Vec<SpeechModel> {
+    let all = try { std.json.decode<Vec<SpeechModel>>(words)? } catch { _ => return [] }
+    all.retain { m => on_this_computer(m.url) }
+    all
+}
+
+/// What a download asks of the system, which keeps the connection, the open file and the buffer.
+pub enum FetchStep {
+    /// The size of a file: `Number`, or `No` when there is none.
+    Size(str)
+    /// What a small file holds: `Words`, or `No`.
+    Read(str)
+    Write(str, str)
+    Folder(str)
+    /// The free bytes of the volume a folder is on: `Number`, or `No` when unknown.
+    Free(str)
+    /// Renames, over what was there.
+    Move(str, str)
+    Erase(str)
+    /// Opens the file that grows, to write at its end, and keeps others from writing it.
+    Open(str)
+    /// Cuts the open file down to nothing.
+    Empty
+    Shut
+    /// Sends a GET for `url`, with a range when `from` is not 0: `Head`, or `No` when nothing answered.
+    Ask { url: str, from: u64 }
+    /// Moves the next bytes of the answer into the open file: `Number`, 0 at its end, `No` when the answer was
+    /// cut, or `Yes` when the file cannot be written.
+    Pull
+    /// The SHA-256 of a file in hexadecimal: `Words`, or `No`.
+    Hash(str)
+    /// `Yes` once the user has cancelled.
+    Stopped
+    Pause
+    Got(u64)
+    Checking
+}
+
+@derive(Eq, Show)
+pub enum FetchReply { Yes, No, Number(u64), Words(str), Head { status: u64, range: str, length: str, location: str } }
+
+@derive(Eq, Show, std.Json)
+pub enum FetchEnd { Ready, Stopped, Failed(str) }
+
+/// How far a download on its thread is, and how it ended once it has.
+pub struct FetchLook { pub got: u64, pub checking: bool, pub end: Option<FetchEnd> }
+
+/// A model's three files: whole, half downloaded, and the mark that says the whole one passed its hash.
+pub struct ModelFiles { pub whole: str, pub part: str, pub mark: str }
+
+pub fn model_files(dir: str, m: SpeechModel) -> ModelFiles {
+    let parts = m.url.split("/")
+    let name = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    let file = if plain_path(name) { name } else { "model.bin" }
+    ModelFiles { whole: "$dir/$file", part: "$dir/$file.part", mark: "$dir/$file.ok" }
+}
+
+const SPARE_BYTES: u64 = 200 * 1024 * 1024
+const MOST_REQUESTS: u64 = 40
+const REQUESTS_THAT_MAY_BRING_NOTHING: u64 = 4
+const WRONG_SIZE: str = "the file on the server is not the expected one"
+
+fn file_size(path: str, system: FetchStep -> FetchReply) -> Option<u64> {
+    if system(.Size(path.clone())) is .Number(n) { .Some(n) } else { .None }
+}
+
+/// Whether the model is whole and has passed its hash. It is not read again: its size and its mark say so.
+pub fn model_ready(m: SpeechModel, files: ModelFiles, system: FetchStep -> FetchReply) -> bool {
+    if file_size(files.whole, { step => system(step) }) != .Some(m.bytes) { return false }
+    if system(.Read(files.mark.clone())) is .Words(w) { w == m.sha256 } else { false }
+}
+
+/// `Wrong` is a file that must not be resumed.
+priv enum Downloaded { Whole, Stopped, Wrong, Failed(str) }
+
+fn range_fits(range: str, from: u64, bytes: u64) -> bool {
+    bytes > 0 && range.trim() == "bytes $from-${bytes - 1}/$bytes"
+}
+
+fn download_rest(m: SpeechModel, start: u64, system: FetchStep -> FetchReply) -> Downloaded {
+    let got = start
+    let url = m.url.clone()
+    let idle: u64 = 0
+    for _ in 0..MOST_REQUESTS {
+        if system(.Stopped) == .Yes { return .Stopped }
+        let before = got
+        if system(.Ask { url: url.clone(), from: got }) is .Head { status, range, length, location } {
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                url = redirected(url, location, m.url) ?? return .Failed("the server sent the download somewhere unsafe")
+                continue
+            }
+            if status == 416 && got > 0 {
+                let _ = system(.Empty)
+                got = 0
+                continue
+            }
+            if status == 206 {
+                if !range_fits(range, got, m.bytes) { return .Wrong }
+            } else if status == 200 {
+                if !length.is_empty() && length.trim() != "${m.bytes}" { return .Wrong }
+                if got > 0 {
+                    let _ = system(.Empty)
+                    got = 0
+                    before = 0
+                }
+            } else {
+                return .Failed("the server answered $status. try again later")
+            }
+            loop {
+                if system(.Stopped) == .Yes { return .Stopped }
+                let pulled = system(.Pull)
+                if pulled == .Yes { return .Failed("the model cannot be written. is the disk full?") }
+                let .Number(n) = pulled else { break }
+                if n == 0 { break }
+                got += n
+                if got > m.bytes { return .Wrong }
+                let _ = system(.Got(got))
+            }
+            if got == m.bytes { return .Whole }
+        }
+        if system(.Stopped) == .Yes { return .Stopped }
+        if got > before {
+            idle = 0
+        } else {
+            idle += 1
+            if idle >= REQUESTS_THAT_MAY_BRING_NOTHING { break }
+            let _ = system(.Pause)
+        }
+    }
+    .Failed("the download was cut. download again to go on")
+}
+
+/// Downloads what is missing of `m` into `dir`, checks it and gives it its name. A part stays for the next time
+/// unless it can only be wrong.
+pub fn fetch_model(m: SpeechModel, dir: str, system: FetchStep -> FetchReply) -> FetchEnd {
+    let files = model_files(dir, m)
+    if model_ready(m, files, { step => system(step) }) { return .Ready }
+    if !fetchable(m.url, m.url) { return .Failed("models are only downloaded over https") }
+    if system(.Folder(dir.clone())) != .Yes { return .Failed("the folder for models cannot be written") }
+    // A whole file without its mark is checked again.
+    if file_size(files.whole, { step => system(step) }) is .Some(_) { let _ = system(.Move(files.whole.clone(), files.part.clone())) }
+    let got = file_size(files.part, { step => system(step) }) ?? 0
+    if got > m.bytes {
+        let _ = system(.Erase(files.part.clone()))
+        got = 0
+    }
+    if got < m.bytes {
+        let needed = m.bytes - got + SPARE_BYTES
+        if system(.Free(dir.clone())) is .Number(free) && free < needed {
+            return .Failed("not enough free space. this model needs ${needed / 1_000_000} MB")
+        }
+        if system(.Open(files.part.clone())) != .Yes { return .Failed("the model cannot be written. is another bloodcast downloading it?") }
+        let _ = system(.Got(got))
+        let downloaded = download_rest(m, got, { step => system(step) })
+        let _ = system(.Shut)
+        match downloaded {
+            .Whole => {}
+            .Stopped => return .Stopped
+            .Wrong => {
+                let _ = system(.Erase(files.part.clone()))
+                return .Failed(WRONG_SIZE)
+            }
+            .Failed(why) => return .Failed(why.clone())
+        }
+    }
+    let _ = system(.Got(m.bytes))
+    let _ = system(.Checking)
+    let hashed = system(.Hash(files.part.clone()))
+    if system(.Stopped) == .Yes { return .Stopped }
+    let .Words(digest) = hashed else { return .Failed("the downloaded model cannot be read") }
+    if digest != m.sha256 {
+        let _ = system(.Erase(files.part.clone()))
+        return .Failed("the file arrived damaged. download it again")
+    }
+    if system(.Move(files.part.clone(), files.whole.clone())) != .Yes || system(.Write(files.mark.clone(), m.sha256.clone())) != .Yes {
+        return .Failed("the folder for models cannot be written")
+    }
+    .Ready
+}
+
+@derive(Eq, Show)
+pub enum ModelState { Absent, Fetching { got: u64 }, Checking, Ready, Failed { why: str } }
+
+
+/// How often the disk is looked at again, as a model can be removed by hand or fetched by the command line.
+const LOOK_AGAIN_NS: i64 = 1_000_000_000
+
+/// The models and what is being done about them. One is downloaded at a time.
+pub struct Models {
+    pub catalog: Vec<SpeechModel>
+    priv dir: str
+    /// One for each model of the catalog, in its order.
+    priv states: Vec<ModelState>
+    priv waiting: Vec<str>
+    /// The download under way, which may be one that was cancelled and has not let go yet.
+    priv fetcher: Option<Fetcher>
+    priv fetching: str
+    priv stopped: bool
+    priv removed: bool
+    priv looked_ns: i64
+    /// Whether `src/pretend.blood` says what the states are.
+    pub rigged: bool = false
+}
+
+/// The catalog and the folder of this computer. Only looks at the disk.
+pub fn Models.new() -> Models needs { Native } {
+    let catalog = if models_override() is .Some(words) { local_models(words) } else { speech_models() }
+    Models.of(move catalog, models_dir())
+}
+
+pub fn Models.of(move catalog: Vec<SpeechModel>, dir: str) -> Models needs { Native } {
+    let states: Vec<ModelState> = []
+    for _ in 0..catalog.len() { states.push(.Absent) }
+    let m = Models { catalog, dir: dir.clone(), states, waiting: [], fetcher: .None, fetching: "", stopped: false, removed: false, looked_ns: 0 }
+    for i in 0..m.catalog.len() { m.look_at(i) }
+    m
+}
+
+fn Models.index(m: Models, id: str) -> Option<u64> { m.catalog.find_index { x => x.id == id } }
+
+fn Models.files(m: Models, i: u64) -> ModelFiles { model_files(m.dir, m.catalog[i]) }
+
+fn Models.busy_with(m: Models, id: str) -> bool { m.fetcher is .Some(_) && m.fetching == id && !m.stopped }
+
+/// Takes from the disk whether model `i` is there, unless something is being done about it.
+fn Models.look_at(mut m: Models, i: u64) needs { Native } {
+    if m.rigged { return }
+    let id = m.catalog[i].id.clone()
+    if m.busy_with(id) || m.waiting.contains(id) { return }
+    let ready = model_ready(m.catalog[i], m.files(i), { step => model_disk(step) })
+    if ready { m.states[i] = .Ready } else if m.states[i] == .Ready { m.states[i] = .Absent }
+}
+
+/// Cheap: it reads only what `turn` left.
+pub fn Models.state(m: Models, id: str) -> ModelState {
+    let i = m.index(id) ?? return .Absent
+    m.states[i].clone()
+}
+
+/// The model's file, only while it is ready.
+pub fn Models.path(m: Models, id: str) -> Option<str> {
+    let i = m.index(id) ?? return .None
+    if m.states[i] != .Ready { return .None }
+    .Some(m.files(i).whole.clone())
+}
+
+pub fn Models.fetch(mut m: Models, id: str) needs { Native } {
+    let i = m.index(id) ?? return
+    m.look_at(i)
+    if m.states[i] == .Ready || m.busy_with(id) || m.waiting.contains(id) { return }
+    let got = if model_disk(.Size(m.files(i).part.clone())) is .Number(n) { n } else { 0 }
+    m.states[i] = .Fetching { got }
+    m.waiting.push(id.clone())
+    m.start_next()
+}
+
+/// Stops the download of `id`, or its wait, and keeps what arrived for the next time.
+pub fn Models.cancel(mut m: Models, id: str) needs { Native } {
+    let i = m.index(id) ?? return
+    let was_wanted = m.busy_with(id) || m.waiting.contains(id)
+    m.waiting.retain { x => x != id }
+    if m.busy_with(id) {
+        if m.fetcher is .Some(f) { f.stop() }
+        m.stopped = true
+    }
+    if was_wanted || m.states[i] != .Ready { m.states[i] = .Absent }
+}
+
+fn Models.erase(m: Models, i: u64) needs { Native } {
+    if m.rigged { return }
+    let files = m.files(i)
+    // The mark first: without it the model is not ready, whatever else stays.
+    for path in [files.mark.clone(), files.part.clone(), files.whole.clone()] { let _ = model_disk(.Erase(path.clone())) }
+}
+
+/// Cancels and deletes everything of the model.
+pub fn Models.remove(mut m: Models, id: str) needs { Native } {
+    let i = m.index(id) ?? return
+    m.cancel(id)
+    // Windows keeps a file that is still open: it goes again when the download lets go.
+    if m.fetcher is .Some(_) && m.fetching == id { m.removed = true }
+    m.erase(i)
+    m.states[i] = .Absent
+}
+
+fn Models.start_next(mut m: Models) needs { Native } {
+    if m.rigged || m.fetcher is .Some(_) || m.waiting.is_empty() { return }
+    let id = m.waiting.remove(0) catch { std.NotFound { .. } => return }
+    let i = m.index(id) ?? return
+    m.fetching = id
+    m.stopped = false
+    m.removed = false
+    m.fetcher = .Some(Fetcher.start(m.catalog[i], m.dir))
+}
+
+/// Moves on with whatever is under way, without waiting for it.
+pub fn Models.turn(mut m: Models) needs { Native } {
+    let look: Option<FetchLook> = if m.fetcher is .Some(f) { .Some(f.look()) } else { .None }
+    if move look is .Some(l) {
+        let id = m.fetching.clone()
+        let i = m.index(id) ?? 0
+        // A download that was cancelled says nothing, and the same model may already be waiting again.
+        let wanted = !m.stopped
+        if l.end is .Some(end) {
+            m.fetcher = .None
+            if m.removed { m.erase(i) }
+            if wanted {
+                m.states[i] = match end {
+                    .Ready => .Ready
+                    .Stopped => .Absent
+                    .Failed(why) => .Failed { why: why.clone() }
+                }
+            } else if !m.waiting.contains(id) {
+                m.look_at(i)
+            }
+        } else if wanted {
+            m.states[i] = if l.checking { .Checking } else { .Fetching { got: l.got } }
+        }
+    }
+    m.start_next()
+    let now = now_ns()
+    if now - m.looked_ns >= LOOK_AGAIN_NS {
+        m.looked_ns = now
+        for i in 0..m.catalog.len() { m.look_at(i) }
+    }
+}
+
+fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }
+
+/// What `models` does from a terminal. `words` are the arguments after it.
+pub fn models_command(words: Vec<str>) needs { Native, std.sys.Stdio } fails { Fault } {
+    let m = Models.new()
+    let what = if words.is_empty() { "list" } else { words[0] }
+    if what == "list" {
+        for i in 0..m.catalog.len() {
+            let x = m.catalog[i]
+            let part = if model_disk(.Size(m.files(i).part.clone())) is .Number(n) { n } else { 0 }
+            let here = if m.states[i] == .Ready { "ready" } else if part > 0 { "${megabytes(part)} downloaded" } else { "not downloaded" }
+            let best = if x.recommended { " (recommended)" } else { "" }
+            let _ = try std.sys.Stdio.write_out("${x.id}\t${x.name}$best\t${megabytes(x.bytes)}\t${x.languages} languages\t$here\t${x.about}\n")
+        }
+        return
+    }
+    if (what != "fetch" && what != "remove") || words.len() < 2 { fail Fault { why: "usage: bloodcast models [list | fetch ID... | remove ID]" } }
+    for i in 1..words.len() { if m.index(words[i]) is .None { fail Fault { why: "there is no model ${words[i]}" } } }
+    if what == "remove" {
+        m.remove(words[1])
+        return
+    }
+    for i in 1..words.len() { m.fetch(words[i]) }
+    let printed: i64 = 0
+    loop {
+        m.turn()
+        let busy = false
+        let lines = ""
+        for i in 1..words.len() {
+            let id = words[i]
+            let k = m.index(id) ?? 0
+            let line = match m.states[k] {
+                .Fetching { got } => {
+                    busy = true
+                    "$id: ${megabytes(got)} of ${megabytes(m.catalog[k].bytes)}"
+                }
+                .Checking => {
+                    busy = true
+                    "$id: checking"
+                }
+                .Ready => "$id: ready"
+                .Failed { why } => "$id: $why"
+                .Absent => "$id: stopped"
+            }
+            lines.push("$line\n")
+        }
+        if !busy || now_ns() - printed >= 1_000_000_000 {
+            printed = now_ns()
+            let _ = try std.sys.Stdio.write_out(lines.clone())
+        }
+        if !busy { break }
+        nap(50)
+    }
+    for i in 1..words.len() {
+        if m.state(words[i]) != .Ready { fail Fault { why: "the model ${words[i]} is not ready" } }
+    }
+}

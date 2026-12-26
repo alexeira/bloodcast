@@ -8,7 +8,11 @@ enum Step { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up { x: f32, y: f3
 
 /// State a tour invents. `desk` must come after the choice it fills.
 @derive(Eq, Show)
-pub enum Fake { Desk(u64), Record(f64), Denied, Notice(str), Level(f32), Lost, Mics, Cameras, Pictured, Starting, Trouble(CameraTrouble) }
+pub enum Fake { Desk(u64), Record(f64), Denied, Notice(str), Level(f32), Lost, Mics, Cameras, Pictured, Starting, Trouble(CameraTrouble), Speech(SpeechFake) }
+
+/// What a tour has the speech models and the writing do, and a recording without sound.
+@derive(Eq, Show)
+pub enum SpeechFake { Armed, Ready(u64), Fetching(u64, f64), Spoiled(u64), Writing(f64), Deaf, Mute }
 
 pub struct Tour {
     priv steps: Vec<Step> = []
@@ -49,6 +53,13 @@ pub fn Tour.new(script: str) -> Tour fails { Fault } {
             "unplugged" => steps.push(.Pretend(.Trouble(.Unplugged)))
             "silent" => steps.push(.Pretend(.Trouble(.Silent)))
             "failed" => steps.push(.Pretend(.Trouble(.Failed)))
+            "voice" => steps.push(.Pretend(.Speech(.Armed)))
+            "ready" => steps.push(.Pretend(.Speech(.Ready(num(words, 1)?.to_u64()))))
+            "fetching" => steps.push(.Pretend(.Speech(.Fetching(num(words, 1)?.to_u64(), num(words, 2)?.to_f64()))))
+            "spoiled" => steps.push(.Pretend(.Speech(.Spoiled(num(words, 1)?.to_u64()))))
+            "writing" => steps.push(.Pretend(.Speech(.Writing(num(words, 1)?.to_f64()))))
+            "deaf" => steps.push(.Pretend(.Speech(.Deaf)))
+            "mute" => steps.push(.Pretend(.Speech(.Mute)))
             "bubble" => steps.push(.On(.Some(.Bubble)))
             "notice" => steps.push(.Pretend(.Notice(std.text.join([words[i].clone() for i in 1..words.len()], " "))))
             "bar" => steps.push(.On(.None))
@@ -150,4 +161,25 @@ pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHos
     }
     t.at += 1
     .More
+}
+
+/// Sets the stand-in for speech going, as a tour wants it.
+fn State.pretend_voice(mut s: State, voice: SpeechFake) needs { Native } {
+    s.pretend_models()
+    let models = s.catalog()
+    match voice {
+        .Armed => {}
+        .Ready(i) => if i < models.len() { s.models[0].pretend_state(models[i].id, .Ready) }
+        .Fetching(i, share) => if i < models.len() { s.models[0].pretend_state(models[i].id, .Fetching { got: (models[i].bytes.to_f64() * share).to_u64() }) }
+        .Spoiled(i) => if i < models.len() { s.models[0].pretend_state(models[i].id, .Failed { why: "the download stopped half way" }) }
+        .Writing(share) => s.caps.hearing = [Hearing.pretend(share, "")]
+        .Deaf => s.caps.hearing = [Hearing.pretend(0.0, "no speech was heard in this recording.")]
+        .Mute => s.project.tracks = [t.clone() for t in s.project.tracks if t.kind is .Camera]
+    }
+    s.dirty = true
+}
+
+fn State.pretend_models(mut s: State) needs { Native } {
+    s.ready_models()
+    s.models[0].pretend()
 }

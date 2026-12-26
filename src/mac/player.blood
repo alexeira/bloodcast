@@ -48,8 +48,8 @@ pub struct Player {
 /// No recording yet.
 pub fn Player.none() -> Player { Player {} }
 
-/// What AVPlayer plays: the movie itself when there is nothing to lay beside it or take out of it, or else a
-/// composition of the kept pieces, with the sound of each.
+/// What AVPlayer plays: the movie itself when there is nothing to lay beside it, take out of it or change the
+/// speed of, or else a composition of the kept pieces, with the sound of each.
 fn played_item(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) -> (Obj, Vec<Obj>) needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
     if sounds.is_empty() && kept.uncut() {
         let lanes: Vec<Obj> = []
@@ -57,12 +57,13 @@ fn played_item(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) -> 
     }
     let (whole, lanes) = composed(dir, sounds, kept)
     let item = Mixer.item_of(Reel.AVPlayerItem(), whole)
+    Mixer.keep_pitch(item, constant(c"AVAudioTimePitchAlgorithmTimeDomain"))
     if !lanes.is_empty() { set_volumes(item, lanes, [t.file.clone() for t in sounds], sounds, kept) }
     (item, lanes)
 }
 
-/// The recording in `dir`, `duration` seconds long, to be played without `cuts`.
-pub fn Player.open(dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = []) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+/// The recording in `dir`, `duration` seconds long, to be played without `cuts` and at `paces`.
+pub fn Player.open(dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [], paces: Vec<bloodcast.Pace> = []) -> Player needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
     let saved = saved_project(dir)
     // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
     // A camera that cannot be read leaves the preview without it.
@@ -70,7 +71,7 @@ pub fn Player.open(dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [])
     let track: Option<bloodcast.Track> = if filmed is .Some(i) { .Some(saved.tracks[i].clone()) } else { .None }
     let roll = try { Roll.open(dir, track)? } catch { bloodcast.Fault { .. } => Roll.none() }
     let sounds = saved_sounds(dir)
-    let kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    let kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
     roll.follow(kept)
     let (item, lanes) = played_item(dir, sounds, kept)
     let output = Reel.output_init(Mac.alloc(Reel.AVPlayerItemVideoOutput()), planar())
@@ -81,11 +82,11 @@ pub fn Player.open(dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [])
     Player { player, output, busy: std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8)), dir: dir.clone(), item, lanes, files: [t.file.clone() for t in sounds], roll: move roll, kept }
 }
 
-/// Plays without `cuts` from now on, from where it was.
-pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>) needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
+/// Plays without `cuts` and at `paces` from now on, from where it was.
+pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace> = []) needs { Mac, Cinema, Mixer, Reel, std.Unsafe } {
     if p.player == NONE { return }
     let place = p.time()
-    p.kept = bloodcast.kept_pieces(0.0, duration, cuts)
+    p.kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
     p.roll.follow(p.kept)
     let sounds = saved_sounds(p.dir)
     let (item, lanes) = played_item(p.dir, sounds, p.kept)
@@ -125,6 +126,9 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Mac, Mixer, Reel } {
 /// The recording's moment AVPlayer is at.
 fn Player.reel_at(p: Player) -> f64 needs { Reel } { p.kept.played_at(Reel.time(p.player).to_ns().to_f64() / 1_000_000_000.0) }
 
+/// How many seconds of the recording pass in one of playing, where the player is.
+pub fn Player.rate(p: Player) -> f64 needs { Reel } { if p.player == NONE { 1.0 } else { p.kept.rate_at(p.time()) } }
+
 /// Moves to `t`. While dragging, a new target waits for the running seek instead of cancelling it.
 pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(t) }
 
@@ -155,9 +159,11 @@ pub fn Player.pump(mut p: Player) -> (Obj, bool) needs { Mac, Cinema, Reel, std.
     p.moving = false
     match Reel.frame(p.output, Reel.time(p.player), .None) {
         .Some(f) => {
+            // A frame that is still the one to show comes back as the same buffer.
+            let new = f != p.frame
             if p.frame != NONE { Mac.release(p.frame) }
             p.frame = f
-            (f, true)
+            (f, new || seen)
         }
         .None => (p.frame, seen)
     }
