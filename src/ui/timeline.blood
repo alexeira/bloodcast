@@ -79,6 +79,7 @@ pub fn State.pull(mut s: State, t: f64) {
 /// Opens a two second zoom at `t` where there is room for one.
 pub fn State.add_zoom(mut s: State, t: f64) {
     s.piece = .None
+    s.let_go_text()
     if zoom_at(s.project.zooms, t) is .Some(i) { s.zoom = .Some(i); return }
     let .Some((at, start, end)) = s.gap_at(t) else { return }
     let _ = try s.project.zooms.insert(at, Zoom { start, end, scale: 2.0 })
@@ -97,6 +98,7 @@ pub fn State.cut_zoom(mut s: State) {
 /// The pointer touched the artery and its lane at `x`, `y`.
 fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Fs } {
     let t = s.vein_time(x)
+    if s.desk.bar is .Some(_) || y >= VEIN_H && s.grip is .None && !s.project.texts.is_empty() { return s.touch_lane(touch, x, y - VEIN_H) }
     match touch {
         .Down => {
             if s.job is .Some(_) { return }
@@ -106,6 +108,7 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
             s.press = .None
             s.piece = .None
             s.forgive()
+            if !(s.grip is .From | .To | .CutStart(_) | .CutEnd(_)) { s.let_go_text() }
             match s.grip {
                 .Start(i) | .End(i) => { s.zoom = .Some(i); s.panel = 1 }
                 .Body { zoom, .. } => {
@@ -120,8 +123,9 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
         }
         .Move => {
             s.hover = .Some(t)
-            s.over = .Some(s.grip_at(x, y))
-            s.in_lane = y >= LANE_TOP
+            s.over = .Some(if y >= VEIN_H { Grip.None } else { s.grip_at(x, y) })
+            s.in_lane = y >= LANE_TOP && y < VEIN_H
+            s.desk.over_bar = .None
             if s.press is .Some(from) && std.f32.abs(x - from) > CLICK_SLOP {
                 s.press = .None
                 // Dragging across a removed stretch moves the playhead through it, to see what it holds.

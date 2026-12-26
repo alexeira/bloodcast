@@ -1,0 +1,229 @@
+/// Texts on the preview: the one under the pointer, choosing it, dragging it, sizing it by a corner.
+namespace bloodcast
+
+/// How near the centre or a margin a dragged text is taken there, in points of the preview.
+const TEXT_SNAP: f64 = 8.0
+/// The margins a text snaps to, as a share of the canvas's short side.
+const TEXT_MARGIN: f64 = 0.05
+/// The hand has to travel this far before a press on a text is a drag.
+const TEXT_SLOP: f64 = 3.0
+/// How near a corner of the selected text the pointer takes it, in points.
+const HANDLE: f64 = 9.0
+
+/// What the pointer holds on the preview.
+@derive(Copy)
+pub struct TextHand {
+    pub index: u64
+    /// It holds a corner, which sizes the letters.
+    pub sizing: bool = false
+    /// From the pointer to the text's middle.
+    pub dx: f64 = 0.0, pub dy: f64 = 0.0
+    pub from_x: f64, pub from_y: f64
+    /// The pointer's distance from the text's middle and the size of its letters, when a corner was taken.
+    pub far: f64 = 1.0, pub size: f64 = 0.1
+    pub dragging: bool = false
+}
+
+fn snapped_axis(at: f64, half: f64, long: f64, margin: f64, reach: f64) -> (f64, Option<f64>) {
+    // Where the middle rests, and the line that says so.
+    let rests: [(f64, f64); 3] = [(long / 2.0, long / 2.0), (margin + half, margin), (long - margin - half, long - margin)]
+    let best: Option<(f64, f64)> = .None
+    let near = reach
+    for (middle, line) in rests {
+        let off = std.f64.abs(at - middle)
+        if off <= near {
+            near = off
+            best = .Some((middle, line))
+        }
+    }
+    if best is .Some((middle, line)) { (middle, .Some(line / long)) } else { (at, .None) }
+}
+
+/// The middle a text `rw` by `rh` wanted at `cx`, `cy` of a `w` by `h` canvas takes: the centre or a margin
+/// within `reach`, and the lines it snapped to.
+pub fn snap_text(cx: f64, cy: f64, rw: f64, rh: f64, w: f64, h: f64, reach: f64) -> (f64, f64, Option<f64>, Option<f64>) {
+    let margin = std.num.min<f64>(w, h) * TEXT_MARGIN
+    let (x, upright) = snapped_axis(cx, rw / 2.0, w, margin, reach)
+    let (y, level) = snapped_axis(cy, rh / 2.0, h, margin, reach)
+    (x, y, upright, level)
+}
+
+fn State.place_of(s: State, index: u64) -> Option<TextRect> {
+    let (w, h) = s.preview_points()
+    for p in s.text_places(w, h) {
+        if p.index == index { return .Some(p.rect) }
+    }
+    .None
+}
+
+/// Whether `px`, `py` is on a corner of the selected text.
+fn State.on_corner(s: State, px: f64, py: f64) -> bool {
+    let .Some(i) = s.picked_text() else { return false }
+    let .Some(r) = s.place_of(i) else { return false }
+    std.num.min<f64>(std.f64.abs(px - r.x), std.f64.abs(px - r.x - r.w)) <= HANDLE
+        && std.num.min<f64>(std.f64.abs(py - r.y), std.f64.abs(py - r.y - r.h)) <= HANDLE
+}
+
+/// The text under a point of the preview, given as fractions of the canvas.
+pub fn State.text_at_point(s: State, x: f64, y: f64) -> Option<u64> {
+    if s.project.texts.is_empty() { return .None }
+    let (w, h) = s.preview_points()
+    text_under(s.text_places(w, h), x * w, y * h)
+}
+
+/// The text the pointer rests on, or holds.
+pub fn State.text_hovered(s: State) -> Option<u64> {
+    if s.desk.hand is .Some(g) { return .Some(g.index) }
+    let .Some((x, y)) = s.framing.pointer else { return .None }
+    s.text_at_point(x, y)
+}
+
+/// Whether the pointer rests on a corner of the selected text, and which diagonal it is on.
+pub fn State.corner_shown(s: State) -> Option<Shown> {
+    let .Some(i) = s.picked_text() else { return .None }
+    let .Some((x, y)) = s.framing.pointer else { return .None }
+    let (w, h) = s.preview_points()
+    if !s.on_corner(x * w, y * h) && !(if s.desk.hand is .Some(g) { g.sizing } else { false }) { return .None }
+    let .Some(r) = s.place_of(i) else { return .None }
+    .Some(if (x * w > r.x + r.w / 2.0) == (y * h > r.y + r.h / 2.0) { .Falling } else { .Rising })
+}
+
+/// Puts the middle of the dragged text where the hand has it.
+fn State.drag_text(mut s: State, g: TextHand, px: f64, py: f64) {
+    let (w, h) = s.preview_points()
+    if g.index >= s.project.texts.len() { return }
+    if g.sizing {
+        let .Some(r) = s.place_of(g.index) else { return }
+        let far = std.f64.hypot(px - r.x - r.w / 2.0, py - r.y - r.h / 2.0)
+        let size = clamp(g.size * far / std.num.max<f64>(g.far, 1.0), SMALLEST_SIZE, LARGEST_SIZE)
+        s.project.texts[g.index].size = std.f64.round(size * PAGE_F) / PAGE_F
+    } else {
+        let .Some(r) = s.place_of(g.index) else { return }
+        let (cx, cy, upright, level) = snap_text(px + g.dx, py + g.dy, r.w, r.h, w, h, TEXT_SNAP)
+        let (x, y) = s.project.text_dragged(g.index, s.shown_poses(), s.head, cx, cy, w, h)
+        s.project.texts[g.index].x = clamp(x, 0.0, 1.0)
+        s.project.texts[g.index].y = clamp(y, 0.0, 1.0)
+        s.desk.upright = upright
+        s.desk.level = level
+    }
+    s.text_changed()
+}
+
+fn State.hold_text(mut s: State, i: u64, px: f64, py: f64, sizing: bool) {
+    let .Some(r) = s.place_of(i) else { return }
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    s.desk.hand = .Some(TextHand {
+        index: i, sizing, dx: cx - px, dy: cy - py, from_x: px, from_y: py
+        far: std.f64.hypot(px - cx, py - cy), size: s.project.texts[i].size
+    })
+}
+
+/// The pointer touched the preview. Says whether a text took it: the camera and the playing are left alone then.
+pub fn State.touch_text(mut s: State, touch: Touch, x: f64, y: f64) -> bool needs { Native, std.sys.Fs } {
+    if s.project.texts.is_empty() { return false }
+    s.framing.pointer = if touch is .Leave { .None } else { .Some((x, y)) }
+    let (w, h) = s.preview_points()
+    let (px, py) = (x * w, y * h)
+    match touch {
+        .Down => {
+            s.desk.swallow = false
+            if s.job is .Some(_) { return false }
+            if s.picked_text() is .Some(i) && s.on_corner(px, py) {
+                s.play(false)
+                s.hold_text(i, px, py, true)
+                return true
+            }
+            if s.text_at_point(x, y) is .Some(i) {
+                s.play(false)
+                s.pick_text(i)
+                s.hold_text(i, px, py, false)
+                return true
+            }
+            if s.desk.picked is .None { return false }
+            // Elsewhere lets go of the text first; the camera is still there to be taken.
+            s.let_go_text()
+            s.desk.swallow = s.picture_at(px, py) is .None
+            return s.desk.swallow
+        }
+        .Move => {
+            s.dirty = true
+            let .Some(g) = s.desk.hand else { return s.desk.swallow }
+            if !g.dragging && std.f64.hypot(px - g.from_x, py - g.from_y) <= TEXT_SLOP { return true }
+            let moving = g
+            moving.dragging = true
+            s.desk.hand = .Some(moving)
+            s.drag_text(moving, px, py)
+            return true
+        }
+        .Up | .Leave => {
+            let swallowed = s.desk.swallow
+            s.desk.swallow = false
+            s.desk.upright = .None
+            s.desk.level = .None
+            s.dirty = true
+            let .Some(g) = s.desk.hand else { return swallowed }
+            s.desk.hand = .None
+            if g.dragging { s.save() }
+            return true
+        }
+    }
+}
+
+/// A second click on the preview: on a text, its field with everything selected.
+fn State.press_twice(mut s: State, x: f64, y: f64, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(i) = s.text_at_point(x, y) else {
+        if !s.touch_text(.Down, x, y) { s.touch_picture(.Down, x, y) }
+        return
+    }
+    s.play(false)
+    s.pick_text(i)
+    s.begin_entry(.Words)
+    s.desk.entry.select_all(s.project.texts[i].words)
+    cmds.focus(words_field_id())
+}
+
+/// The arrows move the selected text by a pixel of 1080, or ten.
+pub fn State.arrow_text(mut s: State, dx: i32, dy: i32, big: bool) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    let .Some(i) = s.picked_text() else { return }
+    let (w, h) = canvas(s.project.look, s.project.take, PAGE)
+    let step: f64 = if big { 10.0 } else { 1.0 }
+    s.project.texts[i].x = clamp(s.project.texts[i].x + dx.to_i64().to_f64() * step / w.to_f64(), 0.0, 1.0)
+    s.project.texts[i].y = clamp(s.project.texts[i].y + dy.to_i64().to_f64() * step / h.to_f64(), 0.0, 1.0)
+    s.text_changed()
+}
+
+/// An outline `r`, of the preview's points.
+fn outline(mut v: ui.View<Msg>, key: str, w: f32, h: f32, r: TextRect, color: u32) {
+    let l = std.f32.clamp(r.x.to_f32() - 2.0, 0.0, w - 4.0)
+    let t = std.f32.clamp(r.y.to_f32() - 2.0, 0.0, h - 4.0)
+    let wide = std.f32.clamp(r.x.to_f32() + r.w.to_f32() + 2.0, l + 4.0, w) - l
+    let high = std.f32.clamp(r.y.to_f32() + r.h.to_f32() + 2.0, t + 4.0, h) - t
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(color)) })
+    put(mut v, key, l, t, wide, high) { v => v.rect("r", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: st }) }
+}
+
+/// The texts' outlines, handles and guides over a preview of `w` by `h` points.
+fn draw_text_overlays(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if s.project.texts.is_empty() { return }
+    draw_text_letters(s, mut v, w, h)
+    let places = s.text_places(w.to_f64(), h.to_f64())
+    let hovered = s.text_hovered()
+    for p in places {
+        if s.desk.picked == .Some(p.index) {
+            outline(mut v, "picked", w, h, p.rect, WHITE)
+            for k in 0..4u64 {
+                let x = std.f32.clamp(if k % 2 == 0 { p.rect.x.to_f32() - 5.0 } else { (p.rect.x + p.rect.w).to_f32() - 1.0 }, 0.0, w - 6.0)
+                let y = std.f32.clamp(if k < 2 { p.rect.y.to_f32() - 5.0 } else { (p.rect.y + p.rect.h).to_f32() - 1.0 }, 0.0, h - 6.0)
+                v.stack_at("corner", k, ui.Box { w: .Fixed(x + 6.0), h: .Fixed(y + 6.0), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { v =>
+                    let knob = v.style(ui.Style { bg: .Some(rgb(WHITE)), border_w: 1.0, border: .Some(rgb(VOID)) })
+                    v.rect("r", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: knob })
+                }
+            }
+        } else if hovered == .Some(p.index) {
+            outline(mut v, "over", w, h, p.rect, SOFT)
+        }
+    }
+    if s.desk.upright is .Some(x) { fill(mut v, "text upright", clamp(x * w.to_f64() - 0.5, 0.0, w.to_f64() - 1.0).to_f32(), 0.0, 1.0, h, rgb(RED)) }
+    if s.desk.level is .Some(y) { fill(mut v, "text level", 0.0, clamp(y * h.to_f64() - 0.5, 0.0, h.to_f64() - 1.0).to_f32(), w, 1.0, rgb(RED)) }
+}

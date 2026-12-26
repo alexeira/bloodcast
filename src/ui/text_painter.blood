@@ -1,0 +1,62 @@
+/// What of the texts waits for the compositor, kept in one place: what the preview shows of them, where they
+/// are on it, and the stand-in drawn until the compositor draws their letters.
+namespace bloodcast
+
+/// The texts of the moment on screen. While nothing plays the selected one shows as it rests: one that is
+/// still coming or going could not be edited by looking at it.
+pub fn State.text_scene(s: State) -> TextScene {
+    let scene = s.project.texts_at(s.shown_poses(), s.head)
+    if s.player.playing() { return scene }
+    for i in 0..scene.shown.len() {
+        if s.desk.picked == .Some(scene.shown[i].index) {
+            scene.shown[i].motion = TextMotion { opacity: clamp(scene.shown[i].text.opacity, 0.0, 1.0) }
+        }
+    }
+    scene
+}
+
+/// The mean width of a letter, in sizes of the letters.
+fn advance(font: TextFont) -> f64 {
+    match font { .Anton => 0.48, .Mono | .MonoItalic | .MonoBold => 0.6, .MonoCondensed => 0.525, .System => 0.56 }
+}
+
+fn estimated_width(text: Text, words: str) -> f64 {
+    let n = 0.0f64
+    for _ in words.chars() { n += 1.0 }
+    n * text.em() * advance(text.font)
+}
+
+/// Where the texts on screen are on a `w` by `h` canvas, the topmost last.
+pub fn State.text_places(s: State, w: f64, h: f64) -> Vec<TextPlace> {
+    s.project.text_places(s.shown_poses(), s.head, w, h) { text, words => estimated_width(text, words) }
+}
+
+fn draw_text_letters(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let scene = s.text_scene()
+    if scene.shown.is_empty() { return }
+    let poses = s.shown_poses()
+    let card = s.project.text_card(poses, s.head, w.to_f64(), h.to_f64())
+    for i in 0..scene.shown.len() {
+        let opacity = scene.shown[i].motion.opacity
+        if opacity <= 0.01 { continue }
+        let layout = lay_out(scene.shown[i].text, scene.page_w) { words => estimated_width(scene.shown[i].text, words) }
+        let seat = text_seat(scene.shown[i].text, w.to_f64(), h.to_f64(), card, scene.rest)
+        let room = text_rect(scene.shown[i].text, layout, seat)
+        let face_of: u8 = match scene.shown[i].text.font { .Anton => POSTER, .MonoBold => BOLD, .MonoCondensed => COND, _ => MONO }
+        let size = (layout.em * seat.scale).to_f32()
+        v.stack_at("letters", i, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            if scene.shown[i].text.backing is .Some(b) {
+                fill(mut v, "ground", room.x.to_f32(), room.y.to_f32(), room.w.to_f32(), room.h.to_f32(), ui.Color.from_rgb(b.color, (b.opacity * opacity).to_f32()))
+            }
+            let st = ink(mut v, face_of, size, scene.shown[i].text.color)
+            let top = seat.y - layout.height * seat.scale / 2.0
+            for k in 0..layout.lines.len() {
+                let x = seat.x - layout.width * seat.scale / 2.0 + layout.indent(scene.shown[i].text.align, k) * seat.scale
+                let y = top + k.to_f64() * layout.advance * seat.scale
+                v.col_at("line", k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.f32.max(x.to_f32(), 0.0), top: std.f32.max(y.to_f32(), 0.0), right: 0.0, bottom: 0.0 } }) { v =>
+                    v.text("t", layout.lines[k].words, st)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,474 @@
+/// The texts in the editor: which one is selected, what is typed in its fields, and the choices made about it.
+namespace bloodcast
+
+/// The shortest a text can be.
+pub const MIN_TEXT: f64 = 0.3
+/// What a new text says, selected so that typing replaces it.
+const SAMPLE_WORDS: str = "text"
+/// The colours always offered: white, black, blood and amber.
+const SWATCHES: [u32; 4] = [0xf2f2f2, 0x0a0a0a, 0xdc1f3a, 0xe8a33d]
+const RECENT_COLOURS: u64 = 3
+/// The sizes of letters the dial and the corner give, as shares of the canvas's short side.
+const SMALLEST_SIZE: f64 = 0.02
+const LARGEST_SIZE: f64 = 0.3
+const NARROWEST_WRAP: f64 = 0.2
+const PAGE_F: f64 = 1080.0
+
+pub struct TextDesk {
+    pub picked: Option<u64> = .None
+    /// A field has the caret: `entry` says which and where.
+    pub typing: bool = false
+    pub entry: Entry = Entry.new(.Words, "")
+    /// What a colour field holds while it has the caret.
+    pub hex: str = ""
+    /// The pointer is held on a field.
+    pub pressing: bool = false
+    pub more: bool = false
+    /// The colours used last that are not always offered.
+    pub recent: Vec<u32> = []
+    pub hand: Option<TextHand> = .None
+    /// The press let go of a text, and the rest of it is for nobody.
+    pub swallow: bool = false
+    /// The press on the frame that aims a zoom took a text, which keeps it.
+    pub from_aim: bool = false
+    /// The lines the dragged text snapped to, as fractions of the canvas: one upright, one level.
+    pub upright: Option<f64> = .None
+    pub level: Option<f64> = .None
+    pub bar: Option<BarHand> = .None
+    pub over_bar: Option<BarSpot> = .None
+    /// What the run loop has to give the clipboard, and whether it has to take from it.
+    pub clip_out: Option<str> = .None
+    pub pasting: bool = false
+}
+
+/// The field for the words, for giving it the caret.
+pub fn words_field_id() -> ui.Id {
+    ui.key("edit").child("mid").child("side").child("sheet").child("body").child("words")
+}
+
+/// The text that is selected, if it is still there.
+pub fn State.picked_text(s: State) -> Option<u64> {
+    let .Some(i) = s.desk.picked else { return .None }
+    if i < s.project.texts.len() { .Some(i) } else { .None }
+}
+
+/// The motion of the picture as the preview draws it: none while a zoom is aimed by hand.
+pub fn State.shown_poses(s: State) -> Vec<Pose> {
+    if s.aiming() is .Some(_) { return [] }
+    s.poses.clone()
+}
+
+fn State.text_changed(mut s: State) {
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+}
+
+/// Selects the text `i`, and nothing else.
+pub fn State.pick_text(mut s: State, i: u64) {
+    if i >= s.project.texts.len() { return }
+    if s.desk.picked != .Some(i) { s.end_entry() }
+    s.desk.picked = .Some(i)
+    s.zoom = .None
+    s.piece = .None
+    s.over_frame = .None
+    s.release_picture()
+    s.panel = 4
+    s.dirty = true
+}
+
+/// Moves the playhead into the text `i` when it is elsewhere, so that the text can be seen.
+fn State.show_text(mut s: State, i: u64) needs { Native } {
+    if i >= s.project.texts.len() { return }
+    let start = s.project.texts[i].start
+    if s.head >= start && s.head < s.project.texts[i].end { return }
+    s.play(false)
+    s.seek(start)
+}
+
+pub fn State.let_go_text(mut s: State) {
+    s.end_entry()
+    if s.desk.picked is .Some(_) { s.dirty = true }
+    s.desk.picked = .None
+    s.desk.hand = .None
+    s.desk.upright = .None
+    s.desk.level = .None
+}
+
+/// Where a new text starts: at the playhead, or at the next moment the video keeps.
+fn State.text_moment(s: State) -> f64 {
+    let kept = s.project.kept()
+    let at = std.num.max<f64>(s.head, kept.pieces[0].from)
+    if gone_at(s.project.cuts, at) is .Some(i) { at = s.project.cuts[i].end }
+    if at > kept.end() - MIN_TEXT {
+        let last = kept.pieces[kept.pieces.len() - 1]
+        at = std.num.max<f64>(last.from, last.to - 1.0)
+    }
+    at
+}
+
+/// Adds a text, selects it and puts the caret in its field.
+fn State.add_text(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    let at = s.text_moment()
+    let text = Text.new(SAMPLE_WORDS, at)
+    text.end = std.num.min<f64>(text.end, s.project.take.duration)
+    s.project.texts.push(move text)
+    let i = s.project.texts.len() - 1
+    s.play(false)
+    s.pick_text(i)
+    if s.head < at || s.head >= s.project.texts[i].end { s.seek(at) }
+    // Adding it is a step of its own, so that undoing what is typed leaves the text.
+    s.note_edit()
+    s.save()
+    s.begin_entry(.Words)
+    s.desk.entry.select_all(s.project.texts[i].words)
+    cmds.focus(words_field_id())
+    s.text_changed()
+}
+
+pub fn State.delete_text(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    let .Some(i) = s.picked_text() else { return }
+    s.let_go_text()
+    let _ = try s.project.texts.remove(i)
+    s.desk.over_bar = .None
+    s.text_changed()
+    s.save()
+}
+
+/// `#RRGGBB`.
+pub fn hex_words(color: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0..6u32 {
+        let d = ((color >> (20 - i * 4)) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// The colour that six hex digits, with or without `#`, spell.
+pub fn parse_hex(words: str) -> Option<u32> {
+    let w = words.trim()
+    let from: u64 = if w.starts_with("#") { 1 } else { 0 }
+    if w.len() - from != 6 { return .None }
+    let out: u32 = 0
+    for i in from..w.len() {
+        let c = w.byte(i)
+        let d: u8 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }
+        out = out * 16 + d.to_u64().to_u32()
+    }
+    .Some(out)
+}
+
+fn State.remember_colour(mut s: State, color: u32) {
+    for c in SWATCHES { if c == color { return } }
+    let kept: Vec<u32> = [color]
+    for c in s.desk.recent {
+        if c != color && kept.len() < RECENT_COLOURS { kept.push(c) }
+    }
+    s.desk.recent = move kept
+}
+
+/// The colours offered beside the hex field.
+pub fn State.swatches_offered(s: State) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in SWATCHES { out.push(c) }
+    for c in s.desk.recent { out.push(c) }
+    out
+}
+
+/// What the colours of the open recording's texts give to start with.
+pub fn State.remember_colours(mut s: State) {
+    s.desk.recent = []
+    for i in 0..s.project.texts.len() {
+        if s.project.texts[i].backing is .Some(b) { s.remember_colour(b.color) }
+        s.remember_colour(s.project.texts[i].color)
+    }
+}
+
+pub fn State.set_colour(mut s: State, field: Field, color: u32) {
+    let .Some(i) = s.picked_text() else { return }
+    if field is .BoxColour {
+        if s.project.texts[i].backing is .Some(b) {
+            let ground = b
+            ground.color = color
+            s.project.texts[i].backing = .Some(ground)
+        }
+    } else {
+        s.project.texts[i].color = color
+    }
+    s.text_changed()
+}
+
+/// What `field` shows.
+pub fn State.field_value(s: State, field: Field) -> str {
+    let .Some(i) = s.picked_text() else { return "" }
+    if field is .Words { return s.project.texts[i].words.clone() }
+    if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
+    let color = if field is .Colour { s.project.texts[i].color } else if s.project.texts[i].backing is .Some(b) { b.color } else { 0 }
+    hex_words(color)
+}
+
+fn State.keep_value(mut s: State, move value: str) {
+    let .Some(i) = s.picked_text() else { return }
+    if s.desk.entry.field is .Words {
+        if s.project.texts[i].words == value { s.dirty = true; return }
+        s.project.texts[i].words = move value
+        s.text_changed()
+        return
+    }
+    let changed = s.desk.hex != value
+    s.desk.hex = move value
+    s.dirty = true
+    if !changed { return }
+    if parse_hex(s.desk.hex) is .Some(c) { s.set_colour(s.desk.entry.field, c) }
+}
+
+/// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
+pub fn State.begin_entry(mut s: State, field: Field) {
+    if s.picked_text() is .None { return }
+    if s.desk.typing {
+        if s.desk.entry.field == field { return }
+        s.end_entry()
+        s.note_edit()
+    }
+    let value = s.field_value(field)
+    s.desk.entry = Entry.new(field, value)
+    if !(field is .Words) {
+        s.desk.hex = value.clone()
+        s.desk.entry.select_all(value)
+    }
+    s.desk.typing = true
+    s.dirty = true
+}
+
+pub fn State.end_entry(mut s: State) {
+    if !s.desk.typing { return }
+    let field = s.desk.entry.field
+    if !(field is .Words) && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
+    s.desk.typing = false
+    s.desk.pressing = false
+    s.desk.entry.composing = ""
+    s.dirty = true
+}
+
+/// Text committed to the field that has the engine's focus.
+fn State.typed(mut s: State, field: Field, words: str) {
+    s.begin_entry(field)
+    if !s.desk.typing { return }
+    let clean = if field is .Words { words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ") } else { words.trim().replace("\n", "") }
+    let value = s.field_value(field)
+    s.desk.entry.insert(mut value, clean, true)
+    // A colour is seven characters at the most.
+    if !(field is .Words) && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    s.keep_value(move value)
+}
+
+/// What the run loop read from the clipboard, for the field that asked.
+pub fn State.paste(mut s: State, words: str) {
+    s.desk.pasting = false
+    if !s.desk.typing || words.is_empty() { return }
+    let field = s.desk.entry.field
+    let clean = if field is .Words { words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ") } else { words.trim().replace("\n", "") }
+    let value = s.field_value(field)
+    s.desk.entry.insert(mut value, clean, false)
+    if !(field is .Words) && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    s.keep_value(move value)
+}
+
+/// Whether a key that reaches a field is left to the app: its window's shortcuts, and no editing one.
+pub fn field_passes(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Hotkey { .. } { return true }
+    mods.cmd && (match key { .Char { ch } => ch == 'e' || ch == 'w' || ch == 'q', _ => false })
+}
+
+/// A key pressed while `field` has the caret.
+fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+    let words = field is .Words
+    if key is .Escape || key is .Tab || key is .Enter && !words {
+        s.end_entry()
+        cmds.focus(ui.Id.none())
+        return
+    }
+    s.begin_entry(field)
+    if !s.desk.typing { return }
+    let value = s.field_value(field)
+    let stride: Stride = if mods.cmd { .Line } else if mods.opt || mods.ctrl { .Word } else { .Character }
+    let shift = mods.shift
+    match key {
+        .Enter => s.desk.entry.insert(mut value, "\n", false)
+        .Space => s.desk.entry.insert(mut value, " ", true)
+        .Backspace => s.desk.entry.erase(mut value, false, stride)
+        .Delete => s.desk.entry.erase(mut value, true, stride)
+        .Left => s.desk.entry.step(value, false, stride, shift)
+        .Right => s.desk.entry.step(value, true, stride, shift)
+        .Home => s.desk.entry.step(value, false, .Line, shift)
+        .End => s.desk.entry.step(value, true, .Line, shift)
+        .Up | .Down => {
+            let down = key is .Down
+            if mods.cmd {
+                s.desk.entry.place(if down { value.len() } else { 0 }, shift)
+            } else {
+                let rows = field_rows(value, field_room(field))
+                let at = field_row_of(rows, s.desk.entry.caret)
+                let column = column_of(value, rows[at], s.desk.entry.caret).to_f64()
+                if down && at + 1 == rows.len() { s.desk.entry.place(value.len(), shift) }
+                else if !down && at == 0 { s.desk.entry.place(0, shift) }
+                else { s.desk.entry.place(at_column(value, rows[if down { at + 1 } else { at - 1 }], column), shift) }
+            }
+        }
+        .Char { ch } => if mods.cmd {
+            if ch == 'a' { s.desk.entry.select_all(value) }
+            else if ch == 'z' && shift || ch == 'Z' || ch == 'y' { s.desk.entry.redo(mut value) }
+            else if ch == 'z' { s.desk.entry.undo(mut value) }
+            else if (ch == 'c' || ch == 'x') && s.desk.entry.from() < s.desk.entry.to() {
+                s.desk.clip_out = .Some(value[s.desk.entry.from()..s.desk.entry.to()].clone())
+                if ch == 'x' { s.desk.entry.erase(mut value, false, .Character) }
+            } else if ch == 'v' { s.desk.pasting = true }
+        }
+        _ => {}
+    }
+    s.keep_value(move value)
+}
+
+/// The pointer on a field: a press puts the caret there, a second one selects a word, a third everything.
+fn State.field_touch(mut s: State, field: Field, touch: Touch, x: f32, y: f32, clicks: u32) {
+    match touch {
+        .Down => {
+            s.begin_entry(field)
+            if !s.desk.typing { return }
+            let value = s.field_value(field)
+            let at = s.field_point(field, value, x, y)
+            if clicks >= 3 { s.desk.entry.select_all(value) }
+            else if clicks == 2 { s.desk.entry.select_word(value, at) }
+            else { s.desk.entry.place(at, false) }
+            s.desk.pressing = clicks < 2
+        }
+        .Move => if s.desk.pressing && s.desk.typing {
+            let value = s.field_value(field)
+            s.desk.entry.place(s.field_point(field, value, x, y), true)
+        }
+        .Up | .Leave => s.desk.pressing = false
+    }
+    s.dirty = true
+}
+
+/// The dials that change the selected text.
+pub fn State.text_share(s: State, k: Knob) -> f64 {
+    let .Some(i) = s.picked_text() else { return 0.0 }
+    let ground: TextBacking = if s.project.texts[i].backing is .Some(b) { b } else { TextBacking {} }
+    match k {
+        .TextSize => (s.project.texts[i].size - SMALLEST_SIZE) / (LARGEST_SIZE - SMALLEST_SIZE)
+        .TextShadow => s.project.texts[i].shadow
+        .TextOpacity => s.project.texts[i].opacity
+        .TextWrap => (s.project.texts[i].wrap - NARROWEST_WRAP) / (1.0 - NARROWEST_WRAP)
+        .BoxOpacity => ground.opacity
+        .BoxRound => ground.round
+        .BoxPadding => ground.padding
+        _ => 0.0
+    }
+}
+
+pub fn State.turn_text(mut s: State, k: Knob, share: f64) {
+    let .Some(i) = s.picked_text() else { return }
+    let ground: TextBacking = if s.project.texts[i].backing is .Some(b) { b } else { TextBacking {} }
+    let hundredth = std.f64.round(share * 100.0) / 100.0
+    match k {
+        .TextSize => s.project.texts[i].size = std.f64.round((SMALLEST_SIZE + share * (LARGEST_SIZE - SMALLEST_SIZE)) * PAGE_F) / PAGE_F
+        .TextShadow => s.project.texts[i].shadow = hundredth
+        .TextOpacity => s.project.texts[i].opacity = hundredth
+        .TextWrap => s.project.texts[i].wrap = std.f64.round((NARROWEST_WRAP + share * (1.0 - NARROWEST_WRAP)) * 100.0) / 100.0
+        .BoxOpacity => ground.opacity = hundredth
+        .BoxRound => ground.round = hundredth
+        .BoxPadding => ground.padding = hundredth
+        _ => {}
+    }
+    if (k is .BoxOpacity | .BoxRound | .BoxPadding) && !(s.project.texts[i].backing is .None) { s.project.texts[i].backing = .Some(ground) }
+}
+
+/// Ties the selected text to the recording or to the canvas, leaving it where it shows now.
+fn State.set_attached(mut s: State, on: bool) needs { std.sys.Fs } {
+    let .Some(i) = s.picked_text() else { return }
+    if s.project.texts[i].attached == on { return }
+    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE)
+    let (w, h) = (cw.to_f64(), ch.to_f64())
+    let poses = s.shown_poses()
+    let rest = s.project.texts_at(poses, s.head).rest
+    let card = s.project.text_card(poses, s.head, w, h)
+    let seat = text_seat(s.project.texts[i], w, h, card, rest)
+    let (x, y) = text_place(on, seat.x, seat.y, w, h, card, rest)
+    s.project.texts[i].attached = on
+    s.project.texts[i].x = clamp(x, 0.0, 1.0)
+    s.project.texts[i].y = clamp(y, 0.0, 1.0)
+    s.text_changed()
+    s.save()
+}
+
+/// Makes the selected text start, or end, at the playhead.
+fn State.time_here(mut s: State, start: bool) needs { std.sys.Fs } {
+    let .Some(i) = s.picked_text() else { return }
+    let long = s.project.take.duration
+    let from = s.project.texts[i].start
+    let to = s.project.texts[i].end
+    if start {
+        let at = std.num.min<f64>(s.head, long - MIN_TEXT)
+        s.project.texts[i].start = at
+        s.project.texts[i].end = std.num.max<f64>(to, at + MIN_TEXT)
+    } else {
+        let at = std.num.max<f64>(s.head, MIN_TEXT)
+        s.project.texts[i].end = at
+        s.project.texts[i].start = std.num.min<f64>(from, at - MIN_TEXT)
+    }
+    s.text_changed()
+    s.save()
+}
+
+/// Whether this is something done elsewhere than in a field, which ends the stay in it.
+fn Msg.leaves_field(m: Msg) -> bool {
+    match m {
+        .Tick | .Size(_) | .Update | .News => false
+        .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => false
+        .Vein { touch, .. } => touch is .Down
+        .Aim { touch, .. } => touch is .Down
+        .Picture { touch, .. } => touch is .Down
+        .Bubble { touch, .. } => touch is .Down
+        .Carry { touch, .. } => touch is .Down
+        .MenuPointer { .. } | .MenuLeft { .. } | .Thumb(_) => false
+        _ => true
+    }
+}
+
+/// The messages about texts.
+fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    match msg {
+        .AddText => s.add_text(mut cmds)
+        .PickText(i) => { s.pick_text(i); s.show_text(i) }
+        .DeleteText => s.delete_text()
+        .Typed { field, text } => s.typed(field, text)
+        .Composing { field, text } => {
+            s.begin_entry(field)
+            if s.desk.typing { s.desk.entry.composing = text.clone(); s.dirty = true }
+        }
+        .FieldKey { field, key, mods } => s.field_key(field, key, mods, mut cmds)
+        .FieldTouch { field, touch, x, y, clicks } => s.field_touch(field, touch, x, y, clicks)
+        .FieldFocus(field) => s.begin_entry(field)
+        .FieldBlur(field) => if s.desk.entry.field == field { s.end_entry() }
+        .Font(font) => if s.picked_text() is .Some(i) { s.project.texts[i].font = font; s.text_changed(); s.save() }
+        .Align(align) => if s.picked_text() is .Some(i) { s.project.texts[i].align = align; s.text_changed(); s.save() }
+        .Comes(how) => if s.picked_text() is .Some(i) { s.project.texts[i].animation = how; s.text_changed(); s.save() }
+        .TextColour(c) => { s.set_colour(.Colour, c); s.remember_colour(c); s.save() }
+        .BoxColour(c) => { s.set_colour(.BoxColour, c); s.remember_colour(c); s.save() }
+        .Boxed(on) => if s.picked_text() is .Some(i) && s.project.texts[i].backing.is_some() != on {
+            s.project.texts[i].backing = if on { .Some(TextBacking {}) } else { .None }
+            s.text_changed()
+            s.save()
+        }
+        .Attached(on) => s.set_attached(on)
+        .StartHere => s.time_here(true)
+        .EndHere => s.time_here(false)
+        .More => { s.desk.more = !s.desk.more; s.dirty = true }
+        _ => {}
+    }
+}

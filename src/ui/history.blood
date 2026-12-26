@@ -34,6 +34,7 @@ pub fn State.begin_history(mut s: State) {
 /// Whether a gesture is under way, so that what it has changed so far is not a step yet.
 fn State.holding(s: State) -> bool {
     !(s.grip is .None) || !(s.hold is .None) || s.framing.hand is .Some(_) || s.turning
+        || s.desk.typing || s.desk.hand is .Some(_) || s.desk.bar is .Some(_)
 }
 
 /// Makes a step of what changed since the last one. `arrow` says that a press of an arrow did it.
@@ -71,6 +72,8 @@ fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
     let next = try { std.json.decode<Project>(step)? } catch { std.json.Bad { .. } => return }
     let picked: Option<Zoom> = if s.zoom is .Some(i) && i < s.project.zooms.len() { .Some(s.project.zooms[i]) } else { .None }
     let count = s.project.zooms.len()
+    let chosen: Option<Text> = if s.picked_text() is .Some(i) { .Some(s.project.texts[i].clone()) } else { .None }
+    let worded = s.project.texts.len()
     std.mem.swap(mut next.take, mut s.project.take)
     s.project = move next
     // Zooms never pass each other: with as many as before, the selected one is where it was in the list.
@@ -78,6 +81,11 @@ fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
         s.zoom = .None
         if picked is .Some(z) { s.zoom = s.project.zooms.find_index { other => other.start == z.start && other.end == z.end } }
     }
+    if s.project.texts.len() != worded {
+        s.desk.picked = .None
+        if chosen is .Some(t) { s.desk.picked = s.project.texts.find_index { other => other == t } }
+    }
+    s.desk.over_bar = .None
     s.history.seen = move step
     s.history.arrowed_at = .None
     s.over = .None
