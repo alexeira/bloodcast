@@ -173,3 +173,91 @@ test "the pointer stays in view while the camera follows it" {
         assert std.f64.abs(poses[i].x - x) < 0.5 / poses[i].zoom && std.f64.abs(poses[i].y - y) < 0.5 / poses[i].zoom
     }
 }
+
+/// When picture `k` of a screen with refreshes of `period` is made: somewhere in the first third of its refresh.
+priv fn made_at(k: u64, period: f64) -> f64 { (k.to_f64() + (k * 7919 % 13).to_f64() / 40.0) * period }
+
+test "the preview's clock moves by whole refreshes though the player is read at uneven times" {
+    for hz in [60.0f64, 120.0, 165.0] {
+        let period = 1.0 / hz
+        let c = Clock {}
+        let was = 0.0
+        for k in 0..400u64 {
+            let now = made_at(k, period)
+            let shown = c.read(now, 2.0 + now)
+            assert shown >= was
+            assert std.f64.abs(shown - (2.0 + now)) <= period
+            // The player's readings are up to 0.3 of a refresh off the step.
+            if k > 60 { assert std.f64.abs(shown - was - period) < period * 0.05 }
+            was = shown
+        }
+        assert std.f64.abs(c.period - period) < period * 0.01
+    }
+}
+
+test "a picture that misses its refresh moves the preview's clock by two" {
+    let period = 1.0 / 165.0
+    let c = Clock {}
+    let was = 0.0
+    let k: u64 = 0
+    for i in 0..400u64 {
+        k += if i % 3 == 0 { 2 } else { 1 }
+        let now = made_at(k, period)
+        let shown = c.read(now, now)
+        if i > 60 { assert std.f64.abs(shown - was - (if i % 3 == 0 { 2.0 } else { 1.0 }) * period) < period * 0.1 }
+        was = shown
+    }
+}
+
+test "the preview's clock waits for a player that is late to start and never goes back" {
+    let period = 1.0 / 120.0
+    let c = Clock {}
+    let was = 0.0
+    for k in 0..300u64 {
+        let now = made_at(k, period)
+        // Stands still for its first 40 ms, then trails the wall clock by that much.
+        let player = 3.0 + std.num.max<f64>(0.0, now - 0.04)
+        let shown = c.read(now, player)
+        assert shown >= was
+        assert shown <= player + period * 1.01
+        was = shown
+    }
+}
+
+test "the preview's clock goes where the player is moved, and runs at its speed" {
+    let period = 1.0 / 60.0
+    let c = Clock {}
+    for k in 0..100u64 { let _ = c.read(made_at(k, period), 5.0 + made_at(k, period)) }
+    let now = made_at(100, period)
+    assert c.read(now, 1.0) == 1.0
+    assert std.f64.abs(c.read(made_at(101, period), 9.0) - 9.0) < 0.000001
+    c.restart()
+    assert c.read(made_at(102, period), 8.9) == 8.9
+    let was = 0.0
+    for k in 103..300u64 {
+        let at = made_at(k, period)
+        let shown = c.read(at, 2.0 * at + 8.0, 2.0)
+        if k > 160 { assert std.f64.abs(shown - was - 2.0 * period) < period * 0.1 }
+        was = shown
+    }
+}
+
+test "a project says how the camera feels, and one that does not feels as before" {
+    assert Feel.of(1.0, 1.0, false) == Feel {}
+    let calm = Feel.of(0.6, 2.0, false)
+    assert calm.zoom_rate == 6.0 * 0.6 && calm.pan_rate == 6.5 * 0.6 && calm.cursor_rate == 12.0
+    assert Feel.of(99.0, 0.0, false).zoom_rate == 6.0 * QUICKEST
+    assert Feel.of(99.0, 0.0, false).cursor_rate == 24.0 * MOST_SMOOTHING
+}
+
+test "a soft start gathers speed from rest and arrives when the spring alone does" {
+    let samples: Vec<Sample> = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    let zooms: Vec<Zoom> = [Zoom { start: 1.0, end: 4.0, scale: 2.0 }]
+    let hard = bake(5.0, samples, [], zooms, Feel {})
+    let soft = bake(5.0, samples, [], zooms, Feel.of(1.0, 1.0, true))
+    let first = (BAKE_HZ * 1.0).to_u64() + 1
+    assert soft[first].zoom - 1.0 < (hard[first].zoom - 1.0) * 0.2
+    for after in [0.65f64, 1.0, 2.0] {
+        assert std.f64.abs(pose_at(soft, 1.0 + after).zoom - pose_at(hard, 1.0 + after).zoom) < 0.03
+    }
+}
