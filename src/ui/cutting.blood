@@ -283,3 +283,75 @@ fn State.cut_grip(s: State, x: f32) -> Option<Grip> {
     }
     .None
 }
+
+/// The rates offered with a click, each with the key of its control.
+const SPEEDS: [(str, f64); 6] = [("half", 0.5), ("one", 1.0), ("more", 1.5), ("two", 2.0), ("four", 4.0), ("eight", 8.0)]
+const SPEED_DIAL: f32 = 36.0
+/// From this window width on, the row has room for everything beside the speed.
+const SPEED_ROOMY: f32 = 1200.0
+
+/// `0.5×`, `2×`, `3.25×`.
+pub fn rate_name(rate: f64) -> str {
+    let n = std.f64.round(rate * 100.0).to_u64()
+    let part = n % 100
+    if part == 0 { "${n / 100}×" } else if part % 10 == 0 { "${n / 100}.${part / 10}×" } else { "${n / 100}.${part / 10}${part % 10}×" }
+}
+
+/// A rate to click, on red when it is the piece's.
+fn speed_offer(mut v: ui.View<Msg>, key: str, word: str, on: bool, move msg: Msg) {
+    let hot = v.hover_within(v.scope_id().child(key))
+    let wide = text_w(word, MONO, 13.0) + 8.0
+    let st = v.style(ui.Style { radius: 5.0, bg: if on { .Some(rgb(RED)) } else { .None } })
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center, style: st }) { v =>
+        v.on_click(move msg)
+        say_in(mut v, "w", word, 13.0, if on { VOID } else if hot { WHITE } else { SOFT })
+    }
+}
+
+/// The speed and the sound of the selected piece, in the control row.
+fn draw_speed(s: State, mut v: ui.View<Msg>) {
+    let .Some(pace) = s.selected_pace() else { return }
+    v.row("speed", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+        // A rate that is none of those offered is written in place of the word, which is as wide.
+        let offered = false
+        for (_, rate) in SPEEDS { if rate == pace.rate { offered = true } }
+        say_in(mut v, "label", if offered { "speed" } else { rate_name(pace.rate) }, 13.0, if offered { DIM } else { WHITE })
+        v.row("offers", ui.Box { w: .Hug, align: .Center }) { v =>
+            for (key, rate) in SPEEDS { speed_offer(mut v, key, rate_name(rate), pace.rate == rate, .Speed(rate)) }
+        }
+        let hot = v.hover_within(v.scope_id().child("dial"))
+        v.row("dial", ui.Box { w: .Fixed(SPEED_DIAL), h: .Fixed(24.0), align: .Center }) { v =>
+            bar(mut v, "bar", SPEED_DIAL, 9.0, dial_share(pace.rate).to_f32(), hot)
+            v.on_drag { ev => if ev.kind is .End | .Cancel { .Some(.LetGo) } else { .Some(.SpeedDial(ev.ratio_x())) } }
+        }
+    }
+    link(mut v, "sound", if pace.sound { "sound on" } else { "sound off" }, 13.0, if pace.sound { SOFT } else { AMBER }, .PieceSound(!pace.sound))
+}
+
+/// Over each piece of the artery that does not play as it was recorded, how it does.
+fn draw_rates(s: State, mut v: ui.View<Msg>) {
+    let paces = tidy_paces(s.project.paces)
+    if paces.is_empty() { return }
+    let pieces = s.pieces()
+    for i in 0..pieces.len() {
+        let pace = pace_at(paces, (pieces[i].start + pieces[i].end) / 2.0)
+        if pace.rate == 1.0 && pace.sound { continue }
+        // Past these rates silence goes without saying.
+        let muted = !pace.sound && heard_at(pace.rate)
+        let words = if !muted { rate_name(pace.rate) } else if pace.rate == 1.0 { "muted" } else { "${rate_name(pace.rate)} muted" }
+        let wide = text_w(words, BOLD, 11.0) + 8.0
+        let a = s.vein_x(pieces[i].start)
+        let b = s.vein_x(pieces[i].end)
+        if b - a < wide + 4.0 { continue }
+        v.row_at("rate", i, ui.Box { w: .Fixed((a + b + wide) / 2.0), h: .Fixed(RATE_TOP + 15.0), pad: ui.Insets { left: (a + b - wide) / 2.0, top: RATE_TOP, right: 0.0, bottom: 0.0 } }) { v =>
+            let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 4.0 })
+            v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(15.0), align: .Center, justify: .Center, style: plate }) { v =>
+                let st = ink(mut v, BOLD, 11.0, WHITE)
+                v.text("t", words, st)
+            }
+        }
+    }
+}
+
+/// Where the rate of a piece is written, from the top of the artery.
+const RATE_TOP: f32 = 35.0
