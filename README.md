@@ -107,6 +107,10 @@ On Windows, Ctrl takes the place of Cmd.
 | Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
 | Trim | drag either end of the artery |
+| Cut | S splits at the playhead, then select a piece and Backspace |
+| Bring back what was cut | click it, or drag its edges |
+| Write on the video | T, then drag the text on the picture |
+| Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
 | Render | Cmd E |
 
 Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
@@ -162,7 +166,7 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Cuts in the middle, captions, an app notarized by Apple, a signed one for Windows, Linux.
+Subtitles from your voice, an app notarized by Apple, a signed one for Windows, Linux.
 
 ## Contributing
 
