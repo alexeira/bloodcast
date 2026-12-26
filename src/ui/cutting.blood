@@ -52,13 +52,13 @@ fn State.repace(mut s: State, piece: Piece, rate: f64, sound: bool) -> bool {
     true
 }
 
-/// Plays the selected piece at `rate`. Its sound goes on or off with the rate, unless it was asked otherwise.
+/// Plays the selected piece at `rate`, heard or not as it was.
 pub fn State.set_speed(mut s: State, rate: f64) {
     if s.job is .Some(_) { return }
     let .Some(piece) = s.selected_piece() else { return }
     let .Some(was) = s.selected_pace() else { return }
     s.forgive()
-    let _ = s.repace(piece, rate, if was.sound == heard_at(was.rate) { heard_at(rate) } else { was.sound })
+    let _ = s.repace(piece, rate, was.sound)
 }
 
 pub fn State.set_piece_sound(mut s: State, on: bool) {
@@ -209,6 +209,92 @@ fn State.drag_cut(mut s: State, i: u64, edge: CutEdge, t: f64) {
     }
 }
 
+/// A pin of the folded timeline in the hand: the project's cuts, splits and paces as they were when it was taken,
+/// the moment it marks, and which of the pieces beside it was selected.
+pub struct HeldPin { pub x: f32, pub grip: Grip, pub cuts: Vec<Cut>, pub splits: Vec<f64>, pub paces: Vec<Pace>, pub side: i32, pub dragging: bool = false }
+
+/// `t` is the moment inside the piece that was selected before the press.
+fn State.hold_pin(mut s: State, x: f32, grip: Grip, t: Option<f64>) {
+    let side: i32 = 0
+    let (from, to) = match grip {
+        .SplitPin(at) => (at, at)
+        .Gone(i) => if i < s.project.cuts.len() { (s.project.cuts[i].start, s.project.cuts[i].end) } else { return }
+        _ => return
+    }
+    if t is .Some(at) {
+        for piece in s.pieces() {
+            if at < piece.start || at >= piece.end { continue }
+            if std.f64.abs(piece.end - from) < SAME_PLACE { side = -1 }
+            if std.f64.abs(piece.start - to) < SAME_PLACE { side = 1 }
+        }
+    }
+    s.held_pin = .Some(HeldPin { x, grip, cuts: s.project.cuts.clone(), splits: s.project.splits.clone(), paces: tidy_paces(s.project.paces), side })
+    s.edge_hand = .Some(EdgeHand { x, t: from, span: s.shown_length() })
+}
+
+/// Moves the held pin by `by` seconds of the timeline from where it was taken. A split takes the change of speed
+/// with it. A join takes what was removed there: as much of the recording is out, only sooner or later.
+fn State.drag_pin(mut s: State, by: f64) {
+    let .Some(held) = s.held_pin else { return }
+    s.project.cuts = held.cuts.clone()
+    s.project.splits = held.splits.clone()
+    s.project.paces = held.paces.clone()
+    let (at, until) = match held.grip {
+        .SplitPin(t) => (t, t)
+        .Gone(i) => (held.cuts[i].start, held.cuts[i].end)
+        _ => return
+    }
+    let low = at
+    let high = until
+    for piece in s.pieces() {
+        if std.f64.abs(piece.end - at) < SAME_PLACE { low = piece.start }
+        if std.f64.abs(piece.start - until) < SAME_PLACE { high = piece.end }
+    }
+    // With nothing kept on one side there is nowhere to go.
+    if low >= at || high <= until { return }
+    let before = pace_at(held.paces, at - 0.5 / CUT_HZ)
+    let after = pace_at(held.paces, until + 0.5 / CUT_HZ)
+    let room = if held.grip is .Gone(_) { 1.0 / CUT_HZ } else { 0.0 }
+    let least = std.num.min<f64>(low + SPLIT_ROOM + room - at, 0.0)
+    let most = std.num.max<f64>(high - SPLIT_ROOM - room - until, 0.0)
+    let moved = on_cut_grid(at + clamp(by * before.rate, least, most)) - at
+    if std.f64.abs(moved) < SAME_PLACE { return s.show_pin(held.grip, until) }
+    let paces = if moved > 0.0 { set_pace(held.paces, at, at + moved, before.rate, before.sound) } else { set_pace(held.paces, until + moved, until, after.rate, after.sound) }
+    let cuts = held.cuts.clone()
+    if held.grip is .Gone(i) { cuts[i] = Cut { start: on_cut_grid(at + moved), end: on_cut_grid(until + moved) } }
+    let length = kept_pieces(s.project.from, s.project.to, cuts, paces).length()
+    if length < LEAST_KEPT - SAME_PLACE && length < s.project.kept().length() { return s.show_pin(held.grip, until) }
+    s.project.paces = paces
+    s.project.cuts = move cuts
+    if held.grip is .SplitPin(t) {
+        s.project.splits = [if std.f64.abs(other - t) < SAME_PLACE { on_cut_grid(t + moved) } else { other } for other in held.splits]
+        s.show_pin(.SplitPin(on_cut_grid(t + moved)), until + moved)
+    } else { s.show_pin(held.grip, until + moved) }
+}
+
+/// The pin in the hand is now `grip`, and the preview shows `t`, the first moment after it.
+fn State.show_pin(mut s: State, grip: Grip, t: f64) {
+    s.grip = grip
+    s.seek(std.num.min<f64>(t, s.project.take.duration))
+}
+
+/// Lets go of a pin that was dragged. The piece beside it that was selected still is, and the scissors remember the
+/// cut where it is now.
+fn State.drop_pin(mut s: State) {
+    let .Some(h) = s.held_pin else { return }
+    let (dragged, taken, side) = (h.dragging, h.grip, h.side)
+    s.held_pin = .None
+    if !dragged { return }
+    let (from, to) = match s.grip {
+        .SplitPin(t) => (t, t)
+        .Gone(i) => if i < s.project.cuts.len() { (s.project.cuts[i].start, s.project.cuts[i].end) } else { return }
+        _ => return
+    }
+    if taken is .SplitPin(was) { s.cuts_made = [if std.f64.abs(t - was) < SAME_PLACE { from } else { t } for t in s.cuts_made] }
+    if side < 0 { s.select_piece(from - SPLIT_ROOM / 2.0) }
+    if side > 0 { s.select_piece(to + SPLIT_ROOM / 2.0) }
+}
+
 /// In the folded timeline the playhead cannot rest in a removed stretch: it sits on the join.
 pub fn State.settle_head(mut s: State) {
     if s.project.cuts.is_empty() { s.cuts_shown = false }
@@ -336,9 +422,7 @@ fn draw_rates(s: State, mut v: ui.View<Msg>) {
     for i in 0..pieces.len() {
         let pace = pace_at(paces, (pieces[i].start + pieces[i].end) / 2.0)
         if pace.rate == 1.0 && pace.sound { continue }
-        // Past these rates silence goes without saying.
-        let muted = !pace.sound && heard_at(pace.rate)
-        let words = if !muted { rate_name(pace.rate) } else if pace.rate == 1.0 { "muted" } else { "${rate_name(pace.rate)} muted" }
+        let words = if pace.sound { rate_name(pace.rate) } else if pace.rate == 1.0 { "muted" } else { "${rate_name(pace.rate)} muted" }
         let wide = text_w(words, BOLD, 11.0) + 8.0
         let a = s.vein_x(pieces[i].start)
         let b = s.vein_x(pieces[i].end)

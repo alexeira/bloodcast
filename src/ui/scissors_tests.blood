@@ -121,6 +121,58 @@ test "a pin on each join brings back what was removed, and one on each split joi
     } } }
 }
 
+test "the pin of a split drags it, with its change of speed, and a click still joins" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.splits = [6.0, 12.0]
+        s.project.paces = [Pace { start: 6.0, end: 12.0, rate: 2.0 }]
+        s.begin_history()
+        click_vein(mut s, 9.0)
+        assert s.selected_piece() == .Some(Piece { start: 6.0, end: 12.0 })
+        let second = per_second(s)
+        let pin = s.vein_x(6.0)
+        touch_x(mut s, .Down, pin, 19.0)
+        touch_x(mut s, .Move, pin + 2.0 * second, 19.0)
+        assert s.shown(true, false) == .Sides && within_a_point(s.vein_x(s.project.splits[0]), pin + 2.0 * second)
+        touch_x(mut s, .Up, pin + 2.0 * second, 19.0)
+        assert about(s.project.splits[0], 8.0) && s.project.splits[1] == 12.0 && s.project.paces.len() == 1
+        assert about(s.project.paces[0].start, 8.0) && s.project.paces[0].end == 12.0 && s.history.done.len() == 1
+        // The piece that was selected still is.
+        assert s.selected_piece() is .Some(p) && about(p.start, 8.0) && p.end == 12.0
+        // It stops short of its neighbor, and there and back again leaves nothing behind.
+        let at = s.vein_x(s.project.splits[0])
+        touch_x(mut s, .Down, at, 19.0)
+        touch_x(mut s, .Move, at + 900.0, 19.0)
+        assert s.project.splits[0] < 12.0 - 0.09 && s.project.splits[0] > 11.5
+        touch_x(mut s, .Move, at, 19.0)
+        touch_x(mut s, .Up, at, 19.0)
+        assert about(s.project.splits[0], 8.0) && about(s.project.paces[0].start, 8.0)
+        press_pin(mut s, .SplitPin(s.project.splits[0]))
+        assert s.project.splits == [12.0f64]
+    } } }
+}
+
+test "the pin of a join drags what was removed, which stays as long" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.begin_history()
+        let second = per_second(s)
+        let pin = s.vein_x(5.0)
+        drag_x(mut s, pin, pin + 3.0 * second, 19.0)
+        assert about(s.project.cuts[0].start, 8.0) && about(s.project.cuts[0].end, 12.0) && about(s.head, 12.0) && s.history.done.len() == 1
+        assert about(s.project.kept().length(), 16.0)
+        let pin = s.vein_x(8.0)
+        drag_x(mut s, pin, pin - 900.0, 19.0)
+        assert s.project.cuts.len() == 1 && s.project.cuts[0].start > 0.05 && s.project.cuts[0].start < 0.2 && about(s.project.kept().length(), 16.0)
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.cuts == [Cut { start: 5.0, end: 9.0 }]
+        press_pin(mut s, .Gone(0))
+        assert s.project.cuts.is_empty()
+    } } }
+}
+
 test "pins crowded together stand apart, each still its own to click" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?

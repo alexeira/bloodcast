@@ -206,6 +206,8 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
             s.press = .None
             s.edge_hand = .None
             s.held_cut = .None
+            s.held_pin = .None
+            let selected = s.piece
             s.piece = .None
             s.forgive()
             if !(s.grip is .From | .To | .CutStart(_) | .CutEnd(_)) { s.let_go_text() }
@@ -217,7 +219,11 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
                     if zoom_at(s.project.zooms, s.head) != .Some(zoom) { s.seek(t) }
                 }
                 .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.press = .Some(x); s.seek(t) } else { s.add_zoom(t); s.seek(t) }
-                .Gone(_) | .SplitPin(_) => { s.zoom = .None; s.press = .Some(x) }
+                .Gone(_) | .SplitPin(_) => {
+                    s.zoom = .None
+                    s.press = .Some(x)
+                    if !s.cuts_shown || s.grip is .SplitPin(_) { s.hold_pin(x, s.grip, selected) }
+                }
                 .CutStart(i) => {
                     s.hold_cut(i, .Start)
                     if !s.cuts_shown { s.edge_hand = .Some(EdgeHand { x, t: s.project.cuts[i].start, span: s.shown_length() }) }
@@ -236,10 +242,17 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
             s.desk.over_bar = .None
             if s.press is .Some(from) && std.f32.abs(x - from) > CLICK_SLOP {
                 s.press = .None
-                // Dragging across a removed stretch or a pin moves the playhead, to see what is there.
-                if s.grip is .Gone(_) | .SplitPin(_) { s.grip = .Head }
+                // Dragging across a removed stretch moves the playhead, to see what is there.
+                if s.held_pin is .Some(held) {
+                    let now = held.clone()
+                    now.dragging = true
+                    s.held_pin = .Some(move now)
+                } else if s.grip is .Gone(_) { s.grip = .Head }
             }
-            if s.edge_hand is .Some(h) {
+            if s.held_pin is .Some(held) {
+                let (dragging, from) = (held.dragging, held.x)
+                if dragging { s.drag_pin(((x - from) / (s.win.w - 2.0 * MARGIN)).to_f64() * s.span()) }
+            } else if s.edge_hand is .Some(h) {
                 if h.dragging || std.f32.abs(x - h.x) > CLICK_SLOP {
                     let held = h
                     held.dragging = true
@@ -262,7 +275,8 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
                     _ => {}
                 }
             }
-            let clicked_edge = if s.edge_hand is .Some(h) { !h.dragging } else { false }
+            let clicked_edge = if s.held_pin is .Some(_) { false } else if s.edge_hand is .Some(h) { !h.dragging } else { false }
+            s.drop_pin()
             let held = s.grip
             s.edge_hand = .None
             s.grip = .None
