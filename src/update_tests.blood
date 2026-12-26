@@ -8,9 +8,27 @@ test "a build number grows with time and anything else counts as none" {
 
 test "only a later release that this macOS can run is offered" {
     let r = Release { version: "0.2.0", build: 20, sha256: "", size: 0, macos: 15 }
-    assert r.suits(19, 15) && r.suits(19, 26)
-    assert !r.suits(20, 26) && !r.suits(21, 26)
-    assert !r.suits(19, 14)
+    assert r.suits("0.1.0", 19, 15) && r.suits("0.1.0", 19, 26)
+    assert !r.suits("0.2.0", 20, 26) && !r.suits("0.2.0", 21, 26)
+    assert !r.suits("0.1.0", 19, 14)
+}
+
+test "the version decides before the build, and labels arrive in order" {
+    assert parse_version("0.6.0-alpha") == .Some(Version { major: 0, minor: 6, patch: 0, rank: 0 })
+    assert parse_version("1.2.3-beta") == .Some(Version { major: 1, minor: 2, patch: 3, rank: 1 })
+    assert parse_version("1.2.3-rc") == .Some(Version { major: 1, minor: 2, patch: 3, rank: 2 })
+    assert parse_version("1.2.3") == .Some(Version { major: 1, minor: 2, patch: 3, rank: 3 }) && parse_version("1.2.3-stable") == parse_version("1.2.3")
+    for bad in ["", "1", "1.2", "1.2.3.4", "1.2.3-gamma", "a.2.3", "1.2.3-", "1.2.-rc"] { assert parse_version(bad) is .None }
+    assert newer_release("0.6.0-beta", 1, "0.6.0-alpha", 99)
+    assert newer_release("0.6.0", 1, "0.6.0-rc", 99)
+    assert newer_release("0.7.0-alpha", 1, "0.6.0", 99)
+    assert newer_release("1.0.0-alpha", 1, "0.9.9", 99)
+    assert newer_release("0.6.0-alpha", 100, "0.6.0-alpha", 99)
+    assert !newer_release("0.6.0-alpha", 99, "0.6.0-alpha", 99)
+    assert !newer_release("0.5.9", 999, "0.6.0-alpha", 1)
+    assert !newer_release("0.6.0-alpha", 1, "0.6.0-beta", 0)
+    assert !newer_release("0.6.0-gamma", 999, "0.6.0-alpha", 1)
+    assert !newer_release("0.6.0", 999, "0.6.0-alpha-extra", 1)
 }
 
 
@@ -29,14 +47,15 @@ priv fn no_release() -> WindowsRelease { WindowsRelease { system: "", version: "
 
 test "only a later release that this Windows can run is offered" {
     let r = WindowsRelease { system: "windows", version: "0.4.0", build: 20, sha256: "", size: 0, windows: 22000 }
-    assert r.suits(19, 22000) && r.suits(19, 26300)
-    assert !r.suits(20, 26300) && !r.suits(21, 26300)
-    assert !r.suits(19, 19045)
+    assert r.suits("0.3.0", 19, 22000) && r.suits("0.3.0", 19, 26300)
+    assert !r.suits("0.4.0", 20, 26300) && !r.suits("0.4.0", 21, 26300)
+    assert !r.suits("0.3.0", 19, 19045)
+    assert r.suits("0.4.0-alpha", 99, 26300)
 }
 
 test "a copy says its build and where it looks, and one without a feed looks nowhere" {
-    let said = local_release(r##"{"build":202612251943,"commit":"9dc21ce","feed":"https://example.invalid/d"}"##)
-    assert said == .Some(LocalRelease { build: 202612251943, commit: "9dc21ce", feed: "https://example.invalid/d" })
+    let said = local_release(r##"{"version":"0.6.0-alpha","build":202612251943,"commit":"9dc21ce","feed":"https://example.invalid/d"}"##)
+    assert said == .Some(LocalRelease { version: "0.6.0-alpha", build: 202612251943, commit: "9dc21ce", feed: "https://example.invalid/d" })
     assert local_release(r##"{"build":1}"##) == .Some(LocalRelease { build: 1 })
     assert local_release("not json") is .None
 }
