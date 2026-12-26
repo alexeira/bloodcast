@@ -4,6 +4,8 @@ namespace bloodcast
 /// The words on the tabs of the screen's zooms and of the webcam. Both are a camera to someone.
 const ZOOM_TAB: str = "ZOOM"
 const CAMERA_TAB: str = "CAMERA"
+/// The named feels of the camera: its speed, and whether zooms start softly. `SMOOTH` is a new recording's.
+const FEELS: [(str, f64, bool); 4] = [("CALM", 0.6, false), ("SMOOTH", 1.0, false), ("QUICK", 1.6, false), ("EASED", 1.0, true)]
 
 fn picture<M>(mut v: ui.View<M>, key: str, slot: u32, w: f32, h: f32) {
     if ui.ExternalSlot.new(slot) is .Some(s) { v.image(key, ui.Size { w, h }, ui.ImageId.external(s)) }
@@ -234,7 +236,19 @@ fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
 }
 
 fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
-    let l = s.project.look
+    // It scrolls only where the window is too low for it, as with the texts' lane at the smallest size.
+    v.scroll("camera", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+            draw_zoom_controls(s, mut v, w)
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            draw_recording_controls(s, mut v, w)
+        }
+    }
+}
+
+/// What the selected zoom does, or how to get one.
+fn draw_zoom_controls(s: State, mut v: ui.View<Msg>, w: f32) {
     if s.zoom is .Some(i) && i < s.project.zooms.len() {
         let z = s.project.zooms[i]
         v.row("which", ui.Box { align: .Center, gap: 10.0 }) { v =>
@@ -248,15 +262,33 @@ fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
             tab(mut v, "follow", "FOLLOW", !z.manual, .Manual(false))
             tab(mut v, "manual", "MANUAL", z.manual, .Manual(true))
         }
-        say_in(mut v, "hint", if z.manual { "drag the frame on the picture." } else { "it goes after the pointer." }, 12.0, DIM)
+        if z.manual { say_in(mut v, "hint", "drag the frame on the picture.", 12.0, DIM) }
         link(mut v, "cut", "remove this zoom", 13.0, RED, .CutZoom)
     } else {
         say_in(mut v, "none", "click a zoom to edit it, or", 13.0, DIM)
         say_in(mut v, "none2", "its empty lane to add one.", 13.0, DIM)
         link(mut v, "add", "add a zoom here", 13.0, RED, .AddZoom)
     }
-    let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
-    v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+}
+
+/// How the camera and the pointer move and look over the whole recording.
+fn draw_recording_controls(s: State, mut v: ui.View<Msg>, w: f32) {
+    let l = s.project.look
+    // The named feels, and under them any speed in between.
+    v.col("speed", ui.Box { w: .Fixed(w), gap: 4.0 }) { v =>
+        v.row("feels", ui.Box { w: .Fixed(w), gap: 13.0, align: .Center }) { v =>
+            for i in 0..4u64 {
+                let (name, speed, soft) = FEELS[i]
+                v.row_at("f", i, ui.Box { w: .Hug }) { v => tab(mut v, "t", name, l.camera_speed == speed && l.soft_start == soft, .Motion { speed, soft }) }
+            }
+            v.space()
+            say_in(mut v, "value", "${tenth(l.camera_speed)}×", 13.0, DIM)
+        }
+        let hot = v.hover_within(v.scope_id().child("track"))
+        v.col("track", ui.Box { w: .Fixed(w), h: .Fixed(18.0), justify: .Center }) { v => bar(mut v, "bar", w, 11.0, s.share(.CameraSpeed).to_f32(), hot) }
+        v.on_drag { ev => if ev.kind is .End | .Cancel { .Some(.LetGo) } else { .Some(.Turn { knob: .CameraSpeed, share: ev.ratio_x() }) } }
+    }
+    dial(mut v, "glide", "pointer smoothing", "${std.f64.round(s.share(.Smoothing) * 100.0).to_u64()}%", w, s.share(.Smoothing).to_f32(), .LetGo) { x => .Turn { knob: .Smoothing, share: x } }
     dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
     dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
     v.row("splash", ui.Box { gap: 18.0, align: .Center }) { v =>
@@ -277,8 +309,9 @@ fn draw_render_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     }
     say_in(mut v, "b", "frames a second", 13.0, DIM)
     v.row("fps", ui.Box { gap: 18.0 }) { v =>
-        choice(mut v, "60", "60", r.fps, 60u64, .Fps(60))
         choice(mut v, "30", "30", r.fps, 30u64, .Fps(30))
+        choice(mut v, "60", "60", r.fps, 60u64, .Fps(60))
+        choice(mut v, "120", "120", r.fps, 120u64, .Fps(120))
     }
     say_in(mut v, "c", "format", 13.0, DIM)
     v.row("codec", ui.Box { gap: 18.0 }) { v =>
@@ -463,8 +496,8 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                     tab(mut v, "e", "TEXT", s.panel == 4, .Panel(4))
                     tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2))
                 }
-                // The texts' panel is full: it takes the room the others leave under the tabs.
-                if s.panel != 4 { v.spacer("gap", .Fill, .Fixed(2.0)) }
+                // The texts' and the zooms' panels are full: they take the room the others leave under the tabs.
+                if s.panel != 4 && s.panel != 1 { v.spacer("gap", .Fill, .Fixed(2.0)) }
                 match s.panel {
                     0 => draw_backdrop_panel(s, mut v, inner)
                     1 => draw_camera_panel(s, mut v, inner)
