@@ -9,6 +9,9 @@ namespace bloodcast.mac
 const IN_FLIGHT: u64 = 6
 /// A repeated frame is written at least this often, in seconds, so players can seek.
 const LONGEST_HOLD: f64 = 0.5
+/// A cut longer than this, in seconds, is jumped over with a new reader rather than decoded through. The
+/// recorder writes a key frame twice a second.
+const DECODE_THROUGH: f64 = 1.0
 @derive(Copy)
 struct Flight { drawing: Drawing, at: CMTime }
 
@@ -41,7 +44,7 @@ fn tag_color(b: Obj) needs { Mac, Gpu, std.Unsafe } {
 
 /// Hands the oldest finished frame to the encoder, waiting for room if it must. The sound stays ahead of it.
 fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj, mut mix: Mix) -> f64
-    needs { Mac, Gpu, Cinema, Audio, std.Unsafe } fails { bloodcast.Fault } {
+    needs { Mac, Gpu, Cinema, Audio, Mixer, std.Unsafe } fails { bloodcast.Fault } {
     let took = f.drawing.done()
     defer Mac.release(f.drawing.target)
     mix.feed(f.at.value.to_u64() * bloodcast.MIX_RATE / f.at.timescale.to_u64() + SOUND_LEAD)?
@@ -58,7 +61,7 @@ fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj, mut mix: Mix) -> f64
 /// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
 /// `tick` gets the share done and answers whether to carry on.
 pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
-    needs { Mac, Gpu, Cinema, Audio, Mixer, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    needs { Mac, Gpu, Glyphs, Cinema, Audio, Mixer, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short)
@@ -66,7 +69,9 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
     defer r.close_insets()
-    let reader = Reader.open(dir, p.from, p.to)?
+    defer r.close_texts()
+    let kept = p.kept()
+    let reader = Reader.open(dir, kept.pieces[0].from, kept.end())?
     defer reader.close()
     let path = p.filmed_path(poses)
     let roll = Roll.open(dir, p.filmed())?
@@ -82,7 +87,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     Mac.dict_set(attrs, int(h), constant(c"kCVPixelBufferHeightKey"))
     let adaptor = Mac.adaptor_new(Mac.AVAssetWriterInputPixelBufferAdaptor(), input, attrs)
     Mac.writer_add(writer, input)
-    let count = std.num.max<u64>(1, std.f64.round((p.to - p.from) * how.fps.to_f64()).to_u64())
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
     let mix = Mix.open(p, dir, writer, count.to_f64() / how.fps.to_f64())?
     defer mix.close()
     if !Mac.writer_start(writer) { fail fault("could not start the encoder", Mac.error(writer)) }
@@ -98,27 +103,41 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let last_cursor: u64 = 0
     let last_at: u64 = 0
     let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let piece: u64 = 0
     for i in 0..count {
         let inner = Mac.pool_push()
         defer Mac.pool_pop(inner)
-        let t = p.from + i.to_f64() * step
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        // The first frame after a join is always drawn: nothing before it tells what it shows.
+        let joined = moment.piece != piece
+        if joined && moment.since - kept.pieces[piece].to > DECODE_THROUGH {
+            reader.close()
+            reader = Reader { reader: NONE, output: NONE }
+            reader = Reader.open(dir, moment.since, kept.end())?
+        }
+        piece = moment.piece
         let (image, fresh) = reader.at(t)
         let pose = bloodcast.pose_at(poses, t)
         let cursor = p.take.cursor_at(t)
         let (eye, seen) = roll.frame(t)?
         let inset: Option<bloodcast.CameraInset> = if eye == NONE { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
         let changed = seen && inset is .Some(_) || !bloodcast.camera_unmoved(inset, last_inset)
-        if how.skip && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) { continue }
+        let texts = p.texts_at(poses, t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
         last = pose
         last_cursor = cursor
         last_at = i
         last_inset = inset
-        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64())
+        let (u, _) = p.frame(poses, t, step, w.to_f64(), h.to_f64(), moment.since)
         let target: u64 = 0
         if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail bloodcast.Fault { why: "no memory for another frame" } }
         tag_color(Obj { raw: target })
         let over: Option<Overlay> = if inset is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
-        let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true, over)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
+        let flight = Flight { drawing: r.draw(image, Obj { raw: target }, u, cursor, true, over, lettering)?, at: CMTime { value: i.to_i64(), timescale: how.fps.to_i32(), flags: 1, epoch: 0 } }
         made.written += 1
         if flights.len() < IN_FLIGHT {
             flights.push(flight)
@@ -147,20 +166,23 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
 
 /// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
 pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64
-    needs { Mac, Gpu, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    needs { Mac, Gpu, Glyphs, Cinema, std.Unsafe } fails { bloodcast.Fault } {
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
     defer r.close_insets()
+    let moment = p.still_moment(t)
+    let t = moment.t
     let movie = Reader.open(dir, t, p.take.duration)?
     let (image, _) = movie.at(t)
     let poses = p.poses()
-    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64())
+    let (u, cursor) = p.frame(poses, t, 1.0 / 60.0, w.to_f64(), h.to_f64(), moment.since)
     let roll = Roll.open(dir, p.filmed())?
     defer roll.close()
     let (eye, _) = roll.frame(t)?
     let over: Option<Overlay> = if eye != NONE && p.inset(p.filmed_path(poses), t, w.to_f64(), h.to_f64()) is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
     let target = surface(w, h)?
-    let took = r.draw(image, target, u, cursor, false, over)?.done()
+    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
+    let took = r.draw(image, target, u, cursor, false, over, lettering)?.done()
     save_png(target, out)?
     took
 }
