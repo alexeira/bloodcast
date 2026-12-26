@@ -158,6 +158,7 @@ pub struct Mix {
     priv turn: u64 = 0
     priv done: u64 = 0
     priv total: u64 = 0
+    priv ended: bool = false
     priv limiter: bloodcast.Limiter = bloodcast.Limiter {}
 }
 
@@ -229,17 +230,21 @@ pub fn Mix.feed(mut m: Mix, until: u64) needs { Mac, Cinema, Audio, Mixer, std.U
         m.blend(now, m.done + BLOCK)?
         m.turn = 1 - now
     }
+    // Until it is told that the sound is over, the writer may hold the picture back for ever to wait for more.
+    if m.input != NONE && m.done >= m.total && !m.ended {
+        m.ended = true
+        Mac.input_finish(m.input)
+    }
 }
 
 /// Writes the sound that is left, after the last frame.
 pub fn Mix.finish(mut m: Mix, writer: Obj) needs { Mac, Cinema, Audio, Mixer, std.Unsafe } fails { bloodcast.Fault } {
     if m.input == NONE { return }
-    while m.done < m.total {
+    while !m.ended {
         if Mac.status(writer) != 1 { fail fault("the encoder stopped", Mac.error(writer)) }
         m.feed(m.total)?
         let _ = Mac.usleep(150)
     }
-    Mac.input_finish(m.input)
 }
 
 pub fn Mix.close(m: Mix) needs { Mac, Cinema } {
