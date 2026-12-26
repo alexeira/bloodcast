@@ -7,8 +7,11 @@
   the canvas on every shape. Choose ground and ink colours for the patterns, or a plain solid, and original colours
   brings the pattern's own back. Images and colours undo with everything else.
 - Five click splashes: the ring with beads as before, a ripple, a soft pulse, a burst of streaks or a splatter whose
-  drops drip. OFF and the kinds sit together in the ZOOM panel.
+  drops drip. OFF and the kinds sit together in the Pointer panel.
 - One amount for all zooms: new zooms take it, turning it sets every zoom, and a selected zoom still has its own amount.
+- The right-hand panels live on a rail: Backdrop, Zoom, Pointer, Camera and Text. Selecting a zoom, a text, a caption,
+  the camera picture or the recorded pointer opens the section it belongs to. Render settings open from a button at
+  the top right, which shows the render's progress.
 - The timeline no longer moves when captions arrive: a recording with sound keeps room for them from the start.
 - Old recordings open unchanged, with their own zooms and backdrops.
 

@@ -117,16 +117,18 @@ On Windows, Ctrl takes the place of Cmd.
 | Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
 | Set the zoom amount | select a zoom for its own amount, or turn "amount (all zooms)" to set every zoom and new ones |
-| Change the backdrop | BACKDROP: choose a pattern, a solid, or an image; ground and ink colour the patterns, and original colours brings them back |
-| Choose the click splash | ZOOM: OFF, RING, RIPPLE, PULSE, STREAKS or SPLATTER |
+| Change the backdrop | Backdrop on the rail: choose a pattern, a solid, or an image; ground and ink colour the patterns, and original colours brings them back |
+| Choose the click splash | Pointer on the rail: OFF, RING, RIPPLE, PULSE, STREAKS or SPLATTER |
+| Open what a selection belongs to | click a zoom, a text, a caption, the camera picture or the recorded pointer on the picture; the matching section opens on the rail |
+| Change the pointer | Pointer on the rail: cursor size, smoothing, motion blur and the click splash |
 | Trim | drag either end of the artery |
 | Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
 | Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
 | Write on the video | T, then drag the text on the picture |
 | Change the speed | click a piece of the artery, or all of it when nothing is cut, and choose |
-| Write captions | CAPTIONS, get a model, then WRITE CAPTIONS. Click one to correct its words |
+| Write captions | Text on the rail, then CAPTIONS: get a model, then WRITE CAPTIONS. Click one to correct its words |
 | Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
-| Render | Cmd E |
+| Render | Cmd E, or RENDER at the top right. The button shows the progress, and opens the render settings and their result |
 
 Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
 
