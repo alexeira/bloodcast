@@ -4,6 +4,7 @@ namespace bloodcast
 pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { Native, std.sys.Env, std.sys.Fs } {
     let (lane, had_texts, editing) = (s.text_lane_h(), !s.project.texts.is_empty(), s.screen is .Edit)
+    let (was_section, was_page, was_screen) = (s.section, s.text_page, s.screen)
     if s.framing.held && msg.turns_away() { s.release_picture() }
     if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
     if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
@@ -22,8 +23,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Remove => if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() }
         .Deselect => s.let_go_text()
         .Screened => if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() }
-        .Undo => { s.forgive(); s.undo() }
-        .Redo => { s.forgive(); s.redo() }
+        .Undo => { let _ = s.close_colour(); s.forgive(); s.undo() }
+        .Redo => { let _ = s.close_colour(); s.forgive(); s.redo() }
         .LetGo => s.save()
         .Tick | .Nothing => {}
         .Size(info) => { s.win = info; s.dirty = true }
@@ -105,8 +106,12 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.dirty = true
         }
         .TextPage(page) => { s.text_page = page; s.section = .Text; s.dirty = true }
-        .RenderPop => { s.render_open = true; s.dirty = true }
+        .RenderPop => { let _ = s.close_colour(); s.render_open = true; s.dirty = true }
         .RenderClose => if s.render_open { s.render_open = false; s.dirty = true }
+        .ColourOpen { field, x, y, w, h } => s.open_colour(field, x, y, w, h)
+        .ColourClose => if s.close_colour() { s.note_edit() }
+        .ColourDrag { part, touch, x, y } => s.drag_colour(part, touch, x, y)
+        .ColourPick(color) => s.pick_colour(color)
         .Turn { knob, share } => s.turn(knob, share.to_f64())
         .Backdrop(i) => if i <= 6 || i == 7 && s.project.look.image > 0 { s.project.look.background = i; s.dirty = true; s.save() }
         .Canvas(shape) => { s.project.look.shape = shape; s.rebake(); s.save() }
@@ -122,7 +127,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Short(n) => s.render.short = n
         .Fps(n) => s.render.fps = n
         .Kind(c) => s.render.codec = c
-        .Render => s.start_render()
+        .Render => { let _ = s.close_colour(); s.start_render() }
         .Cancel => if s.job is .Some(j) { j.cancel() }
         .Update => s.update.accept()
         .News => if s.update.release() is .Some(r) {
@@ -139,15 +144,18 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .SplashOff => { s.splash_off(); s.save() }
         .SplashKind(kind) => { s.set_splash_kind(kind); s.save() }
     }
+    if s.section != was_section || s.text_page != was_page || s.screen != was_screen {
+        if s.picker is .Some(_) { let _ = s.close_colour() }
+    }
     if editing && s.screen is .Edit { s.glide_lane(lane, had_texts) }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
         .Turn { .. } | .SpeedDial(_) => s.turning = true
-        .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) | .RenderClose => {}
+        .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) | .RenderClose | .ColourClose => {}
         _ => s.turning = false
     }
-    if !(msg is .Tick | .Size(_) | .RenderClose) { s.note_edit(msg is .Arrow { .. }) }
-    if !(msg is .Tick | .RenderClose) {
+    if !(msg is .Tick | .Size(_) | .RenderClose | .ColourClose) { s.note_edit(msg is .Arrow { .. }) }
+    if !(msg is .Tick | .RenderClose | .ColourClose) {
         s.settle_head()
         s.measure_texts()
     }

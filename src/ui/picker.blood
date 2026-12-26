@@ -1,0 +1,398 @@
+/// One colour picker for every hex field: its HSV state, the popover and its place in the window.
+namespace bloodcast
+
+pub const PICKER_W: f32 = 216.0
+pub const PICKER_H: f32 = 326.0
+const PICKER_PAD: f32 = 12.0
+const PICKER_INSIDE: f32 = 192.0
+const PICKER_SQ: f32 = 192.0
+const PICKER_HUE_H: f32 = 14.0
+const PICKER_HEAD_H: f32 = 24.0
+const PICKER_ROW_H: f32 = 20.0
+const PICKER_GAP: f32 = 8.0
+
+@derive(Copy, Eq, Show)
+pub enum PickerPart { Square, Hue }
+
+/// What the colour popover holds: the field it changes, where the swatch was, and its own HSV.
+/// The HSV is kept here, not derived from RGB each frame, so hue survives grey and black.
+@derive(Copy)
+pub struct ColourPicker {
+    pub field: Field
+    pub anchor_x: f32
+    pub anchor_y: f32
+    pub anchor_w: f32
+    pub anchor_h: f32
+    pub h: f64
+    pub s: f64
+    pub v: f64
+    pub drag: Option<PickerPart> = .None
+    pub changed: bool = false
+}
+
+pub fn hsv_channel(x: f64) -> u32 { std.f64.round(clamp(x, 0.0, 1.0) * 255.0).to_u64().to_u32() }
+
+pub fn hsv_rgb(h: f64, s: f64, v: f64) -> u32 {
+    let hue = std.f64.rem_euclid(h, 1.0) * 6.0
+    let sat = clamp(s, 0.0, 1.0)
+    let val = clamp(v, 0.0, 1.0)
+    let p = val * (1.0 - sat)
+    let q = val * (1.0 - sat * (hue - std.f64.floor(hue)))
+    let t = val * (1.0 - sat * (1.0 - (hue - std.f64.floor(hue))))
+    let (r, g, b) = if hue < 1.0 { (val, t, p) } else if hue < 2.0 { (q, val, p) } else if hue < 3.0 { (p, val, t) }
+        else if hue < 4.0 { (p, q, val) } else if hue < 5.0 { (t, p, val) } else { (val, p, q) }
+    (hsv_channel(r) << 16) | (hsv_channel(g) << 8) | hsv_channel(b)
+}
+
+pub fn rgb_hsv(color: u32) -> (f64, f64, f64) {
+    let r = ((color >> 16) & 255).to_f64() / 255.0
+    let g = ((color >> 8) & 255).to_f64() / 255.0
+    let b = (color & 255).to_f64() / 255.0
+    let high = std.num.max(r, std.num.max(g, b))
+    let low = std.num.min(r, std.num.min(g, b))
+    let d = high - low
+    let h = if d == 0.0 { 0.0 } else if high == r { std.f64.rem_euclid((g - b) / d, 6.0) / 6.0 }
+        else if high == g { ((b - r) / d + 2.0) / 6.0 } else { ((r - g) / d + 4.0) / 6.0 }
+    let s = if high == 0.0 { 0.0 } else { d / high }
+    (h, s, high)
+}
+
+pub fn ColourPicker.new(field: Field, x: f32, y: f32, w: f32, h: f32, color: u32) -> ColourPicker {
+    let (hue, sat, val) = rgb_hsv(color)
+    ColourPicker { field, anchor_x: x, anchor_y: y, anchor_w: w, anchor_h: h, h: hue, s: sat, v: val }
+}
+
+pub fn ColourPicker.rgb(p: ColourPicker) -> u32 { hsv_rgb(p.h, p.s, p.v) }
+
+pub fn ColourPicker.at_square(p: ColourPicker, x: f32, y: f32) -> ColourPicker {
+    let q = p
+    q.s = clamp(x.to_f64(), 0.0, 1.0)
+    q.v = 1.0 - clamp(y.to_f64(), 0.0, 1.0)
+    q
+}
+
+pub fn ColourPicker.at_hue(p: ColourPicker, x: f32) -> ColourPicker {
+    let q = p
+    q.h = clamp(x.to_f64(), 0.0, 1.0)
+    q
+}
+
+/// Takes the picked RGB, keeping the hue when the new colour has no saturation and the saturation
+/// when it has no brightness. A typed colour and a preset both come through here.
+pub fn ColourPicker.synced(p: ColourPicker, color: u32) -> ColourPicker {
+    let (hue, sat, val) = rgb_hsv(color)
+    let q = p
+    if sat > 0.0 { q.h = hue }
+    if val > 0.0 { q.s = sat }
+    q.v = val
+    q
+}
+
+/// Where the popover goes: left of the rail when there is room, else beside the swatch; below the
+/// swatch when it fits, else above it. Always whole inside the window, at 1080×700 too.
+pub fn picker_place(ax: f32, ay: f32, aw: f32, ah: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    let left = win_w - SIDE - RAIL_W - PICKER_W - 12.0
+    let side = if left >= 8.0 { left } else { ax + aw + 12.0 }
+    let x = std.f32.clamp(side, 8.0, std.f32.max(8.0, win_w - PICKER_W - 8.0))
+    let below = ay + ah + 6.0
+    let over = if below + PICKER_H <= win_h - 8.0 { below } else { ay - PICKER_H - 6.0 }
+    let y = std.f32.clamp(over, 8.0, std.f32.max(8.0, win_h - PICKER_H - 8.0))
+    (x, y)
+}
+
+fn picker_title(field: Field) -> str {
+    match field {
+        .Ground => "GROUND COLOUR"
+        .Ink => "INK COLOUR"
+        .Colour => "TEXT COLOUR"
+        .BoxColour => "TEXT BOX"
+        .CaptionColour => "CAPTION WORDS"
+        .CaptionLit => "WORD BEING SAID"
+        .CaptionBox => "CAPTION BOX"
+        _ => "COLOUR"
+    }
+}
+
+pub fn State.colour_now(s: State, field: Field) -> u32 {
+    match field {
+        .Ground => s.project.look.ground_here()
+        .Ink => s.project.look.ink_here()
+        .Colour => if s.picked_text() is .Some(i) { s.project.texts[i].color } else { 0 }
+        .BoxColour => if s.picked_text() is .Some(i) && s.project.texts[i].backing is .Some(b) { b.color } else { 0 }
+        .CaptionColour => s.caption_style().color
+        .CaptionLit => s.caption_style().highlight ?? 0
+        .CaptionBox => if s.caption_style().backing is .Some(b) { b.color } else { 0 }
+        _ => 0
+    }
+}
+
+pub fn State.picker_at(s: State, field: Field) -> bool {
+    match s.picker {
+        .Some(p) => p.field == field
+        .None => false
+    }
+}
+
+pub fn State.colour_gesture(s: State) -> bool {
+    match s.picker {
+        .Some(p) => p.drag is .Some(_)
+        .None => false
+    }
+}
+
+/// Writes `color` into the field it belongs to, with no disk save and no undo step of its own.
+/// Returns whether the colour itself changed.
+pub fn State.colour_paint(mut s: State, field: Field, color: u32) -> bool {
+    if s.colour_now(field) == color { return false }
+    if field is .Ground {
+        if s.project.look.background == 7 { return false }
+        s.paint_ground_colour(color)
+    } else if field is .Ink {
+        if s.project.look.background == 7 { return false }
+        s.paint_ink_colour(color)
+    } else if field.of_captions() {
+        if !s.write_caption_colour(field, color) { return false }
+        s.caps.saved = ""
+        s.dirty = true
+    } else {
+        if !s.write_text_colour(field, color) { return false }
+        s.dirty = true
+    }
+    true
+}
+
+pub fn State.open_colour(mut s: State, field: Field, x: f32, y: f32, w: f32, h: f32) needs { std.sys.Fs } {
+    if s.screen != .Edit || !field.is_hex() { return }
+    if s.project.look.background == 7 && (field is .Ground | .Ink) { return }
+    let _ = s.close_colour()
+    let color = s.colour_now(field)
+    s.picker = .Some(ColourPicker.new(field, x, y, w, h, color))
+    s.render_open = false
+    s.dirty = true
+}
+
+/// Closing keeps the colour where it is. An unfinished drag is finished and saved first, and says
+/// whether it made a step that undo should see.
+pub fn State.close_colour(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(p) = s.picker else { return false }
+    let dragged = p.drag is .Some(_)
+    let changed = p.changed
+    s.picker = .None
+    s.dirty = true
+    if dragged && changed {
+        s.remember_colour(p.rgb())
+        s.save()
+        return true
+    }
+    false
+}
+
+fn State.finish_colour_drag(mut s: State) needs { std.sys.Fs } {
+    let .Some(p) = s.picker else { return }
+    if p.drag is .None { return }
+    let changed = p.changed
+    let q = p
+    q.drag = .None
+    q.changed = false
+    s.picker = .Some(q)
+    s.dirty = true
+    if changed {
+        s.remember_colour(q.rgb())
+        s.save()
+    }
+}
+
+fn State.colour_at(mut s: State, part: PickerPart, x: f32, y: f32) {
+    let .Some(p) = s.picker else { return }
+    let q = match part {
+        .Square => p.at_square(x, y)
+        .Hue => p.at_hue(x)
+    }
+    let color = q.rgb()
+    s.picker = .Some(q)
+    if s.colour_paint(q.field, color) {
+        let z = q
+        z.changed = true
+        s.picker = .Some(z)
+    }
+    s.dirty = true
+}
+
+pub fn State.drag_colour(mut s: State, part: PickerPart, touch: Touch, x: f32, y: f32) needs { std.sys.Fs } {
+    let .Some(p) = s.picker else { return }
+    match touch {
+        .Down => {
+            let q = p
+            q.drag = .Some(part)
+            q.changed = false
+            s.picker = .Some(q)
+            s.colour_at(part, x, y)
+        }
+        .Move => if p.drag is .Some(_) { s.colour_at(part, x, y) }
+        .Up | .Leave => s.finish_colour_drag()
+    }
+}
+
+pub fn State.pick_colour(mut s: State, color: u32) needs { std.sys.Fs } {
+    let .Some(p) = s.picker else { return }
+    let changed = s.colour_now(p.field) != color
+    if changed {
+        let _ = s.colour_paint(p.field, color)
+        s.remember_colour(color)
+        s.save()
+    }
+    let q = p.synced(color)
+    q.changed = false
+    s.picker = .Some(q)
+    s.dirty = true
+}
+
+pub fn State.sync_colour_picker(mut s: State, field: Field, color: u32) {
+    if s.picker is .Some(p) && p.field == field {
+        let q = p.synced(color)
+        q.changed = false
+        s.picker = .Some(q)
+    }
+}
+
+fn drag_touch(kind: ui.DragKind) -> Touch {
+    match kind {
+        .Start => .Down
+        .Move => .Move
+        .End => .Up
+        .Cancel => .Leave
+    }
+}
+
+fn draw_sv(mut c: ui.canvas.Ctx, wide: f32, high: f32, hue: f64, from: f64, to: f64, top: f64, bottom: f64) {
+    let cells: u64 = 8
+    let step_s = (to - from) / cells.to_f64()
+    let step_v = (top - bottom) / cells.to_f64()
+    for row in 0..cells {
+        let v_top = top - row.to_f64() * step_v
+        let v_bottom = v_top - step_v
+        let y0 = row.to_f32() * high / cells.to_f32()
+        let y1 = (row + 1).to_f32() * high / cells.to_f32()
+        for col in 0..cells {
+            let s_left = from + col.to_f64() * step_s
+            let s_right = s_left + step_s
+            let x0 = col.to_f32() * wide / cells.to_f32()
+            let x1 = (col + 1).to_f32() * wide / cells.to_f32()
+            let tl = rgb(hsv_rgb(hue, s_left, v_top))
+            let tr = rgb(hsv_rgb(hue, s_right, v_top))
+            let bl = rgb(hsv_rgb(hue, s_left, v_bottom))
+            let br = rgb(hsv_rgb(hue, s_right, v_bottom))
+            let a = ui.canvas.Pt.new(x0, y0)
+            let b = ui.canvas.Pt.new(x1, y0)
+            let d = ui.canvas.Pt.new(x1, y1)
+            let e = ui.canvas.Pt.new(x0, y1)
+            c.tri(a, b, d, tl, tr, br, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            c.tri(a, d, e, tl, br, bl, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+        }
+    }
+}
+
+fn draw_hue(mut c: ui.canvas.Ctx, wide: f32, high: f32) {
+    let steps: u64 = 24
+    let step = wide / steps.to_f32()
+    for i in 0..steps {
+        let h0 = i.to_f64() / steps.to_f64()
+        let h1 = (i + 1).to_f64() / steps.to_f64()
+        let a = ui.canvas.Pt.new(i.to_f32() * step, 0.0)
+        let b = ui.canvas.Pt.new((i + 1).to_f32() * step, 0.0)
+        let d = ui.canvas.Pt.new((i + 1).to_f32() * step, high)
+        let e = ui.canvas.Pt.new(i.to_f32() * step, high)
+        let left = rgb(hsv_rgb(h0, 1.0, 1.0))
+        let right = rgb(hsv_rgb(h1, 1.0, 1.0))
+        c.tri(a, b, d, left, right, right, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+        c.tri(a, d, e, left, right, left, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+    }
+}
+
+fn square_mark(mut c: ui.canvas.Ctx, s: f64, v: f64) {
+    let x = std.f32.clamp((s * PICKER_SQ.to_f64()).to_f32(), 6.0, PICKER_SQ - 6.0)
+    let y = std.f32.clamp(((1.0 - v) * PICKER_SQ.to_f64()).to_f32(), 6.0, PICKER_SQ - 6.0)
+    let centre = ui.canvas.Pt.new(x, y)
+    c.arc(centre, 6.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(VOID), caps: ui.CAP_ROUND })
+    c.arc(centre, 6.0, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 1.4, ink: rgb(WHITE), caps: ui.CAP_ROUND })
+}
+
+fn hue_mark(mut c: ui.canvas.Ctx, h: f64) {
+    let x = std.f32.clamp((h * PICKER_INSIDE.to_f64()).to_f32(), 2.0, PICKER_INSIDE - 2.0)
+    let a = ui.canvas.Pt.new(x, 1.0)
+    let b = ui.canvas.Pt.new(x, PICKER_HUE_H - 1.0)
+    c.line(a, b, ui.canvas.StrokeStyle { width: 4.5, ink: rgb(VOID), caps: ui.CAP_ROUND })
+    c.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(WHITE), caps: ui.CAP_ROUND })
+}
+
+fn draw_preset(mut v: ui.View<Msg>, i: u64, color: u32, now: u32) {
+    let hot = v.is_hovered(v.id_at("swatch", i))
+    let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(if color == now { WHITE } else if hot { DIM } else { VOID })) })
+    let ink_of = v.style(ui.Style { bg: .Some(rgb(color)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+    v.stack_at("swatch", i, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
+        v.on_click(.ColourPick(color))
+        v.rect("ring", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: ring })
+        v.col("in", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), pad: ui.Insets.xy(3.0, 3.0) }) { v => v.rect("r", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: ink_of }) }
+    }
+}
+
+/// The colour popover over the editor. It shares the render popover's shield, close button and Escape.
+pub fn draw_colour_overlay(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.picker else { return }
+    let (w, h) = (s.win.w, s.win.h)
+    put(mut v, "colour-shade", 0.0, 0.0, w, h) { v =>
+        v.col("hit", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => v.on_click(.ColourClose) }
+    }
+    let (x, y) = picker_place(p.anchor_x, p.anchor_y, p.anchor_w, p.anchor_h, w, h)
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 0.0 })
+    let color = p.rgb()
+    put(mut v, "colour-pop", x, y, PICKER_W, PICKER_H) { v =>
+        v.col("panel", ui.Box { w: .Fixed(PICKER_W), h: .Fixed(PICKER_H), gap: PICKER_GAP, pad: ui.Insets { left: PICKER_PAD, top: PICKER_PAD, right: PICKER_PAD, bottom: PICKER_PAD }, style: ground }) { v =>
+            v.on_click(.Nothing)
+            v.row("head", ui.Box { w: .Fixed(PICKER_INSIDE), h: .Fixed(PICKER_HEAD_H), align: .Center }) { v =>
+                let st = ink(mut v, COND, 13.0, WHITE)
+                v.text("t", picker_title(p.field), st)
+                v.space()
+                let hot = v.is_hovered(v.scope_id().child("close"))
+                v.stack("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { v =>
+                    v.on_click(.ColourClose)
+                    v.canvas_static("i", ui.Size { w: 24.0, h: 24.0 }) { c => draw_icon(mut c, .Close, 2.0, if hot { WHITE } else { SOFT }) }
+                }
+            }
+            v.stack("sv", ui.Box { w: .Fixed(PICKER_SQ), h: .Fixed(PICKER_SQ) }) { v =>
+                let cell = PICKER_SQ / 4.0
+                v.col("grad", ui.Box { w: .Fixed(PICKER_SQ), h: .Fixed(PICKER_SQ), gap: 0.0 }) { v =>
+                    for row in 0..4u64 {
+                        let top = 1.0 - row.to_f64() / 4.0
+                        let bottom = 1.0 - (row + 1).to_f64() / 4.0
+                        v.row_at("row", row, ui.Box { w: .Fixed(PICKER_SQ), h: .Fixed(cell), gap: 0.0 }) { v =>
+                            for col in 0..4u64 {
+                                let s0 = col.to_f64() / 4.0
+                                let s1 = (col + 1).to_f64() / 4.0
+                                v.canvas("c$col", ui.Size { w: cell, h: cell }) { mut c, _ => draw_sv(mut c, cell, cell, p.h, s0, s1, top, bottom) }
+                            }
+                        }
+                    }
+                }
+                v.canvas("mark", ui.Size { w: PICKER_SQ, h: PICKER_SQ }) { mut c, _ => square_mark(mut c, p.s, p.v) }
+                v.col("hit", ui.Box { w: .Fixed(PICKER_SQ), h: .Fixed(PICKER_SQ) }) { v => }
+                v.on_drag { ev => .Some(.ColourDrag { part: .Square, touch: drag_touch(ev.kind), x: ev.ratio_x(), y: ev.ratio_y() }) }
+            }
+            v.stack("hue", ui.Box { w: .Fixed(PICKER_INSIDE), h: .Fixed(PICKER_HUE_H) }) { v =>
+                v.canvas("grad", ui.Size { w: PICKER_INSIDE, h: PICKER_HUE_H }) { mut c, _ => draw_hue(mut c, PICKER_INSIDE, PICKER_HUE_H) }
+                v.canvas("mark", ui.Size { w: PICKER_INSIDE, h: PICKER_HUE_H }) { mut c, _ => hue_mark(mut c, p.h) }
+                v.col("hit", ui.Box { w: .Fixed(PICKER_INSIDE), h: .Fixed(PICKER_HUE_H) }) { v => }
+                v.on_drag { ev => .Some(.ColourDrag { part: .Hue, touch: drag_touch(ev.kind), x: ev.ratio_x(), y: 0.0 }) }
+            }
+            v.row("hex", ui.Box { w: .Fixed(PICKER_INSIDE), h: .Fixed(PICKER_ROW_H), align: .Center }) { v =>
+                say_in(mut v, "l", "hex", 12.0, DIM)
+                v.space()
+                say_in(mut v, "v", hex_words(color), 13.0, WHITE)
+            }
+            let offered = if p.field.of_captions() { [c for c in CAPTION_SWATCHES] } else { s.swatches_offered() }
+            v.row("presets", ui.Box { w: .Fixed(PICKER_INSIDE), h: .Fixed(PICKER_ROW_H), align: .Center, gap: 3.0 }) { v =>
+                for i in 0..offered.len() { draw_preset(mut v, i, offered[i], color) }
+            }
+        }
+    }
+}

@@ -194,21 +194,30 @@ pub fn State.remember_colours(mut s: State) {
     }
 }
 
+pub fn State.write_text_colour(mut s: State, field: Field, color: u32) -> bool {
+    let .Some(i) = s.picked_text() else { return false }
+    if field is .BoxColour {
+        let .Some(b) = s.project.texts[i].backing else { return false }
+        if b.color == color { return true }
+        let ground = b
+        ground.color = color
+        s.project.texts[i].backing = .Some(ground)
+        return true
+    }
+    if field is .Colour {
+        if s.project.texts[i].color == color { return true }
+        s.project.texts[i].color = color
+        return true
+    }
+    false
+}
+
 pub fn State.set_colour(mut s: State, field: Field, color: u32) {
     if field is .Ground { s.set_ground_colour(color); return }
     if field is .Ink { s.set_ink_colour(color); return }
     if field.of_captions() { return s.set_caption_colour(field, color) }
-    let .Some(i) = s.picked_text() else { return }
-    if field is .BoxColour {
-        if s.project.texts[i].backing is .Some(b) {
-            let ground = b
-            ground.color = color
-            s.project.texts[i].backing = .Some(ground)
-        }
-    } else {
-        s.project.texts[i].color = color
-    }
-    s.text_changed()
+    if s.write_text_colour(field, color) { s.text_changed() }
+    s.sync_colour_picker(field, color)
 }
 
 /// What `field` shows.
@@ -467,7 +476,8 @@ fn State.time_here(mut s: State, start: bool) needs { std.sys.Fs } {
 /// Whether this is something done elsewhere than in a field, which ends the stay in it.
 fn Msg.leaves_field(m: Msg) -> bool {
     match m {
-        .Tick | .Size(_) | .Update | .News | .RenderClose => false
+        .Tick | .Size(_) | .Update | .News | .RenderClose | .ColourClose => false
+        .ColourDrag { .. } | .ColourPick(_) => false
         .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => false
         .Vein { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
