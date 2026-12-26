@@ -34,7 +34,7 @@ test "sound written around a hold and a gap reads back where the clock puts it" 
 
         let total = 3 * RATE
         let track = bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }
-        let voice = Voice.open(at, track, 0.0, total)? ?? fail bloodcast.Fault { why: "nothing to read" }
+        let voice = Voice.open(at, track, bloodcast.SoundSlot { last: total.to_i64() })? ?? fail bloodcast.Fault { why: "nothing to read" }
         let read = Mac.calloc(total * 2, 4)
         voice.add(read, 0, total)
         let samples = std.ffi.MutPtr.from_raw<f32>(read)
@@ -46,5 +46,48 @@ test "sound written around a hold and a gap reads back where the clock puts it" 
         assert first + 96 > 5 * RATE / 2 && first < 5 * RATE / 2 + 96
         Mac.free(read)
         voice.close()
+    }
+}
+
+test "the sound of each kept piece is laid at its place, with a fade on both sides of the join" {
+    provide { std.sys.Host, std.Unsafe, Mac, Audio, Cinema, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cut-sound")?.keep()
+        let tape = Tape { url: blank_file("$at/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        // Loud, a second of silence, loud.
+        for i in 0..300u64 {
+            fill(data, i < 100 || i >= 200)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+
+        let total = 2 * RATE
+        let m = Mix {
+            dir: at.clone(), tracks: [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+            kept: bloodcast.kept_pieces(0.0, 3.0, [bloodcast.Cut { start: 1.0, end: 2.0 }]), total
+        }
+        m.blocks[0] = Mac.calloc(BLOCK * 2, 4)
+        let heard: Vec<f64> = []
+        loop (from: u64 = 0) {
+            if from >= total + BLOCK { break }
+            m.blend(0, from)?
+            let block = std.ffi.MutPtr.from_raw<f32>(m.blocks[0])
+            for i in 0..BLOCK { heard.push(std.f64.abs(block.read_at(i * 2).to_f64())) }
+            continue(from + BLOCK)
+        }
+        let join = RATE
+        for i in join - 8..join + 8 { assert heard[i] < 0.03 }
+        for side in [join - 1_000, join + 500] {
+            let loudest = 0.0
+            for i in side..side + 500 { loudest = std.num.max<f64>(loudest, heard[i]) }
+            assert loudest > 0.4
+        }
+        // The silent second is gone and nothing follows the video.
+        let quiet: u64 = 0
+        for i in 2_000..total - 2_000 { if heard[i] < 0.2 { quiet += 1 } }
+        assert quiet < 2_000
+        for i in total..heard.len() { assert heard[i] == 0.0 }
+        m.close()
     }
 }

@@ -15,6 +15,8 @@ struct Cue {
     device: str
     /// What the mix is multiplied by: 1, but for a test that must not be heard.
     gain: f64
+    /// The cuts to play without, which may not be on disk yet.
+    cuts: Vec<bloodcast.Cut>
 }
 
 /// Shared with the sound thread.
@@ -22,7 +24,7 @@ struct Cue {
 struct Deskside {
     cue: u64
     cue_len: u64
-    /// The reading of the performance counter at the recording's start. A seek moves it.
+    /// The reading of the performance counter when the video, without its cuts, started. A seek moves it.
     since_ns: i64
     stop: u64
 }
@@ -67,13 +69,14 @@ fn Feeder.fill(mut f: Feeder, frames: u64) needs { Com, Kernel, std.Unsafe } fai
 }
 
 fn play_until_stopped(c: Cue, desk: std.ffi.MutPtr<Deskside>) needs { Services, std.sys.Host, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let tracks = bloodcast.Project.load(c.dir)?.sounds()
+    let project = bloodcast.Project.load(c.dir)?
+    let tracks = project.sounds()
     if tracks.is_empty() { return }
     let _ = Dx.initialize_runtime(1)
     check(Mf.startup(0x0002_0070, 0), "start Media Foundation")?
     let out = Outlet.open(c.device)?
     defer out.close()
-    let feeder = Feeder { out, mixer: Mixer.open(c.dir, tracks, 0.0)?, gain: c.gain }
+    let feeder = Feeder { out, mixer: Mixer.open(c.dir, tracks, bloodcast.kept_pieces(0.0, project.take.duration, c.cuts))?, gain: c.gain }
     defer feeder.mixer.close()
     let stop = desk.read().stop
     let latency = FIRST_LATENCY
@@ -130,9 +133,9 @@ pub struct Speaker {
     priv thread: u64
 }
 
-/// Plays the tracks of the recording in `dir`, as `cast.json` there has them now.
-pub fn Speaker.start(dir: str, since_ns: i64, device: str = "", gain: f64 = 1.0) -> Speaker needs { Services, std.Unsafe } {
-    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), device: device.clone(), gain }))
+/// Plays the tracks of the recording in `dir`, as `cast.json` there has them now, without `cuts`.
+pub fn Speaker.start(dir: str, since_ns: i64, device: str = "", gain: f64 = 1.0, cuts: Vec<bloodcast.Cut> = []) -> Speaker needs { Services, std.Unsafe } {
+    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), device: device.clone(), gain, cuts: cuts.clone() }))
     let desk = block(std.mem.size_of<Deskside>())
     let manual: i32 = 1
     let stop = Kernel.create_event(0, manual, 0, 0)
