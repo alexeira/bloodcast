@@ -1,0 +1,288 @@
+/// Writing down the voice on the Mac: AVFoundation decodes the track, and `bloodcast-ears` in an `NSTask` of its
+/// own reads it.
+namespace bloodcast.mac
+
+const HELPER: str = "bloodcast-ears"
+const ENDED_BY_A_SIGNAL: i64 = 2
+
+@target(os: "macos")
+pub extern service Scribe {
+    fn temporary_dir() -> Obj = "NSTemporaryDirectory"
+    @objc("executablePath") fn program_path(bundle: Obj) -> Obj
+    @objc("setExecutableURL:") fn run_this(t: Obj, url: Obj)
+    @objc("setArguments:") fn run_with(t: Obj, args: Obj)
+    @objc("setStandardInput:") fn read_from(t: Obj, pipe: Obj)
+    @objc("setStandardOutput:") fn write_to(t: Obj, pipe: Obj)
+    @objc("setStandardError:") fn complain_to(t: Obj, handle: Obj)
+    @objc("launchAndReturnError:") fn launch_now(t: Obj, mut err: u64) -> bool
+    @objc("terminate") fn terminate(t: Obj)
+    @objc("terminationReason") fn ended_how(t: Obj) -> i64
+    @objc_class("NSPipe") fn NSPipe() -> Class
+    @objc("pipe") fn pipe(c: Class) -> Obj
+    @objc("fileHandleForReading") fn reading_end(pipe: Obj) -> Obj
+    @objc("fileHandleForWriting") fn writing_end(pipe: Obj) -> Obj
+    @objc_class("NSFileHandle") fn NSFileHandle() -> Class
+    @objc("fileHandleWithNullDevice") fn nowhere(c: Class) -> Obj
+    @objc("availableData") fn available(handle: Obj) -> Obj
+    @objc("closeFile") fn close_handle(handle: Obj)
+    fn scratch_open(path: std.ffi.CStr, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn scratch_write(from: u64, size: u64, count: u64, file: u64) -> u64 = "fwrite"
+    fn scratch_seek(file: u64, offset: i64, whence: i32) -> i32 = "fseeko"
+    fn scratch_close(file: u64) -> i32 = "fclose"
+    @c_symbol("bloodcast_on_hear") fn on_hear_ptr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> ()>
+}
+
+/// `share`, `task` and the report are written by the thread, `cancel` by the interface. The report is read only
+/// after `finished` is signalled.
+@derive(Copy) @repr(C)
+struct HearCell {
+    order: u64
+    order_len: u64
+    report: u64
+    report_len: u64
+    share: f64
+    task: u64
+    cancel: u64
+    finished: u64
+}
+
+pub struct Hearing { priv cell: std.ffi.MutPtr<HearCell>, priv finished: Obj }
+
+fn fopen_at(path: str, mode: std.ffi.CStr) -> u64 needs { Scribe, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }
+        Scribe.scratch_open(c, mode)
+    }
+}
+
+fn remove_file(path: str) needs { Audio, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }
+        let _ = Audio.unlink(c)
+    }
+}
+
+fn exists(path: str) -> bool needs { Scribe, std.Unsafe } {
+    let file = fopen_at(path, c"rb")
+    if file == 0 { return false }
+    let _ = Scribe.scratch_close(file)
+    true
+}
+
+/// The helper stands beside the program, in the bundle and in a checkout alike.
+fn helper_path() -> str needs { Mac, Scribe } {
+    let program = string_of(Scribe.program_path(Mac.bundle(Mac.NSBundle())))
+    "${std.path.parent(program) ?? "."}/$HELPER"
+}
+
+fn write_all(file: u64, bytes: u64, length: u64) -> bool needs { Scribe } {
+    length == 0 || Scribe.scratch_write(bytes, 1, length, file) == length
+}
+
+fn write_header(file: u64, samples: u64) -> bool needs { Mac, Scribe, std.Unsafe } {
+    let header = bloodcast.wav_header(samples)
+    let at = Mac.calloc(header.len(), 1)
+    defer Mac.free(at)
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..header.len() { p.write_at(i, header[i]) }
+    write_all(file, at, header.len())
+}
+
+/// Puts the track at `path` in `file` as 16 kHz mono, each sample where its time says, and returns how many there
+/// are. A gap in the track becomes silence. Nothing when `cancel` is raised.
+fn pour(path: str, file: u64, cancel: std.ffi.MutPtr<u64>) -> Option<u64>
+    needs { Mac, Cinema, Audio, Mixer, Scribe, std.Unsafe } fails { bloodcast.Fault } {
+    let unreadable = bloodcast.NO_SOUND
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url(path), .None)
+    let source = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeAudio"))) ?? fail bloodcast.Fault { why: unreadable }
+    let err: u64 = 0
+    let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), asset, mut err) ?? fail bloodcast.Fault { why: unreadable }
+    defer Mac.release(reader)
+    let settings = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(settings, int(LINEAR_PCM), constant(c"AVFormatIDKey"))
+    Mac.dict_set(settings, int(bloodcast.EAR_RATE), constant(c"AVSampleRateKey"))
+    Mac.dict_set(settings, int(1), constant(c"AVNumberOfChannelsKey"))
+    Mac.dict_set(settings, int(16), constant(c"AVLinearPCMBitDepthKey"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsFloatKey"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+    let list = Mac.array_new(Mac.NSMutableArray())
+    Mac.array_add(list, source)
+    let output = Mixer.sound_output(Mac.alloc(Mixer.AVAssetReaderAudioMixOutput()), list, settings)
+    defer Mac.release(output)
+    Cinema.reader_add(reader, output)
+    if !Cinema.reader_start(reader) { fail bloodcast.Fault { why: unreadable } }
+
+    let room: u64 = 65_536
+    let held = Mac.calloc(room, 2)
+    defer Mac.free(held)
+    let written: u64 = 0
+    if !write_header(file, 0) { fail bloodcast.Fault { why: unreadable } }
+    loop {
+        if cancel.read() != 0 {
+            Cinema.reader_cancel(reader)
+            return .None
+        }
+        let pool = Mac.pool_push()
+        defer Mac.pool_pop(pool)
+        let .Some(sample) = Cinema.next(output) else { break }
+        defer Mac.release(sample)
+        let count = Audio.frames(sample).to_u64()
+        let block = Audio.data_of(sample) ?? continue
+        if count == 0 { continue }
+        let at = std.f64.round(Mac.sample_pts(sample).to_ns().to_f64() * bloodcast.EAR_RATE.to_f64() / 1_000_000_000.0).to_i64()
+        let from = std.num.max<i64>(at, 0).to_u64()
+        while written < from {
+            let quiet = std.num.min<u64>(from - written, room)
+            for i in 0..quiet { std.ffi.MutPtr.from_raw<u16>(held).write_at(i, 0) }
+            if !write_all(file, held, quiet * 2) { fail bloodcast.Fault { why: unreadable } }
+            written += quiet
+        }
+        let done = written - from
+        while done < count {
+            let part = std.num.min<u64>(count - done, room)
+            if Audio.copy_out(block, done * 2, part * 2, held) != 0 || !write_all(file, held, part * 2) { fail bloodcast.Fault { why: unreadable } }
+            done += part
+            written += part
+        }
+    }
+    if Mac.status(reader) == 3 { fail bloodcast.Fault { why: unreadable } }
+    if Scribe.scratch_seek(file, 0, 0) != 0 || !write_header(file, written) { fail bloodcast.Fault { why: unreadable } }
+    .Some(written)
+}
+
+/// Runs the helper on `sound`, which is removed as soon as the helper has read it, and follows what it says.
+fn follow_helper(order: bloodcast.HearOrder, sound: str, samples: u64, cell: std.ffi.MutPtr<HearCell>) -> bloodcast.Heard
+    needs { Mac, Audio, Vault, Scribe, std.Unsafe } fails { bloodcast.Fault } {
+    let c = cell.read()
+    let task = Mac.new(Vault.NSTask())
+    Scribe.run_this(task, file_url(helper_path()))
+    let list = Mac.array_new(Mac.NSMutableArray())
+    for a in bloodcast.helper_arguments(order.model, sound, order.language) { Mac.array_add(list, text(a)) }
+    Scribe.run_with(task, list)
+    let told = Scribe.pipe(Scribe.NSPipe())
+    let heard = Scribe.pipe(Scribe.NSPipe())
+    Scribe.read_from(task, told)
+    Scribe.write_to(task, heard)
+    Scribe.complain_to(task, Scribe.nowhere(Scribe.NSFileHandle()))
+    let err: u64 = 0
+    if !Scribe.launch_now(task, mut err) {
+        Mac.release(task)
+        fail bloodcast.Fault { why: bloodcast.NO_HELPER }
+    }
+    let now = cell.read()
+    now.task = task.raw
+    cell.write(now)
+    if std.ffi.MutPtr.from_raw<u64>(c.cancel).read() != 0 { Scribe.terminate(task) }
+
+    let transcript = bloodcast.Transcript.new(order.offset, samples.to_f64() / bloodcast.EAR_RATE.to_f64())
+    let there = true
+    loop {
+        let pool = Mac.pool_push()
+        defer Mac.pool_pop(pool)
+        let data = Scribe.available(Scribe.reading_end(heard))
+        let length = Vault.data_len(data)
+        if length == 0 { break }
+        let p = std.ffi.MutPtr.from_raw<u8>(Vault.data_bytes(data).raw())
+        let chunk = [p.read_at(i) for i in 0..length]
+        transcript.hear(chunk.view_of())
+        if there {
+            remove_file(sound)
+            there = false
+        }
+        let now = cell.read()
+        now.share = transcript.share
+        cell.write(now)
+    }
+    Vault.wait_task(task)
+    Scribe.close_handle(Scribe.writing_end(told))
+    let code = if Scribe.ended_how(task) == ENDED_BY_A_SIGNAL { -1 } else { Vault.exit_code(task).to_i64() }
+    transcript.end(code)
+}
+
+/// The temporary folder is the user's own, and "x" refuses a file that is already there.
+fn write_down(order: bloodcast.HearOrder, cell: std.ffi.MutPtr<HearCell>) -> bloodcast.Heard
+    needs { Mac, Cinema, Audio, Mixer, Vault, Scribe, std.Unsafe } fails { bloodcast.Fault } {
+    if !exists(order.model) { fail bloodcast.Fault { why: bloodcast.NO_MODEL } }
+    if !exists(helper_path()) { fail bloodcast.Fault { why: bloodcast.NO_HELPER } }
+    let sound = "${string_of(Scribe.temporary_dir())}bloodcast-voice-${Mac.getpid()}-${now_ns()}.wav"
+    let file = fopen_at(sound, c"wbx")
+    if file == 0 { fail bloodcast.Fault { why: "there is no room for the sound of the recording." } }
+    defer remove_file(sound)
+    let cancel = std.ffi.MutPtr.from_raw<u64>(cell.read().cancel)
+    let samples = try { pour(order.track, file, cancel)? } catch {
+        bloodcast.Fault { why } => {
+            let _ = Scribe.scratch_close(file)
+            fail bloodcast.Fault { why: why.clone() }
+        }
+    }
+    let _ = Scribe.scratch_close(file)
+    let .Some(samples) = samples else { fail bloodcast.Fault { why: "stopped" } }
+    follow_helper(order, sound, samples, cell)?
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_hear")
+pub fn on_hear(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac, Cinema, Audio, Mixer, Vault, Scribe } {
+        let cell = std.ffi.MutPtr.from_raw<HearCell>(ctx.raw())
+        let c = cell.read()
+        let pool = Mac.pool_push()
+        let report = try {
+            let order = std.json.decode<bloodcast.HearOrder>(kept(c.order, c.order_len))?
+            bloodcast.HearReport.of(write_down(order, cell)?)
+        } catch {
+            bloodcast.Fault { why } => bloodcast.HearReport { why: why.clone() }
+            std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) }
+        }
+        let (at, len) = keep(std.json.encode(report))
+        let done = cell.read()
+        done.report = at
+        done.report_len = len
+        cell.write(done)
+        Mac.pool_pop(pool)
+        let _ = Mac.sema_signal(Obj { raw: c.finished })
+    }
+}
+
+pub fn Hearing.start(order: bloodcast.HearOrder) -> Hearing needs { Mac, Work, Scribe, std.Unsafe } {
+    let (at, len) = keep(std.json.encode(order))
+    let finished = Mac.sema_new(0)
+    let cancel = Mac.calloc(1, 8)
+    let cell = std.ffi.MutPtr.from_raw<HearCell>(Mac.calloc(1, std.mem.size_of<HearCell>()))
+    cell.write(HearCell { order: at, order_len: len, report: 0, report_len: 0, share: 0.0, task: 0, cancel, finished: finished.raw })
+    Work.run(Work.global_queue(17, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Scribe.on_hear_ptr())
+    Hearing { cell, finished }
+}
+
+/// Frees what a finished hearing holds and returns what it said.
+fn Hearing.take(h: Hearing) -> bloodcast.Heard needs { Mac, std.Unsafe } {
+    let c = h.cell.read()
+    let words = kept(c.report, c.report_len)
+    if c.task != 0 { Mac.release(Obj { raw: c.task }) }
+    Mac.release(h.finished)
+    Mac.free(c.order)
+    Mac.free(c.report)
+    Mac.free(c.cancel)
+    Mac.free(h.cell.raw())
+    let report = std.json.decode<bloodcast.HearReport>(words) catch { std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) } }
+    report.heard()
+}
+
+/// Once it gives an end, `h` is over and must not be used again.
+pub fn Hearing.look(h: Hearing) -> bloodcast.Heard needs { Mac, std.Unsafe } {
+    if Mac.sema_wait(h.finished, 0) != 0 { return .Working { share: h.cell.read().share } }
+    h.take()
+}
+
+/// Ends the helper and waits for the thread, which removes what it wrote. It asks again while it waits, as the
+/// helper may only just be starting.
+pub fn Hearing.stop(h: Hearing) needs { Mac, Scribe, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(h.cell.read().cancel).write(1)
+    loop {
+        let task = h.cell.read().task
+        if task != 0 { Scribe.terminate(Obj { raw: task }) }
+        if Mac.sema_wait(h.finished, Mac.time_after(0, 20_000_000)) == 0 { break }
+    }
+    let _ = h.take()
+}

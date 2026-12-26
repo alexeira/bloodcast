@@ -31,6 +31,7 @@ pub fn main() -> u8 {
                     bloodcast.mac.on_camera(bloodcast.mac.NONE, bloodcast.mac.Mac.sel(c"x"), bloodcast.mac.NONE, bloodcast.mac.NONE, 0)
                     bloodcast.mac.on_lens(std.ffi.Ptr.null())
                     bloodcast.mac.on_fetch(std.ffi.Ptr.null())
+                    bloodcast.mac.on_hear(std.ffi.Ptr.null())
                 }
                 command_line()
             }
@@ -509,4 +510,36 @@ pub fn models_override() -> Option<str> needs { Native } {
 }
 pub fn nap(milliseconds: u32) needs { Native } {
     if std.os.target() is .Windows { bloodcast.win.nap(milliseconds) } else { bloodcast.mac.nap(milliseconds) }
+}
+
+/// Writing down the voice of a recording, away from the interface. `src/hearing.blood` says what it gives.
+pub struct Hearing { priv mac: Vec<bloodcast.mac.Hearing>, priv win: Vec<bloodcast.win.Hearing>, priv over: Option<Heard> }
+
+/// Starts on the voice of `project`, whose recording is in `dir`, with the speech model in the file `model`.
+/// `language` is "auto" or a code such as "es". Times are those of the whole recording: cuts do not matter here.
+pub fn Hearing.start(project: Project, dir: str, model: str, language: str) -> Hearing needs { Native } {
+    let .Some(track) = project.spoken() else { return Hearing { mac: [], win: [], over: .Some(.Failed { why: NO_VOICE }) } }
+    if !plain_language(language) { return Hearing { mac: [], win: [], over: .Some(.Failed { why: helper_failure(2) }) } }
+    let order = HearOrder { track: "$dir/${track.file}", offset: track.offset, model: model.clone(), language: language.clone() }
+    if std.os.target() is .Windows {
+        Hearing { mac: [], win: [bloodcast.win.Hearing.start(order)], over: .None }
+    } else {
+        Hearing { mac: [bloodcast.mac.Hearing.start(order)], win: [], over: .None }
+    }
+}
+
+/// Never waits. After an end it gives the same one again.
+pub fn Hearing.look(mut h: Hearing) -> Heard needs { Native } {
+    if h.over is .Some(end) { return end.clone() }
+    let now = if std.os.target() is .Windows { h.win[0].look() } else { h.mac[0].look() }
+    if now is .Working { .. } { return now }
+    h.mac = []
+    h.win = []
+    h.over = .Some(now.clone())
+    now
+}
+
+/// Ends the helper and removes its files. One that has given its end has neither.
+pub fn Hearing.stop(h: Hearing) needs { Native } {
+    if std.os.target() is .Windows { for w in h.win { w.stop() } } else { for m in h.mac { m.stop() } }
 }
