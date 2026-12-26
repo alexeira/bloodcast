@@ -50,13 +50,15 @@ $flags = (Get-Hex scripts\ears.ps1) + (Get-Hex ears\CMakeLists.txt) + (Get-Locat
 $key = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($flags))).Replace("-", "").Substring(0, 12).ToLower()
 $forAnyProcessor = @{ name = "bloodcast-ears.exe"; dir = "x64"; avx2 = "OFF" }
 $forProcessorsWithAvx2 = @{ name = "bloodcast-ears-avx2.exe"; dir = "avx2"; avx2 = "ON" }
+$ErrorActionPreference = "Continue"
 foreach ($variant in $forAnyProcessor, $forProcessorsWithAvx2) {
   $build = "$cache\$key-$($variant.dir)"
   $simd = "GGML_AVX", "GGML_AVX2", "GGML_FMA", "GGML_F16C", "GGML_BMI2" | ForEach-Object { "-D$_=$($variant.avx2)" }
-  & $cmake -S ears -B $build -A x64 "-DWHISPER_SOURCE=$($source.Replace('\', '/'))" "-DSILERO=$($vad.Replace('\', '/'))" "-DGGML_SSE42=ON" @simd > "$build.log"
+  & $cmake -Wno-deprecated -S ears -B $build -A x64 "-DWHISPER_SOURCE=$($source.Replace('\', '/'))" "-DSILERO=$($vad.Replace('\', '/'))" "-DGGML_SSE42=ON" @simd > "$build.log"
   Stop-Unless ($LASTEXITCODE -eq 0) "could not configure the build: see $build.log"
   & $cmake --build $build --config Release --target bloodcast-ears --parallel ([Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS / 2)) >> "$build.log"
   Stop-Unless ($LASTEXITCODE -eq 0) "the build failed: see $build.log"
-  Copy-Item "$build\Release\bloodcast-ears.exe" "$Out\$($variant.name)"
+  Copy-Item -ErrorAction Stop "$build\Release\bloodcast-ears.exe" "$Out\$($variant.name)"
 }
+$ErrorActionPreference = "Stop"
 Write-Output "built the speech helper in $Out"
