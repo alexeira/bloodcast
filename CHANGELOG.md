@@ -3,6 +3,7 @@
 ## 0.4.1-alpha
 
 - Rendering on a Mac no longer stops half way, sometimes, when the recording has sound.
+- Only the Mac changes: the app for Windows is still 0.4.0.
 
 ## 0.4.0-alpha
 

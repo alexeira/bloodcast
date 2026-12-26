@@ -11,7 +11,14 @@ out=dist/$version
 windows_zip=dist/windows.zip
 oldest_windows_build=22000
 publish=false
-[ "${1:-}" = --publish ] && publish=true
+only_the_mac_changed=false
+for option in "$@"; do
+  case $option in
+  --publish) publish=true ;;
+  --keep-windows) only_the_mac_changed=true ;;
+  *) echo "usage: scripts/release.sh [--keep-windows] [--publish]" >&2 && exit 2 ;;
+  esac
+done
 
 stop() {
   echo "release: $*" >&2
@@ -76,6 +83,18 @@ add_the_app_for_windows() {
   rm "$out/windows.json"
 }
 
+keep_the_published_app_for_windows() {
+  gh release download -R "$repo" -D "$out" -p Bloodcast-windows.zip -p update-windows.json -p update-windows.json.sig
+  openssl dgst -sha256 -prverify "$keys/update-key.pem" -signature "$out/update-windows.json.sig" "$out/update-windows.json" >/dev/null ||
+    stop "the published app for Windows is not signed by this key"
+  [ "$(plutil -extract sha256 raw "$out/update-windows.json")" = "$(shasum -a 256 "$out/Bloodcast-windows.zip" | cut -d' ' -f1)" ] ||
+    stop "the published app for Windows is not the one its description says"
+  unzip -p "$out/Bloodcast-windows.zip" Bloodcast/RELEASE.json >"$out/windows.json"
+  git diff --quiet "$(plutil -extract commit raw "$out/windows.json")" HEAD -- src ':(exclude)src/mac' assets ears NOTICE package.lock scripts/windows-app.ps1 scripts/ears.ps1 ||
+    stop "more than the Mac's code changed: build the app for Windows"
+  rm "$out/windows.json"
+}
+
 [ -f "$keys/update-key.pem" ] || stop "the keys are not in $keys"
 [ -n "$(notes_of_this_version)" ] || stop "write what is new in CHANGELOG.md, under \"## $version\""
 $publish && refuse_to_publish_half_done_work
@@ -89,7 +108,7 @@ scripts/disk-image.sh Bloodcast.app "$out/Bloodcast.dmg"
 describe_and_sign_the_release
 check_that_every_copy_of_the_key_is_the_same
 { notes_of_this_version && notes_of_versions_nobody_received; } >"$out/notes.md"
-add_the_app_for_windows
+if $only_the_mac_changed; then keep_the_published_app_for_windows; else add_the_app_for_windows; fi
 
 if ! $publish; then
   echo "rehearsed in $out. Nothing was published; add --publish for that"
