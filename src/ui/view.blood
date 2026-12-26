@@ -221,9 +221,9 @@ fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     }
     v.spacer("x", .Fill, .Fixed(2.0))
     let l = s.project.look
-    dial(mut v, "pad", "margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32()) { x => .Turn { knob: .Padding, share: x } }
-    dial(mut v, "rad", "corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32()) { x => .Turn { knob: .Radius, share: x } }
-    dial(mut v, "sha", "shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32()) { x => .Turn { knob: .Shadow, share: x } }
+    dial(mut v, "pad", "margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32(), .LetGo) { x => .Turn { knob: .Padding, share: x } }
+    dial(mut v, "rad", "corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32(), .LetGo) { x => .Turn { knob: .Radius, share: x } }
+    dial(mut v, "sha", "shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32(), .LetGo) { x => .Turn { knob: .Shadow, share: x } }
     v.spacer("y", .Fill, .Fixed(2.0))
     v.row("shape", ui.Box { gap: 18.0 }) { v =>
         choice(mut v, "wide", "16:9", l.shape, Shape.Wide, .Canvas(.Wide))
@@ -241,7 +241,7 @@ fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
             stamp(mut v, "n", "ZOOM ${i + 1}", 13.0)
             say_in(mut v, "t", "${clock(z.start)} to ${clock(z.end)}", 13.0, DIM)
         }
-        dial(mut v, "depth", "zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32()) { x => .Turn { knob: .Depth, share: x } }
+        dial(mut v, "depth", "zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
         v.row("aim", ui.Box { gap: 18.0, align: .Center }) { v =>
             say_in(mut v, "l", "camera", 13.0, SOFT)
             v.space()
@@ -257,8 +257,8 @@ fn draw_camera_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     }
     let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
     v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
-    dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32()) { x => .Turn { knob: .Cursor, share: x } }
-    dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32()) { x => .Turn { knob: .Blur, share: x } }
+    dial(mut v, "cursor", "cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
+    dial(mut v, "blur", "motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
     v.row("splash", ui.Box { gap: 18.0, align: .Center }) { v =>
         say_in(mut v, "l", "splash on click", 13.0, SOFT)
         v.space()
@@ -319,6 +319,24 @@ fn lane_word(mut v: ui.View<Msg>, key: str, i: u64, a: f32, b: f32, words: str, 
     }
 }
 
+/// The words over a removed stretch, and how wide their plate is.
+const BRING_BACK: str = "click to bring back"
+const BRING_BACK_W: f32 = 150.0
+
+/// Says under the artery what a click on the removed stretch the pointer is on does.
+fn draw_bring_back(s: State, mut v: ui.View<Msg>) {
+    if !(s.grip is .None) || s.job is .Some(_) { return }
+    let .Some(.Gone(i)) = s.over else { return }
+    if i >= s.project.cuts.len() { return }
+    let c = s.project.cuts[i]
+    let middle = (s.vein_x(std.num.max<f64>(c.start, s.project.from)) + s.vein_x(std.num.min<f64>(c.end, s.project.to))) / 2.0
+    let x = std.f32.clamp(middle - BRING_BACK_W / 2.0, MARGIN, s.win.w - MARGIN - BRING_BACK_W)
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+    put(mut v, "back", x, 50.0, BRING_BACK_W, 20.0) { v =>
+        v.row("plate", ui.Box { w: .Fixed(BRING_BACK_W), h: .Fixed(20.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", BRING_BACK, 12.0, WHITE) }
+    }
+}
+
 fn draw_edit(s: State, mut v: ui.View<Msg>) {
     let ground = v.style(ui.Style { bg: .Some(rgb(VOID)) })
     v.col("edit", ui.Box { h: .Fill, style: ground }) { v =>
@@ -337,12 +355,12 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 let aiming = s.aiming()
                 v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
                     picture(mut v, "p", S_STAGE, w, h)
-                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() {
+                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() || !s.project.texts.is_empty() {
                         // Before the overlays: declared after them, a press that brings one up never gets its release.
                         v.on_input { move e =>
                             let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
                             match e.kind {
-                                .Down { .. } => .Send(.Picture { touch: .Down, x, y })
+                                .Down { clicks, .. } => if clicks >= 2 { .Send(.PictureTwice { x, y }) } else { .Send(.Picture { touch: .Down, x, y }) }
                                 .Move => .Send(.Picture { touch: .Move, x, y })
                                 .Up { .. } => .Send(.Picture { touch: .Up, x, y })
                                 .Leave | .Cancel => .Send(.Picture { touch: .Leave, x, y })
@@ -351,8 +369,9 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                         }
                         draw_framing(s, mut v, w, h)
                     }
+                    draw_text_overlays(s, mut v, w, h)
                 }
-                if aiming is .Some(_) {
+                if aiming is .Some(_) || s.desk.from_aim {
                     v.on_input { move e =>
                         let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
                         match e.kind {
@@ -363,14 +382,15 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                             _ => .Pass
                         }
                     }
-                } else { v.on_click(.Play) }
+                } else { v.on_click(.Screened) }
             }
             let inner = SIDE - 44.0
             v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 16.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 30.0, bottom: 10.0 } }) { v =>
-                v.row("tabs", ui.Box { gap: 20.0 }) { v =>
+                v.row("tabs", ui.Box { gap: if s.has_camera() { 10.0 } else { 20.0 } }) { v =>
                     tab(mut v, "a", "BACKDROP", s.panel == 0, .Panel(0))
                     tab(mut v, "b", ZOOM_TAB, s.panel == 1, .Panel(1))
                     if s.has_camera() { tab(mut v, "d", CAMERA_TAB, s.panel == 3, .Panel(3)) }
+                    tab(mut v, "e", "TEXT", s.panel == 4, .Panel(4))
                     tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2))
                 }
                 v.spacer("gap", .Fill, .Fixed(2.0))
@@ -378,29 +398,42 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                     0 => draw_backdrop_panel(s, mut v, inner)
                     1 => draw_camera_panel(s, mut v, inner)
                     3 => draw_webcam_panel(s, mut v, inner)
+                    4 => draw_text_panel(s, mut v, inner)
                     _ => draw_render_panel(s, mut v, inner)
                 }
             }
         }
         v.row("run", ui.Box { h: .Fixed(FOOT - VEIN_H - 12.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(MARGIN, 0.0) }) { v =>
             link(mut v, "play", if s.player.playing() { "pause" } else { "play" }, 14.0, RED, .Play)
+            link(mut v, "split", "split", 14.0, SOFT, .Split)
+            link(mut v, "text", "text", 14.0, SOFT, .AddText)
             say_in(mut v, "at", clock(s.head), 14.0, WHITE)
             say_in(mut v, "of", "/ ${clock(s.project.take.duration)}", 14.0, DIM)
+            // After the times, so that they stay put when it comes and goes.
+            if s.selected_piece() is .Some(_) { link(mut v, "remove", "remove piece", 14.0, RED, .Remove) }
             v.space()
+            let unshown = s.texts_unshown()
+            if unshown > 0 { say_in(mut v, "unshown", "$unshown more in the TEXT list ·", 13.0, AMBER) }
             let n = s.project.zooms.len()
-            say_in(mut v, "sum", "${n} ${if n == 1 { "zoom" } else { "zooms" }} · keeps ${tenth(s.project.to - s.project.from)} s", 13.0, DIM)
+            say_in(mut v, "sum", "${n} ${if n == 1 { "zoom" } else { "zooms" }} · keeps ${tenth(s.project.kept().length())} s", 13.0, DIM)
         }
-        v.stack("artery", ui.Box { h: .Fixed(VEIN_H) }) { v =>
-            picture(mut v, "vein", S_VEIN, s.win.w, VEIN_H)
-            for i in 0..s.project.zooms.len() {
-                let z = s.project.zooms[i]
-                let a = s.vein_x(z.start)
-                let b = s.vein_x(z.end)
-                if b - a < 58.0 { continue }
-                let words = if b - a > 128.0 { if z.manual { "${tenth(z.scale)}× manual" } else { "${tenth(z.scale)}× follow" } } else { "${tenth(z.scale)}×" }
-                lane_word(mut v, "z", i, a, b, words, 0xfff1ee)
+        let lane = s.lane_h()
+        v.col("times", ui.Box { h: .Fixed(VEIN_H + lane) }) { v =>
+            v.stack("artery", ui.Box { h: .Fixed(VEIN_H) }) { v =>
+                picture(mut v, "vein", S_VEIN, s.win.w, VEIN_H)
+                for i in 0..s.project.zooms.len() {
+                    let z = s.project.zooms[i]
+                    let a = s.vein_x(z.start)
+                    let b = s.vein_x(z.end)
+                    if b - a < 58.0 { continue }
+                    let words = if b - a > 128.0 { if z.manual { "${tenth(z.scale)}× manual" } else { "${tenth(z.scale)}× follow" } } else { "${tenth(z.scale)}×" }
+                    let unseen = (s.project.cuts.find_index { c => c.start <= z.start && c.end >= z.end }) is .Some(_)
+                    lane_word(mut v, "z", i, a, b, words, if unseen { DIM } else { 0xfff1ee })
+                }
+                if s.ghost() is .Some((from, to)) { lane_word(mut v, "ghost", 0, s.vein_x(from), s.vein_x(to), "+ zoom", 0xf4475f) }
+                draw_bring_back(s, mut v)
             }
-            if s.ghost() is .Some((from, to)) { lane_word(mut v, "ghost", 0, s.vein_x(from), s.vein_x(to), "+ zoom", 0xf4475f) }
+            if lane > 0.0 { draw_text_lane(s, mut v) }
         }
         v.on_input { move e =>
             match e.kind {
@@ -414,7 +447,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
         v.spacer("end", .Fill, .Fixed(12.0))
     }
     v.key(.Space, ui.Mods {}, .Play)
-    if s.framing.held {
+    if s.framing.held || s.picked_text() is .Some(_) {
         for big in [false, true] {
             let mods = ui.Mods { shift: big }
             v.key(.Left, mods, .Arrow { dx: -1, dy: 0, big })
@@ -422,14 +455,21 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             v.key(.Up, mods, .Arrow { dx: 0, dy: -1, big })
             v.key(.Down, mods, .Arrow { dx: 0, dy: 1, big })
         }
-        v.key(.Escape, ui.Mods {}, .ReleasePicture)
+        v.key(.Escape, ui.Mods {}, if s.framing.held { Msg.ReleasePicture } else { Msg.Deselect })
     } else {
         v.key(.Left, ui.Mods {}, .Nudge(-1.0 / 60.0))
         v.key(.Right, ui.Mods {}, .Nudge(1.0 / 60.0))
         v.key(.Left, ui.Mods { shift: true }, .Nudge(-1.0))
         v.key(.Right, ui.Mods { shift: true }, .Nudge(1.0))
+        v.key(.Escape, ui.Mods {}, .Deselect)
     }
-    v.key(.Backspace, ui.Mods {}, .CutZoom)
+    v.key(.Backspace, ui.Mods {}, .Remove)
+    v.key(.Delete, ui.Mods {}, .Remove)
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Split)
+    v.key(.Char { ch: 't' }, ui.Mods {}, .AddText)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Redo)
     v.key(.Char { ch: 'z' }, ui.Mods {}, .AddZoom)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Render)
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Home)

@@ -1,0 +1,113 @@
+namespace bloodcast.mac
+
+/// Pumps the player as the editor does, for `secs` at most, until `done` says so.
+priv fn pump_until(mut p: Player, secs: f64, done: |f64| -> bool) needs { Mac, Cinema, Reel, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
+    let start = now_ns()
+    while (now_ns() - start).to_f64() / 1_000_000_000.0 < secs {
+        let _ = p.pump()
+        if !p.settling() && done(p.time()) { return }
+        turn_run_loop(0.004)
+    }
+}
+
+test "the player passes over a cut, seeks in the recording's time and keeps its place through new cuts" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, Reel, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-cut-player")?.keep()
+        still_recording(dir)?
+        // Ten seconds, of which 0.5 s at the start and 0.5 s from 8.5 s on are played: nothing is heard.
+        let p = Player.open(dir, 10.0, [bloodcast.Cut { start: 0.5, end: 8.5 }, bloodcast.Cut { start: 9.0, end: 10.0 }])
+        pump_until(mut p, 3.0) { _ => true }
+        p.seek(9.0 - 0.25)
+        pump_until(mut p, 3.0) { _ => true }
+        assert std.f64.abs(p.time() - 8.75) < 0.001
+        // A removed moment is asked for: it is the answer while paused, and playing goes on after the cut.
+        p.seek(4.0)
+        pump_until(mut p, 3.0) { _ => true }
+        assert p.time() == 4.0
+        p.seek(0.0)
+        pump_until(mut p, 3.0) { _ => true }
+        let inside: u64 = 0
+        let began = now_ns()
+        p.set_playing(true)
+        pump_until(mut p, 3.0) { t =>
+            if t > 0.51 && t < 8.49 { inside += 1 }
+            t >= 8.9
+        }
+        let took = (now_ns() - began).to_f64() / 1_000_000_000.0
+        // 0.9 s of video, not 8.9.
+        assert inside == 0 && p.time() >= 8.9 && took < 2.5
+        p.set_playing(false)
+
+        p.seek(8.75)
+        pump_until(mut p, 3.0) { _ => true }
+        p.recut(10.0, [bloodcast.Cut { start: 1.0, end: 2.0 }])
+        pump_until(mut p, 3.0) { _ => true }
+        assert std.f64.abs(p.time() - 8.75) < 0.001
+        p.set_playing(true)
+        pump_until(mut p, 3.0) { t => t >= 9.0 }
+        p.set_playing(false)
+        assert p.time() >= 9.0 && p.time() < 9.5
+        // Its cut is taken away again: the place stays, and what was cut is played.
+        p.seek(0.75)
+        pump_until(mut p, 3.0) { _ => true }
+        p.recut(10.0, [])
+        pump_until(mut p, 3.0) { _ => true }
+        assert std.f64.abs(p.time() - 0.75) < 0.001
+        p.close()
+    }
+}
+
+test "what the player plays has the sound of each kept piece at its place, faded at the join" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-cut-composed")?.keep()
+        still_recording(dir)?
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(480 * 2, 4)
+        let wave = std.ffi.MutPtr.from_raw<f32>(data)
+        // Three seconds: loud, silent, loud.
+        for i in 0..300u64 {
+            for k in 0..960u64 {
+                let v: f32 = if i >= 100 && i < 200 { 0.0 } else if (k / 2) % 48 < 24 { 0.5 } else { -0.5 }
+                wave.write_at(k, v)
+            }
+            tape.hear(bloodcast.Holds {}, data, 480, 2, 48_000, (i * 10_000_000).to_i64())
+        }
+        assert tape.close()
+
+        let sounds: Vec<bloodcast.Track> = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+        let kept = bloodcast.kept_pieces(0.0, 3.0, [bloodcast.Cut { start: 1.0, end: 2.0 }])
+        let (whole, lanes) = composed(dir, sounds, kept)
+        let err: u64 = 0
+        let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), whole, mut err) ?? fail fault("could not read", .None)
+        let settings = Mac.dict_new(Mac.NSMutableDictionary())
+        Mac.dict_set(settings, int(LINEAR_PCM), constant(c"AVFormatIDKey"))
+        Mac.dict_set(settings, int(32), constant(c"AVLinearPCMBitDepthKey"))
+        Mac.dict_set(settings, yes(true), constant(c"AVLinearPCMIsFloatKey"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+        let output = Mixer.sound_output(Mac.alloc(Mixer.AVAssetReaderAudioMixOutput()), Cinema.tracks(whole, constant(c"AVMediaTypeAudio")), settings)
+        // The mix AVPlayer is given: a reader's output takes it as an item does.
+        set_volumes(output, lanes, [bloodcast.SOUND_FILE], sounds, kept)
+        Cinema.reader_add(reader, output)
+        assert Cinema.reader_start(reader)
+        let heard: Vec<f64> = []
+        while Cinema.next(output) is .Some(sample) {
+            let count = Audio.frames(sample).to_u64()
+            if count > 0 && Audio.data_of(sample) is .Some(block) {
+                let into = Mac.calloc(count, 8)
+                assert Audio.copy_out(block, 0, count * 8, into) == 0
+                let at = std.ffi.MutPtr.from_raw<f32>(into)
+                for i in 0..count { heard.push(std.f64.abs(at.read_at(i * 2).to_f64())) }
+                Mac.free(into)
+            }
+            Mac.release(sample)
+        }
+        let join: u64 = 48_000
+        assert heard.len() > 95_000
+        for i in join - 8..join + 8 { assert heard[i] < 0.03 }
+        let quiet: u64 = 0
+        for i in 2_000..94_000u64 { if heard[i] < 0.2 { quiet += 1 } }
+        assert quiet < 2_000
+        Mac.free(data)
+    }
+}

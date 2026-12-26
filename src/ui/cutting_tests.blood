@@ -1,0 +1,232 @@
+namespace bloodcast
+
+const CUTTING_DIR: str = "/b.cast"
+
+/// An editor on twenty seconds with sound, a camera and two zooms, open as `State.edit` leaves it.
+fn cutting_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(CUTTING_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: CUTTING_DIR.clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.9, y: 0.88 }]
+    s.project.to = 20.0
+    s.project.zooms = [Zoom { start: 2.0, end: 4.0, scale: 2.0 }, Zoom { start: 10.0, end: 13.0, scale: 2.0 }]
+    s.project.tracks = [Track { kind: .SystemAudio, file: "sound.m4a" }, Track { kind: .Camera, file: CAMERA_FILE }]
+    s.poses = s.project.poses()
+    s.camera_path = s.project.filmed_path(s.poses)
+    s.begin_history()
+    s
+}
+
+fn vein(mut s: State, touch: Touch, t: f64, y: f32) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Vein { touch, x: s.vein_x(t), y })
+}
+
+/// A press and release on the artery, or on the lane below it.
+fn click_vein(mut s: State, t: f64, y: f32 = 36.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    vein(mut s, .Down, t, y)
+    vein(mut s, .Up, t, y)
+}
+
+fn drag_vein(mut s: State, from: f64, to: f64, y: f32 = 36.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    vein(mut s, .Down, from, y)
+    for k in 1..9u64 { vein(mut s, .Move, from + (to - from) * k.to_f64() / 8.0, y) }
+    vein(mut s, .Up, to, y)
+}
+
+fn split_there(mut s: State, t: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    click_vein(mut s, t)
+    send(mut s, .Split)
+}
+
+fn about(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.02 }
+
+test "S splits at the playhead, is saved, and changes nothing in the video" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        split_there(mut s, 6.0)
+        assert s.project.splits == [6.0f64] && s.project.cuts.is_empty() && s.project.kept().length() == 20.0
+        assert Project.load(CUTTING_DIR)?.splits == [6.0f64]
+        split_there(mut s, 6.05)
+        split_there(mut s, 0.05)
+        assert s.project.splits == [6.0f64]
+        s.project.cuts = [Cut { start: 14.0, end: 16.0 }]
+        s.head = 15.0
+        send(mut s, .Split)
+        assert s.project.splits == [6.0f64]
+    } } }
+}
+
+test "a click selects a piece and moves the playhead, and a click elsewhere lets it go" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 8.0)
+        assert s.selected_piece() is .None && about(s.head, 8.0)
+        // With nothing split, that click selects nothing later either.
+        send(mut s, .Split)
+        assert s.selected_piece() is .None
+        click_vein(mut s, 15.0)
+        assert s.selected_piece() == .Some(Piece { start: 8.0, end: 20.0 }) && about(s.head, 15.0)
+        for elsewhere in [Msg.Deselect, .Screened, .Panel(0), .Backdrop(1)] {
+            click_vein(mut s, 15.0)
+            assert s.selected_piece() is .Some(_)
+            send(mut s, elsewhere)
+            assert s.selected_piece() is .None
+        }
+        click_vein(mut s, 15.0)
+        click_vein(mut s, 11.0, LANE)
+        assert s.selected_piece() is .None && s.zoom == .Some(1)
+        click_vein(mut s, 15.0)
+        assert s.selected_piece() is .Some(_) && s.zoom is .None
+        send(mut s, .Deselect)
+        // A drag moves the playhead and selects nothing.
+        drag_vein(mut s, 3.0, 7.0)
+        assert s.selected_piece() is .None && about(s.head, 7.0)
+    } } }
+}
+
+test "Delete removes the selected piece, and with a zoom selected it removes the zoom" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        split_there(mut s, 6.0)
+        split_there(mut s, 9.0)
+        click_vein(mut s, 7.0)
+        send(mut s, .Remove)
+        assert s.project.cuts == [Cut { start: 6.0, end: 9.0 }] && s.selected_piece() is .None && s.project.zooms.len() == 2
+        assert about(s.project.kept().length(), 17.0) && Project.load(CUTTING_DIR)?.cuts == s.project.cuts
+        click_vein(mut s, 3.0, LANE)
+        send(mut s, .Remove)
+        assert s.project.zooms.len() == 1 && s.project.cuts.len() == 1
+    } } }
+}
+
+test "a removal that would leave less than half a second is refused and said" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        split_there(mut s, 0.4)
+        click_vein(mut s, 9.0)
+        send(mut s, .Remove)
+        assert s.project.cuts.is_empty() && s.notice == KEEP_SOME
+        click_vein(mut s, 9.0)
+        assert s.notice == ""
+    } } }
+}
+
+test "going past the most cuts or splits there may be is refused and said" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.take.duration = 200.0
+        s.project.to = 200.0
+        s.project.splits = [1.0 + i.to_f64() for i in 0..MAX_SPLITS]
+        s.head = 180.0
+        send(mut s, .Split)
+        assert s.project.splits.len() == MAX_SPLITS && s.notice == SPLITS_FULL
+        s.project.splits = [150.0]
+        s.project.cuts = [Cut { start: 1.0 + i.to_f64(), end: 1.5 + i.to_f64() } for i in 0..MAX_CUTS]
+        s.select_piece(180.0)
+        send(mut s, .Remove)
+        assert s.project.cuts.len() == MAX_CUTS && s.notice == CUTS_FULL
+    } } }
+}
+
+test "a click on a removed stretch brings it back, and a drag across it moves the playhead" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.begin_history()
+        drag_vein(mut s, 6.0, 8.0)
+        assert s.project.cuts.len() == 1 && about(s.head, 8.0)
+        s.project.cuts.push(Cut { start: 14.0, end: 16.0 })
+        vein(mut s, .Move, 7.0, 36.0)
+        click_vein(mut s, 7.0)
+        assert s.project.cuts == [Cut { start: 14.0, end: 16.0 }] && about(s.head, 7.0) && s.grip is .None
+        assert Project.load(CUTTING_DIR)?.cuts == s.project.cuts
+        // What is under the pointer now is asked again: the next stretch has taken the old one's place.
+        assert s.over == .Some(.None)
+    } } }
+}
+
+test "the edges of a removed stretch drag, and stop where half a second is left" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        drag_vein(mut s, 5.0, 4.0)
+        assert about(s.project.cuts[0].start, 4.0) && s.project.cuts[0].end == 9.0 && about(s.head, 4.0)
+        drag_vein(mut s, 9.0, 11.0)
+        assert about(s.project.cuts[0].end, 11.0) && s.project.cuts.len() == 1
+        drag_vein(mut s, 11.0, 20.0)
+        assert s.project.cuts[0].end == 20.0
+        drag_vein(mut s, 4.0, 0.0)
+        assert about(s.project.kept().length(), LEAST_KEPT)
+    } } }
+}
+
+test "the pointer says what a press on a removed stretch would do, however short it is" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }, Cut { start: 15.0, end: 15.1 }]
+        assert grip_on(s, 7.0, 36.0) == .Gone(0) && grip_on(s, 5.02, 36.0) == .CutStart(0) && grip_on(s, 8.98, 36.0) == .CutEnd(0)
+        let middle = s.vein_x(15.05)
+        assert s.grip_at(middle, 36.0) == .Gone(1)
+        assert s.grip_at(middle - 6.0, 36.0) == .CutStart(1) && s.grip_at(middle + 6.0, 36.0) == .CutEnd(1)
+        assert grip_on(s, 7.0, LANE) == .None && grip_on(s, 12.0, 36.0) == .None
+        s.over = .Some(.Gone(0))
+        assert s.shown(true, false) == .Point
+        s.over = .Some(.CutEnd(0))
+        assert s.shown(true, false) == .Sides
+    } } }
+}
+
+test "the trims stop where half a second would be left of what the cuts keep" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 1.0, end: 19.7 }]
+        s.grip = .From
+        s.pull(30.0)
+        assert about(s.project.from, 0.8) && about(s.project.kept().length(), LEAST_KEPT)
+        s.project.from = 0.0
+        s.project.cuts = [Cut { start: 0.25, end: 19.0 }]
+        s.grip = .To
+        s.pull(0.0)
+        assert about(s.project.to, 19.25) && about(s.project.kept().length(), LEAST_KEPT)
+    } } }
+}
+
+test "playing from inside a removed stretch starts at the next kept moment" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 0.0, end: 1.0 }, Cut { start: 5.0, end: 8.0 }, Cut { start: 15.0, end: 20.0 }]
+        s.head = 6.0
+        assert s.play_from() == 8.0
+        s.head = 3.0
+        assert s.play_from() == 3.0
+        // Nothing left to show from there: it starts over, past the cut the video opens with.
+        for at in [14.99f64, 16.0, 20.0] {
+            s.head = at
+            assert s.play_from() == 1.0
+        }
+    } } }
+}
+
+test "paused in a removed stretch the preview shows what is there, and playing leaves it out" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 3.0, end: 5.0 }]
+        s.head = 2.0
+        s.fit_player(false)
+        assert s.left_out == s.project.cuts && !s.whole
+        s.head = 4.0
+        s.fit_player(false)
+        assert s.left_out.is_empty() && s.moment().t == 4.0
+        s.head = 6.0
+        s.fit_player(false)
+        assert s.left_out.is_empty()
+        s.fit_player(true)
+        assert s.left_out == s.project.cuts && s.moment().t == 6.0
+        s.grip = .CutEnd(0)
+        s.fit_player(false)
+        assert s.left_out.is_empty()
+    } } }
+}

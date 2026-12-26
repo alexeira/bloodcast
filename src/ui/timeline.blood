@@ -1,5 +1,8 @@
-/// The artery under the pointer: the playhead, the trims and the zooms.
+/// The artery under the pointer: the playhead, the trims, the pieces and the zooms.
 namespace bloodcast
+
+/// The hand has to travel this far before a press on the artery is a drag.
+const CLICK_SLOP: f32 = 3.0
 
 fn State.vein_time(s: State, x: f32) -> f64 {
     let share = clamp(((x - MARGIN) / (s.win.w - 2.0 * MARGIN)).to_f64(), 0.0, 1.0)
@@ -15,7 +18,7 @@ pub fn State.grip_at(s: State, x: f32, y: f32) -> Grip {
         if y < PIN_H && s.near_x(s.head, x, 9.0) { return .Head }
         if s.near_x(p.from, x, 8.0) { return .From }
         if s.near_x(p.to, x, 8.0) { return .To }
-        return .None
+        return s.cut_grip(x) ?? .None
     }
     let t = s.vein_time(x)
     let .Some(i) = zoom_at(p.zooms, t) else { return .None }
@@ -55,8 +58,17 @@ pub fn State.pull(mut s: State, t: f64) {
     match s.grip {
         .None => {}
         .Head => s.seek(clamp(t, 0.0, long))
-        .From => { s.project.from = clamp(t, 0.0, s.project.to - 0.5); s.seek(s.project.from) }
-        .To => { s.project.to = clamp(t, s.project.from + 0.5, long); s.seek(s.project.to) }
+        .From => { s.project.from = clamp(t, 0.0, latest_from(s.project.to, s.project.cuts)); s.seek(s.project.from) }
+        .To => { s.project.to = clamp(t, earliest_to(s.project.from, long, s.project.cuts), long); s.seek(s.project.to) }
+        .Gone(_) => {}
+        .CutStart(i) => {
+            s.project.cuts = drag_cut_edge(s.project.from, s.project.to, long, s.project.cuts, i, .Start, t)
+            if i < s.project.cuts.len() { s.seek(s.project.cuts[i].start) }
+        }
+        .CutEnd(i) => {
+            s.project.cuts = drag_cut_edge(s.project.from, s.project.to, long, s.project.cuts, i, .End, t)
+            if i < s.project.cuts.len() { s.seek(std.num.min<f64>(s.project.cuts[i].end, long)) }
+        }
         g => {
             drag_zoom(mut s.project.zooms, g, t, long)
             s.rebake()
@@ -66,6 +78,8 @@ pub fn State.pull(mut s: State, t: f64) {
 
 /// Opens a two second zoom at `t` where there is room for one.
 pub fn State.add_zoom(mut s: State, t: f64) {
+    s.piece = .None
+    s.let_go_text()
     if zoom_at(s.project.zooms, t) is .Some(i) { s.zoom = .Some(i); return }
     let .Some((at, start, end)) = s.gap_at(t) else { return }
     let _ = try s.project.zooms.insert(at, Zoom { start, end, scale: 2.0 })
@@ -84,12 +98,17 @@ pub fn State.cut_zoom(mut s: State) {
 /// The pointer touched the artery and its lane at `x`, `y`.
 fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Fs } {
     let t = s.vein_time(x)
+    if s.desk.bar is .Some(_) || y >= VEIN_H && s.grip is .None && !s.project.texts.is_empty() { return s.touch_lane(touch, x, y - VEIN_H) }
     match touch {
         .Down => {
             if s.job is .Some(_) { return }
             s.was_playing = s.player.playing()
             s.play(false)
             s.grip = s.grip_at(x, y)
+            s.press = .None
+            s.piece = .None
+            s.forgive()
+            if !(s.grip is .From | .To | .CutStart(_) | .CutEnd(_)) { s.let_go_text() }
             match s.grip {
                 .Start(i) | .End(i) => { s.zoom = .Some(i); s.panel = 1 }
                 .Body { zoom, .. } => {
@@ -97,22 +116,40 @@ fn State.touch_vein(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, 
                     s.panel = 1
                     if zoom_at(s.project.zooms, s.head) != .Some(zoom) { s.seek(t) }
                 }
-                .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.seek(t) } else { s.add_zoom(t); s.seek(t) }
+                .None => if y < LANE_TOP { s.zoom = .None; s.grip = .Head; s.press = .Some(x); s.seek(t) } else { s.add_zoom(t); s.seek(t) }
+                .Gone(_) => { s.zoom = .None; s.press = .Some(x) }
                 _ => {}
             }
         }
         .Move => {
             s.hover = .Some(t)
-            s.over = .Some(s.grip_at(x, y))
-            s.in_lane = y >= LANE_TOP
+            s.over = .Some(if y >= VEIN_H { Grip.None } else { s.grip_at(x, y) })
+            s.in_lane = y >= LANE_TOP && y < VEIN_H
+            s.desk.over_bar = .None
+            if s.press is .Some(from) && std.f32.abs(x - from) > CLICK_SLOP {
+                s.press = .None
+                // Dragging across a removed stretch moves the playhead through it, to see what it holds.
+                if s.grip is .Gone(_) { s.grip = .Head }
+            }
             s.pull(t)
         }
         .Up => {
-            if s.grip is .Head && s.was_playing { s.play(true) }
+            let watched = s.grip is .Head | .Gone(_)
+            if s.press is .Some(_) {
+                match s.grip {
+                    .Gone(i) => { s.restore_cut(i); s.seek(t) }
+                    .Head => if !s.project.cuts.is_empty() || !s.splits().is_empty() { s.select_piece(t) }
+                    _ => {}
+                }
+            }
+            // A stretch brought back moves the others down the list, so what is under the pointer is asked again.
+            if s.over is .Some(_) { s.over = .Some(s.grip_at(x, y)) }
+            if watched && s.was_playing { s.play(true) }
+            s.press = .None
             s.grip = .None
             s.save()
         }
-        .Leave => { s.hover = .None; s.over = .None }
+        .Leave => { s.hover = .None; s.over = .None; s.desk.over_bar = .None }
     }
     s.dirty = true
 }
