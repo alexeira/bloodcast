@@ -29,8 +29,19 @@ static const size_t FRAME = RATE / 50;
     std::_Exit(code);
 }
 
-static void stop_with_the_parent() {
-    std::thread([] {
+static void remove_file(const std::string & path) {
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring wide(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], n);
+    DeleteFileW(wide.c_str());
+#else
+    unlink(path.c_str());
+#endif
+}
+
+static void stop_with_the_parent(const std::string & audio) {
+    std::thread([audio] {
         char byte;
 #ifdef _WIN32
         DWORD got = 0;
@@ -39,6 +50,7 @@ static void stop_with_the_parent() {
         ssize_t got = read(0, &byte, 1);
         (void)got;
 #endif
+        if (audio.find("bloodcast-voice-") != std::string::npos) remove_file(audio);
         std::_Exit(STOPPED);
     }).detach();
 }
@@ -468,6 +480,7 @@ static int hear(const std::vector<std::string> & args) {
     if (args.size() % 2 || model_path.empty() || audio.empty()) return USAGE;
     if (language != "auto" && whisper_lang_id(language.c_str()) < 0) return USAGE;
     if (!engine.empty() && engine != "whisper" && engine != "parakeet") return USAGE;
+    stop_with_the_parent(audio);
     Model model;
     if (!look_at_model(model_path, model) || (!engine.empty() && model.parakeet != (engine == "parakeet"))) return BAD_MODEL;
     std::vector<float> sound;
@@ -475,7 +488,6 @@ static int hear(const std::vector<std::string> & args) {
     whisper_log_set(quiet, nullptr);
     parakeet_log_set(quiet, nullptr);
     ggml_log_set(quiet, nullptr);
-    stop_with_the_parent();
     say_progress(0);
     level(sound);
     const int threads = std::max(1, std::min(8, int(std::thread::hardware_concurrency()) / 2));
