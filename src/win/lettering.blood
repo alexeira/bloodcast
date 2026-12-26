@@ -1,0 +1,255 @@
+/// Writes a text's letters into a bitmap with DirectWrite and Direct2D, from the app's own font files.
+namespace bloodcast.win
+
+@target(os: "windows")
+pub shareable extern service Write {
+    fn write_factory(kind: u32, iid: u64, mut out: u64) -> i32 = "DWriteCreateFactory";
+    fn draw_factory(kind: u32, iid: u64, options: u64, mut out: u64) -> i32 = "D2D1CreateFactory";
+    fn full_path(name: u64, room: u32, out: u64, part: u64) -> u32 = "GetFullPathNameW";
+}
+
+const DWRITE_FACTORY_5: str = "958db99a-be2a-4f09-af7d-65189803d1d3"
+const D2D_FACTORY: str = "06152247-6f50-465a-9245-118bfd3b6007"
+const PREMULTIPLIED_BGRA: str = "6fddc324-4e03-4bfe-b185-3d77768dc910"
+/// Faces kept before all are let go.
+const FACES_KEPT: u64 = 64
+
+/// The face of a text at the size of its letters: how DirectWrite is to be asked for it. A face from a file
+/// of the app has a collection of its own, which the system never hears of.
+@derive(Copy)
+pub struct Face {
+    priv collection: u64
+    priv family: u64
+    priv weight: u64
+    priv style: u64
+    priv stretch: u64
+    priv format: u64
+    pub font: bloodcast.TextFont
+    pub size: f64
+}
+
+/// What writing texts needs, built when the first one is drawn.
+pub struct Scribe {
+    priv factory: u64 = 0
+    priv painting: u64 = 0
+    priv imaging: u64 = 0
+    priv faces: Vec<Face> = []
+}
+
+fn bits(x: f64) -> u64 { std.f32.to_bits(x.to_f32()).to_u64() }
+
+fn Scribe.open(mut s: Scribe) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if s.imaging != 0 { return }
+    let wanted = guid(DWRITE_FACTORY_5)
+    // An isolated factory keeps the app's fonts to itself.
+    let isolated: u32 = 1
+    let made = Write.write_factory(isolated, wanted, mut s.factory)
+    Kernel.free(wanted)
+    check(made, "start the text system")?
+    let drawing = guid(D2D_FACTORY)
+    let painted = Write.draw_factory(0, drawing, 0, mut s.painting)
+    Kernel.free(drawing)
+    check(painted, "start the drawing system")?
+    s.imaging = imaging()?
+}
+
+/// Where the app's font `name` is: beside the program, or in a checkout the program was started in.
+fn font_path(name: str) -> u64 needs { Services, std.Unsafe } {
+    let beside = "${program_dir()}/assets/fonts/$name"
+    let read: u32 = 0x8000_0000
+    let found = open_file(beside, read)
+    if found != std.u64.MAX {
+        let _ = Kernel.close(found)
+        return wide(beside)
+    }
+    // DirectWrite takes a full path only.
+    let short = wide("assets/fonts/$name")
+    defer Kernel.free(short)
+    let full = Kernel.calloc(1024, 2)
+    let _ = Write.full_path(short, 1024, full, 0)
+    full
+}
+
+/// The one family of the app's font `name`, as a collection of its own, with the family's name and how its only
+/// face is asked for.
+fn Scribe.own(s: Scribe, name: str) -> (u64, u64, u64, u64, u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let file = font_path(name)
+    defer Kernel.free(file)
+    let reference: u64 = 0
+    check(Com.o2(method(s.factory, 7), s.factory, file, 0, mut reference), "read the font $name")?
+    defer release(reference)
+    let builder: u64 = 0
+    check(Com.o0(method(s.factory, 43), s.factory, mut builder), "read the font $name")?
+    defer release(builder)
+    check(Com.i1(method(builder, 7), builder, reference), "read the font $name")?
+    let set: u64 = 0
+    check(Com.o0(method(builder, 6), builder, mut set), "read the font $name")?
+    defer release(set)
+    let collection: u64 = 0
+    check(Com.o1(method(s.factory, 37), s.factory, set, mut collection), "read the font $name")?
+    let family: u64 = 0
+    check(Com.o1(method(collection, 4), collection, 0, mut family), "read the font $name")?
+    defer release(family)
+    let names: u64 = 0
+    check(Com.o0(method(family, 6), family, mut names), "name the font $name")?
+    defer release(names)
+    let called = Kernel.calloc(256, 2)
+    check(Com.i3(method(names, 8), names, 0, called, 255), "name the font $name")?
+    let face: u64 = 0
+    check(Com.o1(method(family, 5), family, 0, mut face), "read the font $name")?
+    defer release(face)
+    // These three answer with the value itself.
+    let weight = Com.i0(method(face, 4), face).cast_unsigned().to_u64()
+    let stretch = Com.i0(method(face, 5), face).cast_unsigned().to_u64()
+    let style = Com.i0(method(face, 6), face).cast_unsigned().to_u64()
+    (collection, called, weight, style, stretch)
+}
+
+/// The face of `font` at `size`, kept open: reading its file again would cost most of what a change may.
+pub fn Scribe.face(mut s: Scribe, font: bloodcast.TextFont, size: f64) -> Face needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    for f in s.faces { if f.font == font && f.size == size { return f } }
+    s.open()?
+    let (collection, family, weight, style, stretch): (u64, u64, u64, u64, u64) = if font is .System {
+        let bold: u64 = 700
+        let normal_width: u64 = 5
+        (0, wide("Segoe UI"), bold, 0, normal_width)
+    } else {
+        s.own(bloodcast.font_file(font))?
+    }
+    let locale = wide("")
+    defer Kernel.free(locale)
+    let format: u64 = 0
+    check(Com.o7(method(s.factory, 15), s.factory, family, collection, weight, style, stretch, bits(size), locale, mut format), "use a font")?
+    // Lines are broken before they get here.
+    let never: u64 = 1
+    check(Com.i1(method(format, 5), format, never), "use a font")?
+    let f = Face { collection, family, weight, style, stretch, format, font, size }
+    s.faces.push(f)
+    f
+}
+
+/// Lets the faces go once there are many. Call it between texts: a face in use must stay open.
+pub fn Scribe.trim(mut s: Scribe) needs { Services, std.Unsafe } {
+    if s.faces.len() >= FACES_KEPT { s.forget_faces() }
+}
+
+fn Scribe.forget_faces(mut s: Scribe) needs { Services, std.Unsafe } {
+    for f in s.faces {
+        release(f.format)
+        release(f.collection)
+        Kernel.free(f.family)
+    }
+    s.faces.clear()
+}
+
+pub fn Scribe.close(mut s: Scribe) needs { Services, std.Unsafe } {
+    s.forget_faces()
+    release(s.factory)
+    release(s.painting)
+    release(s.imaging)
+}
+
+/// A line of `words` laid out, ready to be measured or drawn. The caller releases it. Condensed borrows what
+/// it lacks from the other Open Mono, and what neither has comes from the system's fonts.
+fn Scribe.line(mut s: Scribe, f: Face, words: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let text = wide(words)
+    defer Kernel.free(text)
+    let layout: u64 = 0
+    check(Com.o5(method(s.factory, 18), s.factory, text, bloodcast.utf16_units(words, words.len()), f.format, bits(1000000.0), bits(100000.0), mut layout), "lay out a text")?
+    let borrowed = bloodcast.borrowed_ranges(f.font, words)
+    if !borrowed.is_empty() {
+        let other = s.face(.Mono, f.size)?
+        for r in borrowed {
+            let from = bloodcast.utf16_units(words, r.from)
+            // A range is a pair of 32-bit numbers, passed as one word.
+            let range = from | (bloodcast.utf16_units(words, r.to) - from) << 32
+            check(Com.i2(method(layout, 30), layout, other.collection, range), "lay out a text")?
+            check(Com.i2(method(layout, 31), layout, other.family, range), "lay out a text")?
+            check(Com.i2(method(layout, 32), layout, other.weight, range), "lay out a text")?
+            check(Com.i2(method(layout, 33), layout, other.style, range), "lay out a text")?
+            check(Com.i2(method(layout, 34), layout, other.stretch, range), "lay out a text")?
+        }
+    }
+    layout
+}
+
+/// How far `words` reach, at the size of the face. Zero when they cannot be laid out.
+pub fn Scribe.width(mut s: Scribe, f: Face, words: str) -> f64 needs { Services, std.Unsafe } {
+    let layout = s.line(f, words) catch { bloodcast.Fault { .. } => return 0.0 }
+    defer release(layout)
+    let metrics = block(48)
+    defer Kernel.free(metrics)
+    if Com.i1(method(layout, 60), layout, metrics) < 0 { return 0.0 }
+    // The width with the spaces at its end.
+    std.ffi.MutPtr.from_raw<f32>(metrics + 12).read().to_f64()
+}
+
+/// How far below the top of a laid out line its baseline is.
+fn baseline_of(layout: u64) -> f64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let metrics = block(64)
+    defer Kernel.free(metrics)
+    let count = block(8)
+    defer Kernel.free(count)
+    check(Com.i3(method(layout, 59), layout, metrics, 2, count), "lay out a text")?
+    std.ffi.MutPtr.from_raw<f32>(metrics + 16).read().to_f64()
+}
+
+/// `lines` in `color` on a clear bitmap of `shape`: premultiplied RGBA, rows from the top.
+pub fn Scribe.letters(mut s: Scribe, f: Face, lines: Vec<bloodcast.InkLine>, shape: bloodcast.InkShape, color: u32) -> buf<u8>
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (w, h) = (shape.w, shape.h)
+    let format = guid(PREMULTIPLIED_BGRA)
+    defer Kernel.free(format)
+    let bitmap: u64 = 0
+    let cached_on_load: u64 = 2
+    check(Com.o4(method(s.imaging, 17), s.imaging, w, h, format, cached_on_load, mut bitmap), "make a bitmap for a text")?
+    defer release(bitmap)
+    // Premultiplied BGRA at 96 dots an inch, so that one of its units is one pixel.
+    let at_96: u32 = 0x42C0_0000
+    let properties = words([0, BGRA8, 1, at_96, at_96, 0, 0])
+    defer Kernel.free(properties)
+    let target: u64 = 0
+    check(Com.o2(method(s.painting, 13), s.painting, bitmap, properties, mut target), "draw a text")?
+    defer release(target)
+    let grey: u64 = 2
+    let _ = Com.i1(method(target, 34), target, grey)
+    let shade = block(16)
+    defer Kernel.free(shade)
+    let channels = std.ffi.MutPtr.from_raw<f32>(shade)
+    let _ = Com.i0(method(target, 48), target)
+    let _ = Com.i1(method(target, 47), target, shade)
+    channels.write_at(0, bloodcast.shade(color, 16).to_f32())
+    channels.write_at(1, bloodcast.shade(color, 8).to_f32())
+    channels.write_at(2, bloodcast.shade(color, 0).to_f32())
+    channels.write_at(3, 1.0)
+    let brush: u64 = 0
+    check(Com.o2(method(target, 8), target, shade, 0, mut brush), "draw a text")?
+    defer release(brush)
+    let matrix = block(24)
+    defer Kernel.free(matrix)
+    let cells = std.ffi.MutPtr.from_raw<f32>(matrix)
+    for l in lines {
+        let layout = s.line(f, l.words)?
+        defer release(layout)
+        cells.write_at(0, shape.scale.to_f32())
+        cells.write_at(3, shape.scale.to_f32())
+        cells.write_at(4, l.x.to_f32())
+        cells.write_at(5, l.baseline.to_f32())
+        let _ = Com.i1(method(target, 30), target, matrix)
+        // A point is a pair of floats, passed as one word.
+        let origin = bits(0.0 - baseline_of(layout)?) << 32
+        let as_written_in_colour: u64 = 5
+        let _ = Com.i4(method(target, 28), target, origin, layout, brush, as_written_in_colour)
+    }
+    check(Com.i2(method(target, 49), target, 0, 0), "draw a text")?
+    let raw = Kernel.calloc(w * h, 4)
+    defer Kernel.free(raw)
+    check(Com.i4(method(bitmap, 7), bitmap, 0, w * 4, w * h * 4, raw), "read a text back")?
+    for i in 0..w * h {
+        let p = peek32(raw + i * 4)
+        poke32(raw + i * 4, p & 0xFF00_FF00 | (p >> 16) & 0xFF | (p & 0xFF) << 16)
+    }
+    let pixels: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    Kernel.copy_memory(mut std.buf.slice_u8_mut(mut pixels, 0, w * h * 4), raw, w * h * 4)
+    pixels
+}
