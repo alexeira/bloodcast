@@ -185,45 +185,40 @@ fn draw_text_lane(s: State, mut v: ui.View<Msg>) {
     let cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
     let long = s.project.take.duration
     v.stack("texts", ui.Box { w: .Fixed(w), h: .Fixed(TEXT_LANE) }) { v =>
-        v.canvas_static("bars", ui.Size { w, h: TEXT_LANE }) { c =>
-            for i in 0..s.project.texts.len() {
-                let .Some(r) = s.bar_room(i, rows) else { continue }
-                let picked = s.desk.picked == .Some(i)
-                let hot = if held is .Some(h) { h.index == i } else { false }
-                let color = if picked { rgb(BAR_PICKED) } else if hot { rgb(BAR_HOT) } else { rgb(BAR_INK) }
-                press(mut c, r.w, r.h, color, i * 13 + 7, 0.7, r.x, r.y)
-                // The two ribs you pull, on the bar the pointer or the choice is on.
-                if (picked || hot) && r.w >= 34.0 {
-                    let st = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(if picked { VOID } else { WHITE }) }
-                    for x in [r.x + 4.0, r.x + r.w - 4.0] { c.line(ui.canvas.Pt.new(x, r.y + 4.0), ui.canvas.Pt.new(x, r.y + r.h - 4.0), st) }
-                }
-            }
-            // What a cut has of a text is dimmed, as of a zoom.
-            for k in cuts {
-                let a = s.vein_x(std.num.max<f64>(k.start, 0.0))
-                let b = s.vein_x(std.num.min<f64>(k.end, long))
-                c.set_clip(ui.Rect.new(a, 0.0, b - a, TEXT_LANE))
-                c.line(ui.canvas.Pt.new((a + b) / 2.0, 0.0), ui.canvas.Pt.new((a + b) / 2.0, TEXT_LANE), ui.canvas.StrokeStyle { width: b - a, ink: ui.Color.from_rgb(VOID, 0.68) })
-                c.clear_clip()
-            }
-            let foot = 1.0 + std.f32.max(row_high(rows).1, 22.0)
-            let head = s.vein_x(s.head)
-            c.line(ui.canvas.Pt.new(head, 0.0), ui.canvas.Pt.new(head, foot), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(WHITE) })
-        }
+        // Each bar has a canvas of its own: one canvas does not hold the torn edges of many.
         for i in 0..s.project.texts.len() {
             let .Some(r) = s.bar_room(i, rows) else { continue }
             let picked = s.desk.picked == .Some(i)
+            let hot = if held is .Some(h) { h.index == i } else { false }
+            let color = if picked { rgb(BAR_PICKED) } else if hot { rgb(BAR_HOT) } else { rgb(BAR_INK) }
+            v.stack_at("bar", i, ui.Box { w: .Fixed(r.x + r.w), h: .Fixed(r.y + r.h), pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { v =>
+                v.canvas_static("ink", ui.Size { w: r.w, h: r.h }) { c =>
+                    press(mut c, r.w, r.h, color, i * 13 + 7, 0.7)
+                    // The two ribs you pull, on the bar the pointer or the choice is on.
+                    if (picked || hot) && r.w >= 34.0 {
+                        let st = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(if picked { VOID } else { WHITE }) }
+                        for x in [4.0f32, r.w - 4.0] { c.line(ui.canvas.Pt.new(x, 4.0), ui.canvas.Pt.new(x, r.h - 4.0), st) }
+                    }
+                }
+            }
             let inside: f32 = r.w - 14.0
             if inside < 14.0 { continue }
             let size: f32 = if r.h < 18.0 { 10.0 } else { 11.0 }
             let fits = (inside / (size * 0.6)).to_u64()
             let text = first_words(s.project.texts[i].words, std.num.max<u64>(fits, 2) - 1)
             let unseen = (cuts.find_index { k => k.start <= s.project.texts[i].start && k.end >= s.project.texts[i].end }) is .Some(_)
-            let color = if unseen { DIM } else if picked { VOID } else { WHITE }
+            let ink_of = if unseen { if picked { LINE } else { SOFT } } else if picked { VOID } else { WHITE }
             v.row_at("word", i, ui.Box { w: .Fixed(r.x + r.w), h: .Fixed(r.y + r.h), align: .Center, pad: ui.Insets { left: r.x + 8.0, top: r.y, right: 0.0, bottom: 0.0 } }) { v =>
-                let st = ink(mut v, BOLD, size, color)
+                let st = ink(mut v, BOLD, size, ink_of)
                 v.text("t", text, st)
             }
         }
+        // What a cut has of a text is dimmed, as of a zoom.
+        for k in 0..cuts.len() {
+            let a = s.vein_x(std.num.max<f64>(cuts[k].start, 0.0))
+            let b = s.vein_x(std.num.min<f64>(cuts[k].end, long))
+            v.stack_at("cut", k, ui.Box { w: .Fixed(w), h: .Fixed(TEXT_LANE) }) { v => fill(mut v, "r", a, 0.0, b - a, TEXT_LANE, ui.Color.from_rgb(VOID, 0.5)) }
+        }
+        fill(mut v, "head", s.vein_x(s.head), 0.0, 1.0, 1.0 + std.f32.max(row_high(rows).1, 22.0), rgb(WHITE))
     }
 }
