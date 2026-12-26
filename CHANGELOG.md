@@ -2,31 +2,15 @@
 
 ## 0.6.0-alpha
 
-- Backdrops of your own: pick an image for the backdrop, copied into the recording's folder so moving the original
-  changes nothing. It fills the canvas without stretching, stays upright from its EXIF orientation, and is fitted to
-  the canvas on every shape. Choose ground and ink colours for the patterns, or a plain solid, and original colours
-  brings the pattern's own back. Images and colours undo with everything else.
-- Click splashes get their own look and their own colour: Ring, Ripple, Pulse, Streaks or Splatter, up to four clicks
-  at once. They sit as live tiles in the Pointer panel with OFF; the tile for the chosen kind plays while the panel is
-  open, and the swatch above them opens the colour picker for the splash alone, apart from the backdrop's ink. A whole
-  drag of the picker undoes in one step. The pointer presses in a little faster and its motion trail follows the
-  shutter of motion blur, still with no trail at 0%. Ripple bends the picture under its outgoing crest while the
-  centre stays calm, and Pulse adds a soft lens. Each drop keeps a small, soft shadow just under it. Old recordings
-  keep their chosen kind and OFF, pointer settings and backdrops, and every click draws the new look.
-- One amount for all zooms: new zooms take it, turning it sets every zoom, and a selected zoom still has its own amount.
-- The right-hand panels live on a rail: Backdrop, Zoom, Pointer, Camera and Text. Selecting a zoom, a text, a caption,
-  the camera picture or the recorded pointer opens the section it belongs to. Render settings open from a button at
-  the top right, which shows the render's progress.
-- A colour picker for every hex field: its swatch opens a saturation and brightness square, a hue bar, the current
-  hex and the usual presets. Dragging shows the colour at once and undoes in one step; typing a hex still works, and
-  grey, white or black keeps the hue you were on. Escape or a click outside closes it.
-- Old recordings open with their own zooms, backdrops, pointer settings and splash choice; their click splashes
-  draw the new look, and a recording without a live click and with the pointer still looks exactly as before.
-- Crop the recorded picture: in Backdrop choose crop, then drag its frame on the picture or type its left, top, width and
-  height. LOCK keeps the width and height in step, reset clears it and DONE keeps it. The pointer and its click splashes
-  outside the crop hide; zooms stay and aim at the nearest visible edge; and the recording's own shape follows the crop,
-  while Wide, Square and Tall stay as they are.
-- Settings open in a sheet of their own from the gear in the bar or the editor, with General, Recording, Updates, About and licences; the version opens Updates, and a copy built from source says where releases are. Updates shows what it is doing: a daily look when automatic updates are off downloads nothing until you ask, automatic updates download in the background and install only when you quit or restart, downloads show progress and can be cancelled, and a bad signature, damaged download, read-only place or failed exchange leaves the copy you have whole. It never restarts on its own. What's new opens once after an update, at rest on Home and never before a first recording, with five small live things to try, the full changelog one click further, and the same place from About.
+- **Backdrops of your own.** Pick an image for the backdrop, or choose ground and ink colours for a pattern or a plain solid. Images are copied into the recording and fit every shape without stretching.
+- **Five click splashes.** Ring, Ripple, Pulse, Streaks and Splatter, each with its own colour. They sit as live tiles in the Pointer panel, with up to four clicks at once.
+- **One zoom amount for all zooms.** New zooms take the amount you set, turning it updates every zoom, and a selected zoom can still have its own amount.
+- **A rail for the editor.** Backdrop, Zoom, Pointer, Camera and Text live on a rail that opens the right panel as you pick. Render settings are one button away and show how the render is going.
+- **A colour picker everywhere.** Click any colour swatch to pick a colour with a square and a hue bar, or type the hex. Escape or a click outside closes it.
+- **Crop the picture.** Drag the crop frame on the picture or type its edges. The pointer and splashes outside it hide, and zooms stay aimed at what is visible.
+- **Old recordings open unchanged.** Recordings from earlier versions keep their zooms, backdrops, pointer settings and splash choice.
+- **Settings and updates in one place.** The gear opens a sheet for General, Recording, Updates and About, with licences. Updates checks for a new version, downloads it with progress you can cancel, and installs it only when you quit or restart. It never restarts on its own.
+- **What's new after an update.** Five small things to try and the full changelog, shown once at a quiet moment on Home and again from About.
 
 ## 0.5.1-alpha
 

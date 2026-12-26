@@ -23,7 +23,7 @@ CARDS = {
          "desc": "Backdrop, Zoom, Pointer, Camera and Text. Pick one; the right panel follows."},
     ],
 }
-SUB = "Five small things to try, right here. Nothing loops; touch one and it answers."
+SUB = "Five things to try, right here."
 
 
 def package_version():
@@ -72,6 +72,10 @@ def notes(version):
         raise SystemExit(f"news: CHANGELOG.md has no notes under {heading}")
     out = []
     for text in bullets:
+        m = re.match(r"^\*\*(.+?)\*\*[.:]?\s*(.*)$", text)
+        if m:
+            out.append({"title": m.group(1), "body": m.group(2)})
+            continue
         if ": " in text:
             title, body = text.split(": ", 1)
             if len(title) <= 60:
