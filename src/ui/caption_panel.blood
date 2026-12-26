@@ -1,0 +1,267 @@
+/// The CAPTIONS panel: choosing a model and a language, the writing, and then the list of phrases and how
+/// they look.
+namespace bloodcast
+
+/// Words broken into lines that fit `w`, in the mono face.
+fn prose(mut v: ui.View<Msg>, key: str, words: str, size: f32, color: u32, w: f32) {
+    let columns = (w / (size * 0.6)).to_u64().to_f64()
+    let lines = wrap_text(words, columns) { piece => letters_of(piece) }
+    v.col(key, ui.Box { w: .Fixed(w), gap: 2.0 }) { v =>
+        for i in 0..lines.len() {
+            v.row_at("l", i, ui.Box { w: .Fixed(w) }) { v => say_in(mut v, "t", lines[i].words.trim(), size, color) }
+        }
+    }
+}
+
+fn size_words(bytes: u64) -> str {
+    if bytes < 1000000000 { return "${bytes / 1000000} MB" }
+    let tenths = bytes / 100000000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// What can be done with the model, beside its name.
+fn model_action(s: State, i: u64, model: SpeechModel, mut v: ui.View<Msg>) {
+    match s.models.state(model.id) {
+        .Absent => link(mut v, "get", "download", 12.0, RED, .Captions(.Fetch(i)))
+        .Fetching { .. } => link(mut v, "stop", "cancel", 12.0, RED, .Captions(.Unfetch(i)))
+        .Checking => say_in(mut v, "check", "checking…", 11.0, SOFT)
+        .Ready => link(mut v, "drop", "remove", 12.0, SOFT, .Captions(.Unload(i)))
+        .Failed { .. } => link(mut v, "get", "retry", 12.0, RED, .Captions(.Fetch(i)))
+    }
+}
+
+/// Its size and languages, and how it stands on this computer.
+fn model_line(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f32) {
+    let many = if model.languages == 1 { "1 lang." } else { "${model.languages} lang." }
+    v.row("line", ui.Box { w: .Fixed(w), h: .Fixed(14.0), align: .Center }) { v =>
+        match s.models.state(model.id) {
+            .Fetching { got } => {
+                let share = if model.bytes > 0 { std.num.min<f64>(got.to_f64() / model.bytes.to_f64(), 1.0) } else { 0.0 }
+                bar(mut v, "bar", w - 92.0, 9.0, share.to_f32(), false)
+                v.space()
+                say_in(mut v, "p", "${(share * 100.0).to_u64()}% of ${size_words(model.bytes)}", 11.0, WHITE)
+            }
+            .Failed { why } => say_in(mut v, "why", cut(why, 33), 11.0, ERROR)
+            state => {
+                say_in(mut v, "size", "${size_words(model.bytes)} · $many", 11.0, DIM)
+                v.space()
+                if state is .Ready { say_in(mut v, "here", "on this computer", 11.0, WHITE) }
+            }
+        }
+    }
+}
+
+fn model_card(s: State, i: u64, model: SpeechModel, chosen: bool, mut v: ui.View<Msg>, w: f32) {
+    let inner = w - 18.0
+    if model.recommended { say_in(mut v, "best", "recommended", 11.0, AMBER) }
+    let ground = v.style(ui.Style { bg: .Some(rgb(if chosen { PLATE } else { VOID })), border_w: 1.0, border: .Some(rgb(if chosen { RED } else { LINE })), radius: 3.0 })
+    v.col_at("model", i, ui.Box { w: .Fixed(w), gap: 1.0, pad: ui.Insets { left: 9.0, top: 2.0, right: 9.0, bottom: 4.0 }, style: ground }) { v =>
+        v.on_click(.Captions(.Model(i)))
+        v.row("name", ui.Box { w: .Fixed(inner), align: .Center, gap: 6.0 }) { v =>
+            let st = ink(mut v, BOLD, 12.0, WHITE)
+            v.text("n", cut(model.name, 22), st)
+            v.space()
+            model_action(s, i, model, mut v)
+        }
+        prose(mut v, "about", model.about, 11.0, SOFT, inner)
+        model_line(s, model, mut v, inner)
+    }
+}
+
+fn draw_caption_language(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f32) {
+    let now = LANGUAGE_CODES.find_index { c => c == s.settings.speech_language } ?? 0
+    v.row("language", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0 }) { v =>
+        say_in(mut v, "l", "language", 13.0, SOFT)
+        v.space()
+        if model.languages == 1 {
+            say_in(mut v, "one", "the model's own", 12.0, DIM)
+        } else {
+            say_in(mut v, "now", LANGUAGE_WORDS[now], 12.0, WHITE)
+            link(mut v, "change", if s.caps.languages { "close" } else { "change" }, 12.0, RED, .Captions(.Languages))
+        }
+    }
+    if !s.caps.languages || model.languages == 1 { return }
+    for row in 0..4u64 {
+        v.row_at("languages", row, ui.Box { w: .Fixed(w), gap: 14.0 }) { v =>
+            for k in row * 3..row * 3 + 3 { v.row_at("l", k, ui.Box { w: .Hug }) { v => choice(mut v, "c", LANGUAGE_WORDS[k], k, now, .Captions(.Language(k))) } }
+        }
+    }
+}
+
+fn draw_caption_choosing(s: State, mut v: ui.View<Msg>, w: f32) {
+    let models = speech_models()
+    let chosen = s.chosen_model(models)
+    v.scroll("choose", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 5.0 }) { v =>
+            prose(mut v, "promise", "a model is downloaded once. your voice never leaves this computer.", 11.0, DIM, w)
+            for i in 0..models.len() {
+                v.col_at("card", i, ui.Box { w: .Fixed(w), gap: 2.0 }) { v => model_card(s, i, models[i], i == chosen, mut v, w) }
+            }
+        }
+    }
+    if models.is_empty() { return }
+    // Under the list, where no number of models can push them out of sight.
+    draw_caption_language(s, models[chosen], mut v, w)
+    let ready = s.models.state(models[chosen].id) is .Ready && s.job is .None
+    v.row("go", ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { v =>
+        stamp_button(mut v, "write", "WRITE CAPTIONS", 14.0, ready, .Captions(.Write))
+        if s.has_captions() { link(mut v, "keep", "back", 13.0, SOFT, .Captions(.Keep)) }
+    }
+    if !ready { say_in(mut v, "first", if s.job is .Some(_) { "wait for the render to end." } else { "download the model first." }, 11.0, DIM) }
+}
+
+fn draw_caption_working(s: State, mut v: ui.View<Msg>, w: f32) {
+    stamp(mut v, "title", "WRITING CAPTIONS", 13.0)
+    bar(mut v, "bar", w, 13.0, s.caps.share.to_f32(), false)
+    v.row("run", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+        say_in(mut v, "p", "${(s.caps.share * 100.0).to_u64()}%", 14.0, WHITE)
+        v.space()
+        link(mut v, "stop", "cancel", 13.0, RED, .Captions(.Stop))
+    }
+    prose(mut v, "meanwhile", "the model is listening on this computer. you can go on editing.", 12.0, DIM, w)
+}
+
+fn draw_caption_failed(s: State, mut v: ui.View<Msg>, w: f32) {
+    prose(mut v, "why", s.caps.failed, 13.0, ERROR, w)
+    prose(mut v, "next", "check the recording has speech, then try again or choose another model or language.", 12.0, SOFT, w)
+    v.row("act", ui.Box { w: .Fixed(w), gap: 18.0 }) { v =>
+        link(mut v, "again", "try again", 13.0, RED, .Captions(.Write))
+        link(mut v, "choose", "choose another", 13.0, SOFT, .Captions(.Choose))
+    }
+}
+
+fn draw_caption_silent(mut v: ui.View<Msg>, w: f32) {
+    prose(mut v, "why", "this recording has no sound, so no captions can be written from it.", 13.0, SOFT, w)
+    prose(mut v, "next", "turn on the microphone or the system sound before you record.", 12.0, DIM, w)
+}
+
+fn draw_caption_words(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(c) = s.project.captions else { return }
+    let spans = s.caption_list()
+    let kept = s.project.kept()
+    let rows = s.caption_rows()
+    let lit = s.lit_phrase()
+    let n = spans.len()
+    if s.caps.picked is .Some(i) && i < c.phrases.len() {
+        draw_field(s, mut v, "phrase", .Caption, w)
+        v.row("do", ui.Box { w: .Fixed(w), gap: 14.0, align: .Center }) { v =>
+            let heard = heard_words(c.phrases[i], kept)
+            if !heard.is_empty() { say_in(mut v, "at", clock(s.place(kept.shown(heard[0].start))), 11.0, DIM) }
+            v.space()
+            link(mut v, "join", "join next", 12.0, SOFT, .Captions(.Join))
+            link(mut v, "split", "split", 12.0, SOFT, .Captions(.Split))
+            link(mut v, "delete", "delete", 12.0, RED, .Captions(.Delete))
+        }
+    } else {
+        say_in(mut v, "hint", "click one to edit its words.", 12.0, DIM)
+    }
+    let first = std.num.min<u64>(s.caps.first, n)
+    let last = std.num.min<u64>(first + rows, n)
+    v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(rows.to_f32() * CAPTION_ROW) }) { v =>
+        for k in first..last {
+            let i = spans[k].index
+            let on = lit == .Some(i)
+            let picked = s.caps.picked == .Some(i)
+            let hot = v.is_hovered(v.id_at("row", i))
+            let ground = v.style(ui.Style { bg: .Some(rgb(if picked { HOVER } else if hot { PLATE } else { VOID })) })
+            v.row_at("row", i, ui.Box { w: .Fixed(w), h: .Fixed(CAPTION_ROW), align: .Center, gap: 8.0, style: ground }) { v =>
+                v.on_click(.Captions(.Pick(i)))
+                let mark = v.style(ui.Style { bg: .Some(rgb(if on { RED } else if picked { HOVER } else if hot { PLATE } else { VOID })) })
+                v.rect("lit", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: mark })
+                let heard = heard_words(c.phrases[i], kept)
+                say_in(mut v, "at", clock(s.place(kept.shown(heard[0].start))), 11.0, if on { WHITE } else { DIM })
+                say_in(mut v, "words", cut(joined_words([word.text.clone() for word in heard]), ((w - 74.0) / 7.2).to_u64() - 1), 12.0, if on || picked { WHITE } else { SOFT })
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.Captions(.Wheel(dy)))
+                _ => .Pass
+            }
+        }
+    }
+    say_in(mut v, "count", if n > rows { "${first + 1} to $last of $n. scroll for more." } else if n == 1 { "1 caption" } else { "$n captions" }, 11.0, DIM)
+}
+
+fn caption_colour_row(s: State, mut v: ui.View<Msg>, key: str, label: str, field: Field, color: u32, w: f32) {
+    v.col(key, ui.Box { w: .Fixed(w), gap: 3.0 }) { v =>
+        say_in(mut v, "l", label, 12.0, SOFT)
+        draw_colours(s, mut v, "row", field, color, w)
+    }
+}
+
+fn draw_caption_look(s: State, mut v: ui.View<Msg>, w: f32) {
+    let style = s.caption_style()
+    v.scroll("look", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 5.0 }) { v =>
+            v.col("faces", ui.Box { w: .Fixed(w) }) { v =>
+                for line in 0..2u64 {
+                    v.row_at("r", line, ui.Box { gap: 18.0 }) { v =>
+                        for k in line * 3..line * 3 + 3 { v.row_at("f", k, ui.Box { w: .Hug }) { v => choice(mut v, "c", FACE_WORDS[k], FACES[k], style.font, .Captions(.Font(FACES[k]))) } }
+                    }
+                }
+            }
+            dial(mut v, "size", "size", "${std.f64.round(style.size * 1080.0).to_u64()}", w, s.share(.CaptionSize).to_f32(), .LetGo) { x => .Turn { knob: .CaptionSize, share: x } }
+            caption_colour_row(s, mut v, "colour", "words", .CaptionColour, style.color, w)
+            v.row("said", ui.Box { w: .Fixed(w), gap: 16.0, align: .Center }) { v =>
+                say_in(mut v, "l", "word being said", 12.0, SOFT)
+                v.space()
+                tab(mut v, "on", "LIT", style.highlight is .Some(_), .Captions(.Highlight(.Some(style.highlight ?? 0xDC_1F_3A))))
+                tab(mut v, "none", "NONE", style.highlight is .None, .Captions(.Highlight(.None)))
+            }
+            if style.highlight is .Some(color) { draw_colours(s, mut v, "lit", .CaptionLit, color, w) }
+            on_off(mut v, "box", "box", style.backing is .Some(_), "ON", "OFF", .Captions(.Boxed(true)), .Captions(.Boxed(false)))
+            if style.backing is .Some(ground) { draw_colours(s, mut v, "ground", .CaptionBox, ground.color, w) }
+            dial(mut v, "shadow", "shadow and edge", percent(style.shadow), w, s.share(.CaptionShadow).to_f32(), .LetGo) { x => .Turn { knob: .CaptionShadow, share: x } }
+            v.row("group", ui.Box { w: .Fixed(w), gap: 16.0, align: .Center }) { v =>
+                say_in(mut v, "l", "at a time", 13.0, SOFT)
+                v.space()
+                choice(mut v, "phrase", "PHRASE", style.group, CaptionGroup.Phrase, .Captions(.Group(.Phrase)))
+                choice(mut v, "few", "3 WORDS", style.group, CaptionGroup.Few, .Captions(.Group(.Few)))
+            }
+            prose(mut v, "drag", "drag the words on the picture to move them up or down.", 11.0, DIM, w)
+        }
+    }
+}
+
+fn draw_caption_done(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(c) = s.project.captions else { return }
+    v.row("head", ui.Box { w: .Fixed(w), gap: 14.0, align: .Center }) { v =>
+        tab(mut v, "words", "WORDS", !s.caps.look, .Captions(.Look(false)))
+        tab(mut v, "style", "LOOK", s.caps.look, .Captions(.Look(true)))
+        v.space()
+        say_in(mut v, "l", "show", 12.0, SOFT)
+        tab(mut v, "on", "ON", !c.hidden, .Captions(.Show(true)))
+        tab(mut v, "off", "OFF", c.hidden, .Captions(.Show(false)))
+    }
+    if s.caps.look { draw_caption_look(s, mut v, w) } else { draw_caption_words(s, mut v, w) }
+    if s.caps.asking {
+        prose(mut v, "lose", "writing again replaces your changes.", 12.0, AMBER, w)
+        v.row("ask", ui.Box { w: .Fixed(w), gap: 18.0 }) { v =>
+            link(mut v, "yes", "write again", 13.0, RED, .Captions(.Again))
+            link(mut v, "no", "keep these", 13.0, SOFT, .Captions(.Keep))
+        }
+        return
+    }
+    v.row("foot", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0 }) { v =>
+        // What was saved takes the place of the link that saved it: the panel has no line to spare.
+        if s.caps.saved.is_empty() { link(mut v, "srt", "save .srt", 13.0, RED, .Captions(.Save)) } else {
+            say_in(mut v, "saved", ".srt saved", 13.0, WHITE)
+            link(mut v, "show", "show ↗", 13.0, RED, .Captions(.Reveal))
+        }
+        v.space()
+        link(mut v, "again", "write again", 13.0, SOFT, .Captions(.Again))
+    }
+}
+
+fn draw_caption_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.col("captions", ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0 }) { v =>
+        match s.caption_pane() {
+            .Silent => draw_caption_silent(mut v, w)
+            .Choosing => draw_caption_choosing(s, mut v, w)
+            .Working => draw_caption_working(s, mut v, w)
+            .Failed => draw_caption_failed(s, mut v, w)
+            .Done => draw_caption_done(s, mut v, w)
+        }
+    }
+}

@@ -1,0 +1,285 @@
+namespace bloodcast
+
+fn caption(mut s: State, move msg: CaptionMsg) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Captions(msg))
+}
+
+fn say_phrase(line: str, from: f64) -> Caption {
+    let words: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * 0.5
+        words.push(Word { start, end: start + 0.4, text: parts[i].clone() })
+    }
+    Caption { words }
+}
+
+/// An open recording with three captions already written.
+fn captioned_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let s = cutting_cast()?
+    s.project.look.camera.on = false
+    s.project.captions = .Some(Captions { phrases: [say_phrase("one two three", 1.0), say_phrase("four five", 5.0), say_phrase("six", 9.0)] })
+    s.begin_history()
+    s
+}
+
+fn phrase_texts(s: State) -> Vec<str> { if s.project.captions is .Some(c) { [p.text() for p in c.phrases] } else { [] } }
+
+/// Turns the run loop's share of the captions until the writing is over.
+fn wait_for_words(mut s: State) needs { Native, std.sys.Fs } {
+    for _ in 0..1000u64 {
+        let _ = s.watch_captions()
+        if s.caps.hearing.is_empty() { return }
+    }
+}
+
+test "nothing downloads or is written until a tour or a test sets the stand-in going" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.panel = 5
+        caption(mut s, .Fetch(1))
+        caption(mut s, .Write)
+        assert s.models.state("good") is .Failed { .. } && s.caps.hearing.is_empty() && s.project.captions is .None
+    } } }
+}
+
+test "a model is downloaded, the captions are written from it, and undo takes them away" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.panel = 5
+        s.models.pretend()
+        assert s.caption_pane() is .Choosing && speech_models()[s.chosen_model(speech_models())].recommended
+        caption(mut s, .Write)
+        assert s.caps.hearing.is_empty()
+        caption(mut s, .Fetch(0))
+        assert s.settings.speech_model == "light" && s.models.state("light") is .Fetching { .. }
+        for _ in 0..200u64 { let _ = s.watch_captions() }
+        assert s.models.state("light") is .Ready && s.models.path("light") is .Some(_)
+        caption(mut s, .Write)
+        assert s.caption_pane() is .Working
+        // The editor goes on while it listens.
+        send(mut s, .Backdrop(2))
+        wait_for_words(mut s)
+        assert s.caption_pane() is .Done && s.has_captions() && Project.load(CUTTING_DIR)?.captions == s.project.captions
+        let written = s.project.captions.clone()
+        send(mut s, .Undo)
+        assert s.project.captions is .None && s.project.look.background == 2 && Project.load(CUTTING_DIR)?.captions is .None
+        send(mut s, .Redo)
+        assert s.project.captions == written
+        caption(mut s, .Unload(0))
+        assert s.models.state("light") is .Absent
+    } } }
+}
+
+test "a recording without sound offers nothing to write from, and a failure says why and offers the choices" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.panel = 5
+        s.caps.hearing = [Hearing.pretend(0.0, "the model could not be read.")]
+        let _ = s.watch_captions()
+        assert s.caption_pane() is .Failed && s.caps.failed == "the model could not be read."
+        caption(mut s, .Choose)
+        assert s.caption_pane() is .Choosing
+        s.project.tracks = [Track { kind: .Camera, file: CAMERA_FILE }]
+        assert s.caption_pane() is .Silent
+    } } }
+}
+
+test "cancelling and leaving give up the writing" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.panel = 5
+        s.caps.hearing = [Hearing.pretend(0.3, "")]
+        let _ = s.watch_captions()
+        assert s.caption_pane() is .Working && s.caps.share == 0.3
+        caption(mut s, .Stop)
+        assert s.caps.hearing.is_empty() && s.project.captions is .None
+        s.caps.hearing = [Hearing.pretend(0.3, "")]
+        send(mut s, .Home)
+        assert s.caps.hearing.is_empty()
+    } } }
+}
+
+test "writing again asks first only when there are changes, and keeps the old until the new words are in" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        s.panel = 5
+        caption(mut s, .Again)
+        assert s.caps.again && s.caption_pane() is .Choosing && s.has_captions()
+        caption(mut s, .Keep)
+        assert s.caption_pane() is .Done
+        caption(mut s, .Pick(0))
+        caption(mut s, .Delete)
+        caption(mut s, .Again)
+        assert s.caps.asking && !s.caps.again
+        caption(mut s, .Again)
+        assert s.caps.again && phrase_texts(s).len() == 2
+        caption(mut s, .Font(.Mono))
+        s.models.pretend()
+        s.models.pretend_state("good", .Ready)
+        caption(mut s, .Write)
+        wait_for_words(mut s)
+        let c = s.project.captions ?? Captions {}
+        assert c.style.font == .Mono && !c.edited && phrase_texts(s)[0] != "four five"
+    } } }
+}
+
+test "a phrase is chosen, the playhead goes to it, and typing in its field is one step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        caption(mut s, .Pick(1))
+        assert s.panel == 5 && s.caps.picked == .Some(1) && s.head == 5.0 && s.lit_phrase() == .Some(1)
+        send(mut s, .FieldFocus(.Caption))
+        assert s.desk.typing && s.field_value(.Caption) == "four five"
+        send(mut s, .FieldKey { field: .Caption, key: .Space, mods: ui.Mods {} })
+        assert s.field_value(.Caption) == "four five "
+        send(mut s, .Typed { field: .Caption, text: "más" })
+        assert phrase_texts(s)[1] == "four five más" && s.history.done.is_empty()
+        send(mut s, .FieldKey { field: .Caption, key: .Enter, mods: ui.Mods {} })
+        assert !s.desk.typing && s.history.done.len() == 1
+        let c = s.project.captions ?? Captions {}
+        assert c.edited && c.phrases[1].words[0].start == 5.0 && c.phrases[1].words[2].end == 5.9
+        send(mut s, .Undo)
+        assert phrase_texts(s)[1] == "four five"
+    } } }
+}
+
+test "a phrase left without words goes" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        caption(mut s, .Pick(2))
+        send(mut s, .FieldFocus(.Caption))
+        send(mut s, .FieldKey { field: .Caption, key: .Backspace, mods: ui.Mods { cmd: true } })
+        assert s.field_value(.Caption) == "" && phrase_texts(s).len() == 3
+        send(mut s, .FieldKey { field: .Caption, key: .Escape, mods: ui.Mods {} })
+        assert phrase_texts(s) == ["one two three", "four five"] && s.caps.picked is .None
+        send(mut s, .Undo)
+        assert phrase_texts(s).len() == 3
+    } } }
+}
+
+test "phrases join, split at the caret or the word being said, and go with delete or backspace, each a step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        let first = s.snapshot()
+        caption(mut s, .Pick(0))
+        caption(mut s, .Join)
+        assert phrase_texts(s) == ["one two three four five", "six"]
+        // The playhead is at the first word, so it splits in the middle.
+        caption(mut s, .Split)
+        assert phrase_texts(s) == ["one two three", "four five", "six"]
+        s.head = 2.1
+        caption(mut s, .Split)
+        assert phrase_texts(s) == ["one two", "three", "four five", "six"]
+        send(mut s, .FieldFocus(.Caption))
+        for _ in 0..4u64 { send(mut s, .FieldKey { field: .Caption, key: .Left, mods: ui.Mods {} }) }
+        caption(mut s, .Split)
+        assert phrase_texts(s) == ["one", "two", "three", "four five", "six"]
+        caption(mut s, .Delete)
+        assert phrase_texts(s)[0] == "two"
+        caption(mut s, .Pick(0))
+        send(mut s, .Remove)
+        assert phrase_texts(s)[0] == "three" && s.history.done.len() == 6
+        while !s.history.done.is_empty() { send(mut s, .Undo) }
+        assert s.snapshot() == first && Project.load(CUTTING_DIR)?.captions == s.project.captions
+        while !s.history.undone.is_empty() { send(mut s, .Redo) }
+        assert phrase_texts(s) == ["three", "four five", "six"]
+    } } }
+}
+
+test "every choice about the look is one step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        let first = s.project.captions.clone()
+        for msg in [CaptionMsg.Font(.MonoBold), .Colour(0xffd60a), .Highlight(.None), .Boxed(true), .BoxColour(0xdc1f3a), .Group(.Few), .Show(false)] {
+            caption(mut s, msg.clone())
+        }
+        turn_dial(mut s, .CaptionSize, [0.4, 0.8])
+        turn_dial(mut s, .CaptionShadow, [0.9, 0.25])
+        assert s.history.done.len() == 9
+        let style = s.caption_style()
+        assert style.font == .MonoBold && style.color == 0xffd60a && style.highlight is .None && style.group is .Few && style.shadow == 0.25
+        assert style.size > 0.1 && (style.backing ?? TextBacking {}).color == 0xdc1f3a && (s.project.captions ?? Captions {}).hidden
+        send(mut s, .FieldFocus(.CaptionLit))
+        send(mut s, .Typed { field: .CaptionLit, text: "#00ff00" })
+        send(mut s, .FieldKey { field: .CaptionLit, key: .Enter, mods: ui.Mods {} })
+        assert s.caption_style().highlight == .Some(0x00ff00) && s.history.done.len() == 10
+        while !s.history.done.is_empty() { send(mut s, .Undo) }
+        assert s.project.captions == first
+    } } }
+}
+
+test "a drag on the picture moves the captions down or up as one step, to the centre with a guide" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        s.head = 1.2
+        s.measure_texts()
+        let r = s.caps.place ?? TextRect {}
+        let (w, h) = s.preview_points()
+        assert std.f64.abs(r.y + r.h / 2.0 - CAPTION_Y * h) < 1.0 && std.f64.abs(r.x + r.w / 2.0 - w / 2.0) < 1.0
+        let x = 0.5
+        send(mut s, .Picture { touch: .Down, x, y: CAPTION_Y })
+        assert s.panel == 5 && s.caps.picked == .Some(0) && !s.player.playing()
+        send(mut s, .Picture { touch: .Move, x, y: 0.3 })
+        assert std.f64.abs(s.caption_style().y - 0.3) < 0.01 && s.history.done.is_empty()
+        send(mut s, .Picture { touch: .Move, x, y: 0.5 + 4.0 / h })
+        assert s.caption_style().y == 0.5 && s.caps.level == .Some(0.5)
+        send(mut s, .Picture { touch: .Up, x, y: 0.5 })
+        assert s.caps.level is .None && s.history.done.len() == 1 && Project.load(CUTTING_DIR)?.captions == s.project.captions
+        send(mut s, .Undo)
+        assert s.caption_style().y == CAPTION_Y
+    } } }
+}
+
+test "the lane takes the playhead to a mark, and beside one moves it freely" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        assert s.lane_h() == CAPTION_LANE && s.caption_marks().len() == 3
+        let y = VEIN_H + 7.0
+        send(mut s, .Vein { touch: .Down, x: s.vein_x(5.4), y })
+        send(mut s, .Vein { touch: .Up, x: s.vein_x(5.4), y })
+        assert s.caps.picked == .Some(1) && s.head == 5.0 && s.panel == 5
+        send(mut s, .Vein { touch: .Down, x: s.vein_x(15.0), y })
+        send(mut s, .Vein { touch: .Move, x: s.vein_x(16.0), y })
+        send(mut s, .Vein { touch: .Up, x: s.vein_x(16.0), y })
+        assert std.f64.abs(s.head - 16.0) < 0.05
+        // Cut out whole, a phrase has no mark and no row.
+        s.project.cuts = [Cut { start: 4.5, end: 6.5 }]
+        assert s.caption_marks().len() == 2 && s.caption_list().len() == 2
+    } } }
+}
+
+test "the list turns to the phrase at the playhead and the wheel moves it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        let phrases: Vec<Caption> = []
+        for i in 0..300u64 { phrases.push(say_phrase("n$i", i.to_f64() * 0.06)) }
+        s.project.captions = .Some(Captions { phrases })
+        assert s.caption_marks().len() == 300
+        let rows = s.caption_rows()
+        s.head = 15.01
+        s.measure_texts()
+        let lit = s.lit_phrase() ?? 0
+        assert lit >= s.caps.first && lit < s.caps.first + rows && lit > 200
+        let first = s.caps.first
+        caption(mut s, .Wheel(-60.0))
+        assert s.caps.first == first - 5
+        caption(mut s, .Wheel(100000.0))
+        assert s.caps.first == 300 - rows
+    } } }
+}
+
+test "a recording saved without captions loads as before, and the subtitles are written beside it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        s.dir = "$CUTTING_DIR/take.cast"
+        std.sys.Fs.make_dir_all(s.dir)?
+        s.render.short = 1440
+        caption(mut s, .Save)
+        assert s.caps.saved == "$CUTTING_DIR/take 1440p.srt"
+        assert std.sys.Fs.read_text(s.caps.saved)?.starts_with("1\n00:00:01,000 --> 00:00:02,400\none two three\n")
+        std.sys.Fs.write("$CUTTING_DIR/old.json", std.bytes.of_str(std.json.encode(Project.blank())))?
+        let text = std.sys.Fs.read_text("$CUTTING_DIR/old.json")?.replace(",\"captions\":null", "")
+        assert std.json.decode<Project>(text)?.captions is .None
+    } } }
+}

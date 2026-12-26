@@ -192,6 +192,7 @@ pub fn State.remember_colours(mut s: State) {
 }
 
 pub fn State.set_colour(mut s: State, field: Field, color: u32) {
+    if field.of_captions() { return s.set_caption_colour(field, color) }
     let .Some(i) = s.picked_text() else { return }
     if field is .BoxColour {
         if s.project.texts[i].backing is .Some(b) {
@@ -207,6 +208,7 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
 
 /// What `field` shows.
 pub fn State.field_value(s: State, field: Field) -> str {
+    if field.of_captions() { return s.caption_field_value(field) }
     let .Some(i) = s.picked_text() else { return "" }
     if field is .Words { return s.project.texts[i].words.clone() }
     if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
@@ -215,6 +217,7 @@ pub fn State.field_value(s: State, field: Field) -> str {
 }
 
 fn State.keep_value(mut s: State, move value: str) {
+    if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
     let .Some(i) = s.picked_text() else { return }
     if s.desk.entry.field is .Words {
         if s.project.texts[i].words == value { s.dirty = true; return }
@@ -231,7 +234,7 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if s.picked_text() is .None { return }
+    if field.of_captions() { if !s.can_type_caption(field) { return } } else if s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()
@@ -239,7 +242,8 @@ pub fn State.begin_entry(mut s: State, field: Field) {
     }
     let value = s.field_value(field)
     s.desk.entry = Entry.new(field, value)
-    if !(field is .Words) {
+    if field is .Caption { s.begin_caption_words() }
+    if field.is_hex() {
         s.desk.hex = value.clone()
         s.desk.entry.select_all(value)
     }
@@ -250,22 +254,32 @@ pub fn State.begin_entry(mut s: State, field: Field) {
 pub fn State.end_entry(mut s: State) {
     if !s.desk.typing { return }
     let field = s.desk.entry.field
-    if !(field is .Words) && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
+    if field.is_hex() && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
+    if field is .Caption { s.finish_caption_words() }
     s.desk.typing = false
     s.desk.pressing = false
     s.desk.entry.composing = ""
     s.dirty = true
 }
 
+/// `words` as `field` takes them: new lines only in a text, and none of the spaces around a colour.
+fn typed_in(field: Field, words: str) -> str {
+    match field {
+        .Words => words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        .Caption => words.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        _ => words.trim().replace("\n", "")
+    }
+}
+
 /// Text committed to the field that has the engine's focus.
 fn State.typed(mut s: State, field: Field, words: str) {
     s.begin_entry(field)
     if !s.desk.typing { return }
-    let clean = if field is .Words { words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ") } else { words.trim().replace("\n", "") }
+    let clean = typed_in(field, words)
     let value = s.field_value(field)
     s.desk.entry.insert(mut value, clean, true)
     // A colour is seven characters at the most.
-    if !(field is .Words) && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    if field.is_hex() && value.len() > 7 { return s.desk.entry.undo(mut value) }
     s.keep_value(move value)
 }
 
@@ -274,10 +288,10 @@ pub fn State.paste(mut s: State, words: str) {
     s.desk.pasting = false
     if !s.desk.typing || words.is_empty() { return }
     let field = s.desk.entry.field
-    let clean = if field is .Words { words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ") } else { words.trim().replace("\n", "") }
+    let clean = typed_in(field, words)
     let value = s.field_value(field)
     s.desk.entry.insert(mut value, clean, false)
-    if !(field is .Words) && value.len() > 7 { return s.desk.entry.undo(mut value) }
+    if field.is_hex() && value.len() > 7 { return s.desk.entry.undo(mut value) }
     s.keep_value(move value)
 }
 
@@ -289,8 +303,7 @@ pub fn field_passes(key: ui.KeyIn, mods: ui.Mods) -> bool {
 
 /// A key pressed while `field` has the caret.
 fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
-    let words = field is .Words
-    if key is .Escape || key is .Tab || key is .Enter && !words {
+    if key is .Escape || key is .Tab || key is .Enter && !(field is .Words) {
         s.end_entry()
         cmds.focus(ui.Id.none())
         return

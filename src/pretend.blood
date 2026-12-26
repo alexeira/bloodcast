@@ -1,0 +1,134 @@
+/// A stand-in for what writes down speech and what keeps its models, until those are here: a download that
+/// only counts and words from a fixed list. Only a test or a tour can set it going; to anyone else no model
+/// is ever ready. Take this whole file out when the real ones are joined, and the calls of `pretend`.
+namespace bloodcast
+
+pub enum Heard { Working { share: f64 }, Done { words: Vec<Word> }, Failed { why: str } }
+
+/// How many looks a pretend hearing takes.
+const PRETEND_LOOKS: u64 = 90
+
+pub struct Hearing {
+    priv words: Vec<Word> = []
+    priv looks: u64 = 0
+    priv stuck: Option<f64> = .None
+    priv why: str = ""
+}
+
+const PRETEND_SPEECH: str = "Hola a todos. Hoy vamos a grabar la pantalla con bloodcast, sin subir nada a ningún sitio. ¿Qué pasa cuando hablas? La palabra que dices se pone roja. ¡Así de fácil! You can edit any caption, join it, split it or delete it. Después exportas el video y listo."
+
+pub fn Hearing.start(project: Project, dir: str, model: str, language: str) -> Hearing {
+    let words: Vec<Word> = []
+    let at = 0.4
+    let parts = PRETEND_SPEECH.split(" ")
+    for i in 0..4000u64 {
+        let text = parts[i % parts.len()].clone()
+        let long = 0.14 + 0.035 * text.len().to_f64()
+        if at + long > project.take.duration - 0.2 { break }
+        words.push(Word { start: at, end: at + long, text: text.clone() })
+        at += long + if text.ends_with(".") || text.ends_with("?") || text.ends_with("!") { 0.7 } else { 0.06 }
+    }
+    Hearing { words }
+}
+
+pub fn Hearing.look(mut h: Hearing) -> Heard {
+    if !h.why.is_empty() { return .Failed { why: h.why.clone() } }
+    if h.stuck is .Some(share) { return .Working { share } }
+    h.looks += 1
+    if h.looks < PRETEND_LOOKS { return .Working { share: h.looks.to_f64() / PRETEND_LOOKS.to_f64() } }
+    .Done { words: h.words.clone() }
+}
+
+pub fn Hearing.stop(h: Hearing) {}
+
+/// One that stays `share` of the way, or fails saying `why`, for a tour's pictures.
+pub fn Hearing.pretend(share: f64, why: str) -> Hearing { Hearing { stuck: .Some(share), why: why.clone() } }
+
+@derive(Eq, Show)
+pub struct SpeechModel {
+    pub id: str
+    pub name: str
+    pub about: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub engine: str
+    pub languages: u64
+    pub recommended: bool
+}
+
+fn pretend_model(id: str, name: str, about: str, megabytes: u64, languages: u64, recommended: bool) -> SpeechModel {
+    SpeechModel { id: id.clone(), name: name.clone(), about: about.clone(), url: "", bytes: megabytes * 1000000, sha256: "", engine: "", languages, recommended }
+}
+
+pub fn speech_models() -> Vec<SpeechModel> {
+    [
+        pretend_model("light", "Whisper Base", "quick, for clear speech", 82, 99, false)
+        pretend_model("good", "Parakeet v3", "the best for English and Spanish", 640, 25, true)
+        pretend_model("wide", "Whisper Large Turbo", "slower, knows the most languages", 874, 99, false)
+        pretend_model("english", "Whisper Small English", "English only, small and accurate", 190, 1, false)
+    ]
+}
+
+@derive(Eq, Show)
+pub enum ModelState { Absent, Fetching { got: u64 }, Checking, Ready, Failed { why: str } }
+
+struct PretendModel { id: str, state: ModelState, stuck: bool }
+
+pub struct Models { priv armed: bool = false, priv held: Vec<PretendModel> = [] }
+
+pub fn Models.new() -> Models { Models {} }
+
+pub fn Models.state(m: Models, id: str) -> ModelState {
+    if !m.armed { return .Failed { why: "this build has no speech models yet" } }
+    for h in m.held {
+        if h.id != id { continue }
+        return match h.state {
+            .Absent => .Absent
+            .Fetching { got } => .Fetching { got }
+            .Checking => .Checking
+            .Ready => .Ready
+            .Failed { why } => .Failed { why: why.clone() }
+        }
+    }
+    .Absent
+}
+
+fn Models.put(mut m: Models, id: str, move state: ModelState, stuck: bool) {
+    for i in 0..m.held.len() {
+        if m.held[i].id == id {
+            m.held[i].state = state
+            m.held[i].stuck = stuck
+            return
+        }
+    }
+    m.held.push(PretendModel { id: id.clone(), state, stuck })
+}
+
+pub fn Models.fetch(mut m: Models, id: str) { if m.armed { m.put(id, .Fetching { got: 0 }, false) } }
+pub fn Models.cancel(mut m: Models, id: str) { m.put(id, .Absent, false) }
+pub fn Models.remove(mut m: Models, id: str) { m.put(id, .Absent, false) }
+pub fn Models.path(m: Models, id: str) -> Option<str> { if m.state(id) is .Ready { .Some("pretend/$id") } else { .None } }
+
+pub fn Models.turn(mut m: Models) {
+    let models = speech_models()
+    for i in 0..m.held.len() {
+        if m.held[i].stuck { continue }
+        let size: u64 = 0
+        for s in models { if s.id == m.held[i].id { size = s.bytes } }
+        match m.held[i].state {
+            .Fetching { got } => m.held[i].state = if got + size / 120 >= size { .Checking } else { .Fetching { got: got + size / 120 } }
+            .Checking => m.held[i].state = .Ready
+            _ => {}
+        }
+    }
+}
+
+/// Sets the stand-in going. Without it nothing downloads.
+pub fn Models.pretend(mut m: Models) { m.armed = true }
+
+/// Puts the model `id` in `state`, where it stays, for a tour's pictures.
+pub fn Models.pretend_state(mut m: Models, id: str, move state: ModelState) {
+    m.armed = true
+    m.put(id, state, true)
+}
