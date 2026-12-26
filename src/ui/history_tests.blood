@@ -1,7 +1,7 @@
 namespace bloodcast
 
 /// The kinds of edit the editor makes.
-const KINDS: u64 = 24
+const KINDS: u64 = 32
 
 fn point(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Env, std.sys.Fs } {
     send(mut s, .Picture { touch, x, y })
@@ -10,6 +10,16 @@ fn point(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Env
 fn turn_dial(mut s: State, knob: Knob, shares: Vec<f32>) needs { Native, std.sys.Env, std.sys.Fs } {
     for share in shares { send(mut s, .Turn { knob, share }) }
     send(mut s, .LetGo)
+}
+
+/// Selects a text that is there to be edited, adding one first when there is none.
+fn pick_a_text(mut s: State, amount: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.project.texts.is_empty() {
+        send(mut s, .AddText)
+        send(mut s, .FieldKey { field: .Words, key: .Escape, mods: ui.Mods {} })
+    }
+    let i = std.num.min<u64>((amount * s.project.texts.len().to_f64()).to_u64(), s.project.texts.len() - 1)
+    send(mut s, .PickText(i))
 }
 
 fn pick_zoom(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
@@ -79,7 +89,65 @@ fn edit_as_a_person(mut s: State, kind: u64, amount: f64) needs { Native, std.sy
         }
         // No control changes the tracks yet: what would is seen all the same.
         22 => { s.project.tracks[0].enabled = !s.project.tracks[0].enabled; s.note_edit() }
-        _ => { s.project.tracks[0].gain = amount * 2.0; s.note_edit() }
+        23 => { s.project.tracks[0].gain = amount * 2.0; s.note_edit() }
+        24 => {
+            s.head = amount * 19.0
+            send(mut s, .AddText)
+            send(mut s, .Typed { field: .Words, text: "added" })
+            send(mut s, .FieldKey { field: .Words, key: .Escape, mods: ui.Mods {} })
+        }
+        25 => {
+            pick_a_text(mut s, amount)
+            send(mut s, .FieldFocus(.Words))
+            send(mut s, .Typed { field: .Words, text: "a" })
+            send(mut s, .FieldKey { field: .Words, key: .Enter, mods: ui.Mods {} })
+            send(mut s, .Typed { field: .Words, text: "b" })
+            send(mut s, .FieldBlur(.Words))
+        }
+        26 => {
+            pick_a_text(mut s, amount)
+            let (w, h) = view_size(s)
+            for p in s.text_places(w, h) {
+                if s.picked_text() != .Some(p.index) { continue }
+                point(mut s, .Down, (p.rect.x + p.rect.w / 2.0) / w, (p.rect.y + p.rect.h / 2.0) / h)
+                point(mut s, .Move, amount, 1.0 - amount)
+                point(mut s, .Up, amount, 1.0 - amount)
+            }
+        }
+        27 => {
+            pick_a_text(mut s, amount)
+            send(mut s, .Arrow { dx: if amount < 0.5 { 1 } else { -1 }, dy: -1, big: true })
+        }
+        28 => {
+            pick_a_text(mut s, amount)
+            let i = s.picked_text() ?? 0
+            let middle = (s.project.texts[i].start + s.project.texts[i].end) / 2.0
+            send(mut s, .Vein { touch: .Down, x: s.vein_x(middle), y: VEIN_H + 6.0 })
+            send(mut s, .Vein { touch: .Move, x: s.vein_x(amount * 20.0), y: VEIN_H + 6.0 })
+            send(mut s, .Vein { touch: .Up, x: s.vein_x(amount * 20.0), y: VEIN_H + 6.0 })
+        }
+        29 => {
+            pick_a_text(mut s, amount)
+            if s.project.texts.len() < 2 { send(mut s, .AddText) }
+            send(mut s, .Remove)
+        }
+        30 => {
+            pick_a_text(mut s, amount)
+            let i = s.picked_text() ?? 0
+            let choices: Vec<Msg> = [
+                .Font(if s.project.texts[i].font is .Mono { .Anton } else { .Mono })
+                .Align(if s.project.texts[i].align is .Left { .Right } else { .Left })
+                .TextColour(if s.project.texts[i].color == 0xdc1f3a { 0xe8a33d } else { 0xdc1f3a })
+                .Boxed(s.project.texts[i].backing is .None)
+                .Comes(if s.project.texts[i].animation is .Cut { .Words } else { .Cut })
+                .Attached(!s.project.texts[i].attached)
+            ]
+            send(mut s, choices[std.num.min<u64>((amount * 6.0).to_u64(), 5)].clone())
+        }
+        _ => {
+            pick_a_text(mut s, amount)
+            turn_dial(mut s, .TextSize, [0.9, share])
+        }
     }
 }
 
@@ -99,8 +167,9 @@ test "each kind of edit is undone and done again, saved, with the motion that go
             let filmed = s.project.filmed_path(s.poses)
             for t in [1.0f64, 7.0, 15.0] { assert s.project.inset(s.camera_path, t, 1920.0, 1080.0) == s.project.inset(filmed, t, 1920.0, 1080.0) }
             assert Project.load(CUTTING_DIR)?.zooms == s.project.zooms && Project.load(CUTTING_DIR)?.cuts == s.project.cuts
+            assert Project.load(CUTTING_DIR)?.texts == s.project.texts
             while !s.history.undone.is_empty() { send(mut s, .Redo) }
-            assert s.snapshot() == after && Project.load(CUTTING_DIR)?.look == s.project.look
+            assert s.snapshot() == after && Project.load(CUTTING_DIR)?.look == s.project.look && Project.load(CUTTING_DIR)?.texts == s.project.texts
             assert s.project.take.duration == 20.0
         }
     } } }
