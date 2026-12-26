@@ -117,6 +117,7 @@ fn State.add_text(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.
     text.end = std.num.min<f64>(text.end, s.project.take.duration)
     s.project.texts.push(move text)
     let i = s.project.texts.len() - 1
+    s.seat_clear(i)
     s.play(false)
     s.pick_text(i)
     if s.head < at || s.head >= s.project.texts[i].end { s.seek(at) }
@@ -474,4 +475,49 @@ fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native,
         .More => { s.desk.more = !s.desk.more; s.dirty = true }
         _ => {}
     }
+}
+
+/// The room kept between a new text and those seen with it, as a share of the canvas's short side.
+const TEXT_GAP: f64 = 0.02
+
+/// The middle, down a canvas `h` high, for a text that would take `room` where `taken` are the rooms of the
+/// texts seen with it: where it is when that is clear, else above them, else below, and where it is when there
+/// is room nowhere.
+pub fn clear_middle(room: TextRect, taken: Vec<TextRect>, h: f64, margin: f64, gap: f64) -> f64 {
+    for up in [true, false] {
+        let y = room.y
+        loop {
+            let hit = taken.find_index { t => room.x < t.x + t.w && t.x < room.x + room.w && y < t.y + t.h && t.y < y + room.h }
+            let .Some(k) = hit else { return y + room.h / 2.0 }
+            y = if up { taken[k].y - gap - room.h } else { taken[k].y + taken[k].h + gap }
+            if y < margin || y + room.h > h - margin { break }
+        }
+    }
+    room.y + room.h / 2.0
+}
+
+/// Moves the text `i`, just added, clear of the texts on screen while it is.
+fn State.seat_clear(mut s: State, i: u64) needs { Native } {
+    let (cw, ch) = canvas(s.project.look, s.project.take, PAGE)
+    let (w, h) = (cw.to_f64(), ch.to_f64())
+    let poses = s.shown_poses()
+    let start = s.project.texts[i].start
+    let end = s.project.texts[i].end
+    let room: Option<TextRect> = .None
+    let taken: Vec<TextRect> = []
+    for k in 0..s.project.texts.len() {
+        let from = s.project.texts[k].start
+        if from >= end || s.project.texts[k].end <= start { continue }
+        // Each is measured at a moment both are on screen.
+        try {
+            for p in s.painter.text_places(s.project, poses, std.num.max<f64>(start, from), w, h)? {
+                if p.index != k { continue }
+                if k == i { room = .Some(p.rect) } else { taken.push(p.rect) }
+            }
+        } catch { Fault { why } => { s.notice = why.clone() } }
+    }
+    let .Some(r) = room else { return }
+    let short = std.num.min<f64>(w, h)
+    let middle = clear_middle(r, taken, h, short * TEXT_MARGIN, short * TEXT_GAP)
+    if middle != r.y + r.h / 2.0 { s.project.texts[i].y = middle / h }
 }
