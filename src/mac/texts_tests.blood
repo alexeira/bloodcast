@@ -1,0 +1,99 @@
+namespace bloodcast.mac
+
+const TICK: i64 = 1_000_000
+/// The side of the test recording.
+const SIDE: u64 = 320
+
+/// Two seconds of a screen on which nothing moves, at ten frames a second, in the folder `at`.
+fn still_recording(at: str) -> bloodcast.Project needs { Mac, Gpu, Audio, Cinema, Planes, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+    gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let film = CameraFilm { url: blank_file("$at/${bloodcast.MOVIE}").raw, gate: gate.raw() }
+    for i in 0..21u64 {
+        let pixels = grey(SIDE, SIDE, 40)
+        for _ in 0..1000u64 {
+            if film.input == 0 || Mac.input_ready(Obj { raw: film.input }) { break }
+            let _ = Mac.usleep(1_000)
+        }
+        film.see(pixels, 1000 * TICK + i.to_i64() * 100 * TICK)
+        Mac.release(pixels)
+    }
+    let _ = film.close(1000 * TICK, 3100 * TICK) ?? fail bloodcast.Fault { why: "no movie" }
+    Mac.free(gate.raw())
+    let p = bloodcast.Project.blank()
+    p.take.w = SIDE
+    p.take.h = SIDE
+    p.take.duration = 2.0
+    p.to = 2.0
+    p.look.shape = .Square
+    p.look.padding = 0.0
+    p.look.radius = 0.0
+    p
+}
+
+/// The pixels of a still of `p` at `t` that are nearly white.
+fn whites(p: bloodcast.Project, at: str, t: f64) -> u64 needs { Mac, Gpu, Glyphs, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = still_png(p, at, t, SIDE, SIDE, "$at/still.png")?
+    let b = read_png("$at/still.png")?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 1)
+    defer { let _ = Gpu.unlock(b, 1) }
+    let base = std.ffi.MutPtr.from_raw<u8>(Gpu.base(b).raw())
+    let row = Gpu.row_bytes(b)
+    let n: u64 = 0
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let k = y * row + x * 4
+            if base.read_at(k) > 230 && base.read_at(k + 1) > 230 && base.read_at(k + 2) > 230 { n += 1 }
+        }
+    }
+    n
+}
+
+test "every face writes the accents and signs of Spanish from the app's own files" {
+    provide { std.Unsafe, Mac, Gpu, Glyphs } {
+        for font in [bloodcast.TextFont.Anton, .Mono, .MonoItalic, .MonoBold, .MonoCondensed, .System] {
+            let text = bloodcast.Text { words: "¿Añó? ¡Üí!", font }
+            let face = Face.open(font, text.em())?
+            defer face.close()
+            let layout = bloodcast.lay_out(text, 1920.0) { words => face.width(font, words) }
+            assert layout.lines.len() == 1 && layout.width > 200.0
+            let shape = bloodcast.ink_shape(layout, 0.5)
+            let pixels = face.letters(bloodcast.ink_lines(text, layout, shape), shape, 0xFF_00_00)?
+            let red: u64 = 0
+            for i in 0..shape.w * shape.h {
+                // Premultiplied, so no channel is ever above the cover, and only the asked colour is in it.
+                assert pixels[i * 4] <= pixels[i * 4 + 3] && pixels[i * 4 + 1] == 0 && pixels[i * 4 + 2] == 0
+                if pixels[i * 4] > 200 { red += 1 }
+            }
+            assert red > 500
+        }
+    }
+}
+
+test "texts are laid on the frame, at most 32 of them, and an export encodes the frames that only differ by one" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // The test runner removes it.
+        let at = std.r#test.TempDir.with_prefix("bloodcast-texts")?.keep()
+        let p = still_recording(at)?
+        let how = bloodcast.Render { short: SIDE }
+        let bare = render(p, at, "$at/bare.mp4", how) { _ => true }?
+        assert whites(p, at, 1.5)? == 0
+        p.texts = [bloodcast.Text { words: "HOLA", start: 1.0, end: 2.0, size: 0.3, y: 0.5 }]
+        assert whites(p, at, 0.5)? == 0 && whites(p, at, 1.5)? > 1000
+        let told = render(p, at, "$at/told.mp4", how) { _ => true }?
+        // A quarter of a second coming and another going, at 60 frames a second.
+        assert told.frames == bare.frames && told.written >= bare.written + 20
+
+        for i in 0..40u64 { p.texts.push(bloodcast.Text { words: "$i", x: 0.5, y: 0.5 }) }
+        let r = Renderer.new()?
+        defer r.close_texts()
+        let (u, _) = p.frame(p.poses(), 0.5, 0.0, SIDE.to_f64(), SIDE.to_f64())
+        let l = r.letter(p.texts_at(p.poses(), 0.5), u, SIDE, SIDE)? ?? fail bloodcast.Fault { why: "nothing" }
+        assert l.sheet.count == 32 && r.inks.len() == 32
+        // The same words and look make no new bitmap, moved or not.
+        p.texts[1].x = 0.2
+        let _ = r.letter(p.texts_at(p.poses(), 0.6), u, SIDE, SIDE)?
+        assert r.inks.len() == 32
+    }
+}
