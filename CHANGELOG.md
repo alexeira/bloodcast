@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- The settings say which version this is, and a press on it looks for a newer one.
+
 ## 0.5.1-alpha
 
 - The editor no longer jumps as the captions arrive: a recording with sound keeps their place in

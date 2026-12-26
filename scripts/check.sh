@@ -20,6 +20,15 @@ test_what_does_not_need_a_mac() {
   fi
 }
 
+the_code_says_the_version_of_the_package() {
+  version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
+  grep -q "^pub const VERSION: str = \"$version\"$" src/update.blood || {
+    echo "check: src/update.blood does not say version $version" >&2
+    return 1
+  }
+}
+
+the_code_says_the_version_of_the_package
 blood pkg fetch
 blood check $(files_of_this_project_without_its_packages)
 if [ "$(uname)" = Linux ]; then
