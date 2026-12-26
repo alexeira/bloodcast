@@ -1,0 +1,363 @@
+namespace bloodcast
+
+const SIZE: u64 = 200_000
+
+/// What the test's server does with one request.
+priv enum Answer {
+    /// The body, from where the range says.
+    Ranged
+    /// The body from its start, whatever was asked.
+    Entire
+    /// What `Ranged` would send, cut after so many bytes of the body.
+    Cut(u64)
+    /// As `Cut`, but the connection stays open and silent.
+    Silent(u64)
+    Moved(str)
+}
+
+priv fn body_bytes(seed: u64) -> Vec<u8> { [((i * 7 + i / 251 + seed) % 256).to_u8() for i in 0..SIZE] }
+
+priv fn hex_of(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in std.crypto.sha256(data) {
+        let n = b.to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+priv fn test_model(id: str, port: u16, body: [u8]) -> SpeechModel {
+    SpeechModel {
+        id: id.clone(), name: id.clone(), about: "for a test.", url: "http://127.0.0.1:$port/$id.bin", bytes: body.len()
+        sha256: hex_of(body), engine: "whisper", languages: 1, recommended: false
+    }
+}
+
+priv fn listen_here() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    (listener, port)
+}
+
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(peer, mut got)? == 0 { break }
+        let words = std.text.from_utf8_slice(got.view_of()) catch { std.Malformed { .. } => "" }
+        if words.contains("\r\n\r\n") { return words }
+    }
+    ""
+}
+
+priv fn range_start(request: str) -> u64 {
+    let at = (request.find("Range: bytes=") ?? return 0) + 13
+    let end = request.find_from("-", at) ?? return 0
+    std.num.parse_u64("${request[at..end]}") ?? 0
+}
+
+priv fn answer_peer(peer: std.os.Fd, answer: Answer, body: [u8], from: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    if answer is .Moved(location) {
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+        return
+    }
+    let start = match answer { .Entire => 0, _ => from }
+    let size = body.len()
+    let head = if start > 0 {
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-${size - 1}/$size\r\nContent-Length: ${size - start}\r\nConnection: close\r\n\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Length: $size\r\nConnection: close\r\n\r\n"
+    }
+    std.sys.Net.send(peer, std.bytes.of_str(head).view_of())?
+    let sent = match answer { .Cut(n) => std.num.min(n, size - start), .Silent(n) => std.num.min(n, size - start), _ => size - start }
+    std.sys.Net.send(peer, body[start..start + sent])?
+}
+
+/// The server of a test and what it was asked.
+priv struct Server { port: u16, answers: Vec<Answer>, seen: Vec<str> = [], answered: u64 = 0 }
+
+/// Turns `models` and answers one request with each answer, until `done`, for at most 30 s.
+priv fn serve_models(listener: std.os.Fd, mut server: Server, mut silent_ones: Vec<std.os.Fd>, mut models: Models, body: [u8], done: (Models, u64) -> bool)
+    needs { Native, std.sys.Net } fails { std.sys.IoError } {
+    let began = now_ns()
+    loop {
+        models.turn()
+        if done(models, server.seen.len()) { return }
+        assert now_ns() - began < 30_000_000_000
+        let peer = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => {
+                nap_a_moment()
+                continue
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(peer, false)
+        let request = read_request(peer) catch { std.sys.IoError { .. } => "" }
+        let answer: Answer = if server.answered < server.answers.len() { server.answers[server.answered].clone() } else { .Ranged }
+        server.answered += 1
+        let silent = answer is .Silent(_)
+        // The app may hang up before all is sent, as it does with more than it expects.
+        let _ = try answer_peer(peer, answer, body, range_start(request))
+        server.seen.push(request)
+        if silent { silent_ones.push_linear(peer) } else { std.sys.Net.close_quiet(peer) }
+    }
+}
+
+priv fn nap_a_moment() needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.nap(5) } else { bloodcast.mac.nap(5) }
+}
+
+priv fn model_settled(m: Models, id: str) -> bool {
+    match m.state(id) {
+        .Ready => true
+        .Failed { .. } => true
+        _ => false
+    }
+}
+
+priv fn model_failure(m: Models, id: str) -> str { if m.state(id) is .Failed { why } { why.clone() } else { "" } }
+
+priv fn models_left(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return 0 }
+    std.sys.Fs.list(dir)?.len()
+}
+
+test "the catalog offers at most four models, one of them recommended, pinned and over https" {
+    let all = speech_models()
+    assert all.len() > 0 && all.len() <= 4
+    assert [m.clone() for m in all if m.recommended].len() == 1
+    for i in 0..all.len() {
+        let m = all[i]
+        assert m.url.starts_with("https://") && m.url.contains("/resolve/") && !m.url.contains("/main/")
+        assert m.sha256.len() == 64 && m.bytes > 100_000_000 && m.languages > 0 && !m.about.is_empty()
+        for j in i + 1..all.len() { assert all[j].id != m.id && all[j].url != m.url }
+    }
+}
+
+test "only https is followed, and this computer only from itself" {
+    let real = "https://huggingface.co/x/m.bin"
+    let local = "http://127.0.0.1:8000/m.bin"
+    assert redirected(real, "https://cdn.example/m?k=1", real) == .Some("https://cdn.example/m?k=1")
+    assert redirected(real, "/api/other", real) == .Some("https://huggingface.co/api/other")
+    assert redirected(real, "http://cdn.example/m", real) is .None
+    assert redirected(real, "http://127.0.0.1:8000/m.bin", real) is .None
+    assert redirected(real, "//cdn.example/m", real) is .None
+    assert redirected(real, "file:///etc/passwd", real) is .None
+    assert redirected(local, "/two", local) == .Some("http://127.0.0.1:8000/two")
+    assert redirected(local, "http://cdn.example/m", local) is .None
+    assert !on_this_computer("http://127.0.0.1:80@cdn.example/m") && !on_this_computer("http://127.0.0.1.example/m")
+}
+
+test "a test's catalog may only name this computer" {
+    let near = test_model("near", 9, [1, 2, 3])
+    let far = SpeechModel { id: "far", name: "far", about: "for a test.", url: "https://cdn.example/far.bin", bytes: 3, sha256: "00", engine: "whisper", languages: 1, recommended: false }
+    let both: Vec<SpeechModel> = [near.clone(), far]
+    let kept = local_models(std.json.encode(both))
+    assert kept.len() == 1 && kept[0].id == "near"
+    assert local_models("nonsense").is_empty()
+}
+
+test "a download is checked, named, trusted next time by its size and mark, and asks nothing about the user" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let dir = "${tmp.path()}/deep/models"
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let body = body_bytes(1)
+            let model = test_model("small", port, body.view_of())
+            let server = Server { port, answers: [.Ranged] }
+            let m = Models.of([model.clone()], dir)
+            assert m.state("small") == .Absent && m.path("small") is .None
+            m.fetch("small")
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "small") }?
+            assert m.state("small") == .Ready
+            let path = m.path("small") ?? ""
+            assert path == "$dir/small.bin" && std.sys.Fs.read(path)? == body && models_left(dir)? == 2
+            let asked = server.seen[0].clone()
+            assert asked.starts_with("GET /small.bin HTTP/1.1") && asked.contains("User-Agent: Bloodcast\r\n")
+            for word in ["Cookie", "Accept-Language", "Authorization", "Range:", "Referer"] { assert !asked.contains(word) }
+
+            assert Models.of([model.clone()], dir).state("small") == .Ready
+
+            // Half a file under its final name is not ready.
+            std.sys.Fs.write(path, body_bytes(1).slice(0, 1000))?
+            assert Models.of([model.clone()], dir).path("small") is .None
+            std.sys.Fs.write(path, body.clone())?
+
+            // Without the mark it is read and checked again, with nothing to download.
+            std.sys.Fs.remove("$dir/small.bin.ok")?
+            let unmarked = Models.of([model.clone()], dir)
+            assert unmarked.state("small") == .Absent
+            unmarked.fetch("small")
+            serve_models(listener, mut server, mut silent_ones, mut unmarked, body.view_of()) { x, _ => model_settled(x, "small") }?
+            assert unmarked.state("small") == .Ready && server.seen.len() == 1
+
+            unmarked.remove("small")
+            assert unmarked.state("small") == .Absent && models_left(dir)? == 0
+        }
+    }
+}
+
+test "a download goes on where it was cut, at once or the next time the app opens" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let dir = tmp.path()
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let body = body_bytes(2)
+            let server = Server { port, answers: [.Cut(50_000), .Ranged] }
+            let m = Models.of([test_model("cut", port, body.view_of())], dir)
+            m.fetch("cut")
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "cut") }?
+            assert m.state("cut") == .Ready && std.sys.Fs.read("$dir/cut.bin")? == body
+            assert server.seen.len() == 2 && server.seen[1].contains("Range: bytes=50000-\r\n")
+
+            m.remove("cut")
+            std.sys.Fs.write("$dir/cut.bin.part", body_bytes(2).slice(0, 80_000))?
+            let again = Models.of([test_model("cut", port, body.view_of())], dir)
+            assert again.state("cut") == .Absent
+            again.fetch("cut")
+            assert again.state("cut") == .Fetching { got: 80_000 }
+            server.seen.clear()
+            serve_models(listener, mut server, mut silent_ones, mut again, body.view_of()) { x, _ => model_settled(x, "cut") }?
+            assert again.state("cut") == .Ready && std.sys.Fs.read("$dir/cut.bin")? == body
+            assert server.seen.len() == 1 && server.seen[0].contains("Range: bytes=80000-\r\n")
+        }
+    }
+}
+
+test "a server that ignores the range is read from the start, and a redirect is followed only where it is safe" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let dir = tmp.path()
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let body = body_bytes(3)
+            let model = test_model("whole", port, body.view_of())
+            std.sys.Fs.write("$dir/whole.bin.part", body_bytes(9).slice(0, 80_000))?
+            let server = Server { port, answers: [.Moved("/over/there"), .Entire] }
+            let m = Models.of([model.clone()], dir)
+            m.fetch("whole")
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "whole") }?
+            assert m.state("whole") == .Ready && std.sys.Fs.read("$dir/whole.bin")? == body
+            assert server.seen.len() == 2 && server.seen[1].starts_with("GET /over/there ") && server.seen[1].contains("Range: bytes=80000-")
+
+            m.remove("whole")
+            let away = Server { port, answers: [.Moved("http://cdn.example/whole.bin")] }
+            m.fetch("whole")
+            serve_models(listener, mut away, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "whole") }?
+            assert model_failure(m, "whole") == "the server sent the download somewhere unsafe" && away.seen.len() == 1
+        }
+    }
+}
+
+test "a file of another hash or another size is refused and not kept" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let dir = tmp.path()
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let body = body_bytes(4)
+            let model = test_model("bad", port, body.view_of())
+            let damaged = body.clone()
+            damaged[1234] = damaged[1234] ^ 1
+            let longer = body.clone()
+            longer.push(0)
+            for (served, why) in [(damaged, "the file arrived damaged. download it again"), (longer, "the file on the server is not the expected one")] {
+                let server = Server { port, answers: [] }
+                let m = Models.of([model.clone()], dir)
+                m.fetch("bad")
+                serve_models(listener, mut server, mut silent_ones, mut m, served.view_of()) { x, _ => model_settled(x, "bad") }?
+                assert model_failure(m, "bad") == why && m.path("bad") is .None && models_left(dir)? == 0
+            }
+        }
+    }
+}
+
+test "a disk without room is said before anything is asked" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let huge = test_model("huge", port, [1])
+            huge.bytes = 1_000_000_000_000_000
+            let server = Server { port, answers: [] }
+            let m = Models.of([huge], tmp.path())
+            m.fetch("huge")
+            serve_models(listener, mut server, mut silent_ones, mut m, []) { x, _ => model_settled(x, "huge") }?
+            assert model_failure(m, "huge").starts_with("not enough free space") && server.seen.is_empty()
+        }
+    }
+}
+
+test "one model downloads at a time, cancel is quick and keeps the part, and remove deletes it" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { bloodcast.mac.Services } {
+            // The download thread is a callback, which the compiler emits only when something names it.
+            if std.os.target() is .Windows {} else if false { bloodcast.mac.on_fetch(std.ffi.Ptr.null()) }
+            let tmp = std.r#test.TempDir.with_prefix("bc-models")?
+            defer tmp.close_quiet()
+            let dir = tmp.path()
+            let silent_ones = Vec.new_linear<std.os.Fd>()
+            defer silent_ones.drain_with { move fd => std.sys.Net.close_quiet(fd) }
+            let (listener, port) = listen_here()?
+            defer std.sys.Net.close_quiet(listener)
+            let body = body_bytes(5)
+            let both: Vec<SpeechModel> = [test_model("first", port, body.view_of()), test_model("second", port, body.view_of())]
+            let server = Server { port, answers: [.Silent(60_000), .Ranged, .Ranged] }
+            let m = Models.of(move both, dir)
+            m.fetch("first")
+            m.fetch("second")
+            assert m.state("second") == .Fetching { got: 0 }
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => x.state("first") == .Fetching { got: 60_000 } }?
+            let waited = now_ns()
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { _, _ => now_ns() - waited > 300_000_000 }?
+            assert server.seen.len() == 1 && m.state("second") == .Fetching { got: 0 }
+
+            m.cancel("first")
+            assert m.state("first") == .Absent
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "second") }?
+            assert m.state("second") == .Ready && m.state("first") == .Absent && server.seen[1].starts_with("GET /second.bin ")
+            assert std.sys.Fs.read("$dir/first.bin.part")?.len() == 60_000
+
+            m.fetch("first")
+            serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "first") }?
+            assert m.state("first") == .Ready && server.seen[2].contains("Range: bytes=60000-\r\n")
+            m.remove("first")
+            m.remove("second")
+            assert models_left(dir)? == 0
+        }
+    }
+}
