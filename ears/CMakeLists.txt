@@ -14,7 +14,7 @@ set(GGML_NATIVE OFF)
 set(GGML_OPENMP OFF)
 set(GGML_CCACHE OFF)
 
-add_subdirectory(${WHISPER_SOURCE} whisper EXCLUDE_FROM_ALL)
+add_subdirectory("${WHISPER_SOURCE}" whisper EXCLUDE_FROM_ALL)
 
 add_executable(bloodcast-ears ears.cpp)
 target_link_libraries(bloodcast-ears PRIVATE whisper parakeet)
@@ -23,7 +23,7 @@ if(MSVC)
   target_link_options(bloodcast-ears PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup /Brepro)
 endif()
 
-file(READ ${SILERO} silero HEX)
+file(READ "${SILERO}" silero HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," silero ${silero})
 file(CONFIGURE OUTPUT silero.h CONTENT "static const unsigned char SILERO[] = {@silero@};\n" @ONLY)
 target_include_directories(bloodcast-ears PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
