@@ -1,0 +1,277 @@
+/// Writing down the voice on Windows: Media Foundation decodes the track, and `bloodcast-ears.exe` reads it in a
+/// process of its own, at less than normal priority and without a window.
+namespace bloodcast.win
+
+const HELPER: str = "bloodcast-ears.exe"
+const HELPER_FOR_AVX2: str = "bloodcast-ears-avx2.exe"
+const AVX2: u32 = 40
+
+@target(os: "windows")
+pub shareable extern service Listening {
+    fn pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe";
+    fn inheritance(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn temporary_dir(room: u32, out: u64) -> u32 = "GetTempPathW";
+    fn processor_has(feature: u32) -> i32 = "IsProcessorFeaturePresent";
+    @c_symbol("bloodcast_win_hear") fn hear() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+/// `share`, `process` and the report are written by the thread, `cancel` by the interface. The report is read
+/// only after the thread has ended.
+@derive(Copy) @repr(C)
+struct HearDesk {
+    order: u64
+    order_len: u64
+    report: u64
+    report_len: u64
+    share: f64
+    process: u64
+    cancel: u64
+}
+
+pub struct Hearing { priv desk: std.ffi.MutPtr<HearDesk>, priv thread: u64 }
+
+/// The one built for AVX2 where the processor has it: it is several times faster, and crashes anywhere else.
+fn helper_path() -> str needs { Listening, Files, Kernel, std.Unsafe } {
+    let dir = program_dir()
+    if Listening.processor_has(AVX2) != 0 && exists("$dir/$HELPER_FOR_AVX2") { "$dir/$HELPER_FOR_AVX2" } else { "$dir/$HELPER" }
+}
+
+fn remove_file(path: str) needs { Kernel } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let _ = Kernel.delete_file(name)
+}
+
+fn write_all(file: u64, bytes: [u8]) -> bool needs { Kernel } {
+    let written: u32 = 0
+    bytes.len() == 0 || Kernel.write_file(file, bytes, bytes.len().to_u32(), mut written, 0) != 0 && written.to_u64() == bytes.len()
+}
+
+fn write_samples(file: u64, samples: Vec<i16>) -> bool needs { Kernel } {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for s in samples { out.push_u16_le(((s.to_i64() + 65_536) % 65_536).to_u16()) }
+    write_all(file, out.view_of())
+}
+
+/// Puts the track at `path` in `file` as 16 kHz mono, each sample where its time says, and returns how many there
+/// are. A gap in the track becomes silence. Nothing when `cancel` is raised.
+fn pour(path: str, file: u64, cancel: std.ffi.MutPtr<u64>) -> Option<u64>
+    needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if Mf.startup(0x0002_0070, 0) < 0 { fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+    let clip = Clip.open(path)?
+    defer clip.close()
+    if !write_all(file, bloodcast.wav_header(0).view_of()) { fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+    let thinner = bloodcast.Thinner.new()
+    let thinned: Vec<i16> = []
+    let written: u64 = 0
+    let at: i64 = 0
+    loop {
+        if cancel.read() != 0 { return .None }
+        let .Some(piece) = clip.next()? else { break }
+        defer clip.done(piece)
+        while at < piece.at {
+            thinner.feed(0.0, mut thinned)
+            at += 1
+        }
+        let data = std.ffi.MutPtr.from_raw<f32>(piece.data)
+        for i in std.num.min<u64>(std.num.max<i64>(0, at - piece.at).to_u64(), piece.frames)..piece.frames {
+            let sum = 0.0
+            for c in 0..clip.channels { sum += data.read_at(i * clip.channels + c).to_f64() }
+            thinner.feed(sum / clip.channels.to_f64(), mut thinned)
+            at += 1
+        }
+        if thinned.len() >= 16_000 {
+            if !write_samples(file, thinned) { fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+            written += thinned.len()
+            thinned.clear()
+        }
+    }
+    thinner.drain(mut thinned)
+    if !write_samples(file, thinned) { fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+    written += thinned.len()
+    let moved: i64 = 0
+    if Kernel.seek_file(file, 0, mut moved, 0) == 0 || !write_all(file, bloodcast.wav_header(written).view_of()) {
+        fail bloodcast.Fault { why: bloodcast.NO_SOUND }
+    }
+    .Some(written)
+}
+
+/// A helper at work: what it reads from, which staying open keeps it alive, and what it prints.
+struct Helper { process: u64, told: u64, heard: u64 }
+
+fn start_helper(program: str, arguments: Vec<str>) -> Option<Helper> needs { Listening, Files, Kernel, std.Unsafe } {
+    let security = block(24)
+    defer Kernel.free(security)
+    poke32(security, 24)
+    poke32(security + 16, 1)
+    let their_in: u64 = 0
+    let told: u64 = 0
+    let heard: u64 = 0
+    let their_out: u64 = 0
+    if Listening.pipe(mut their_in, mut told, security, 0) == 0 { return .None }
+    if Listening.pipe(mut heard, mut their_out, security, 0) == 0 {
+        let _ = Kernel.close(their_in)
+        let _ = Kernel.close(told)
+        return .None
+    }
+    defer {
+        let _ = Kernel.close(their_in)
+        let _ = Kernel.close(their_out)
+    }
+    let inherited: u32 = 1
+    let _ = Listening.inheritance(told, inherited, 0)
+    let _ = Listening.inheritance(heard, inherited, 0)
+    let line = "\"${program.replace("/", "\\")}\""
+    for a in arguments { line = "$line \"$a\"" }
+    let path = wide(program.replace("/", "\\"))
+    defer Kernel.free(path)
+    let words = wide(line)
+    defer Kernel.free(words)
+    let startup = block(104)
+    defer Kernel.free(startup)
+    poke32(startup, 104)
+    let its_own_streams: u32 = 0x100
+    poke32(startup + 60, its_own_streams)
+    poke64(startup + 80, their_in)
+    poke64(startup + 88, their_out)
+    let information = block(24)
+    defer Kernel.free(information)
+    let no_window_and_below_normal: u32 = 0x0800_0000 | 0x4000
+    if Files.create_process(path, words, 0, 0, 1, no_window_and_below_normal, 0, 0, startup, information) == 0 {
+        let _ = Kernel.close(told)
+        let _ = Kernel.close(heard)
+        return .None
+    }
+    let _ = Kernel.close(peek64(information + 8))
+    .Some(Helper { process: peek64(information), told, heard })
+}
+
+/// Runs the helper on `sound`, which is removed as soon as the helper has read it, and follows what it says.
+fn follow_helper(order: bloodcast.HearOrder, sound: str, samples: u64, desk: std.ffi.MutPtr<HearDesk>) -> bloodcast.Heard
+    needs { Listening, Files, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let helper = start_helper(helper_path(), bloodcast.helper_arguments(order.model, sound, order.language))
+        ?? fail bloodcast.Fault { why: bloodcast.NO_HELPER }
+    let now = desk.read()
+    now.process = helper.process
+    desk.write(now)
+    if std.ffi.MutPtr.from_raw<u64>(now.cancel).read() != 0 { let _ = Files.terminate(helper.process, 6) }
+
+    let transcript = bloodcast.Transcript.new(order.offset, samples.to_f64() / bloodcast.EAR_RATE.to_f64())
+    let buffer = block(4096)
+    defer Kernel.free(buffer)
+    let there = true
+    loop {
+        let got: u32 = 0
+        if Kernel.read_file(helper.heard, buffer, 4096, mut got, 0) == 0 || got == 0 { break }
+        let chunk: Vec<u8> = [0u8 for _ in 0..got.to_u64()]
+        Kernel.copy_memory(mut chunk.items.slice_mut(0, got.to_u64()), buffer, got.to_u64())
+        transcript.hear(chunk.view_of())
+        if there {
+            remove_file(sound)
+            there = false
+        }
+        let now = desk.read()
+        now.share = transcript.share
+        desk.write(now)
+    }
+    let _ = Kernel.wait(helper.process, 0xFFFF_FFFF)
+    let code: u32 = 1
+    let _ = Files.exit_code(helper.process, mut code)
+    let _ = Kernel.close(helper.told)
+    let _ = Kernel.close(helper.heard)
+    transcript.end(code.to_i64())
+}
+
+fn write_down(order: bloodcast.HearOrder, desk: std.ffi.MutPtr<HearDesk>) -> bloodcast.Heard
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if !exists(order.model) { fail bloodcast.Fault { why: bloodcast.NO_MODEL } }
+    if !exists(helper_path()) { fail bloodcast.Fault { why: bloodcast.NO_HELPER } }
+    let room = block(2048)
+    defer Kernel.free(room)
+    let length = Listening.temporary_dir(1024, room)
+    if length == 0 || length >= 1024 { fail bloodcast.Fault { why: "there is no room for the sound of the recording." } }
+    let sound = "${utf8_of(room)}bloodcast-voice-${Kernel.current_process_id()}-${now_ns()}.wav"
+    let name = wide(sound)
+    defer Kernel.free(name)
+    let write: u32 = 0x4000_0000
+    let only_new: u32 = 1
+    let temporary: u32 = 0x100
+    let file = Kernel.create_file(name, write, 0, 0, only_new, temporary, 0)
+    if file == std.u64.MAX { fail bloodcast.Fault { why: "there is no room for the sound of the recording." } }
+    defer remove_file(sound)
+    let cancel = std.ffi.MutPtr.from_raw<u64>(desk.read().cancel)
+    let samples = try { pour(order.track, file, cancel)? } catch {
+        bloodcast.Fault { why } => {
+            let _ = Kernel.close(file)
+            fail bloodcast.Fault { why: why.clone() }
+        }
+    }
+    let _ = Kernel.close(file)
+    let .Some(samples) = samples else { fail bloodcast.Fault { why: "stopped" } }
+    follow_helper(order, sound, samples, desk)?
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_hear")
+fn hear_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let desk = std.ffi.MutPtr.from_raw<HearDesk>(at)
+            let d = desk.read()
+            let report = try {
+                let order = std.json.decode<bloodcast.HearOrder>(kept(d.order, d.order_len))?
+                bloodcast.HearReport.of(write_down(order, desk)?)
+            } catch {
+                bloodcast.Fault { why } => bloodcast.HearReport { why: why.clone() }
+                std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) }
+            }
+            let (out, length) = keep(std.json.encode(report))
+            let done = desk.read()
+            done.report = out
+            done.report_len = length
+            desk.write(done)
+        }
+    }
+    0
+}
+
+pub fn Hearing.start(order: bloodcast.HearOrder) -> Hearing needs { Services, std.Unsafe } {
+    let (at, length) = keep(std.json.encode(order))
+    let cancel = block(8)
+    let desk = std.ffi.MutPtr.from_raw<HearDesk>(block(std.mem.size_of<HearDesk>()))
+    desk.write(HearDesk { order: at, order_len: length, report: 0, report_len: 0, share: 0.0, process: 0, cancel })
+    let id: u32 = 0
+    Hearing { desk, thread: Kernel.create_thread(0, 0, Listening.hear(), desk.raw(), 0, mut id) }
+}
+
+/// Frees what a finished hearing holds and returns what it said.
+fn Hearing.take(h: Hearing) -> bloodcast.Heard needs { Kernel, std.Unsafe } {
+    let d = h.desk.read()
+    let words = if d.report == 0 { "" } else { kept(d.report, d.report_len) }
+    if d.process != 0 { let _ = Kernel.close(d.process) }
+    if h.thread != 0 { let _ = Kernel.close(h.thread) }
+    Kernel.free(d.order)
+    Kernel.free(d.report)
+    Kernel.free(d.cancel)
+    Kernel.free(h.desk.raw())
+    let report = std.json.decode<bloodcast.HearReport>(words) catch { std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) } }
+    report.heard()
+}
+
+/// Once it gives an end, `h` is over and must not be used again.
+pub fn Hearing.look(h: Hearing) -> bloodcast.Heard needs { Kernel, std.Unsafe } {
+    if h.thread != 0 && Kernel.wait(h.thread, 0) != 0 { return .Working { share: h.desk.read().share } }
+    h.take()
+}
+
+/// Ends the helper and waits for the thread, which removes what it wrote. It asks again while it waits, as the
+/// helper may only just be starting.
+pub fn Hearing.stop(h: Hearing) needs { Files, Kernel, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(h.desk.read().cancel).write(1)
+    while h.thread != 0 {
+        let process = h.desk.read().process
+        if process != 0 { let _ = Files.terminate(process, 6) }
+        if Kernel.wait(h.thread, 20) == 0 { break }
+    }
+    let _ = h.take()
+}

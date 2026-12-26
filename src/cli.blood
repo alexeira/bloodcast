@@ -16,6 +16,35 @@ fn area_named(word: str) -> Source needs { Native } fails { Fault } {
     Source { kind: .Area, id: main_display().id, name: "Area", detail: "", w: n[2].to_u64(), h: n[3].to_u64(), area: Spot { x: n[0], y: n[1], w: n[2], h: n[3] } }
 }
 
+/// `transcribe DIR --model FILE [--language CODE]`: the words of a recording, one JSON object a line.
+fn transcribe(args: Vec<str>) needs { std.sys.Host, Native } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let model = ""
+    let language = "auto"
+    if args.len() % 2 != 1 { fail Fault { why: TRANSCRIBE_USAGE } }
+    for i in 0..args.len() / 2 {
+        match args[i * 2 + 1] {
+            "--model" => model = args[i * 2 + 2].clone()
+            "--language" => language = args[i * 2 + 2].clone()
+            _ => fail Fault { why: TRANSCRIBE_USAGE }
+        }
+    }
+    if model.is_empty() { fail Fault { why: TRANSCRIBE_USAGE } }
+    let hearing = Hearing.start(Project.load(args[0])?, args[0], model, language)
+    loop {
+        match hearing.look() {
+            .Working { .. } => sleep_secs(1)
+            .Failed { why } => fail Fault { why: why.clone() }
+            .Done { words } => {
+                if words.is_empty() { fail Fault { why: NOTHING_SAID } }
+                for w in words { say(std.json.encode(w)) }
+                return
+            }
+        }
+    }
+}
+
+const TRANSCRIBE_USAGE: str = "usage: bloodcast transcribe DIR --model FILE [--language es]"
+
 fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     match args[0] {
         "sources" => {
@@ -54,6 +83,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
         "cameras" => {
             for d in cameras() { say("${d.id}\t${d.name}") }
         }
+        "transcribe" => transcribe([args[i].clone() for i in 1..args.len()])?
         "bake-shaders" => bake_shaders(args[1])?
         "camera-check" => check_camera(if args.len() > 1 { args[1] } else { "" })?
         "microphones" => {
@@ -86,7 +116,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
             let open: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
             let _ = run_app(open, .Some(args[1].clone()))?
         }
-        _ => say("usage: bloodcast [sources | microphones | cameras | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] [camera] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] | tour SCRIPT [DIR]]")
+        _ => say("usage: bloodcast [sources | microphones | cameras | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] [camera] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] | tour SCRIPT [DIR] | transcribe DIR --model FILE [--language CODE]]")
     }
 }
 

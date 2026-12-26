@@ -1,0 +1,227 @@
+/// Writing down the voice of a recording with the helper `bloodcast-ears`: what it is given and what it answers.
+/// Each system decodes the track and runs it; `Hearing` in `src/platform.blood` is how they are reached.
+namespace bloodcast
+
+/// Samples a second of the sound the helper reads.
+pub const EAR_RATE: u64 = 16_000
+/// The longest line the helper may print.
+const LONGEST_LINE: u64 = 4_096
+const LONGEST_WORD: u64 = 200
+/// More words a second than anyone says.
+const WORDS_A_SECOND: f64 = 20.0
+
+pub const NO_VOICE: str = "no microphone nor system sound was recorded, so there is nothing to write down."
+pub const NO_HELPER: str = "the speech helper is missing. install bloodcast again."
+pub const NO_MODEL: str = "the speech model is not there. download it first."
+pub const NO_SOUND: str = "the sound of the recording could not be read."
+pub const NOTHING_SAID: str = "no speech was heard in this recording."
+
+@derive(Eq, Show)
+pub enum Heard { Working { share: f64 }, Done { words: Vec<Word> }, Failed { why: str } }
+
+/// What the thread that does the work is told.
+@derive(std.Json)
+pub struct HearOrder {
+    pub track: str
+    pub offset: f64
+    pub model: str
+    pub language: str
+}
+
+/// What it says when it is over. `why` is empty when there are words to give.
+@derive(std.Json)
+pub struct HearReport {
+    pub words: Vec<Word> = []
+    pub why: str = ""
+}
+
+pub fn HearReport.of(h: Heard) -> HearReport {
+    match h {
+        .Done { words } => HearReport { words: words.clone() }
+        .Failed { why } => HearReport { why: why.clone() }
+        .Working { .. } => HearReport { why: helper_failure(-1) }
+    }
+}
+
+pub fn HearReport.heard(r: HearReport) -> Heard {
+    if r.why.is_empty() { .Done { words: r.words.clone() } } else { .Failed { why: r.why.clone() } }
+}
+
+/// The track that is written down: the microphone's, or the system's sound when there is none.
+pub fn Project.spoken(p: Project) -> Option<Track> {
+    for kind in [TrackKind.Microphone, TrackKind.SystemAudio] {
+        for t in p.tracks {
+            if t.kind == kind { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn helper_arguments(model: str, sound: str, language: str) -> Vec<str> {
+    ["--model", model.clone(), "--audio", sound.clone(), "--language", language.clone()]
+}
+
+/// What to say when the helper leaves with `code` without having finished.
+pub fn helper_failure(code: i64) -> str {
+    match code {
+        2 => "the speech helper does not know this language.",
+        3 => "the speech model could not be read. remove it and download it again.",
+        4 => NO_SOUND,
+        _ => "the speech helper stopped unexpectedly.",
+    }
+}
+
+/// Whether `language` can only be a code such as "es", or "auto": it goes on the helper's command line.
+pub fn plain_language(language: str) -> bool {
+    if language.is_empty() || language.len() > 8 { return false }
+    for i in 0..language.len() { if language.byte(i) < 'a' || language.byte(i) > 'z' { return false } }
+    true
+}
+
+/// The start of a 16 kHz mono 16-bit WAV file of `samples`.
+pub fn wav_header(samples: u64) -> Vec<u8> {
+    let data = samples.to_u32() * 2
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + data)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(EAR_RATE.to_u32())
+    out.push_u32_le(EAR_RATE.to_u32() * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data)
+    std.bytes.Bytes.into_vec(out)
+}
+
+pub fn pcm16(sample: f64) -> i16 { std.f64.round(clamp(sample, -1.0, 1.0) * 32767.0).to_i64().to_i16() }
+
+const TAPS: u64 = 48
+
+/// Takes 48 kHz mono sound down to `EAR_RATE`, without the whistles that dropping samples alone would leave.
+pub struct Thinner {
+    priv weights: Vec<f64>
+    priv last: Vec<f64>
+    priv at: u64 = 0
+    priv fed: u64 = 0
+}
+
+/// A windowed sinc that lets through what is under 7.2 kHz.
+pub fn Thinner.new() -> Thinner {
+    let weights: Vec<f64> = []
+    let total = 0.0
+    let pass = 7200.0 / 48000.0
+    for i in 0..TAPS {
+        let x = i.to_f64() - (TAPS - 1).to_f64() / 2.0
+        let window = 0.54 - 0.46 * std.f64.cos(6.283185307179586 * i.to_f64() / (TAPS - 1).to_f64())
+        let w = std.f64.sin(6.283185307179586 * pass * x) / (3.141592653589793 * x) * window
+        total += w
+        weights.push(w)
+    }
+    Thinner { weights: [w / total for w in weights], last: [0.0 for _ in 0..TAPS] }
+}
+
+/// Takes one sample in and gives one out for every third. Sample `n` out is what was around sample `3n` in.
+pub fn Thinner.feed(mut t: Thinner, sample: f64, mut out: Vec<i16>) {
+    t.last[t.at] = sample
+    t.at = (t.at + 1) % TAPS
+    t.fed += 1
+    if t.fed < TAPS / 2 + 1 || (t.fed - TAPS / 2 - 1) % 3 != 0 { return }
+    let sum = 0.0
+    for i in 0..TAPS { sum += t.weights[i] * t.last[(t.at + i) % TAPS] }
+    out.push(pcm16(sum))
+}
+
+/// The samples still inside the filter.
+pub fn Thinner.drain(mut t: Thinner, mut out: Vec<i16>) {
+    for _ in 0..TAPS / 2 { t.feed(0.0, mut out) }
+}
+
+@derive(std.Json)
+struct SaidProgress { progress: f64 }
+
+@derive(std.Json)
+struct SaidWord { start: f64, end: f64, text: str }
+
+@derive(std.Json)
+struct SaidDone { done: bool, language: str }
+
+/// What the helper has printed so far about a sound of `length` seconds that starts `offset` seconds into the
+/// recording. It comes from another process, so anything unexpected spoils all of it.
+pub struct Transcript {
+    priv offset: f64
+    priv length: f64
+    priv words: Vec<Word> = []
+    priv line: std.bytes.Bytes
+    /// Where the last word ended, in seconds of the sound.
+    priv reached: f64 = 0.0
+    priv done: bool = false
+    priv broken: bool = false
+    pub share: f64 = 0.0
+}
+
+pub fn Transcript.new(offset: f64, length: f64) -> Transcript { Transcript { offset, length, line: std.bytes.Bytes.new() } }
+
+pub fn Transcript.hear(mut t: Transcript, chunk: [u8]) {
+    for byte in chunk {
+        if t.broken { return }
+        if byte == '\n' {
+            t.read_line()
+            t.line.clear()
+        } else if byte != '\r' {
+            if t.line.len() >= LONGEST_LINE { t.broken = true } else { t.line.push_byte(byte) }
+        }
+    }
+}
+
+fn Transcript.read_line(mut t: Transcript) {
+    let line = std.text.from_utf8_slice(t.line.view_of()) catch { std.Malformed { .. } => "" }
+    if t.done || !line.ends_with("}") {
+        t.broken = true
+        return
+    }
+    try {
+        if line.starts_with("{\"progress\":") {
+            let p = std.json.decode<SaidProgress>(line)?
+            if p.progress >= 0.0 && p.progress <= 1.0 { t.share = p.progress } else { t.broken = true }
+        } else if line.starts_with("{\"start\":") {
+            t.keep(std.json.decode<SaidWord>(line)?)
+        } else if line.starts_with("{\"done\":true,") {
+            let _ = std.json.decode<SaidDone>(line)?
+            t.done = true
+        } else {
+            t.broken = true
+        }
+    } catch { std.json.Bad { .. } => t.broken = true }
+}
+
+fn Transcript.keep(mut t: Transcript, w: SaidWord) {
+    let ordered = w.start >= t.reached && w.end >= w.start && w.end <= t.length + 1.0
+    let plain = w.text.len() > 0 && w.text.len() <= LONGEST_WORD && !has_control(w.text)
+    if !ordered || !plain || t.words.len().to_f64() > t.length * WORDS_A_SECOND + 100.0 {
+        t.broken = true
+        return
+    }
+    t.reached = w.end
+    let end = w.end + t.offset
+    if end > 0.0 { t.words.push(Word { start: to_milliseconds(std.num.max<f64>(0.0, w.start + t.offset)), end: to_milliseconds(end), text: w.text.clone() }) }
+}
+
+fn to_milliseconds(seconds: f64) -> f64 { std.f64.round(seconds * 1000.0) / 1000.0 }
+
+fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20 || s.byte(i) == 0x7f { return true }
+    }
+    false
+}
+
+/// The answer once the helper has left with `code`.
+pub fn Transcript.end(t: Transcript, code: i64) -> Heard {
+    if t.broken { return .Failed { why: "the speech helper answered something that makes no sense." } }
+    if code != 0 || !t.done { return .Failed { why: helper_failure(code) } }
+    .Done { words: t.words.clone() }
+}

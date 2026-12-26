@@ -1,0 +1,104 @@
+namespace bloodcast
+
+fn told(offset: f64, length: f64, said: str, code: i64) -> Heard {
+    let t = Transcript.new(offset, length)
+    t.hear(std.bytes.of_str(said).view_of())
+    t.end(code)
+}
+
+const HOLA: str = "{\"progress\":0.000}\n{\"start\":0.50,\"end\":0.90,\"text\":\"Hola,\"}\r\n{\"start\":0.90,\"end\":1.40,\"text\":\"¿qué?\"}\n{\"done\":true,\"language\":\"es\"}\n"
+
+test "the words of the helper are placed in recorded time, to the millisecond" {
+    assert told(2.0004, 10.0, HOLA, 0) == .Done { words: [Word { start: 2.5, end: 2.9, text: "Hola," }, Word { start: 2.9, end: 3.4, text: "¿qué?" }] }
+}
+
+test "a track that started before the screen loses what was said before it, and no more" {
+    assert told(-1.0, 10.0, HOLA, 0) == .Done { words: [Word { start: 0.0, end: 0.4, text: "¿qué?" }] }
+}
+
+test "the words arrive whole however the output is cut into pieces" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.of_str(HOLA)
+    let transcript = Transcript.new(0.0, 10.0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let next = std.num.min<u64>(bytes.len(), at + 1 + t.pick(40))
+        transcript.hear(bytes.view_of()[at..next])
+        at = next
+    }
+    assert transcript.end(0) == told(0.0, 10.0, HOLA, 0)
+}
+
+test "anything the helper should not say spoils its whole answer" {
+    let done = "{\"done\":true,\"language\":\"es\"}\n"
+    let nonsense: Heard = .Failed { why: "the speech helper answered something that makes no sense." }
+    for said in [
+        "Segmentation fault\n",
+        "{\"progress\":7}\n",
+        "{\"start\":1.00,\"end\":0.50,\"text\":\"a\"}\n",
+        "{\"start\":1.00,\"end\":2.00,\"text\":\"a\"}\n{\"start\":1.50,\"end\":2.50,\"text\":\"b\"}\n",
+        "{\"start\":1.00,\"end\":99.00,\"text\":\"a\"}\n",
+        "{\"start\":-1.00,\"end\":2.00,\"text\":\"a\"}\n",
+        "{\"start\":1.00,\"end\":2.00,\"text\":\"\"}\n",
+        "{\"start\":1.00,\"end\":2.00,\"text\":\"a\\nb\"}\n",
+        "{\"start\":1.00,\"end\":2.00}\n",
+    ] {
+        assert told(0.0, 10.0, "$said$done", 0) == nonsense
+    }
+    assert told(0.0, 10.0, "$done$done", 0) == nonsense
+    let endless = "{\"start\":1.00,\"end\":2.00,\"text\":\""
+    for _ in 0..500u64 { endless.push("aaaaaaaaaa") }
+    assert told(0.0, 10.0, endless, 0) == nonsense
+}
+
+test "a helper that stops early says why in plain words and gives no words" {
+    assert told(0.0, 10.0, "{\"progress\":0.000}\n", 3) == .Failed { why: "the speech model could not be read. remove it and download it again." }
+    assert told(0.0, 10.0, HOLA, -1) == .Failed { why: "the speech helper stopped unexpectedly." }
+    assert told(0.0, 10.0, "{\"start\":0.50,\"end\":0.90,\"text\":\"Hola,\"}\n", 0) == .Failed { why: "the speech helper stopped unexpectedly." }
+}
+
+fn recorded(kinds: Vec<TrackKind>) -> Project {
+    let p = Project.blank()
+    for kind in kinds { p.tracks.push(Track { kind, file: "x.m4a", enabled: false }) }
+    p
+}
+
+fn spoken_of(kinds: Vec<TrackKind>) -> Option<TrackKind> {
+    if recorded(kinds).spoken() is .Some(t) { .Some(t.kind) } else { .None }
+}
+
+test "the microphone is written down, even muted, and the system's sound only when there is none" {
+    assert spoken_of([.SystemAudio, .Microphone]) == .Some(.Microphone)
+    assert spoken_of([.Camera, .SystemAudio]) == .Some(.SystemAudio)
+    assert spoken_of([.Camera]) is .None
+}
+
+test "only a plain code goes on the helper's command line" {
+    assert plain_language("auto") && plain_language("es") && plain_language("yue")
+    assert !plain_language("") && !plain_language("es \"--model") && !plain_language("ES")
+}
+
+test "the sound for the helper is a 16 kHz mono WAV of 16 bits" {
+    let h = wav_header(3)
+    assert h.len() == 44
+    assert h[4] == 42 && h[22] == 1 && h[24] == 0x80 && h[25] == 0x3e && h[34] == 16 && h[40] == 6
+    assert pcm16(2.0) == 32767 && pcm16(-2.0) == -32767 && pcm16(0.0) == 0
+}
+
+/// The loudest sample that comes out of the filter for a tone of `hertz` at 48 kHz, once it has settled.
+fn through(hertz: f64) -> (u64, i64) {
+    let thinner = Thinner.new()
+    let out: Vec<i16> = []
+    for i in 0..4800u64 { thinner.feed(0.5 * std.f64.sin(6.283185307179586 * hertz * i.to_f64() / 48000.0), mut out) }
+    thinner.drain(mut out)
+    let loudest: i64 = 0
+    for i in 100..out.len() - 100 { loudest = std.num.max<i64>(loudest, std.num.max<i64>(out[i].to_i64(), -out[i].to_i64())) }
+    (out.len(), loudest)
+}
+
+test "sound at 48 kHz comes out at a third of the rate, with speech kept and what would alias gone" {
+    let (count, voice) = through(1000.0)
+    assert count == 1600
+    assert voice > 16000 && voice < 16800
+    let (_, whistle) = through(12000.0)
+    assert whistle < 200
+}
