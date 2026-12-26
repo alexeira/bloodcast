@@ -1,0 +1,47 @@
+/// Says in a finished movie that it plays at its own speed.
+///
+/// QuickTime Player and Photos take a movie of more than 60 frames a second or so for slow motion, and drag it
+/// and its sound. Since macOS 15 and iOS 18 a movie may say that it is not. The Mac's own writer leaves that out
+/// of an MP4 without a word, and Media Foundation does not know it, so it is added to the end of the file.
+namespace bloodcast
+
+const PLAYS_AT_FULL_RATE: str = "com.apple.quicktime.full-frame-rate-playback-intent"
+
+/// Whether a movie of `fps` frames a second has to say so.
+pub fn mistaken_for_slow_motion(fps: u64) -> bool { fps > 60 }
+
+fn full_rate_part(kind: str, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((payload.len() + 8).to_u32())
+    out.push_str(kind)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The `meta` box to put last in a movie's `moov`, as AVFoundation writes it in a `.mov`.
+pub fn full_rate_box() -> Vec<u8> {
+    let handler = std.bytes.Bytes.new()
+    handler.push_u32_be(0)
+    handler.push_u32_be(0)
+    handler.push_str("mdta")
+    for _ in 0..14u64 { handler.push_byte(0) }
+    let keys = std.bytes.Bytes.new()
+    keys.push_u32_be(0)
+    keys.push_u32_be(1)
+    keys.push_bytes(full_rate_part("mdta", std.bytes.of_str(PLAYS_AT_FULL_RATE).view_of()).view_of())
+    let unsigned_byte: u32 = 22
+    let value = std.bytes.Bytes.new()
+    value.push_u32_be(unsigned_byte)
+    value.push_u32_be(0)
+    value.push_byte(1)
+    let first_key = std.bytes.Bytes.new()
+    let data = full_rate_part("data", value.view_of())
+    first_key.push_u32_be((data.len() + 8).to_u32())
+    first_key.push_u32_be(1)
+    first_key.push_bytes(data.view_of())
+    let meta = std.bytes.Bytes.new()
+    meta.push_bytes(full_rate_part("hdlr", handler.view_of()).view_of())
+    meta.push_bytes(full_rate_part("keys", keys.view_of()).view_of())
+    meta.push_bytes(full_rate_part("ilst", first_key.view_of()).view_of())
+    full_rate_part("meta", meta.view_of())
+}

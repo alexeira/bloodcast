@@ -8,7 +8,8 @@
 - Speed: click a piece of the video and choose from 0.25× to 16×. A voice keeps its pitch, and very fast or very slow
   pieces are silent unless you turn their sound on.
 - The camera moves as you like: calm, smooth, quick or eased, with its speed and the smoothing of the pointer.
-- Renders at 30, 60 or 120 frames a second.
+- Renders at 30, 60 or 120 frames a second. At 120 the video says that it is not slow motion, which QuickTime Player and
+  Photos would take it for.
 - The preview moves more evenly while it plays.
 - A recording with captions or speeds that is opened and changed in an earlier version loses them.
 
