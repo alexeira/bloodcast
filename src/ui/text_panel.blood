@@ -1,0 +1,206 @@
+/// The texts' panel: the field for the words and every choice about them, or the list of the texts there are.
+namespace bloodcast
+
+/// A line of a field, the room around its words, and a column of the mono face at its size.
+const FIELD_LINE: f32 = 17.0
+const FIELD_PAD: f32 = 8.0
+const FIELD_TOP: f32 = 3.0
+const FIELD_SIZE: f32 = 13.0
+const FIELD_COLUMN: f32 = 7.8
+const WORD_LINES: u64 = 3
+const HEX_W: f32 = 80.0
+
+/// The columns a line of `field` has room for.
+pub fn field_room(field: Field) -> u64 {
+    let wide: f32 = if field is .Words { SIDE - 44.0 } else { HEX_W }
+    ((wide - 2.0 * FIELD_PAD) / FIELD_COLUMN).to_u64()
+}
+
+fn field_lines(field: Field) -> u64 { if field is .Words { WORD_LINES } else { 1 } }
+
+/// The first line a field shows, so that the caret is among them.
+fn State.first_line(s: State, field: Field, rows: Vec<Row>) -> u64 {
+    if !s.desk.typing || s.desk.entry.field != field { return 0 }
+    let at = field_row_of(rows, std.num.min<u64>(s.desk.entry.caret, s.field_value(field).len()))
+    if at < field_lines(field) { 0 } else { at + 1 - field_lines(field) }
+}
+
+/// The byte of `value` at a point of the field that shows it.
+pub fn State.field_point(s: State, field: Field, value: str, x: f32, y: f32) -> u64 {
+    let rows = field_rows(value, field_room(field))
+    let line = std.f32.max((y - FIELD_TOP) / FIELD_LINE, 0.0).to_u64()
+    let row = std.num.min<u64>(s.first_line(field, rows) + std.num.min<u64>(line, field_lines(field) - 1), rows.len() - 1)
+    at_column(value, rows[row], (std.f32.max(x - FIELD_PAD, 0.0) / FIELD_COLUMN).to_f64())
+}
+
+fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) {
+    let focused = s.desk.typing && s.desk.entry.field == field
+    let value = s.field_value(field)
+    let rows = field_rows(value, field_room(field))
+    let first = s.first_line(field, rows)
+    let lines = field_lines(field)
+    let h = lines.to_f32() * FIELD_LINE + 2.0 * FIELD_TOP
+    let font = face(MONO, FIELD_SIZE)
+    let caret = std.num.min<u64>(s.desk.entry.caret, value.len())
+    let anchor = std.num.min<u64>(s.desk.entry.anchor, value.len())
+    let (from, to) = (std.num.min<u64>(caret, anchor), std.num.max<u64>(caret, anchor))
+    let caret_row = field_row_of(rows, caret)
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(if focused { RED } else { EDGE })) })
+    let room = w - 2.0 * FIELD_PAD
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        v.rect("ground", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ground })
+        for k in 0..lines {
+            let i = first + k
+            if i >= rows.len() { break }
+            let row = rows[i]
+            let y = FIELD_TOP + k.to_f32() * FIELD_LINE
+            if focused && from < to && from <= row.to && to > row.from {
+                let a = v.measure_text(value[row.from..std.num.max<u64>(from, row.from)].clone(), font)
+                // A selection that goes on to the next line shows past the words of this one.
+                let b = v.measure_text(value[row.from..std.num.min<u64>(to, row.to)].clone(), font) + (if to > row.to { FIELD_COLUMN } else { 0.0 })
+                v.stack_at("held", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => fill(mut v, "r", FIELD_PAD + a, y, std.f32.min(b - a, room - a), FIELD_LINE, ui.Color.from_rgb(RED, 0.55)) }
+            }
+            let words = value[row.from..row.to].clone()
+            let here = focused && i == caret_row
+            let at = if here { std.num.clamp<u64>(caret, row.from, row.to) } else { row.from }
+            let lead = if here { v.measure_text(value[row.from..at].clone(), font) } else { 0.0 }
+            let held = if here { s.desk.entry.composing.clone() } else { "" }
+            let held_w = if held.is_empty() { 0.0 } else { v.measure_text(held.clone(), font) }
+            if !held.is_empty() { words = "${value[row.from..at]}$held${value[at..row.to]}" }
+            v.row_at("line", k, ui.Box { w: .Fixed(w), h: .Fixed(y + FIELD_LINE), align: .Center, pad: ui.Insets { left: FIELD_PAD, top: y, right: 0.0, bottom: 0.0 } }) { v =>
+                say_in(mut v, "t", words, FIELD_SIZE, WHITE)
+            }
+            if here {
+                v.stack_at("caret", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+                    if held_w > 0.0 { fill(mut v, "under", FIELD_PAD + lead, y + FIELD_LINE - 2.0, held_w, 1.0, rgb(SOFT)) }
+                    fill(mut v, "bar", std.f32.min(FIELD_PAD + lead + held_w, w - 2.0), y + 1.0, 1.5, FIELD_LINE - 2.0, rgb(RED))
+                }
+            }
+        }
+    }
+    let pressing = s.desk.pressing && focused
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.FieldTouch { field, touch: .Down, x: e.x, y: e.y, clicks }) } else { .Pass }
+            .Move => if pressing { .Send(.FieldTouch { field, touch: .Move, x: e.x, y: e.y, clicks: 1 }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.FieldTouch { field, touch: .Up, x: e.x, y: e.y, clicks: 1 })
+            .Text { text } => .Send(.Typed { field, text: text.clone() })
+            .Composing { text, .. } => .Send(.Composing { field, text: text.clone() })
+            .Key { key, .. } => if field_passes(key, e.mods) { .Pass } else { .Send(.FieldKey { field, key, mods: e.mods }) }
+            .Focus => .Send(.FieldFocus(field))
+            .Blur => .Send(.FieldBlur(field))
+            _ => .Pass
+        }
+    }
+}
+
+/// The colours offered and the field that takes any other.
+fn draw_colours(s: State, mut v: ui.View<Msg>, key: str, field: Field, now: u32, w: f32) {
+    v.row(key, ui.Box { w: .Fixed(w), align: .Center, gap: 3.0 }) { v =>
+        let offered = s.swatches_offered()
+        for i in 0..offered.len() {
+            let color = offered[i]
+            let hot = v.is_hovered(v.id_at("swatch", i))
+            let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(if color == now { WHITE } else if hot { DIM } else { VOID })) })
+            let ink_of = v.style(ui.Style { bg: .Some(rgb(color)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+            v.stack_at("swatch", i, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
+                v.on_click(if field is .Colour { Msg.TextColour(color) } else { Msg.BoxColour(color) })
+                v.rect("ring", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: ring })
+                v.col("in", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), pad: ui.Insets.xy(3.0, 3.0) }) { v => v.rect("r", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: ink_of }) }
+            }
+        }
+        v.space()
+        draw_field(s, mut v, "hex", field, HEX_W)
+    }
+}
+
+const FACES: [TextFont; 6] = [.Anton, .Mono, .MonoItalic, .MonoBold, .MonoCondensed, .System]
+const FACE_WORDS: [str; 6] = ["ANTON", "MONO", "ITALIC", "BOLD", "CONDENSED", "SYSTEM"]
+
+fn draw_text_choices(s: State, i: u64, mut v: ui.View<Msg>, w: f32) {
+    draw_field(s, mut v, "words", .Words, w)
+    if s.desk.more { draw_text_more(s, i, mut v, w) } else { draw_text_usual(s, i, mut v, w) }
+    v.row("last", ui.Box { align: .Center }) { v =>
+        link(mut v, "more", if s.desk.more { "less" } else { "more" }, 13.0, SOFT, .More)
+        v.space()
+        link(mut v, "delete", "delete", 13.0, RED, .DeleteText)
+    }
+}
+
+/// The choices used most.
+fn draw_text_usual(s: State, i: u64, mut v: ui.View<Msg>, w: f32) {
+    let font = s.project.texts[i].font
+    v.col("faces", ui.Box { w: .Fixed(w) }) { v =>
+        for line in 0..2u64 {
+            v.row_at("r", line, ui.Box { gap: 18.0 }) { v =>
+                for k in line * 3..line * 3 + 3 { v.row_at("f", k, ui.Box { w: .Hug }) { v => choice(mut v, "c", FACE_WORDS[k], FACES[k], font, .Font(FACES[k])) } }
+            }
+        }
+    }
+    dial(mut v, "size", "size", "${std.f64.round(s.project.texts[i].size * PAGE_F).to_u64()}", w, s.share(.TextSize).to_f32(), .LetGo) { x => .Turn { knob: .TextSize, share: x } }
+    draw_colours(s, mut v, "colour", .Colour, s.project.texts[i].color, w)
+    let align = s.project.texts[i].align
+    v.row("align", ui.Box { gap: 18.0, align: .Center }) { v =>
+        say_in(mut v, "l", "align", 13.0, SOFT)
+        v.space()
+        choice(mut v, "left", "LEFT", align, TextAlign.Left, .Align(.Left))
+        choice(mut v, "centre", "CENTRE", align, TextAlign.Centre, .Align(.Centre))
+        choice(mut v, "right", "RIGHT", align, TextAlign.Right, .Align(.Right))
+    }
+    on_off(mut v, "box", "box", !(s.project.texts[i].backing is .None), "ON", "OFF", .Boxed(true), .Boxed(false))
+    if s.project.texts[i].backing is .Some(b) { draw_colours(s, mut v, "ground", .BoxColour, b.color, w) }
+    v.row("time", ui.Box { gap: 8.0, align: .Center }) { v =>
+        say_in(mut v, "t", "${clock(s.project.texts[i].start)}-${clock(s.project.texts[i].end)}", 12.0, DIM)
+        link(mut v, "start", "start here", 12.0, SOFT, .StartHere)
+        link(mut v, "end", "end here", 12.0, SOFT, .EndHere)
+    }
+}
+
+/// The choices used least, which take the place of the others: both fit without scrolling.
+fn draw_text_more(s: State, i: u64, mut v: ui.View<Msg>, w: f32) {
+    let half = (w - 16.0) / 2.0
+    v.row("faint", ui.Box { gap: 16.0 }) { v =>
+        dial(mut v, "shadow", "shadow", percent(s.project.texts[i].shadow), half, s.share(.TextShadow).to_f32(), .LetGo) { x => .Turn { knob: .TextShadow, share: x } }
+        dial(mut v, "opacity", "opacity", percent(s.project.texts[i].opacity), half, s.share(.TextOpacity).to_f32(), .LetGo) { x => .Turn { knob: .TextOpacity, share: x } }
+    }
+    dial(mut v, "wrap", "wraps at", percent(s.project.texts[i].wrap), w, s.share(.TextWrap).to_f32(), .LetGo) { x => .Turn { knob: .TextWrap, share: x } }
+    let how = s.project.texts[i].animation
+    v.row("comes", ui.Box { gap: 18.0, align: .Center }) { v =>
+        say_in(mut v, "l", "animation", 13.0, SOFT)
+        v.space()
+        choice(mut v, "rise", "RISE", how, TextAnimation.Rise, .Comes(.Rise))
+        choice(mut v, "words", "WORDS", how, TextAnimation.Words, .Comes(.Words))
+        choice(mut v, "cut", "CUT", how, TextAnimation.Cut, .Comes(.Cut))
+    }
+    let attached = s.project.texts[i].attached
+    v.row("zoom", ui.Box { gap: 18.0, align: .Center }) { v =>
+        tab(mut v, "stays", "STAYS", !attached, .Attached(false))
+        tab(mut v, "follows", "FOLLOWS THE ZOOM", attached, .Attached(true))
+    }
+    if s.project.texts[i].backing is .Some(b) {
+        dial(mut v, "box opacity", "box opacity", percent(b.opacity), w, s.share(.BoxOpacity).to_f32(), .LetGo) { x => .Turn { knob: .BoxOpacity, share: x } }
+        v.row("shape", ui.Box { gap: 16.0 }) { v =>
+            dial(mut v, "box round", "corners", percent(b.round), half, s.share(.BoxRound).to_f32(), .LetGo) { x => .Turn { knob: .BoxRound, share: x } }
+            dial(mut v, "box padding", "padding", percent(b.padding), half, s.share(.BoxPadding).to_f32(), .LetGo) { x => .Turn { knob: .BoxPadding, share: x } }
+        }
+    }
+}
+
+fn draw_text_list(s: State, mut v: ui.View<Msg>, w: f32) {
+    say_in(mut v, "how", "press T to write on the video.", 13.0, DIM)
+    for i in 0..s.project.texts.len() {
+        v.row_at("t", i, ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { v =>
+            say_in(mut v, "at", clock(s.project.texts[i].start), 13.0, DIM)
+            link(mut v, "pick", first_words(s.project.texts[i].words, 24), 13.0, SOFT, .PickText(i))
+        }
+    }
+    if s.project.most_texts_together() > MOST_TEXTS { say_in(mut v, "many", "only $MOST_TEXTS are drawn at once.", 12.0, AMBER) }
+}
+
+fn draw_text_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 4.0 }) { v =>
+            if s.picked_text() is .Some(i) { draw_text_choices(s, i, mut v, w) } else { draw_text_list(s, mut v, w) }
+        }
+    }
+}
