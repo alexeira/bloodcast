@@ -2,11 +2,11 @@
 
 ## 0.4.0-alpha
 
-- Cuts: S splits the video at the playhead, and Backspace removes the piece that is selected. What was removed stays in
-  the timeline, hatched, and a click brings it back. The recording itself is never touched.
+- Cuts: take the scissors, click where the part you do not want begins and where it ends, and Backspace removes it. The
+  timeline closes over it, and a click on the scissors that stay there brings it back. The recording is never touched.
 - Texts: T writes words over the video. Drag them where you want, choose how they look, and say when they come and go.
   They stay put while the camera moves in, or follow the zoom.
-- Undo and redo for everything the editor changes, with Cmd or Ctrl+Z.
+- Undo and redo for everything the editor changes, with their own buttons and Cmd or Ctrl+Z.
 - A recording with cuts or texts that is opened and changed in an earlier version loses them.
 
 ## 0.3.1-alpha
