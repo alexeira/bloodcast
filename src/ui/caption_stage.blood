@@ -1,0 +1,70 @@
+/// The caption on the preview: the one under the pointer, taking it, and dragging it up and down.
+namespace bloodcast
+
+/// Whether a point of the preview, in its points, is on the caption.
+pub fn State.on_caption(s: State, px: f64, py: f64) -> bool { if s.caps.place is .Some(r) { r.has(px, py) } else { false } }
+
+/// Whether the pointer rests on the caption and no text is over it.
+pub fn State.caption_hovered(s: State) -> bool {
+    let .Some((x, y)) = s.framing.pointer else { return false }
+    let (w, h) = s.preview_points()
+    s.on_caption(x * w, y * h) && s.text_hovered() is .None
+}
+
+/// The pointer touched the preview at these fractions of it. Says whether the caption took it: the camera and
+/// the playing are left alone then.
+pub fn State.touch_caption(mut s: State, touch: Touch, x: f64, y: f64) -> bool needs { Native, std.sys.Fs } {
+    if !s.has_captions() { return false }
+    s.measure_texts()
+    let (w, h) = s.preview_points()
+    let (px, py) = (x * w, y * h)
+    s.framing.pointer = if touch is .Leave { .None } else { .Some((x, y)) }
+    match touch {
+        .Down => {
+            if s.job is .Some(_) { return false }
+            let .Some(r) = s.caps.place else { return false }
+            if !r.has(px, py) { return false }
+            s.play(false)
+            if s.lit_phrase() is .Some(i) { s.pick_phrase(i) }
+            s.caps.hand = .Some(CaptionHand { dy: r.y + r.h / 2.0 - py, from_x: px, from_y: py })
+            true
+        }
+        .Move => {
+            s.dirty = true
+            let .Some(g) = s.caps.hand else { return false }
+            if !g.dragging && std.f64.hypot(px - g.from_x, py - g.from_y) <= TEXT_SLOP { return true }
+            let moving = g
+            moving.dragging = true
+            s.caps.hand = .Some(moving)
+            s.drag_caption(py + g.dy)
+            true
+        }
+        .Up | .Leave => {
+            s.caps.level = .None
+            s.dirty = true
+            let .Some(g) = s.caps.hand else { return false }
+            s.caps.hand = .None
+            if g.dragging { s.save() }
+            true
+        }
+    }
+}
+
+/// Puts the middle of the caption at `cy`, taken to the centre or a margin when near one.
+fn State.drag_caption(mut s: State, cy: f64) {
+    let .Some(r) = s.caps.place else { return }
+    let (w, h) = s.preview_points()
+    let (_, y, _, level) = snap_text(w / 2.0, cy, r.w, r.h, w, h, TEXT_SNAP)
+    let style = s.caption_style()
+    style.y = clamp(y / h, 0.0, 1.0)
+    s.caps.level = level
+    s.restyle(move style)
+}
+
+/// The caption's outline and guide over a preview of `w` by `h` points.
+fn draw_caption_overlays(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let .Some(r) = s.caps.place else { return }
+    let held = !(s.caps.hand is .None)
+    if held || s.caption_hovered() { outline(mut v, "caption", w, h, r, if held { WHITE } else { SOFT }) }
+    if s.caps.level is .Some(y) { fill(mut v, "caption level", 0.0, clamp(y * h.to_f64() - 0.5, 0.0, h.to_f64() - 1.0).to_f32(), w, 1.0, rgb(RED)) }
+}

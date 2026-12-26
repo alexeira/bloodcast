@@ -1,0 +1,368 @@
+/// Captions written from the voice: the words with their times, the phrases they are shown in, and what of
+/// them the video has at each moment. Times are seconds of the recording unless said otherwise.
+namespace bloodcast
+
+/// A pause this long ends a caption.
+const CAPTION_PAUSE: f64 = 0.6
+/// The longest a caption's own words last, and the least one stays on screen when there is room.
+const CAPTION_LONGEST: f64 = 6.0
+pub const CAPTION_SHORTEST: f64 = 0.8
+/// Silences shorter than this between two captions are bridged, so that the picture does not blink.
+const CAPTION_GAP: f64 = 0.35
+/// Where a caption's middle goes, down the canvas, unless it is dragged.
+pub const CAPTION_Y: f64 = 0.84
+
+@derive(Eq, Show, std.Json)
+pub struct Word { pub start: f64, pub end: f64, pub text: str }
+
+/// A phrase: what is read at once.
+@derive(Eq, Show, std.Json)
+pub struct Caption { pub words: Vec<Word> }
+
+/// How many words are on screen at a time: the whole phrase, or a few of it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CaptionGroup { Phrase, Few }
+
+/// How every caption looks. Sizes are those of `Text`.
+@derive(Eq, Show, std.Json)
+pub struct CaptionStyle {
+    pub font: TextFont = .Anton
+    pub size: f64 = 0.07
+    /// `0xRRGGBB`, of the words and of the one being said.
+    pub color: u32 = 0xFF_FF_FF
+    pub highlight: Option<u32> = .Some(0xDC_1F_3A)
+    pub backing: Option<TextBacking> = .None
+    /// The dark edge and the shadow under the letters.
+    pub shadow: f64 = 1.0
+    pub group: CaptionGroup = .Phrase
+    /// The middle, down the canvas.
+    pub y: f64 = CAPTION_Y
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Captions {
+    pub phrases: Vec<Caption> = []
+    pub style: CaptionStyle = CaptionStyle {}
+    pub hidden: bool = false
+    /// Whether the words or the phrases were changed by hand since they were written.
+    pub edited: bool = false
+}
+
+/// `text` without new lines, tabs or runs of spaces.
+fn squeezed(text: str) -> str {
+    let flat = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    std.text.join([p.clone() for p in flat.split(" ") if p.len() > 0], " ")
+}
+
+/// Whether two words are written without a space between them, as Chinese and Japanese are.
+fn words_touch(before: str, after: str) -> bool {
+    if before.is_empty() || after.is_empty() { return false }
+    let last: u64 = before.len() - 1
+    while last > 0 && !before.is_char_boundary(last) { last -= 1 }
+    stands_alone(std.text.decode_char(before, last).c) && stands_alone(std.text.decode_char(after, 0).c)
+}
+
+/// The words as they are written, one after another.
+pub fn joined_words(words: Vec<str>) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 && !words_touch(words[i - 1], words[i]) { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+/// The bytes of `joined_words(words)` that the word `i` takes.
+pub fn word_bytes(words: Vec<str>, i: u64) -> TextToken {
+    let at: u64 = 0
+    for k in 0..words.len() {
+        if k > 0 && !words_touch(words[k - 1], words[k]) { at += 1 }
+        if k == i { return TextToken { from: at, to: at + words[k].len() } }
+        at += words[k].len()
+    }
+    TextToken { from: at, to: at }
+}
+
+fn texts_of(words: Vec<Word>) -> Vec<str> { [w.text.clone() for w in words] }
+
+/// What a phrase reads.
+pub fn Caption.text(c: Caption) -> str { joined_words(texts_of(c.words)) }
+
+/// The words as they can be used: none empty, in order of their start, none reaching into the next.
+pub fn clean_words(words: Vec<Word>) -> Vec<Word> {
+    let found: Vec<Word> = []
+    for w in words {
+        let text = squeezed(w.text)
+        if text.is_empty() { continue }
+        // A time that is no number compares as false, and so is replaced too.
+        let start = if w.start >= 0.0 && w.start < 1000000000.0 { w.start } else { 0.0 }
+        let end = if w.end >= start && w.end < 1000000000.0 { w.end } else { start }
+        found.push(Word { start, end, text })
+    }
+    let order: Vec<u64> = []
+    for i in 0..found.len() { order.push(i) }
+    order.sort_by { a, b => if found[a].start < found[b].start { .Less } else if found[a].start > found[b].start { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<Word> = [found[i].clone() for i in order]
+    for i in 1..out.len() { out[i - 1].end = std.num.min<f64>(out[i - 1].end, out[i].start) }
+    out
+}
+
+fn letters_in(words: Vec<Word>, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to {
+        if i > from && !words_touch(words[i - 1].text, words[i].text) { n += 1 }
+        for _ in words[i].text.chars() { n += 1 }
+    }
+    n
+}
+
+fn ends_in(word: str, signs: Vec<str>) -> bool {
+    let bare = word.replace("\"", "").replace(")", "").replace("”", "").replace("»", "")
+    for s in signs { if bare.ends_with(s) { return true } }
+    false
+}
+
+fn ends_sentence(word: str) -> bool { ends_in(word, [".", "!", "?", "…", "。", "！", "？"]) }
+fn ends_clause(word: str) -> bool { ends_in(word, [",", ";", ":", "，", "、"]) }
+
+/// The most letters a phrase holds where a line holds `per_line`: two lines, with room to break them well.
+pub fn caption_room(per_line: u64) -> u64 { per_line * 2 - per_line / 4 }
+
+/// The letters of a line of captions on a canvas of `look`'s shape, at the size of `style`.
+pub fn caption_per_line(style: CaptionStyle, page_w: f64) -> u64 {
+    let em = clamp(style.size, 0.01, 1.0) * PAGE.to_f64()
+    std.num.clamp<u64>((page_w * CAPTION_WRAP / (em * 0.52)).to_u64(), 12, 38)
+}
+
+/// Words `from..to`, as one phrase.
+@derive(Copy)
+struct PhraseSpan { from: u64, to: u64 }
+
+/// Whether nothing is said for a while before the word `i`.
+fn paused_before(words: Vec<Word>, i: u64) -> bool { words[i].start - words[i - 1].end >= CAPTION_PAUSE }
+
+fn phrase_fits(words: Vec<Word>, from: u64, to: u64, room: u64) -> bool {
+    letters_in(words, from, to) <= room && words[to - 1].end - words[from].start <= CAPTION_LONGEST
+}
+
+/// Words to phrases for lines of `per_line` letters: broken at pauses and punctuation, no word left alone or
+/// phrase gone too soon when its neighbour has room for it.
+pub fn captions_from(said: Vec<Word>, per_line: u64) -> Vec<Caption> {
+    let words = clean_words(said)
+    let room = caption_room(per_line)
+    let spans: Vec<PhraseSpan> = []
+    let from: u64 = 0
+    for i in 1..words.len() + 1 {
+        if i == words.len() || paused_before(words, i) || ends_sentence(words[i - 1].text) || !phrase_fits(words, from, i + 1, room)
+            || ends_clause(words[i - 1].text) && letters_in(words, from, i) >= room / 2 {
+            spans.push(PhraseSpan { from, to: i })
+            from = i
+        }
+    }
+    let k: u64 = 0
+    while k < spans.len() {
+        let now = spans[k]
+        let alone = now.to - now.from == 1
+        let brief = k + 1 < spans.len() && words[spans[k + 1].from].start - words[now.from].start < CAPTION_SHORTEST
+        if alone || brief {
+            let before: PhraseSpan = if k > 0 { spans[k - 1] } else { PhraseSpan { from: 0, to: 0 } }
+            // A sentence of one word is left as it is, unless it would be gone before it is read.
+            let tied = k > 0 && !paused_before(words, now.from) && (brief || !ends_sentence(words[before.to - 1].text))
+            if tied && alone && !brief && before.to - before.from >= 3 && phrase_fits(words, before.to - 1, now.to, room) {
+                spans[k - 1].to = before.to - 1
+                spans[k].from = before.to - 1
+            } else if tied && phrase_fits(words, before.from, now.to, room) {
+                spans[k - 1].to = now.to
+                let _ = try spans.remove(k)
+                continue
+            } else if k + 1 < spans.len() && !paused_before(words, now.to) && (brief || !ends_sentence(words[now.to - 1].text))
+                && phrase_fits(words, now.from, spans[k + 1].to, room) {
+                spans[k].to = spans[k + 1].to
+                let _ = try spans.remove(k + 1)
+                continue
+            }
+        }
+        k += 1
+    }
+    let out: Vec<Caption> = []
+    for s in spans { out.push(Caption { words: [words[i].clone() for i in s.from..s.to] }) }
+    out
+}
+
+/// Whether the video has the word: most of it is in a kept stretch.
+pub fn word_heard(kept: Kept, w: Word) -> bool { !kept.edited((w.start + w.end) / 2.0).1 }
+
+/// The words of a phrase that the video has.
+pub fn heard_words(c: Caption, kept: Kept) -> Vec<Word> { [w.clone() for w in c.words if word_heard(kept, w)] }
+
+/// A phrase as the video has it: which one, and from when to when it is on screen, in seconds of the video.
+@derive(Copy, Eq, Show)
+pub struct CaptionSpan { pub index: u64, pub from: f64, pub to: f64 }
+
+/// Every phrase of which something is heard, in order. None overlaps the next.
+pub fn caption_spans(phrases: Vec<Caption>, kept: Kept) -> Vec<CaptionSpan> {
+    let out: Vec<CaptionSpan> = []
+    for i in 0..phrases.len() {
+        let first: Option<f64> = .None
+        let last = 0.0
+        for w in phrases[i].words {
+            if !word_heard(kept, w) { continue }
+            if first is .None { first = .Some(w.start) }
+            last = w.end
+        }
+        let .Some(start) = first else { continue }
+        out.push(CaptionSpan { index: i, from: kept.edited(start).0, to: kept.edited(last).0 })
+    }
+    let long = kept.length()
+    for k in 0..out.len() {
+        let to = std.num.max<f64>(out[k].to, out[k].from + CAPTION_SHORTEST)
+        if k + 1 < out.len() {
+            let next = out[k + 1].from
+            if to > next || next - to < CAPTION_GAP { to = next }
+        }
+        out[k].to = std.num.min<f64>(to, long)
+    }
+    out
+}
+
+/// The phrase on screen at one moment: what the video has of it, which of those words is being said, and how
+/// it is to look.
+@derive(Eq, Show)
+pub struct CaptionShown {
+    /// Its place in `Captions.phrases`.
+    pub index: u64
+    pub words: Vec<str>
+    pub word: u64
+    pub style: CaptionStyle
+}
+
+/// What of `phrases` is on screen at the recording's `t`, in the video that `kept` describes.
+pub fn caption_shown(phrases: Vec<Caption>, style: CaptionStyle, kept: Kept, t: f64) -> Option<CaptionShown> {
+    let (now, gone) = kept.edited(t)
+    if gone { return .None }
+    let near = now + 0.000001
+    for span in caption_spans(phrases, kept) {
+        if near < span.from { break }
+        if near >= span.to { continue }
+        let words = heard_words(phrases[span.index], kept)
+        let word: u64 = 0
+        for i in 1..words.len() { if kept.edited(words[i].start).0 <= near { word = i } }
+        return .Some(CaptionShown { index: span.index, words: texts_of(words), word, style: style.clone() })
+    }
+    .None
+}
+
+/// The caption on screen at the recording's `t`, if there is one to show.
+pub fn Project.caption_at(p: Project, t: f64) -> Option<CaptionShown> {
+    let .Some(c) = p.captions else { return .None }
+    if c.hidden || c.phrases.is_empty() { return .None }
+    caption_shown(c.phrases, c.style, p.kept(), t)
+}
+
+/// The words for `text`, in the time `before` took. As many words as before keep their own times; otherwise
+/// the time is spread over them by their length.
+pub fn retimed(before: Vec<Word>, text: str) -> Vec<Word> {
+    if before.is_empty() { return [] }
+    if text == joined_words(texts_of(before)) { return before.clone() }
+    let said = squeezed(text)
+    if said.is_empty() { return [] }
+    let parts = [p.clone() for p in said.split(" ")]
+    if parts.len() == before.len() {
+        let out = before.clone()
+        for i in 0..parts.len() { out[i].text = parts[i].clone() }
+        return out
+    }
+    let from = before[0].start
+    let long = before[before.len() - 1].end - from
+    let weight: Vec<f64> = []
+    let whole = 0.0
+    for p in parts {
+        let n = 1.0 + letters_of(p)
+        weight.push(n)
+        whole += n
+    }
+    let out: Vec<Word> = []
+    let gone = 0.0
+    for i in 0..parts.len() {
+        let start = from + long * gone / whole
+        gone += weight[i]
+        out.push(Word { start, end: from + long * gone / whole, text: parts[i].clone() })
+    }
+    out[out.len() - 1].end = before[before.len() - 1].end
+    out
+}
+
+/// Where a word timed in the video's seconds is in the recording: whole, in the kept stretch that has its middle.
+fn in_recording(kept: Kept, w: Word) -> Word {
+    let piece = kept.pieces[kept.piece_at((w.start + w.end) / 2.0)]
+    let start = clamp(piece.from + (w.start - piece.at), piece.from, piece.to)
+    Word { start, end: clamp(piece.from + (w.end - piece.at), start, piece.to), text: w.text.clone() }
+}
+
+/// `c` with its heard words replaced by those of `text`. What the video does not have stays as it was. Time
+/// is spread over what the video has of it, so that no new word lands in a cut.
+pub fn reworded(c: Caption, kept: Kept, text: str) -> Caption {
+    let words = [w.clone() for w in c.words if !word_heard(kept, w)]
+    let heard = heard_words(c, kept)
+    if squeezed(text).split(" ").len() == heard.len() {
+        for w in retimed(heard, text) { words.push(w.clone()) }
+    } else {
+        let shown = [Word { start: kept.edited(w.start).0, end: kept.edited(w.end).0, text: w.text.clone() } for w in heard]
+        for w in retimed(shown, text) { words.push(in_recording(kept, w)) }
+    }
+    words.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    Caption { words }
+}
+
+/// Makes the phrase `i` and the one at `with`, later in the list, into one, along with any between them.
+pub fn join_captions(mut phrases: Vec<Caption>, i: u64, with: u64) {
+    if i >= with || with >= phrases.len() { return }
+    for _ in i..with {
+        let more = phrases[i + 1].words.clone()
+        for w in more { phrases[i].words.push(w.clone()) }
+        let _ = try phrases.remove(i + 1)
+    }
+}
+
+/// Divides the phrase `i` before its word `at`.
+pub fn split_caption(mut phrases: Vec<Caption>, i: u64, at: u64) {
+    if i >= phrases.len() || at == 0 || at >= phrases[i].words.len() { return }
+    let rest = [phrases[i].words[k].clone() for k in at..phrases[i].words.len()]
+    phrases[i].words = [phrases[i].words[k].clone() for k in 0..at]
+    let _ = try phrases.insert(i + 1, Caption { words: rest })
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `HH:MM:SS,mmm`
+fn srt_time(t: f64) -> str {
+    let ms = std.f64.round(std.num.max<f64>(t, 0.0) * 1000.0).to_u64()
+    let part = ms % 1000
+    let three = if part < 10 { "00$part" } else if part < 100 { "0$part" } else { "$part" }
+    "${two_digits(ms / 3600000)}:${two_digits(ms / 60000 % 60)}:${two_digits(ms / 1000 % 60)},$three"
+}
+
+/// The captions as a subtitle file: in the video's time, without what was cut. Empty without any.
+pub fn Project.srt(p: Project) -> str {
+    let .Some(c) = p.captions else { return "" }
+    let kept = p.kept()
+    let per_line = caption_per_line(c.style, p.page_width())
+    let out = ""
+    let n: u64 = 0
+    for span in caption_spans(c.phrases, kept) {
+        if span.to <= span.from { continue }
+        n += 1
+        let text = joined_words(texts_of(heard_words(c.phrases[span.index], kept)))
+        let lines = wrap_text(text, per_line.to_f64()) { piece => letters_of(piece) }
+        out.push("$n\n${srt_time(span.from)} --> ${srt_time(span.to)}\n")
+        for l in lines { out.push("${l.words.trim()}\n") }
+        out.push("\n")
+    }
+    out
+}
+
+fn letters_of(s: str) -> f64 {
+    let n = 0.0
+    for _ in s.chars() { n += 1.0 }
+    n
+}

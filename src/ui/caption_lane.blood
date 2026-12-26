@@ -1,0 +1,78 @@
+/// The captions in the timeline: a lane of marks under the texts', one for each phrase the video has.
+namespace bloodcast
+
+pub const CAPTION_LANE: f32 = 14.0
+/// The marks one canvas is given; a long recording has several canvases.
+const MARKS_A_CANVAS: u64 = 100
+
+pub fn State.caption_lane_h(s: State) -> f32 { if s.has_captions() { CAPTION_LANE } else { 0.0 } }
+
+/// Whether `y`, from the top of the timeline, is on the captions' lane.
+pub fn State.on_caption_lane(s: State, y: f32) -> bool {
+    let top = VEIN_H + s.text_lane_h()
+    s.has_captions() && y >= top && y < top + CAPTION_LANE
+}
+
+/// Where the mark of each phrase starts and ends along the timeline, with its place in the captions.
+pub fn State.caption_marks(s: State) -> Vec<(u64, f32, f32)> {
+    let kept = s.project.kept()
+    [(sp.index, s.vein_x(kept.recorded(sp.from)), s.vein_x(kept.shown(kept.recorded(sp.to)))) for sp in s.caption_list()]
+}
+
+/// The pointer touched the lane at `x`. A mark takes the playhead to its phrase; beside one it moves freely.
+pub fn State.touch_caption_lane(mut s: State, touch: Touch, x: f32) needs { Native, std.sys.Fs } {
+    let t = s.vein_time(x)
+    match touch {
+        .Down => {
+            if s.job is .Some(_) { return }
+            s.was_playing = s.player.playing()
+            s.play(false)
+            s.forgive()
+            s.press = .None
+            if (s.caption_marks().find_index { m => x >= m.1 - 1.0 && x <= m.2 + 1.0 }) is .Some(k) {
+                s.go_to_phrase(s.caption_list()[k].index)
+            } else {
+                s.piece = .None
+                s.zoom = .None
+                s.let_go_text()
+                s.grip = .Head
+                s.seek(t)
+            }
+        }
+        .Move => {
+            s.hover = .Some(t)
+            s.over = .None
+            s.in_lane = false
+            s.desk.over_bar = .None
+        }
+        .Up => {}
+        .Leave => s.hover = .None
+    }
+    s.dirty = true
+}
+
+fn draw_caption_lane(s: State, mut v: ui.View<Msg>) {
+    let w = s.win.w
+    let marks = s.caption_marks()
+    let lit = s.lit_phrase()
+    let picked = s.caps.picked
+    let hidden = if s.project.captions is .Some(c) { c.hidden } else { false }
+    v.stack("captions", ui.Box { w: .Fixed(w), h: .Fixed(CAPTION_LANE) }) { v =>
+        for group in 0..(marks.len() + MARKS_A_CANVAS - 1) / MARKS_A_CANVAS {
+            let from = group * MARKS_A_CANVAS
+            let some = marks.slice(from, std.num.min<u64>(from + MARKS_A_CANVAS, marks.len()))
+            v.stack_at("marks", group, ui.Box { w: .Fixed(w), h: .Fixed(CAPTION_LANE) }) { v =>
+                v.canvas_static("ink", ui.Size { w, h: CAPTION_LANE }) { c =>
+                let mid = CAPTION_LANE / 2.0
+                for (index, a, b) in some {
+                    let ink = if picked == .Some(index) { BAR_PICKED } else if lit == .Some(index) { WHITE } else if hidden { LINE } else { BAR_HOT }
+                    // A gap between one mark and the next, however close.
+                    let end = std.f32.max(b - 1.0, a + 1.5)
+                    c.line(ui.canvas.Pt.new(a, mid), ui.canvas.Pt.new(end, mid), ui.canvas.StrokeStyle { width: if picked == .Some(index) || lit == .Some(index) { 9.0 } else { 6.0 }, ink: rgb(ink) })
+                }
+                }
+            }
+        }
+        fill(mut v, "head", s.vein_x(s.head), 0.0, 1.0, CAPTION_LANE, rgb(WHITE))
+    }
+}

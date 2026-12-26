@@ -59,13 +59,20 @@ fn Renderer.forget_inks(mut r: Renderer) needs { Mac } {
 /// A bitmap is made only for words or a look not seen before.
 pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast.Uniforms, w: u64, h: u64) -> Option<Lettering>
     needs { Mac, Gpu, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
-    if scene.shown.is_empty() { return .None }
+    if scene.shown.is_empty() && scene.caption is .None { return .None }
     // A frame still on the GPU holds what it reads, so its bitmaps can be let go of here.
     if r.inks.len() > INKS_KEPT { r.forget_inks() }
     let made = Lettering { sheet: bloodcast.TextSheet {}, textures: [NONE; 32] }
     let card = u.card()
     let n: u64 = 0
+    if scene.caption is .Some(c) {
+        let (quad, texture) = r.caption(c, scene.page_w, w, h)?
+        made.sheet.quads[0] = quad
+        made.textures[0] = texture
+        n = 1
+    }
     for shown in scene.shown {
+        if n >= 32 { break }
         let i = r.ink(bloodcast.ink_key(shown, scene.page_w, w.to_f64(), h.to_f64()), shown.text)?
         let seat = bloodcast.text_seat(shown.text, w.to_f64(), h.to_f64(), card, scene.rest)
         made.sheet.quads[n] = bloodcast.text_quad(shown, r.inks[i].layout, r.inks[i].shape, seat)
@@ -124,6 +131,7 @@ fn Renderer.inscribe(mut r: Renderer, e: Obj, l: Lettering, camera: Option<Glazi
 /// Lets go of what drawing texts built, for a renderer that is about to be dropped.
 pub fn Renderer.close_texts(mut r: Renderer) needs { Mac } {
     r.forget_inks()
+    r.forget_caption_page()
     r.forget_faces()
     for p in [r.text_bgra, r.text_nv12] {
         if p != NONE { Mac.release(p) }

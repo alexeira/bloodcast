@@ -4,6 +4,8 @@ namespace bloodcast
 /// The words on the tabs of the screen's zooms and of the webcam. Both are a camera to someone.
 const ZOOM_TAB: str = "ZOOM"
 const CAMERA_TAB: str = "CAMERA"
+const TAB_SIZE: f32 = 12.0
+const TABS_W: f32 = 266.0
 
 fn picture<M>(mut v: ui.View<M>, key: str, slot: u32, w: f32, h: f32) {
     if ui.ExternalSlot.new(slot) is .Some(s) { v.image(key, ui.Size { w, h }, ui.ImageId.external(s)) }
@@ -426,7 +428,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 let aiming = s.aiming()
                 v.stack("frame", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
                     picture(mut v, "p", S_STAGE, w, h)
-                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() || !s.project.texts.is_empty() {
+                    if aiming is .Some(i) { draw_aim(s, i, mut v, w, h) } else if s.picture_there() || !s.project.texts.is_empty() || s.has_captions() {
                         // Before the overlays: declared after them, a press that brings one up never gets its release.
                         v.on_input { move e =>
                             let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
@@ -440,6 +442,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                         }
                         draw_framing(s, mut v, w, h)
                     }
+                    draw_caption_overlays(s, mut v, w, h)
                     draw_text_overlays(s, mut v, w, h)
                 }
                 if aiming is .Some(_) || s.desk.from_aim {
@@ -457,20 +460,23 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             }
             let inner = SIDE - 44.0
             v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 16.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 30.0, bottom: 10.0 } }) { v =>
-                v.row("tabs", ui.Box { gap: if s.has_camera() { 10.0 } else { 20.0 } }) { v =>
-                    tab(mut v, "a", "BACKDROP", s.panel == 0, .Panel(0))
-                    tab(mut v, "b", ZOOM_TAB, s.panel == 1, .Panel(1))
-                    if s.has_camera() { tab(mut v, "d", CAMERA_TAB, s.panel == 3, .Panel(3)) }
-                    tab(mut v, "e", "TEXT", s.panel == 4, .Panel(4))
-                    tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2))
+                // Six tabs take more than the panel's width: smaller letters, and into the margin on the right.
+                v.row("tabs", ui.Box { w: .Fixed(TABS_W), gap: if s.has_camera() { 7.0 } else { 14.0 } }) { v =>
+                    tab(mut v, "a", "BACKDROP", s.panel == 0, .Panel(0), 0.0, TAB_SIZE)
+                    tab(mut v, "b", ZOOM_TAB, s.panel == 1, .Panel(1), 0.0, TAB_SIZE)
+                    if s.has_camera() { tab(mut v, "d", CAMERA_TAB, s.panel == 3, .Panel(3), 0.0, TAB_SIZE) }
+                    tab(mut v, "e", "TEXT", s.panel == 4, .Panel(4), 0.0, TAB_SIZE)
+                    tab(mut v, "f", "CAPTIONS", s.panel == 5, .Panel(5), 0.0, TAB_SIZE)
+                    tab(mut v, "c", "RENDER", s.panel == 2, .Panel(2), 0.0, TAB_SIZE)
                 }
-                // The texts' panel is full: it takes the room the others leave under the tabs.
-                if s.panel != 4 { v.spacer("gap", .Fill, .Fixed(2.0)) }
+                // The texts' and captions' panels are full: they take the room the others leave under the tabs.
+                if s.panel != 4 && s.panel != 5 { v.spacer("gap", .Fill, .Fixed(2.0)) }
                 match s.panel {
                     0 => draw_backdrop_panel(s, mut v, inner)
                     1 => draw_camera_panel(s, mut v, inner)
                     3 => draw_webcam_panel(s, mut v, inner)
                     4 => draw_text_panel(s, mut v, inner)
+                    5 => draw_caption_panel(s, mut v, inner)
                     _ => draw_render_panel(s, mut v, inner)
                 }
             }
@@ -523,7 +529,8 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                 draw_scissors_line(s, mut v)
                 draw_click_words(s, mut v)
             }
-            if lane > 0.0 { draw_text_lane(s, mut v) }
+            if !s.project.texts.is_empty() { draw_text_lane(s, mut v) }
+            if s.has_captions() { draw_caption_lane(s, mut v) }
         }
         v.on_input { move e =>
             match e.kind {

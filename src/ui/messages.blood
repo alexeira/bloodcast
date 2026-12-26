@@ -18,7 +18,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.touched = s.time
         }
         .PieceSound(on) => { s.set_piece_sound(on); s.save() }
-        .Remove => s.remove_selected()
+        .Remove => if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() }
         .Deselect => s.let_go_text()
         .Screened => if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() }
         .Undo => { s.forgive(); s.undo() }
@@ -49,7 +49,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .MenuLeft { sub } => s.pane.news.push(PointerNews { sub, at: .None })
         .MenuKey(key) => if s.menu_key(key) is .Some(chosen) { cmds.send(chosen) }
         .Bubble { touch, x, y } => s.touch_bubble(touch, x, y)
-        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) { s.touch_picture(touch, x, y) }
+        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) && !s.touch_caption(touch, x, y) { s.touch_picture(touch, x, y) }
         .PictureTwice { x, y } => s.press_twice(x, y, mut cmds)
         .Carry { touch, x, y, grip, twice } => s.touch_bar(touch, x, y, grip, twice)
         .Arrow { dx, dy, big } => if s.framing.held { s.arrow_picture(dx, dy, big) } else { s.arrow_text(dx, dy, big) }
@@ -81,6 +81,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Quit => {
             if s.job is .Some(j) { j.cancel() }
+            s.stop_writing()
             cmds.quit()
         }
         .Play => s.toggle_play()
@@ -117,6 +118,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
         .AddText | .PickText(_) | .DeleteText | .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => s.on_text(msg, mut cmds)
         .Font(_) | .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
+        .Captions(m) => s.on_captions(m)
     }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
@@ -138,7 +140,7 @@ fn Msg.leaves_piece(m: Msg) -> bool {
         .Aim { touch, .. } => touch is .Down
         .Deselect | .Screened | .Panel(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .AddZoom | .CutZoom => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
-        .AddText | .PickText(_) => true
+        .AddText | .PickText(_) | .Captions(_) => true
         .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
         _ => false
     }
