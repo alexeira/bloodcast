@@ -42,14 +42,19 @@ fn tag_color(b: Obj) needs { Mac, Gpu, std.Unsafe } {
     Gpu.attach(b, constant(c"kCVImageBufferYCbCrMatrixKey"), constant(c"kCVImageBufferYCbCrMatrix_ITU_R_709_2"), 1)
 }
 
+/// How long the encoder may refuse a frame before the export gives up.
+const LONGEST_WAIT_NS: i64 = 30_000_000_000
+
 /// Hands the oldest finished frame to the encoder, waiting for room if it must. The sound stays ahead of it.
 fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj, mut mix: Mix) -> f64
     needs { Mac, Gpu, Cinema, Audio, Mixer, std.Unsafe } fails { bloodcast.Fault } {
     let took = f.drawing.done()
     defer Mac.release(f.drawing.target)
     mix.feed(f.at.value.to_u64() * bloodcast.MIX_RATE / f.at.timescale.to_u64() + SOUND_LEAD)?
+    let since = now_ns()
     while !Mac.input_ready(input) {
         if Mac.status(writer) != 1 { fail fault("the encoder stopped", Mac.error(writer)) }
+        if now_ns() - since > LONGEST_WAIT_NS { fail bloodcast.Fault { why: "the encoder stopped answering. render it again" } }
         // The writer waits for whichever of the two is behind.
         mix.feed(std.u64.MAX)?
         let _ = Mac.usleep(150)

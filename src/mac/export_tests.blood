@@ -77,3 +77,31 @@ test "an export with paces is as long as they make it, and each stretch passes a
         assert at.contains(225)
     }
 }
+
+test "the writer hears that the sound is over with its last sample, not after the last frame" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-sound-end")?.keep()
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        for i in 0..100u64 { tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64()) }
+        Mac.free(data)
+        assert tape.close()
+        let p = bloodcast.Project.blank()
+        p.tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+        let err: u64 = 0
+        let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/out.mp4"), constant(c"AVFileTypeMPEG4"), mut err) ?? fail fault("no writer", .None)
+        defer Mac.release(writer)
+        let mix = Mix.open(p, dir, writer, 1.0)?
+        assert Mac.writer_start(writer)
+        Mac.writer_open(writer, CMTime.ns(0))
+        for _ in 0..1_000u64 {
+            mix.feed(std.u64.MAX)?
+            if mix.done == mix.total { break }
+            let _ = Mac.usleep(1_000)
+        }
+        assert mix.done == mix.total && mix.ended
+        mix.finish(writer)?
+        finish(writer)?
+        mix.close()
+    }
+}
