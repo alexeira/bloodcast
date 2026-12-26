@@ -57,16 +57,16 @@ pub struct SpeechModel {
     pub recommended: bool
 }
 
-fn pretend_model(id: str, name: str, about: str, megabytes: u64, languages: u64, recommended: bool) -> SpeechModel {
-    SpeechModel { id: id.clone(), name: name.clone(), about: about.clone(), url: "", bytes: megabytes * 1000000, sha256: "", engine: "", languages, recommended }
+fn pretend_model(id: str, name: str, about: str, bytes: u64, engine: str, languages: u64, recommended: bool) -> SpeechModel {
+    SpeechModel { id: id.clone(), name: name.clone(), about: about.clone(), url: "", bytes, sha256: "", engine: engine.clone(), languages, recommended }
 }
 
+/// As `src/models.blood` lists them.
 pub fn speech_models() -> Vec<SpeechModel> {
     [
-        pretend_model("light", "Whisper Base", "quick, for clear speech", 82, 99, false)
-        pretend_model("good", "Parakeet v3", "the best for English and Spanish", 640, 25, true)
-        pretend_model("wide", "Whisper Large Turbo", "slower, knows the most languages", 874, 99, false)
-        pretend_model("english", "Whisper Small English", "English only, small and accurate", 190, 1, false)
+        pretend_model("whisper-base", "Whisper Base", "Small download, fine for a clear voice; more mistakes", 81768585, "whisper", 99, false)
+        pretend_model("parakeet-v3", "Parakeet v3", "Fast and accurate in English, Spanish and other European languages", 668757119, "parakeet", 25, true)
+        pretend_model("whisper-turbo", "Whisper Turbo", "For languages Parakeet does not know; slower", 574041195, "whisper", 100, false)
     ]
 }
 
@@ -75,9 +75,13 @@ pub enum ModelState { Absent, Fetching { got: u64 }, Checking, Ready, Failed { w
 
 struct PretendModel { id: str, state: ModelState, stuck: bool }
 
-pub struct Models { priv armed: bool = false, priv held: Vec<PretendModel> = [] }
+pub struct Models {
+    pub catalog: Vec<SpeechModel>
+    priv armed: bool
+    priv held: Vec<PretendModel>
+}
 
-pub fn Models.new() -> Models { Models {} }
+pub fn Models.new() -> Models needs { Native } { Models { catalog: speech_models(), armed: false, held: [] } }
 
 pub fn Models.state(m: Models, id: str) -> ModelState {
     if !m.armed { return .Failed { why: "this build has no speech models yet" } }
@@ -105,17 +109,16 @@ fn Models.put(mut m: Models, id: str, move state: ModelState, stuck: bool) {
     m.held.push(PretendModel { id: id.clone(), state, stuck })
 }
 
-pub fn Models.fetch(mut m: Models, id: str) { if m.armed { m.put(id, .Fetching { got: 0 }, false) } }
-pub fn Models.cancel(mut m: Models, id: str) { m.put(id, .Absent, false) }
-pub fn Models.remove(mut m: Models, id: str) { m.put(id, .Absent, false) }
+pub fn Models.fetch(mut m: Models, id: str) needs { Native } { if m.armed { m.put(id, .Fetching { got: 0 }, false) } }
+pub fn Models.cancel(mut m: Models, id: str) needs { Native } { m.put(id, .Absent, false) }
+pub fn Models.remove(mut m: Models, id: str) needs { Native } { m.put(id, .Absent, false) }
 pub fn Models.path(m: Models, id: str) -> Option<str> { if m.state(id) is .Ready { .Some("pretend/$id") } else { .None } }
 
-pub fn Models.turn(mut m: Models) {
-    let models = speech_models()
+pub fn Models.turn(mut m: Models) needs { Native } {
     for i in 0..m.held.len() {
         if m.held[i].stuck { continue }
         let size: u64 = 0
-        for s in models { if s.id == m.held[i].id { size = s.bytes } }
+        for s in m.catalog { if s.id == m.held[i].id { size = s.bytes } }
         match m.held[i].state {
             .Fetching { got } => m.held[i].state = if got + size / 120 >= size { .Checking } else { .Fetching { got: got + size / 120 } }
             .Checking => m.held[i].state = .Ready

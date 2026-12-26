@@ -102,6 +102,18 @@ pub fn State.caption_pane(s: State) -> CaptionPane {
 /// The style of the captions, or the one new ones would have.
 pub fn State.caption_style(s: State) -> CaptionStyle { if s.project.captions is .Some(c) { c.style.clone() } else { CaptionStyle {} } }
 
+pub fn State.ready_models(mut s: State) needs { Native } {
+    if s.models.is_empty() { s.models.push(Models.new()) }
+}
+
+/// The models that can be chosen.
+pub fn State.catalog(s: State) -> Vec<SpeechModel> { if s.models.is_empty() { [] } else { s.models[0].catalog.clone() } }
+
+pub fn State.model_state(s: State, id: str) -> ModelState { if s.models.is_empty() { .Absent } else { s.models[0].state(id) } }
+
+/// Whether the model can be told which language to hear.
+pub fn takes_language(model: SpeechModel) -> bool { model.engine != "parakeet" && model.languages > 1 }
+
 /// The row of the model to use: the one picked, else the one used last, else the one recommended.
 pub fn State.chosen_model(s: State, models: Vec<SpeechModel>) -> u64 {
     for id in [s.caps.chosen.clone(), s.settings.speech_model.clone()] {
@@ -186,7 +198,7 @@ pub fn State.go_to_phrase(mut s: State, i: u64) needs { Native } {
 }
 
 fn State.choose_model(mut s: State, i: u64) needs { std.sys.Fs } {
-    let models = speech_models()
+    let models = s.catalog()
     if i >= models.len() { return }
     s.caps.chosen = models[i].id.clone()
     s.settings.speech_model = models[i].id.clone()
@@ -195,12 +207,11 @@ fn State.choose_model(mut s: State, i: u64) needs { std.sys.Fs } {
 
 fn State.write_captions(mut s: State) needs { Native, std.sys.Fs } {
     if !s.caps.hearing.is_empty() || s.job is .Some(_) || !s.has_voice() { return }
-    let models = speech_models()
+    let models = s.catalog()
     if models.is_empty() { return }
     let model = models[s.chosen_model(models)].clone()
-    let .Some(path) = s.models.path(model.id) else { return }
-    // A model of one language has nothing to be told.
-    let language = if model.languages == 1 { "auto" } else { s.settings.speech_language.clone() }
+    let .Some(path) = s.models[0].path(model.id) else { return }
+    let language = if takes_language(model) { s.settings.speech_language.clone() } else { "auto" }
     s.caps.failed = ""
     s.caps.share = 0.0
     s.caps.asking = false
@@ -233,9 +244,9 @@ fn State.take_words(mut s: State, words: Vec<Word>) needs { std.sys.Fs } {
 
 /// Moves on with downloads and with the writing. Says whether the screen shows something new.
 pub fn State.watch_captions(mut s: State) -> bool needs { Native, std.sys.Fs } {
-    s.models.turn()
+    for m in mut s.models { m.turn() }
     if s.screen != .Edit || s.panel != 5 && s.caps.hearing.is_empty() { return false }
-    let states = [s.models.state(m.id) for m in speech_models()]
+    let states = [s.model_state(m.id) for m in s.catalog()]
     let changed = states != s.caps.states
     s.caps.states = move states
     if !s.caps.hearing.is_empty() {
@@ -465,16 +476,16 @@ pub fn State.on_captions(mut s: State, msg: CaptionMsg) needs { Native, std.sys.
         .Model(i) => s.choose_model(i)
         .Fetch(i) => {
             s.choose_model(i)
-            let models = speech_models()
-            if i < models.len() { s.models.fetch(models[i].id) }
+            let models = s.catalog()
+            if i < models.len() { s.models[0].fetch(models[i].id) }
         }
         .Unfetch(i) => {
-            let models = speech_models()
-            if i < models.len() { s.models.cancel(models[i].id) }
+            let models = s.catalog()
+            if i < models.len() { s.models[0].cancel(models[i].id) }
         }
         .Unload(i) => {
-            let models = speech_models()
-            if i < models.len() { s.models.remove(models[i].id) }
+            let models = s.catalog()
+            if i < models.len() { s.models[0].remove(models[i].id) }
         }
         .Languages => s.caps.languages = !s.caps.languages
         .Language(i) => if i < 12 {

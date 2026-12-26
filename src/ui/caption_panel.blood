@@ -14,14 +14,17 @@ fn prose(mut v: ui.View<Msg>, key: str, words: str, size: f32, color: u32, w: f3
 }
 
 fn size_words(bytes: u64) -> str {
-    if bytes < 1000000000 { return "${bytes / 1000000} MB" }
+    if bytes < 1000000000 { return "${(bytes + 500000) / 1000000} MB" }
     let tenths = bytes / 100000000
     "${tenths / 10}.${tenths % 10} GB"
 }
 
+/// What the licence of Parakeet's model asks to be said where it is offered.
+const PARAKEET_CREDIT: str = "Parakeet TDT 0.6B v3 by NVIDIA, CC BY 4.0"
+
 /// What can be done with the model, beside its name.
 fn model_action(s: State, i: u64, model: SpeechModel, mut v: ui.View<Msg>) {
-    match s.models.state(model.id) {
+    match s.model_state(model.id) {
         .Absent => link(mut v, "get", "download", 12.0, RED, .Captions(.Fetch(i)))
         .Fetching { .. } => link(mut v, "stop", "cancel", 12.0, RED, .Captions(.Unfetch(i)))
         .Checking => say_in(mut v, "check", "checking…", 11.0, SOFT)
@@ -34,7 +37,7 @@ fn model_action(s: State, i: u64, model: SpeechModel, mut v: ui.View<Msg>) {
 fn model_line(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f32) {
     let many = if model.languages == 1 { "1 lang." } else { "${model.languages} lang." }
     v.row("line", ui.Box { w: .Fixed(w), h: .Fixed(14.0), align: .Center }) { v =>
-        match s.models.state(model.id) {
+        match s.model_state(model.id) {
             .Fetching { got } => {
                 let share = if model.bytes > 0 { std.num.min<f64>(got.to_f64() / model.bytes.to_f64(), 1.0) } else { 0.0 }
                 bar(mut v, "bar", w - 92.0, 9.0, share.to_f32(), false)
@@ -63,8 +66,9 @@ fn model_card(s: State, i: u64, model: SpeechModel, chosen: bool, mut v: ui.View
             v.space()
             model_action(s, i, model, mut v)
         }
-        prose(mut v, "about", model.about, 11.0, SOFT, inner)
+        prose(mut v, "about", model.about, 10.0, SOFT, inner)
         model_line(s, model, mut v, inner)
+        if model.engine == "parakeet" { prose(mut v, "credit", PARAKEET_CREDIT, 9.0, DIM, inner) }
     }
 }
 
@@ -73,14 +77,14 @@ fn draw_caption_language(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f
     v.row("language", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0 }) { v =>
         say_in(mut v, "l", "language", 13.0, SOFT)
         v.space()
-        if model.languages == 1 {
-            say_in(mut v, "one", "the model's own", 12.0, DIM)
+        if !takes_language(model) {
+            say_in(mut v, "own", "the model hears which", 12.0, DIM)
         } else {
             say_in(mut v, "now", LANGUAGE_WORDS[now], 12.0, WHITE)
             link(mut v, "change", if s.caps.languages { "close" } else { "change" }, 12.0, RED, .Captions(.Languages))
         }
     }
-    if !s.caps.languages || model.languages == 1 { return }
+    if !s.caps.languages || !takes_language(model) { return }
     for row in 0..4u64 {
         v.row_at("languages", row, ui.Box { w: .Fixed(w), gap: 14.0 }) { v =>
             for k in row * 3..row * 3 + 3 { v.row_at("l", k, ui.Box { w: .Hug }) { v => choice(mut v, "c", LANGUAGE_WORDS[k], k, now, .Captions(.Language(k))) } }
@@ -89,7 +93,7 @@ fn draw_caption_language(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f
 }
 
 fn draw_caption_choosing(s: State, mut v: ui.View<Msg>, w: f32) {
-    let models = speech_models()
+    let models = s.catalog()
     let chosen = s.chosen_model(models)
     v.scroll("choose", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
         v.col("body", ui.Box { w: .Fixed(w), gap: 5.0 }) { v =>
@@ -102,7 +106,7 @@ fn draw_caption_choosing(s: State, mut v: ui.View<Msg>, w: f32) {
     if models.is_empty() { return }
     // Under the list, where no number of models can push them out of sight.
     draw_caption_language(s, models[chosen], mut v, w)
-    let ready = s.models.state(models[chosen].id) is .Ready && s.job is .None
+    let ready = s.model_state(models[chosen].id) is .Ready && s.job is .None
     v.row("go", ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { v =>
         stamp_button(mut v, "write", "WRITE CAPTIONS", 14.0, ready, .Captions(.Write))
         if s.has_captions() { link(mut v, "keep", "back", 13.0, SOFT, .Captions(.Keep)) }
