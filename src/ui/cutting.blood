@@ -1,0 +1,101 @@
+/// Splitting the video, selecting a piece of it, removing one and bringing it back.
+namespace bloodcast
+
+const KEEP_SOME: str = "half a second of video has to stay."
+const CUTS_FULL: str = "this video has all the cuts it can hold."
+const SPLITS_FULL: str = "this video has all the splits it can hold."
+
+/// The splits as the timeline shows them.
+pub fn State.splits(s: State) -> Vec<f64> {
+    splits_in_force(s.project.from, s.project.to, s.project.cuts, s.project.splits)
+}
+
+/// The piece that is selected. With nothing split nor cut there are none to select.
+pub fn State.selected_piece(s: State) -> Option<Piece> {
+    let .Some(t) = s.piece else { return .None }
+    let p = s.project
+    if p.cuts.is_empty() && s.splits().is_empty() { return .None }
+    for piece in pieces(p.from, p.to, p.cuts, p.splits) {
+        if t >= piece.start && t < piece.end { return .Some(piece) }
+    }
+    .None
+}
+
+/// Selects the piece that holds the moment `t`, if any does.
+pub fn State.select_piece(mut s: State, t: f64) {
+    s.piece = .Some(t)
+    let found = s.selected_piece()
+    // The middle of it stays in it when its edges move.
+    s.piece = if found is .Some(piece) { .Some((piece.start + piece.end) / 2.0) } else { .None }
+    if s.piece is .Some(_) { s.zoom = .None }
+    s.dirty = true
+}
+
+/// Takes down a notice about something that was refused.
+fn State.forgive(mut s: State) {
+    if s.notice == KEEP_SOME || s.notice == CUTS_FULL || s.notice == SPLITS_FULL { s.notice = "" }
+}
+
+/// Splits the video at the playhead.
+pub fn State.split(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.forgive()
+    let p = s.project
+    let .Some(at) = split_at(p.from, p.to, p.cuts, p.splits, s.head) else { return }
+    if s.project.splits.len() >= MAX_SPLITS {
+        s.notice = SPLITS_FULL
+        return
+    }
+    s.project.splits.push(at)
+    s.piece = .None
+    s.dirty = true
+    s.save()
+}
+
+/// Removes what is selected: a piece of the video, or else a zoom.
+pub fn State.remove_selected(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.forgive()
+    let .Some(piece) = s.selected_piece() else {
+        s.cut_zoom()
+        s.save()
+        return
+    }
+    match removal(s.project.from, s.project.to, s.project.cuts, piece, MAX_CUTS) {
+        .TooShort => s.notice = KEEP_SOME
+        .Full => s.notice = CUTS_FULL
+        .Made(cuts) => {
+            s.project.cuts = cuts.clone()
+            s.piece = .None
+            s.dirty = true
+            s.save()
+        }
+    }
+}
+
+/// Brings back the removed stretch `i`.
+pub fn State.restore_cut(mut s: State, i: u64) {
+    s.project.cuts = remove_cut(s.project.cuts, i)
+    s.dirty = true
+}
+
+/// The pointer on a removed stretch, or on one of its edges, at `x`.
+fn State.cut_grip(s: State, x: f32) -> Option<Grip> {
+    let p = s.project
+    for i in 0..p.cuts.len() {
+        let start = std.num.max<f64>(p.cuts[i].start, p.from)
+        let end = std.num.min<f64>(p.cuts[i].end, p.to)
+        if end <= start { continue }
+        let a = s.vein_x(start)
+        let b = s.vein_x(end)
+        // A short one still has a middle to click, its edges just outside it.
+        let half = std.num.max<f32>((b - a) / 2.0, 4.0)
+        let l = (a + b) / 2.0 - half
+        let r = (a + b) / 2.0 + half
+        let inside = clamp((half - 4.0).to_f64(), 0.0, 6.0).to_f32()
+        if x >= l - 5.0 && x < l + inside { return .Some(.CutStart(i)) }
+        if x > r - inside && x <= r + 5.0 { return .Some(.CutEnd(i)) }
+        if x >= l && x <= r { return .Some(.Gone(i)) }
+    }
+    .None
+}

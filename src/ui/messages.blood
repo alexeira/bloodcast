@@ -5,7 +5,15 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { Native, std.sys.Env, std.sys.Fs } {
     if s.framing.held && msg.turns_away() { s.release_picture() }
     if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
+    if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
     match msg {
+        .Split => s.split()
+        .Remove => s.remove_selected()
+        .Deselect => {}
+        .Screened => s.toggle_play()
+        .Undo => { s.forgive(); s.undo() }
+        .Redo => { s.forgive(); s.redo() }
+        .LetGo => s.save()
         .Tick => {}
         .Size(info) => { s.win = info; s.dirty = true }
         .Choose(kind) => {
@@ -86,5 +94,24 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             open_link("https://github.com/alexeira/bloodcast/releases/tag/v${r.version}")
         }
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
+    }
+    // A dial's drag lasts from its first turn until it is let go, or something else is done.
+    match msg {
+        .Turn { .. } => s.turning = true
+        .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) => {}
+        _ => s.turning = false
+    }
+    if !(msg is .Tick | .Size(_)) { s.note_edit(msg is .Arrow { .. }) }
+}
+
+/// Whether this is something done elsewhere than on the artery, which lets go of the selected piece.
+fn Msg.leaves_piece(m: Msg) -> bool {
+    match m {
+        .Picture { touch, .. } => touch is .Down
+        .Aim { touch, .. } => touch is .Down
+        .Deselect | .Screened | .Panel(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .AddZoom | .CutZoom => true
+        .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
+        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
+        _ => false
     }
 }

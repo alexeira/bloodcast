@@ -18,13 +18,20 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native }
     s.player = Player.open(dir, p.take, s.painter)
     s.poses = p.poses()
     s.camera_path = p.filmed_path(s.poses)
-    s.head = p.from
     s.project = move p
+    // A file may hold cuts the editor would not have made: from here on they are as the video has them.
+    s.project.cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
+    s.head = s.project.kept().pieces[0].from
     s.dir = move dir
     s.zoom = .None
+    s.piece = .None
+    s.press = .None
+    s.turning = false
+    s.grip = .None
+    s.begin_history()
     s.job_state = .None
     s.notice = ""
-    s.remark = ""
+    s.remark = if s.project.cuts.len() > MAX_CUTS || s.project.splits.len() > MAX_SPLITS { "the timeline cannot show all of its cuts and splits." } else { "" }
     s.panel = 0
     s.over = .None
     s.over_frame = .None
@@ -71,9 +78,25 @@ fn State.stage_size(s: State) -> (f32, f32) {
     (std.f32.floor(w.to_f32() * k), std.f32.floor(h.to_f32() * k))
 }
 
+/// The one place the preview is told that what the video leaves out has changed.
+fn State.recut(mut s: State) {
+    s.dirty = true
+}
+
+/// Where playing from the playhead begins: there, at the next kept moment when it is in a removed stretch,
+/// or back at the start when the video has nothing left to show.
+pub fn State.play_from(s: State) -> f64 {
+    let kept = s.project.kept()
+    let after = if gone_at(s.project.cuts, s.head) is .Some(i) { s.project.cuts[i].end } else { s.head }
+    if after >= kept.end() - 0.05 { kept.pieces[0].from } else { after }
+}
+
 fn State.toggle_play(mut s: State) needs { Native } {
     let start = !s.player.playing()
-    if start && s.head >= s.project.to - 0.05 { s.seek(s.project.from) }
+    if start {
+        let at = s.play_from()
+        if at != s.head { s.seek(at) }
+    }
     s.play(start)
 }
 

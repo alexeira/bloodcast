@@ -1,0 +1,88 @@
+/// Undo and redo. One mechanism sees every change of the project: whatever changed it, the difference from
+/// the last step is the next one. It lasts while the recording is open.
+namespace bloodcast
+
+/// The most steps that can be undone.
+const MOST_STEPS: u64 = 100
+/// Presses of an arrow closer together than this move the camera in one step.
+const ONE_HOLD: f64 = 0.5
+
+pub struct History {
+    /// The project as of the last step, as `State.snapshot` writes it.
+    priv seen: str = ""
+    priv done: Vec<str> = []
+    priv undone: Vec<str> = []
+    /// When the arrows made the last step, while nothing else has made one since.
+    priv arrowed_at: Option<f64> = .None
+}
+
+/// Everything the editor can change: the project without its take, which is the recording itself.
+/// A field added to `Project` is in here without being named.
+pub fn State.snapshot(mut s: State) -> str {
+    let take = Project.blank().take
+    std.mem.swap(mut s.project.take, mut take)
+    let text = std.json.encode(s.project)
+    std.mem.swap(mut s.project.take, mut take)
+    text
+}
+
+/// Forgets every step: what is open now is the first.
+pub fn State.begin_history(mut s: State) {
+    s.history = History { seen: s.snapshot() }
+}
+
+/// Whether a gesture is under way, so that what it has changed so far is not a step yet.
+fn State.holding(s: State) -> bool {
+    !(s.grip is .None) || !(s.hold is .None) || s.framing.hand is .Some(_) || s.turning
+}
+
+/// Makes a step of what changed since the last one. `arrow` says that a press of an arrow did it.
+pub fn State.note_edit(mut s: State, arrow: bool = false) {
+    if s.screen != .Edit || s.holding() { return }
+    let now = s.snapshot()
+    if now == s.history.seen { return }
+    let joins = arrow && (if s.history.arrowed_at is .Some(at) { s.time - at < ONE_HOLD } else { false })
+    if !joins {
+        s.history.done.push(s.history.seen.clone())
+        if s.history.done.len() > MOST_STEPS { let _ = try s.history.done.remove(0) }
+    }
+    s.history.seen = now
+    s.history.undone.clear()
+    s.history.arrowed_at = if arrow { .Some(s.time) } else { .None }
+    s.recut()
+}
+
+pub fn State.undo(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) || s.holding() { return }
+    let before = s.history.done.pop() ?? return
+    s.history.undone.push(s.history.seen.clone())
+    s.take_step(move before)
+}
+
+pub fn State.redo(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) || s.holding() { return }
+    let after = s.history.undone.pop() ?? return
+    s.history.done.push(s.history.seen.clone())
+    s.take_step(move after)
+}
+
+/// Puts the project back as `step` has it, and everything that follows from it.
+fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
+    let next = try { std.json.decode<Project>(step)? } catch { std.json.Bad { .. } => return }
+    let picked: Option<Zoom> = if s.zoom is .Some(i) && i < s.project.zooms.len() { .Some(s.project.zooms[i]) } else { .None }
+    let count = s.project.zooms.len()
+    std.mem.swap(mut next.take, mut s.project.take)
+    s.project = move next
+    // Zooms never pass each other: with as many as before, the selected one is where it was in the list.
+    if s.project.zooms.len() != count {
+        s.zoom = .None
+        if picked is .Some(z) { s.zoom = s.project.zooms.find_index { other => other.start == z.start && other.end == z.end } }
+    }
+    s.history.seen = move step
+    s.history.arrowed_at = .None
+    s.over = .None
+    s.over_frame = .None
+    s.rebake()
+    s.save()
+    s.recut()
+}

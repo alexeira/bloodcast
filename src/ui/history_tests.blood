@@ -1,0 +1,212 @@
+namespace bloodcast
+
+/// The kinds of edit the editor makes.
+const KINDS: u64 = 24
+
+fn point(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Picture { touch, x, y })
+}
+
+fn turn_dial(mut s: State, knob: Knob, shares: Vec<f32>) needs { Native, std.sys.Env, std.sys.Fs } {
+    for share in shares { send(mut s, .Turn { knob, share }) }
+    send(mut s, .LetGo)
+}
+
+fn pick_zoom(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.project.zooms.is_empty() { click_vein(mut s, 16.0, LANE) }
+    let z = s.project.zooms[0]
+    click_vein(mut s, (z.start + z.end) / 2.0, LANE)
+}
+
+/// Makes one edit of `kind` as a person would, at or by `amount` (`0..1`).
+fn edit_as_a_person(mut s: State, kind: u64, amount: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    let share = amount.to_f32()
+    match kind {
+        0 => split_there(mut s, 0.5 + amount * 19.0)
+        1 => {
+            split_there(mut s, 0.5 + amount * 12.0)
+            click_vein(mut s, 1.0 + amount * 12.0)
+            send(mut s, .Remove)
+        }
+        2 => if !s.project.cuts.is_empty() { click_vein(mut s, (s.project.cuts[0].start + s.project.cuts[0].end) / 2.0) }
+        3 => if !s.project.cuts.is_empty() { drag_vein(mut s, s.project.cuts[0].end, s.project.cuts[0].end + amount * 3.0 - 1.5) }
+        4 => drag_vein(mut s, s.project.from, amount * 6.0)
+        5 => drag_vein(mut s, s.project.to, 14.0 + amount * 6.0)
+        6 => click_vein(mut s, amount * 20.0, LANE)
+        7 => {
+            pick_zoom(mut s)
+            let z = s.project.zooms[0]
+            drag_vein(mut s, (z.start + z.end) / 2.0, amount * 20.0, LANE)
+        }
+        8 => {
+            pick_zoom(mut s)
+            send(mut s, .Manual(!s.project.zooms[0].manual))
+        }
+        9 => {
+            pick_zoom(mut s)
+            if !s.project.zooms[0].manual { send(mut s, .Manual(true)) }
+            send(mut s, .Aim { touch: .Down, x: amount, y: 1.0 - amount })
+            send(mut s, .Aim { touch: .Move, x: 1.0 - amount, y: amount })
+            send(mut s, .Aim { touch: .Up, x: 1.0 - amount, y: amount })
+        }
+        10 => {
+            pick_zoom(mut s)
+            turn_dial(mut s, .Depth, [share / 2.0, share])
+        }
+        11 => {
+            pick_zoom(mut s)
+            send(mut s, .Remove)
+        }
+        12 => send(mut s, .Backdrop((amount * 5.0).to_u64()))
+        13 => send(mut s, .Canvas(if s.project.look.shape == .Tall { .Square } else { .Tall }))
+        14 => send(mut s, .Splash)
+        15 => turn_dial(mut s, .Padding, [0.5, share])
+        16 => turn_dial(mut s, .CameraSize, [0.5, share])
+        17 => send(mut s, .Shown(!s.project.look.camera.on))
+        18 => send(mut s, .Mirror(!s.project.look.camera.mirror))
+        19 => send(mut s, .Near(if s.project.look.camera.near == .Fade { .Stay } else { .Fade }))
+        20 => {
+            send(mut s, .Shown(true))
+            let (w, h) = view_size(s)
+            let (cx, cy) = shown_middle(s)
+            point(mut s, .Down, cx / w, cy / h)
+            point(mut s, .Move, amount, 1.0 - amount)
+            point(mut s, .Up, amount, 1.0 - amount)
+        }
+        21 => {
+            s.framing.held = true
+            send(mut s, .Arrow { dx: if amount < 0.5 { -1 } else { 1 }, dy: -1, big: true })
+        }
+        // No control changes the tracks yet: what would is seen all the same.
+        22 => { s.project.tracks[0].enabled = !s.project.tracks[0].enabled; s.note_edit() }
+        _ => { s.project.tracks[0].gain = amount * 2.0; s.note_edit() }
+    }
+}
+
+test "each kind of edit is undone and done again, saved, with the motion that goes with it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        for kind in 0..KINDS {
+            let s = cutting_cast()?
+            // Something for the edits of cuts to work on.
+            s.project.cuts = [Cut { start: 6.0, end: 8.0 }]
+            s.begin_history()
+            let before = s.snapshot()
+            edit_as_a_person(mut s, kind, 0.3)
+            let after = s.snapshot()
+            assert after != before
+            while !s.history.done.is_empty() { send(mut s, .Undo) }
+            assert s.snapshot() == before && s.poses == s.project.poses()
+            let filmed = s.project.filmed_path(s.poses)
+            for t in [1.0f64, 7.0, 15.0] { assert s.project.inset(s.camera_path, t, 1920.0, 1080.0) == s.project.inset(filmed, t, 1920.0, 1080.0) }
+            assert Project.load(CUTTING_DIR)?.zooms == s.project.zooms && Project.load(CUTTING_DIR)?.cuts == s.project.cuts
+            while !s.history.undone.is_empty() { send(mut s, .Redo) }
+            assert s.snapshot() == after && Project.load(CUTTING_DIR)?.look == s.project.look
+            assert s.project.take.duration == 20.0
+        }
+    } } }
+}
+
+test "a whole drag is one step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        drag_vein(mut s, 3.0, 7.0, LANE)
+        assert s.history.done.len() == 1
+        drag_vein(mut s, 0.0, 5.0)
+        assert s.history.done.len() == 2
+        for share in [0.1f32, 0.4, 0.9, 0.2, 0.7] { send(mut s, .Turn { knob: .Padding, share }) }
+        assert s.history.done.len() == 2
+        send(mut s, .LetGo)
+        assert s.history.done.len() == 3
+        send(mut s, .Undo)
+        assert s.project.look.padding == Look {}.padding && about(s.project.from, 5.0)
+        send(mut s, .Undo)
+        assert s.project.from == 0.0
+        send(mut s, .Undo)
+        assert s.project.zooms[0] == Zoom { start: 2.0, end: 4.0, scale: 2.0 }
+        // Holding an arrow is one move.
+        s.framing.held = true
+        for _ in 0..5u64 { send(mut s, .Arrow { dx: -1, dy: 0, big: true }) }
+        assert s.history.done.len() == 1
+        s.time = 3.0
+        send(mut s, .Arrow { dx: -1, dy: 0, big: true })
+        assert s.history.done.len() == 2
+    } } }
+}
+
+test "a step that changes nothing is not kept, and a new edit forgets what was undone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 7.0)
+        click_vein(mut s, 3.0, LANE)
+        send(mut s, .Backdrop(0))
+        drag_vein(mut s, 3.0, 3.0, LANE)
+        assert s.history.done.is_empty()
+        send(mut s, .Backdrop(2))
+        send(mut s, .Undo)
+        assert s.project.look.background == 0 && s.history.undone.len() == 1
+        send(mut s, .Backdrop(3))
+        send(mut s, .Redo)
+        assert s.project.look.background == 3 && s.history.undone.is_empty()
+    } } }
+}
+
+test "about a hundred steps are kept, for the recording that is open" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        for i in 0..130u64 { send(mut s, .Backdrop(1 + i % 2)) }
+        assert s.history.done.len() == MOST_STEPS
+        s.begin_history()
+        send(mut s, .Undo)
+        assert s.project.look.background == 2 && s.history.done.is_empty()
+    } } }
+}
+
+test "the selection stays on what it was, or lets go of what is gone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 3.0, LANE)
+        send(mut s, .Remove)
+        click_vein(mut s, 11.0, LANE)
+        assert s.zoom == .Some(0)
+        send(mut s, .Undo)
+        assert s.project.zooms.len() == 2 && s.zoom == .Some(1)
+        click_vein(mut s, 17.0, LANE)
+        assert s.zoom == .Some(2)
+        send(mut s, .Undo)
+        assert s.project.zooms.len() == 2 && s.zoom is .None
+        split_there(mut s, 6.0)
+        click_vein(mut s, 8.0)
+        assert s.selected_piece() is .Some(_)
+        send(mut s, .Undo)
+        assert s.project.splits.is_empty() && s.selected_piece() is .None
+    } } }
+}
+
+/// A number below `below`, the next of the sequence `from` holds.
+fn draw_number(mut from: u64, below: u64) -> u64 {
+    from = from.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (from >> 33) % below
+}
+
+test "any edits undone give back the first project, and done again the last" (seed: u64) {
+    let random = seed + 1
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        let first = s.snapshot()
+        for _ in 0..8 + draw_number(mut random, 25) {
+            s.time += draw_number(mut random, 3).to_f64() * 0.4
+            edit_as_a_person(mut s, draw_number(mut random, KINDS), draw_number(mut random, 101).to_f64() / 100.0)
+            if draw_number(mut random, 6) == 0 { send(mut s, .Undo) }
+            assert s.project.kept().length() >= LEAST_KEPT - 0.000001
+        }
+        let last = s.snapshot()
+        let steps: u64 = 0
+        while !s.history.done.is_empty() {
+            send(mut s, .Undo)
+            steps += 1
+        }
+        assert s.snapshot() == first
+        for _ in 0..steps { send(mut s, .Redo) }
+        assert s.snapshot() == last
+    } } }
+}
