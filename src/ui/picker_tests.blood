@@ -1,0 +1,170 @@
+namespace bloodcast
+
+test "every channel edge round-trips between RGB and HSV" {
+    let edges: [u32; 6] = [0, 1, 127, 128, 254, 255]
+    for r in edges {
+        for g in edges {
+            for b in edges {
+                let color = (r << 16) | (g << 8) | b
+                let (h, s, v) = rgb_hsv(color)
+                assert hsv_rgb(h, s, v) == color
+            }
+        }
+    }
+    for grey in 0..256u64 {
+        let color = grey.to_u32() * 0x010101
+        let (h, s, v) = rgb_hsv(color)
+        assert s == 0.0 && hsv_rgb(h, s, v) == color
+    }
+    assert hsv_rgb(0.0, 1.0, 1.0) == 0xFF0000
+    assert hsv_rgb(1.0 / 6.0, 1.0, 1.0) == 0xFFFF00
+    assert hsv_rgb(1.0 / 3.0, 1.0, 1.0) == 0x00FF00
+    assert hsv_rgb(0.5, 1.0, 1.0) == 0x00FFFF
+    assert hsv_rgb(2.0 / 3.0, 1.0, 1.0) == 0x0000FF
+    assert hsv_rgb(5.0 / 6.0, 1.0, 1.0) == 0xFF00FF
+}
+
+test "the picker keeps hue through grey, white and black and saturation through black" {
+    let grey = ColourPicker.new(.Ground, 0.0, 0.0, 20.0, 20.0, 0x808080)
+    assert grey.s == 0.0 && std.f64.abs(grey.v - 128.0 / 255.0) < 0.000001
+    let hued = grey.at_hue(0.58)
+    assert std.f64.abs(hued.h - 0.58) < 0.000001 && hued.s == 0.0 && hued.rgb() == 0x808080
+    let vivid = hued.at_square(1.0, 0.0)
+    assert vivid.rgb() == hsv_rgb(0.58, 1.0, 1.0)
+    let black = vivid.at_square(1.0, 1.0)
+    assert black.rgb() == 0x000000 && std.f64.abs(black.h - 0.58) < 0.000001 && black.s == 1.0
+    assert black.at_square(1.0, 0.0).rgb() == vivid.rgb()
+
+    let white = ColourPicker.new(.Ink, 0.0, 0.0, 20.0, 20.0, 0xFFFFFF)
+    let tinted = white.at_hue(0.33).at_square(1.0, 0.0)
+    assert std.f64.abs(tinted.h - 0.33) < 0.000001 && tinted.rgb() == hsv_rgb(0.33, 1.0, 1.0)
+
+    let opened = ColourPicker.new(.Ink, 0.0, 0.0, 20.0, 20.0, 0)
+    let lit = opened.at_hue(0.7).at_square(0.5, 0.0)
+    assert std.f64.abs(lit.h - 0.7) < 0.000001 && lit.s == 0.5 && lit.v == 1.0 && lit.rgb() == hsv_rgb(0.7, 0.5, 1.0)
+}
+
+fn picker_cast() -> State needs { Native, std.sys.Host, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/picker.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/picker.cast".clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.project.look.background = 0
+    s.project.look.colours = true
+    s.project.look.ground = 0x123456
+    s.save()
+    s.begin_history()
+    s
+}
+
+fn send_picker(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+test "opening and closing the picker touches neither the colour nor history nor disk" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = picker_cast()?
+        let before = std.sys.Fs.read_text("/picker.cast/cast.json")?
+        let snap = s.snapshot()
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        assert s.picker is .Some(_) && s.project.look.ground == 0x123456
+        send_picker(mut s, .ColourClose)
+        assert s.picker is .None && s.project.look.ground == 0x123456 && s.snapshot() == snap
+        assert s.history.done.len() == 0 && std.sys.Fs.read_text("/picker.cast/cast.json")? == before
+    } } }
+}
+
+test "one pointer drag is one undo step and nothing is saved while it moves" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = picker_cast()?
+        let before = std.sys.Fs.read_text("/picker.cast/cast.json")?
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Down, x: 0.6, y: 0.3 })
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Move, x: 0.75, y: 0.25 })
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Move, x: 0.9, y: 0.1 })
+        assert s.project.look.ground != 0x123456 && s.history.done.len() == 0
+        assert std.sys.Fs.read_text("/picker.cast/cast.json")? == before
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Up, x: 0.9, y: 0.1 })
+        let color = s.project.look.ground
+        assert color != 0x123456 && s.history.done.len() == 1 && s.picker is .Some(_)
+        assert Project.load("/picker.cast")?.look.ground == color
+        assert std.sys.Fs.read_text("/picker.cast/cast.json")? != before
+        send_picker(mut s, .Undo)
+        assert s.project.look.ground == 0x123456 && s.history.done.len() == 0 && s.history.undone.len() == 1
+        assert s.picker is .None
+        send_picker(mut s, .Redo)
+        assert s.project.look.ground == color && s.history.done.len() == 1
+    } } }
+}
+
+test "the picker stays whole inside the window at both sizes, whatever it is anchored to" {
+    for size in 0..2u64 {
+        let (win_w, win_h): (f32, f32) = if size == 0 { (1240.0, 800.0) } else { (1080.0, 700.0) }
+        for ay in [0.0f32, 45.0, 180.0, 333.0, 340.0, 341.0, 500.0, 680.0, 700.0] {
+            for ax in [0.0f32, 300.0, 700.0, 1000.0, 1080.0] {
+                let (x, y) = picker_place(ax, ay, 20.0, 20.0, win_w, win_h)
+                assert x >= 8.0 && y >= 8.0 && x + PICKER_W <= win_w - 8.0 && y + PICKER_H <= win_h - 8.0
+            }
+        }
+    }
+}
+
+test "a valid hex typed while the picker is open moves it, and an invalid one leaves it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = picker_cast()?
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        send_picker(mut s, .FieldFocus(.Ground))
+        send_picker(mut s, .Typed { field: .Ground, text: "#00FF00" })
+        assert s.project.look.ground == 0x00FF00
+        let .Some(p) = s.picker else { fail Fault { why: "picker closed" } }
+        assert std.f64.abs(p.h - 1.0 / 3.0) < 0.000001 && p.s == 1.0 && p.v == 1.0
+        send_picker(mut s, .Typed { field: .Ground, text: "zz" })
+        assert s.project.look.ground == 0x00FF00
+        let .Some(q) = s.picker else { fail Fault { why: "picker closed" } }
+        assert q.h == p.h && q.s == p.s && q.v == p.v
+    } } }
+}
+
+test "a section change, another colour or opening a project closes the picker" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = picker_cast()?
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        send_picker(mut s, .Section(.Zoom))
+        assert s.section is .Zoom && s.picker is .None
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        send_picker(mut s, .ColourOpen { field: .Ink, x: 1000.0, y: 350.0, w: 20.0, h: 20.0 })
+        assert s.picker is .Some(p) && p.field is .Ink
+        send_picker(mut s, .TextPage(.Captions))
+        assert s.picker is .None && s.section is .Text && s.text_page is .Captions
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        std.sys.Fs.make_dir_all("/other.cast")?
+        s.edit(Project.blank(), "/other.cast")
+        assert s.picker is .None
+    } } }
+}
+
+test "the picker materialises a pattern's own colours and leaves an image backdrop alone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = picker_cast()?
+        s.project.look.background = 2
+        s.project.look.colours = false
+        s.begin_history()
+        let own = s.project.look.ground_here()
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        let .Some(p) = s.picker else { fail Fault { why: "picker did not open" } }
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Down, x: 0.5, y: 0.0 })
+        send_picker(mut s, .ColourDrag { part: .Square, touch: .Up, x: 0.5, y: 0.0 })
+        assert s.project.look.colours && s.project.look.ground != own
+        send_picker(mut s, .Undo)
+        assert !s.project.look.colours && s.project.look.background == 2 && s.project.look.ground_here() == own
+        s.project.look.background = 7
+        let before = s.project.look.ground
+        s.picker = .None
+        send_picker(mut s, .ColourOpen { field: .Ground, x: 1000.0, y: 300.0, w: 20.0, h: 20.0 })
+        assert s.picker is .None && s.project.look.ground == before
+    } } }
+}
