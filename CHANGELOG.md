@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0-alpha
+
+- Backdrops of your own: pick an image for the backdrop, copied into the recording's folder so moving the original
+  changes nothing. It fills the canvas without stretching, stays upright from its EXIF orientation, and is fitted to
+  the canvas on every shape. Choose ground and ink colours for the patterns, or a plain solid, and original colours
+  brings the pattern's own back. Images and colours undo with everything else.
+- Five click splashes: the ring with beads as before, a ripple, a soft pulse, a burst of streaks or a splatter whose
+  drops drip. OFF and the kinds sit together in the ZOOM panel.
+- One amount for all zooms: new zooms take it, turning it sets every zoom, and a selected zoom still has its own amount.
+- Old recordings open unchanged, with their own zooms and backdrops.
+
 ## 0.5.0-alpha
 
 - Captions from your voice, with the word being said in blood red. You choose the speech model from three, it is

@@ -15,7 +15,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 ## What it does
 
 - **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
-- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
+- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand
+  instead, and one amount sets every zoom or just the selected one.
 - **Records you too.** Your camera, a microphone and the sound of the computer, each in a file of its own, so all of it can
   still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Cuts and writes.** Take out any part with two clicks and bring it back with one, put titles over the video, and undo
@@ -23,7 +24,10 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 - **Captions from your voice**, with the word being said in red. You choose the speech model, and it runs on your
   computer.
 - **Speeds up the slow parts.** Any piece from 0.25× to 16×, and a voice keeps its pitch.
-- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
+- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click: a ring with beads,
+  a ripple, a soft pulse, streaks or a splatter, or none.
+- **Backdrops of your own.** Choose a pattern, a plain solid, ground and ink colours for any pattern, or an image that
+  fills the canvas without stretching. An image is copied into the recording's folder and stays with it.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
@@ -112,6 +116,9 @@ On Windows, Ctrl takes the place of Cmd.
 | Add a zoom | click the empty lane under the artery, or Z at the playhead |
 | Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
+| Set the zoom amount | select a zoom for its own amount, or turn "amount (all zooms)" to set every zoom and new ones |
+| Change the backdrop | BACKDROP: choose a pattern, a solid, or an image; ground and ink colour the patterns, and original colours brings them back |
+| Choose the click splash | ZOOM: OFF, RING, RIPPLE, PULSE, STREAKS or SPLATTER |
 | Trim | drag either end of the artery |
 | Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
 | Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
