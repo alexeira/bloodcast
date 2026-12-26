@@ -20,6 +20,7 @@
   height. LOCK keeps the width and height in step, reset clears it and DONE keeps it. The pointer and its click splashes
   outside the crop hide; zooms stay and aim at the nearest visible edge; and the recording's own shape follows the crop,
   while Wide, Square and Tall stay as they are.
+- The settings say which version this is, and a press on it looks for a newer one.
 
 ## 0.5.1-alpha
 
