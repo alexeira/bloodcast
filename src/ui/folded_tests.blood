@@ -1,0 +1,41 @@
+namespace bloodcast
+
+test "with nothing cut every moment stays exactly where it is" (seed: u64, mut random: std.Tape) {
+    let t = random.pick(100000).to_f64() / 997.0
+    assert folded_place([], t) == t && folded_recorded([], 200.0, t) == t && folded_recorded_end([], t) == t
+    assert folded_length([], t) == t
+}
+
+test "a join is the moment after it for a start and the moment before it for an end" {
+    let cuts: Vec<Cut> = [Cut { start: 5.0, end: 8.0 }]
+    assert folded_length(cuts, 20.0) == 17.0
+    assert folded_place(cuts, 5.0) == 5.0 && folded_place(cuts, 6.5) == 5.0 && folded_place(cuts, 8.0) == 5.0 && folded_place(cuts, 9.0) == 6.0
+    assert folded_recorded(cuts, 20.0, 5.0) == 8.0 && folded_recorded_end(cuts, 5.0) == 5.0
+    // Nothing is after a cut that reaches the end.
+    assert folded_recorded([Cut { start: 15.0, end: 20.0 }], 20.0, 15.0) == 15.0
+}
+
+test "folded and recorded undo each other on what is kept, and keep its order" (seed: u64, mut random: std.Tape) {
+    let long = 30.0
+    let asked: Vec<Cut> = []
+    for _ in 0..random.pick(8) {
+        let start = random.pick(1800).to_f64() / 60.0
+        asked.push(Cut { start, end: start + random.pick(240).to_f64() / 60.0 })
+    }
+    let cuts = cuts_in_force(0.0, long, asked)
+    let length = folded_length(cuts, long)
+    let t = random.pick(3000).to_f64() / 100.0
+    let u = random.pick(3000).to_f64() / 100.0
+    if gone_at(cuts, t) is .None {
+        let x = folded_place(cuts, t)
+        assert x >= -SAME_PLACE && x <= length + SAME_PLACE
+        let back = folded_recorded(cuts, long, x)
+        let before = folded_recorded_end(cuts, x)
+        assert std.f64.abs(back - t) < 0.00001 || std.f64.abs(before - t) < 0.00001
+        if gone_at(cuts, u) is .None && t < u { assert folded_place(cuts, t) < folded_place(cuts, u) + SAME_PLACE }
+    }
+    let x = length * u / long
+    assert std.f64.abs(folded_place(cuts, folded_recorded(cuts, long, x)) - x) < 0.00001
+    assert std.f64.abs(folded_place(cuts, folded_recorded_end(cuts, x)) - x) < 0.00001
+    assert folded_place(cuts, t) <= folded_place(cuts, std.num.max<f64>(t, u)) + SAME_PLACE
+}
