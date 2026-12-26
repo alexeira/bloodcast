@@ -10,8 +10,9 @@
   at once. They sit as live tiles in the Pointer panel with OFF; the tile for the chosen kind plays while the panel is
   open, and the swatch above them opens the colour picker for the splash alone, apart from the backdrop's ink. A whole
   drag of the picker undoes in one step. The pointer presses in a little faster and its motion trail follows the
-  shutter of motion blur, still with no trail at 0%. Old recordings keep their chosen kind and OFF, pointer settings
-  and backdrops, and every click draws the new look.
+  shutter of motion blur, still with no trail at 0%. Ripple bends the picture under its outgoing crest while the
+  centre stays calm, and Pulse adds a soft lens. Each drop keeps a small, soft shadow just under it. Old recordings
+  keep their chosen kind and OFF, pointer settings and backdrops, and every click draws the new look.
 - One amount for all zooms: new zooms take it, turning it sets every zoom, and a selected zoom still has its own amount.
 - The right-hand panels live on a rail: Backdrop, Zoom, Pointer, Camera and Text. Selecting a zoom, a text, a caption,
   the camera picture or the recorded pointer opens the section it belongs to. Render settings open from a button at
