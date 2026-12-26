@@ -169,6 +169,7 @@ test "the camera's feel is kept with a recording, and one saved before it has to
     let old = std.json.decode<Look>("{\"background\":0,\"shape\":\"Wide\",\"padding\":0.07,\"radius\":0.016,\"shadow\":0.8,\"cursor\":1.7,\"blur\":1.0,\"splash\":true}")?
     assert old.camera_speed == 1.0 && old.pointer_smoothing == 1.0 && !old.soft_start
     assert old.image == 0 && !old.colours && old.ground == 0x0a0a0a && old.ink == 0xdc1f3a && old.splash_kind is .Ring
+    assert old.splash_colour == 0xdc1f3a
 }
 
 test "an old zoom with its own scale keeps it until the general amount is turned" {
@@ -265,4 +266,97 @@ test "a crop maps the pointer and clicks to the shown part and clamps a zoom aim
     let whole = p.poses()
     let restored = pose_at(whole, 8.9)
     assert restored.focus_x > 0.05 && restored.focus_y > 0.05
+}
+
+
+fn splash_cast() -> Project {
+    let p = Project.blank()
+    p.take.w = 1000
+    p.take.h = 1000
+    p.take.scale = 1.0
+    p.take.duration = 6.0
+    p.to = 6.0
+    p.look.shape = .Square
+    p.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }, Sample { t: 6.0, x: 0.5, y: 0.5 }]
+    p.take.cursors = [Cursor { w: 20.0, h: 30.0, hot_x: 2.0, hot_y: 3.0 }]
+    p.take.looks = [CursorChange { t: 0.0, cursor: 0 }]
+    p
+}
+
+test "the four newest live clicks are drawn, the frame is the same whenever asked, and they end with their kind" {
+    let p = splash_cast()
+    p.look.splash_kind = .Ripple
+    p.take.clicks = [
+        Sample { t: 1.0, x: 0.5, y: 0.5 }, Sample { t: 1.1, x: 0.5, y: 0.5 }, Sample { t: 1.2, x: 0.5, y: 0.5 },
+        Sample { t: 1.3, x: 0.5, y: 0.5 }, Sample { t: 1.4, x: 0.5, y: 0.5 },
+    ]
+    let poses = p.poses()
+    let (u, _) = p.frame(poses, 1.45, 1.0 / 60.0, 1000.0, 1000.0)
+    assert u.splash_col[3] == 4.0
+    assert std.f32.abs(u.splash_col[0] - 0.8627) < 0.001 && std.f32.abs(u.splash_col[1] - 0.1216) < 0.001
+    assert std.f32.abs(u.clicks[0][2] - 0.35) < 0.001 && std.f32.abs(u.clicks[3][2] - 0.05) < 0.001
+    assert u.clicks[0][3] == 1.0 && u.clicks[3][3] == 1.0
+    let (again, _) = p.frame(poses, 1.45, 1.0 / 60.0, 1000.0, 1000.0)
+    assert again.clicks == u.clicks && again.splash_col == u.splash_col && again.trail_meta == u.trail_meta
+    let (gone, _) = p.frame(poses, 2.50, 1.0 / 60.0, 1000.0, 1000.0)
+    assert gone.splash_col[3] == 0.0
+    p.look.splash = false
+    let (off, _) = p.frame(poses, 1.45, 1.0 / 60.0, 1000.0, 1000.0)
+    assert off.splash_col[3] == 0.0
+}
+
+test "a click outside the crop or inside a removed cut never splashes, and a shown click follows the card" {
+    let p = splash_cast()
+    p.look.splash_kind = .Pulse
+    p.crop = .Some(Crop { x: 0.2, y: 0.2, w: 0.6, h: 0.6 })
+    p.cuts = [Cut { start: 1.9, end: 2.1 }]
+    p.take.clicks = [
+        Sample { t: 1.0, x: 0.1, y: 0.1 }, Sample { t: 2.0, x: 0.5, y: 0.5 }, Sample { t: 3.0, x: 0.5, y: 0.5 },
+    ]
+    let poses = p.poses()
+    let (cut, _) = p.frame(poses, 2.2, 0.0, 1000.0, 1000.0)
+    assert cut.splash_col[3] == 0.0
+    let (u, _) = p.frame(poses, 3.1, 0.0, 1000.0, 1000.0)
+    assert u.splash_col[3] == 1.0
+    let stage = p.stage(1000.0, 1000.0)
+    let (cx, cy, cw, ch) = stage.card(pose_at(poses, 3.1))
+    assert std.f32.abs(u.clicks[0][0] - (cx + cw * 0.5).to_f32()) < 0.01
+    assert std.f32.abs(u.clicks[0][1] - (cy + ch * 0.5).to_f32()) < 0.01
+}
+
+test "the pointer trail follows the shutter, is empty at blur 0 and when the pointer is still" {
+    let p = splash_cast()
+    p.look.splash = false
+    p.take.samples = [Sample { t: i.to_f64() / 120.0, x: 0.1 + 0.8 * i.to_f64() / 60.0, y: 0.5 } for i in 0..61u64]
+    let poses = p.poses()
+    let (u, _) = p.frame(poses, 0.25, 1.0 / 60.0, 1000.0, 1000.0)
+    let n = u.trail_meta[0].to_u64()
+    assert n >= 2 && n <= 16
+    assert std.f32.abs(u.trail[0][2] - 0.08) < 0.001 && std.f32.abs(u.trail[n - 1][2] - 0.40) < 0.001
+    assert u.trail[0][3] == 1.0 && u.trail_meta[2] == 1.0
+    let (no_blur, _) = p.frame(poses, 0.25, 0.0, 1000.0, 1000.0)
+    assert no_blur.trail_meta[0] == 0.0
+    p.look.blur = 0.0
+    let (zero, _) = p.frame(poses, 0.25, 1.0 / 60.0, 1000.0, 1000.0)
+    assert zero.trail_meta[0] == 0.0
+    p.look.blur = 1.0
+    let (still, _) = p.frame(poses, 1.0, 1.0 / 60.0, 1000.0, 1000.0)
+    assert still.trail_meta[0] == 0.0
+}
+
+test "the frame is 528 bytes and a selector tile carries one splash, its own colour and the pointer" {
+    assert std.mem.size_of<Uniforms>() == 528
+    let look = Look {}
+    assert look.splash_colour == 0xdc1f3a
+    let c = Cursor { w: 28.0, h: 40.0, hot_x: 5.0, hot_y: 5.0 }
+    let u = tile_uniforms(look, .Some(c), 152.0, 96.0, .Some(.Ring), 0.44)
+    assert u.trail_meta[1] == 1.0 && u.splash_col[3] == 1.0 && u.clicks[0][3] == 0.0
+    assert std.f32.abs(u.clicks[0][0] - 76.0) < 0.01 && std.f32.abs(u.clicks[0][1] - 48.0) < 0.01
+    assert std.f32.abs(u.clicks[0][2] - 0.44) < 0.001 && u.cur_alpha == 1.0 && u.cur_w > 0.0
+    let off = tile_uniforms(look, .None, 152.0, 96.0, .None, 0.0)
+    assert off.splash_col[3] == 0.0 && off.cur_alpha == 0.0
+    let green = Look { splash_colour: 0x00ff00, ink: 0x0000ff, colours: true }
+    let g = tile_uniforms(green, .None, 152.0, 96.0, .Some(.Pulse), 0.3)
+    assert g.splash_col[0] == 0.0 && g.splash_col[1] == 1.0
+    assert splash_lasts(.Ring) == 0.95 && splash_lasts(.Ripple) == 1.10 && splash_lasts(.Splatter) == 1.05
 }

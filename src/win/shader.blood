@@ -14,6 +14,10 @@ cbuffer Frame : register(b0) {
     float ground_r, ground_g, ground_b, ink_r;
     float ink_g, ink_b, splash_kind, tinted;
     float crop_x, crop_y, crop_w, crop_h;
+    float4 splash_col;
+    float4 clicks[4];
+    float4 trail[16];
+    float4 trail_meta;
 };
 
 Texture2D<float> luma : register(t0);
@@ -225,110 +229,608 @@ float3 recording(float2 px) {
     return to_rgb(y / float(n * n), c);
 }
 
-float3 compose(float2 px) {
-    float2 half_size = 0.5 * float2(card_w, card_h);
-    float2 center = float2(card_x, card_y) + half_size;
-    float edge = rounded(px, center, half_size, radius);
-    float cover = has_video * saturate(0.5 - edge);
-    float3 rgb = float3(0.0, 0.0, 0.0);
-    if (cover < 1.0) {
-        rgb = back.Load(int3(int2(px), 0)).rgb;
-        if (shadow > 0.0) {
-            float reach = min(out_w, out_h) * 0.055;
-            float wide_edge = rounded(px, center + float2(0, reach * 0.42), half_size, radius + reach * 0.2);
-            float close_edge = rounded(px, center + float2(0, reach * 0.06), half_size, radius);
-            float k = 0.52 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(close_edge, 0.0) / (reach * 0.10));
-            rgb *= 1.0 - saturate(k * shadow);
+
+const float SPLASH_STRENGTH = 0.90;
+
+float ss(float a, float b, float x) { return smoothstep(a, b, x); }
+float eo3(float x) { float y = 1.0 - clamp(x, 0.0, 1.0); return 1.0 - y * y * y; }
+float eo7(float x) { float y = 1.0 - clamp(x, 0.0, 1.0); float y2 = y * y; return 1.0 - y2 * y2 * y2 * y; }
+float splash_noise(float2 p) {
+    float2 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash(i), b = hash(i + float2(1.0, 0.0));
+    float c = hash(i + float2(0.0, 1.0)), d = hash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+float fuse(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+float kindDur(int k) {
+    if (k == 0) return 0.95;
+    if (k == 1) return 1.10;
+    if (k == 2) return 0.72;
+    if (k == 3) return 0.66;
+    return 1.05;
+}
+float reachOf(int k) {
+    if (k == 0) return 1.12;
+    if (k == 1) return 1.25;
+    if (k == 2) return 1.55;
+    if (k == 3) return 1.34;
+    return 1.24;
+}
+float ringEnv(float p)   { return 1.0 - ss(0.50, 0.94, p); }
+float rippleEnv(float p) { return ss(0.0, 0.06, p) * (1.0 - ss(0.55, 0.98, p)); }
+float pulseEnv(float p)  { return ss(0.0, 0.06, p) * (1.0 - ss(0.45, 0.97, p)); }
+float streakEnv(float p) { return ss(0.0, 0.05, p) * (1.0 - ss(0.56, 0.96, p)); }
+float splatEnv(float p)  { return ss(0.0, 0.04, p) * (1.0 - ss(0.55, 0.96, p)); }
+float2 packH(float d, float bevel) {
+    float u = clamp(-d / bevel, 0.0, 1.0);
+    float k = 1.0 - u;
+    return float2(bevel * sqrt(max(1.0 - k * k, 0.0)), d);
+}
+float3 lip(float3 n, float3 col, float tone, float specMul) {
+    float3 key = normalize(float3(-0.35, -0.72, 0.60));
+    float lit = max(dot(n, key), 0.0);
+    float gloss = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 46.0);
+    float hot = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 120.0);
+    float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.6);
+    float3 c = lerp(col * 0.18, col * 1.06, smoothstep(0.02, 0.92, lit)) * tone;
+    c += float3(1.0, 0.82, 0.80) * (gloss * 0.78 + hot * 0.42) * specMul;
+    c += col * rim * 0.40;
+    return c;
+}
+float2 fieldRing(float2 q, float p) {
+    float r = length(q);
+    float invr = 1.0 / max(r, 0.0001);
+    float2 cs = q * invr;
+    float s3 = cs.y * (3.0 - 4.0 * cs.y * cs.y);
+    float c3 = cs.x * (4.0 * cs.x * cs.x - 3.0);
+    float ph = 1.3 + p * 1.6;
+    float R = 0.14 + 0.74 * eo3(p);
+    float Rt = R + 0.016 * (s3 * cos(ph) + c3 * sin(ph)) * ss(0.05, 0.30, p);
+    float wt = 0.092 * ss(0.0, 0.09, p) * (1.0 - ss(0.26, 0.74, p));
+    wt *= 0.70 + 0.60 * splash_noise(cs * 2.3 + float2(7.1, 3.4));
+    float d = 1e3;
+    if (wt > 0.004) d = abs(r - Rt) - wt;
+    float Rbead = R;
+    {
+        float br = 0.088483 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(0.883779, 0.467905) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
         }
     }
-    if (cover > 0.0) { rgb = lerp(rgb, recording(px), cover); }
+    {
+        float br = 0.067339 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(0.260140, 0.965571) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    {
+        float br = 0.065717 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(-0.587959, 0.808891) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    {
+        float br = 0.074704 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(-0.999928, 0.011985) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    {
+        float br = 0.085624 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(-0.601576, -0.798815) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    {
+        float br = 0.090042 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(0.264986, -0.964252) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    {
+        float br = 0.079759 * ss(0.03, 0.24, p) * (1.0 - ss(0.58, 0.92, p));
+        if (br >= 0.002) {
+            float2 bc = float2(0.903726, -0.428111) * Rbead;
+            float db = length(q - bc) - br;
+            d = (d < 500.0) ? fuse(d, db, 0.052) : min(d, db);
+        }
+    }
+    return packH(d, 0.066);
+}
+float3 rippleGrad(float2 q, float p) {
+    float env = rippleEnv(p);
+    if (env <= 0.0005) return float3(0.0, 0.0, 0.0);
+    float r = length(q);
+    float R0 = 0.18 + 0.78 * eo7(p);
+    float d = r - R0;
+    float behind = 0.075;
+    float ahead = 0.13 + 0.04 * p;
+    float inv = 1.0 / (d < 0.0 ? behind : ahead);
+    float t = d * inv;
+    float expo = exp(-t * t);
+    float c11 = cos(d * 11.0), s11 = sin(d * 11.0);
+    float ring = expo * c11;
+    float calm = ss(-0.17, -0.025, d);
+    float h = 0.052 * ring * calm * env;
+    float ringd = expo * (-2.0 * t * inv * c11 - 11.0 * s11);
+    float calmd = 0.0;
+    if (d > -0.17 && d < -0.025) {
+        float s = (d + 0.17) / 0.145;
+        calmd = 6.0 * s * (1.0 - s) / 0.145;
+    }
+    float gd = ringd * calm + ring * calmd;
+    float dhdr = 0.052 * env * gd;
+    float invr = r > 0.0001 ? 1.0 / r : 0.0;
+    float2 g = float2(dhdr * q.x, dhdr * q.y) * invr;
+    return float3(h, g.x, g.y);
+}
+float3 pulseGrad(float2 q, float p) {
+    float env = pulseEnv(p);
+    if (env <= 0.0005) return float3(0.0, 0.0, 0.0);
+    float r = length(q);
+    float R = 0.14 + 0.74 * eo3(p);
+    float sig = 0.15 + 0.06 * p;
+    float a = (r - R) / sig;
+    float e1 = exp(-a * a);
+    float D = R * 0.55 + 0.16;
+    float da = r / D;
+    float e2 = exp(-da * da);
+    float h = env * (0.052 * e1 + 0.014 * e2);
+    float dhdr = env * (0.052 * e1 * (-2.0 * a / sig) + 0.014 * e2 * (-2.0 * da / D));
+    float invr = r > 0.0001 ? 1.0 / r : 0.0;
+    return float3(h, dhdr * q.x * invr, dhdr * q.y * invr);
+}
+float2 fieldStreaks(float2 q, float p) {
+    float d = 1e3;
+    if (p > 0.022413) {
+        float qd = clamp((p - 0.022413) / 0.977587, 0.0, 1.0);
+        float head = 0.159233 + 0.909188 * eo3(qd);
+        float len = 0.565119 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(0.902243, 0.431227) * (head - len);
+            float u = dot(rel, float2(0.902243, 0.431227)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(-0.431227, 0.902243)) - -0.051913 * len * parab;
+                float thick = 0.076220 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.117895) {
+        float qd = clamp((p - 0.117895) / 0.882105, 0.0, 1.0);
+        float head = 0.126013 + 0.921249 * eo3(qd);
+        float len = 0.828508 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(0.607343, 0.794439) * (head - len);
+            float u = dot(rel, float2(0.607343, 0.794439)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(-0.794439, 0.607343)) - 0.052249 * len * parab;
+                float thick = 0.074297 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.059385) {
+        float qd = clamp((p - 0.059385) / 0.940615, 0.0, 1.0);
+        float head = 0.161603 + 0.760035 * eo3(qd);
+        float len = 0.554157 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(-0.283489, 0.958975) * (head - len);
+            float u = dot(rel, float2(-0.283489, 0.958975)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(-0.958975, -0.283489)) - -0.011580 * len * parab;
+                float thick = 0.062876 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.044661) {
+        float qd = clamp((p - 0.044661) / 0.955339, 0.0, 1.0);
+        float head = 0.157664 + 0.816412 * eo3(qd);
+        float len = 0.560293 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(-0.818491, 0.574519) * (head - len);
+            float u = dot(rel, float2(-0.818491, 0.574519)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(-0.574519, -0.818491)) - -0.027642 * len * parab;
+                float thick = 0.067643 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.052098) {
+        float qd = clamp((p - 0.052098) / 0.947902, 0.0, 1.0);
+        float head = 0.156129 + 0.703554 * eo3(qd);
+        float len = 0.498062 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(-0.997138, -0.075605) * (head - len);
+            float u = dot(rel, float2(-0.997138, -0.075605)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(0.075605, -0.997138)) - -0.019529 * len * parab;
+                float thick = 0.057244 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.060668) {
+        float qd = clamp((p - 0.060668) / 0.939332, 0.0, 1.0);
+        float head = 0.149201 + 0.826231 * eo3(qd);
+        float len = 0.605506 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(-0.747372, -0.664405) * (head - len);
+            float u = dot(rel, float2(-0.747372, -0.664405)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(0.664405, -0.747372)) - -0.010180 * len * parab;
+                float thick = 0.067767 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.049938) {
+        float qd = clamp((p - 0.049938) / 0.950062, 0.0, 1.0);
+        float head = 0.129354 + 0.669040 * eo3(qd);
+        float len = 0.469425 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(-0.277244, -0.960800) * (head - len);
+            float u = dot(rel, float2(-0.277244, -0.960800)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(0.960800, -0.277244)) - -0.021885 * len * parab;
+                float thick = 0.051672 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.110074) {
+        float qd = clamp((p - 0.110074) / 0.889926, 0.0, 1.0);
+        float head = 0.139335 + 0.988693 * eo3(qd);
+        float len = 0.866668 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(0.466273, -0.884641) * (head - len);
+            float u = dot(rel, float2(0.466273, -0.884641)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(0.884641, 0.466273)) - 0.043717 * len * parab;
+                float thick = 0.081639 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    if (p > 0.111836) {
+        float qd = clamp((p - 0.111836) / 0.888164, 0.0, 1.0);
+        float head = 0.122159 + 0.884017 * eo3(qd);
+        float len = 0.779443 * ss(0.0, 0.26, qd) * (1.0 - 0.08 * qd);
+        if (len >= 0.004) {
+            float2 rel = q - float2(0.875471, -0.483271) * (head - len);
+            float u = dot(rel, float2(0.875471, -0.483271)) / len;
+            if (u >= -0.07 && u <= 1.07) {
+                float uc = clamp(u, 0.0, 1.0);
+                float parab = 4.0 * uc * (1.0 - uc);
+                float ac = dot(rel, float2(0.483271, 0.875471)) - 0.045640 * len * parab;
+                float thick = 0.070561 * sqrt(max(parab, 0.0)) * (1.0 - ss(0.80, 1.0, qd));
+                float endD = (abs(u - 0.5) - 0.5) * len;
+                float di = max(abs(ac) - thick, endD);
+                d = fuse(d, di, 0.032);
+            }
+        }
+    }
+    return packH(d, 0.050);
+}
+float2 fieldSplatter(float2 q, float p) {
+    float d = 1e3;
+    float coreFade = 1.0 - ss(0.06, 0.24, p);
+    if (coreFade > 0.001) {
+        float r = length(q);
+        float Rc = 0.12 + 0.08 * eo3(p);
+        float wc = 0.042 * coreFade;
+        d = fuse(d, abs(r - Rc) - wc, 0.045);
+    }
+    if (p > 0.012907) {
+        float qd = clamp((p - 0.012907) / 0.987093, 0.0, 1.0);
+        float fly = clamp(qd / 0.539199, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.221090 + 0.665978 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.169333 * (1.0 - ss(0.439199, 0.559199, qd));
+        float grow = 1.0 + 0.12 * ss(0.479199, 0.659199, qd);
+        float rad = 0.103188 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(0.921048, 0.389448) * dist + float2(0.0, 0.025) * (dist - 0.221090) * 1.118196;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(0.921048, 0.389448));
+            float across = dot(lp, float2(-0.389448, 0.921048));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.024159) {
+        float qd = clamp((p - 0.024159) / 0.975841, 0.0, 1.0);
+        float fly = clamp(qd / 0.635645, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.233447 + 0.708540 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.249704 * (1.0 - ss(0.535645, 0.655645, qd));
+        float grow = 1.0 + 0.12 * ss(0.575645, 0.755645, qd);
+        float rad = 0.071594 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(0.388559, 0.921424) * dist + float2(0.0, 0.025) * (dist - 0.233447) * 1.036086;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(0.388559, 0.921424));
+            float across = dot(lp, float2(-0.921424, 0.388559));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.021371) {
+        float qd = clamp((p - 0.021371) / 0.978629, 0.0, 1.0);
+        float fly = clamp(qd / 0.611752, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.221223 + 0.666435 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.229793 * (1.0 - ss(0.511752, 0.631752, qd));
+        float grow = 1.0 + 0.12 * ss(0.551752, 0.731752, qd);
+        float rad = 0.047403 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(-0.465106, 0.885255) * dist + float2(0.0, 0.025) * (dist - 0.221223) * 1.026450;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(-0.465106, 0.885255));
+            float across = dot(lp, float2(-0.885255, -0.465106));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.026979) {
+        float qd = clamp((p - 0.026979) / 0.973021, 0.0, 1.0);
+        float fly = clamp(qd / 0.659819, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.208076 + 0.621151 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.269849 * (1.0 - ss(0.559819, 0.679819, qd));
+        float grow = 1.0 + 0.12 * ss(0.599819, 0.779819, qd);
+        float rad = 0.059472 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(-0.983251, 0.182257) * dist + float2(0.0, 0.025) * (dist - 0.208076) * 1.030468;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(-0.983251, 0.182257));
+            float across = dot(lp, float2(-0.182257, -0.983251));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.007569) {
+        float qd = clamp((p - 0.007569) / 0.992431, 0.0, 1.0);
+        float fly = clamp(qd / 0.493448, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.177873 + 0.517119 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.131207 * (1.0 - ss(0.393448, 0.513448, qd));
+        float grow = 1.0 + 0.12 * ss(0.433448, 0.613448, qd);
+        float rad = 0.073896 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(-0.441324, -0.897348) * dist + float2(0.0, 0.025) * (dist - 0.177873) * 1.290951;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(-0.441324, -0.897348));
+            float across = dot(lp, float2(0.897348, -0.441324));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.013880) {
+        float qd = clamp((p - 0.013880) / 0.986120, 0.0, 1.0);
+        float fly = clamp(qd / 0.547541, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.204969 + 0.610449 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.176284 * (1.0 - ss(0.447541, 0.567541, qd));
+        float grow = 1.0 + 0.12 * ss(0.487541, 0.667541, qd);
+        float rad = 0.041805 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(0.226009, -0.974125) * dist + float2(0.0, 0.025) * (dist - 0.204969) * 1.152334;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(0.226009, -0.974125));
+            float across = dot(lp, float2(0.974125, 0.226009));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    if (p > 0.012802) {
+        float qd = clamp((p - 0.012802) / 0.987198, 0.0, 1.0);
+        float fly = clamp(qd / 0.538301, 0.0, 1.0);
+        float rem = 1.0 - fly;
+        float dist = 0.184207 + 0.538934 * (1.0 - rem * rem * sqrt(rem));
+        float st = 1.0 + 0.168584 * (1.0 - ss(0.438301, 0.558301, qd));
+        float grow = 1.0 + 0.12 * ss(0.478301, 0.658301, qd);
+        float rad = 0.048068 * grow * (1.0 - ss(0.72, 0.98, qd));
+        if (rad >= 0.002) {
+            float2 pos = float2(0.907953, -0.419072) * dist + float2(0.0, 0.025) * (dist - 0.184207) * 1.160680;
+            float a = rad * st;
+            float b = rad * rsqrt(st);
+            float2 lp = q - pos;
+            float along = dot(lp, float2(0.907953, -0.419072));
+            float across = dot(lp, float2(0.419072, 0.907953));
+            float ed = (length(float2(along / a, across / b)) - 1.0) * min(a, b);
+            d = fuse(d, ed, 0.036);
+        }
+    }
+    return packH(d, 0.046);
+}
+float2 fieldOf(int kind, float2 q, float p) {
+    if (kind == 0) return fieldRing(q, p);
+    if (kind == 3) return fieldStreaks(q, p);
+    return fieldSplatter(q, p);
+}
+float3 liquidLayer(int kind, float2 q, float p, float env, float3 col, float far, float3 scene) {
+    float2 f0 = fieldOf(kind, q, p);
+    float h0 = f0.x;
+    float d0 = f0.y;
+    float eps = max(0.008, 1.25 / far);
+    float hx = fieldOf(kind, q + float2(eps, 0.0), p).x;
+    float hy = fieldOf(kind, q + float2(0.0, eps), p).x;
+    float bump = (kind == 0) ? 1.9 : ((kind == 3) ? 2.1 : 1.8);
+    float3 n = normalize(float3(-(hx - h0) / eps * bump, -(hy - h0) / eps * bump, 1.0));
+    float shBlur = (kind == 3) ? 0.055 : 0.075;
+    float shStr = (kind == 3) ? 0.24 : 0.34;
+    float sh = ss(shBlur, -0.005, d0 - 0.040) * env;
+    scene *= 1.0 - shStr * sh;
+    float gl = exp(-max(d0, 0.0) / 0.12) * env * 0.065;
+    scene += col * gl;
+    float aa = 1.15 / far;
+    float alpha = ss(aa, -aa, d0) * env;
+    if (alpha > 0.001) {
+        float tone = 0.94 + 0.12 * splash_noise(q * float2(3.1, 2.7) + float2(p * 2.0, 1.7));
+        float3 c = lip(n, col, tone, 1.0);
+        scene = lerp(scene, clamp(c, 0.0, 1.0), alpha);
+    }
+    return scene;
+}
+float3 rippleLayer(float2 q, float p, float3 col, float far, float3 scene) {
+    float env = rippleEnv(p);
+    if (env <= 0.0005) return scene;
+    float3 rg = rippleGrad(q, p);
+    float h0 = rg.x;
+    float2 g = float2(rg.y, rg.z);
+    float mask = ss(0.0015, 0.012, abs(h0));
+    float3 n = normalize(float3(-g.x * 2.6, -g.y * 2.6, 1.0));
+    float3 key = normalize(float3(-0.35, -0.72, 0.60));
+    float spec = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 30.0);
+    float hot = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 80.0);
+    float crest = clamp(h0 / 0.042, 0.0, 1.0);
+    float trough = clamp(-h0 / 0.042, 0.0, 1.0);
+    float gx = (h0 - 0.030) / 0.011;
+    float glint = exp(-gx * gx);
+    float bgL = dot(scene, float3(0.2126, 0.7152, 0.0722));
+    float darkBg = 1.0 - ss(0.22, 0.62, bgL);
+    scene *= 1.0 + (0.14 * crest - 0.13 * trough) * SPLASH_STRENGTH;
+    float3 sheen = lerp(lerp(col, float3(0.05, 0.04, 0.04), 0.25), float3(1.0, 0.93, 0.91), 0.30 + 0.55 * darkBg);
+    float lineA = clamp(glint * 0.68 + spec * 0.34, 0.0, 0.88) * env * mask * SPLASH_STRENGTH;
+    scene = lerp(scene, lerp(scene, sheen, 0.65), lineA);
+    float3 hi = lerp(col * 0.72, float3(1.0, 0.92, 0.90), darkBg);
+    scene += hi * (spec * 0.44 + hot * 0.88 + glint * 0.15) * env * mask * SPLASH_STRENGTH;
+    scene = lerp(scene, col, clamp(glint * 0.16 + crest * 0.035, 0.0, 0.20) * env * mask * SPLASH_STRENGTH);
+    return scene;
+}
+float3 pulseLayer(float2 q, float p, float3 col, float far, float3 scene) {
+    float env = pulseEnv(p);
+    if (env <= 0.0005) return scene;
+    float3 pg = pulseGrad(q, p);
+    float h0 = pg.x;
+    float2 g = float2(pg.y, pg.z);
+    float r = length(q);
+    float R = 0.14 + 0.74 * eo3(p);
+    float sig = 0.17 + 0.06 * p;
+    float rt = (r - R) / sig;
+    float ring = exp(-rt * rt);
+    float halo = exp(-rt * rt * 0.16);
+    float innerA = r / (R * 0.62 + 0.14);
+    float inner = exp(-innerA * innerA);
+    float3 n = normalize(float3(-g.x * 1.5, -g.y * 1.5, 1.0));
+    float3 key = normalize(float3(-0.35, -0.72, 0.60));
+    float spec = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 36.0);
+    float hot = pow(max(dot(n, normalize(key + float3(0.0, 0.0, 1.0))), 0.0), 90.0);
+    float mask = ss(0.0025, 0.018, h0);
+    float glowA = clamp((0.31 * ring + 0.16 * halo + 0.10 * inner) * env * SPLASH_STRENGTH, 0.0, 0.80);
+    float3 glowCol = lerp(col * 1.10, float3(1.0, 0.87, 0.83), clamp(0.18 * ring + 0.40 * spec, 0.0, 0.80));
+    scene = lerp(scene, glowCol, glowA);
+    float3 c = lip(n, col, 1.0, 0.9);
+    float mx = (r - R) / (0.030 + 0.010 * p);
+    float men = exp(-mx * mx) * env;
+    scene = lerp(scene, clamp(c, 0.0, 1.0), 0.24 * men * SPLASH_STRENGTH);
+    scene += float3(1.0, 0.89, 0.86) * (spec * 0.28 + hot * 0.44) * env * mask * SPLASH_STRENGTH;
+    return scene;
+}
 
-    if (splash >= 0.0) {
-        float2 d = px - float2(splash_x, splash_y);
-        float t = saturate(splash / 0.55), grown = 1.0 - pow(abs(1.0 - t), 3.0), reach_of = splash_size;
-        float r = length(d);
-        int kind = int(splash_kind + 0.5);
-        float ink = 0.0;
+float3 splashLayers(float2 px, int count, float far, float3 scene) {
+    float3 col = float3(splash_col.r, splash_col.g, splash_col.b);
+    for (int i = 0; i < count; i++) {
+        int kind = int(clicks[i].w + 0.5);
+        if (kind > 4) continue;
+        float s = clicks[i].z;
+        float D = kindDur(kind);
+        if (s <= 0.0 || s >= D) continue;
+        float2 cp = clicks[i].xy;
+        float2 dd = px - cp; float lim = far * reachOf(kind); if (dot(dd, dd) > lim * lim) continue;
+        float p = clamp(s / D, 0.0, 1.0);
+        float2 q = (px - cp) / far;
         if (kind == 0) {
-            if (r < reach_of * 1.5) {
-                float ring = smoothstep(reach_of * 0.16 * (1.0 - t) + 0.8, 0.0, abs(r - reach_of * (0.18 + 0.66 * grown)));
-                ink = ring * (1.0 - t);
-                float a = atan2(d.y, d.x) / 6.2832 * 7.0;
-                float drop_at = (floor(a) + 0.5) / 7.0 * 6.2832, spin = hash(float2(floor(a), 3.0));
-                float2 bead = float2(cos(drop_at), sin(drop_at)) * reach_of * (0.25 + (0.62 + 0.4 * spin) * grown);
-                ink = max(ink, smoothstep(0.8, -0.8, length(d - bead) - reach_of * (0.075 + 0.05 * spin) * (1.0 - t * t)));
-            }
+            float env = ringEnv(p);
+            if (env > 0.0) scene = liquidLayer(0, q, p, env, col, far, scene);
         } else if (kind == 1) {
-            float reach = reach_of * 1.15;
-            for (int k = 0; k < 3; k++) {
-                float start = float(k) * 0.16;
-                if (t > start) {
-                    float u = (t - start) / (1.0 - start);
-                    float ease = 1.0 - pow(1.0 - u, 3.0);
-                    float radius = reach * (0.14 + 0.76 * ease);
-                    float thick = reach_of * 0.04 * (1.0 - 0.5 * u) + 0.6;
-                    float fade = smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.55, 1.0, u));
-                    ink = max(ink, fade * (1.0 - smoothstep(thick, thick + 1.5, abs(r - radius))));
-                }
-            }
+            scene = rippleLayer(q, p, col, far, scene);
         } else if (kind == 2) {
-            float reach = reach_of * 1.08;
-            if (r < reach) {
-                float radius = reach * (0.22 + 0.58 * (1.0 - pow(1.0 - t, 2.0)));
-                float body = smoothstep(0.0, reach_of * 0.18, radius - r);
-                float core = exp(-(r * r) / (radius * radius * 0.45 + 1.0));
-                float fade = 1.0 - smoothstep(0.55, 1.0, t);
-                ink = fade * (body * 0.62 + core * 0.38);
-            }
+            scene = pulseLayer(q, p, col, far, scene);
         } else if (kind == 3) {
-            float reach = reach_of * 1.45;
-            if (r < reach) {
-                float a = atan2(d.y, d.x) / 6.2832 * 9.0;
-                float slot = floor(a);
-                float line_a = (slot + 0.5) / 9.0 * 6.2832;
-                float spin = hash(float2(slot, 9.0));
-                float2 dir = float2(cos(line_a), sin(line_a));
-                float along = dot(d, dir);
-                float across = abs(d.x * dir.y - d.y * dir.x);
-                float start = reach * 0.04;
-                float end = reach * (0.35 + 0.55 * spin) * (0.35 + 0.65 * grown);
-                float width = reach_of * (0.026 + 0.018 * spin) * (1.0 - 0.55 * t) + 0.6;
-                float body = smoothstep(start - 1.0, start + reach_of * 0.05, along)
-                    * (1.0 - smoothstep(end - width, end, along))
-                    * (1.0 - smoothstep(width, width + 1.2, across));
-                float fade = 1.0 - smoothstep(0.55, 1.0, t);
-                ink = body * fade;
-            }
+            float env = streakEnv(p);
+            if (env > 0.0) scene = liquidLayer(3, q, p, env, col, far, scene);
         } else {
-            float reach = reach_of * 1.35;
-            if (r < reach) {
-                float angle = atan2(d.y, d.x) / 6.2832 * 8.0;
-                float slot = floor(angle);
-                float a = (slot + 0.5) / 8.0 * 6.2832;
-                float spin = hash(float2(slot, 17.0));
-                float2 dir = float2(cos(a), sin(a));
-                float core_r = reach_of * (0.16 + 0.22 * grown) * (0.72 + 0.45 * noise(float2(angle * 2.2 + 4.0, 7.0)));
-                float core = 1.0 - smoothstep(core_r - 1.5, core_r + 1.2, r);
-                float at_r = reach * (0.24 + 0.62 * grown) * (0.45 + 0.5 * spin);
-                float2 at = dir * at_r;
-                at.y += reach_of * (0.15 + 0.55 * spin) * t * t;
-                float2 q = d - at;
-                q.y = q.y / (1.0 + 0.9 * t);
-                float drip_r = reach_of * (0.05 + 0.035 * spin) * (1.0 - 0.35 * t);
-                float drip = 1.0 - smoothstep(drip_r - 1.0, drip_r + 1.2, length(q));
-                float fade = 1.0 - smoothstep(0.55, 1.0, t);
-                ink = max(core, drip) * fade;
-            }
+            float env = splatEnv(p);
+            if (env > 0.0) scene = liquidLayer(4, q, p, env, col, far, scene);
         }
-        rgb = lerp(rgb, RED, ink * 0.95);
     }
+    return scene;
+}
 
-    if (cur_alpha > 0.0) {
-        float2 at = float2(cur_x, cur_y), size = float2(cur_w, cur_h), was = float2(cwas_x, cwas_y);
+void splashPointer(float2 px, inout float3 scene) {
+    if (cur_alpha <= 0.0) return;
+    int trail_count = clamp(int(trail_meta.x + 0.5), 0, 16);
+    float2 at = float2(cur_x, cur_y), size = float2(cur_w, cur_h);
+    uint pixels_wide, pixels_high;
+    cursor.GetDimensions(pixels_wide, pixels_high);
+    if (trail_count <= 1) {
+        float2 was = float2(cwas_x, cwas_y);
         float2 lo = min(at, was) - 1.0, hi = max(at, was) + size + 1.0;
         if (all(px > lo) && all(px < hi)) {
-            uint pixels_wide, pixels_high;
-            cursor.GetDimensions(pixels_wide, pixels_high);
             float lod = log2(float(pixels_wide) / size.x);
             int n = clamp(int(length(at - was) * 0.4) + 1, 1, 10);
             float4 ink = float4(0.0, 0.0, 0.0, 0.0);
@@ -337,9 +839,64 @@ float3 compose(float2 px) {
                 ink += cursor.SampleLevel(sprite, (px - o) / size, max(lod - 0.35, 0.0));
             }
             ink *= cur_alpha / float(n);
-            rgb = rgb * (1.0 - ink.a) + ink.rgb;
+            scene = scene * (1.0 - ink.a) + ink.rgb;
+        }
+        return;
+    }
+    float cur_press = max(trail_meta.z, 0.5);
+    float2 base = size / cur_press;
+    float2 lo = at, hi = at + size;
+    for (int i = 0; i < trail_count; i++) {
+        if (trail[i].z <= 0.001) continue;
+        float2 gs = base * clamp(trail[i].w, 0.5, 1.2);
+        lo = min(lo, trail[i].xy);
+        hi = max(hi, trail[i].xy + gs);
+    }
+    if (!(all(px > lo - 1.0) && all(px < hi + 1.0))) return;
+    float lod_cur = log2(float(pixels_wide) / size.x);
+    float lod_base = log2(float(pixels_wide) / base.x);
+    for (int i = 0; i < trail_count; i++) {
+        float alpha = trail[i].z * cur_alpha;
+        if (alpha <= 0.001) continue;
+        float2 gs = base * clamp(trail[i].w, 0.5, 1.2);
+        float2 uv = (px - trail[i].xy) / gs;
+        if (uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0) {
+            float4 sp = cursor.SampleLevel(sprite, uv, max(lod_base - 0.35, 0.0));
+            scene = lerp(scene, sp.rgb, clamp(sp.a * alpha, 0.0, 1.0));
         }
     }
+    float2 uv = (px - at) / size;
+    if (uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0) {
+        float4 sp = cursor.SampleLevel(sprite, uv, max(lod_cur - 0.35, 0.0));
+        scene = lerp(scene, sp.rgb, clamp(sp.a * cur_alpha, 0.0, 1.0));
+    }
+}
+float3 compose(float2 px) {
+    bool plain = trail_meta.y > 0.5;
+    int count = clamp(int(splash_col.w + 0.5), 0, 4);
+    float far = splash_size;
+    float3 rgb = float3(0.0, 0.0, 0.0);
+    if (plain) {
+        rgb = float3(0.050, 0.045, 0.040);
+    } else {
+        float2 half_size = 0.5 * float2(card_w, card_h);
+        float2 center = float2(card_x, card_y) + half_size;
+        float edge = rounded(px, center, half_size, radius);
+        float cover = has_video * saturate(0.5 - edge);
+        if (cover < 1.0) {
+            rgb = back.Load(int3(int2(px), 0)).rgb;
+            if (shadow > 0.0) {
+                float reach = min(out_w, out_h) * 0.055;
+                float wide_edge = rounded(px, center + float2(0, reach * 0.42), half_size, radius + reach * 0.2);
+                float close_edge = rounded(px, center + float2(0, reach * 0.06), half_size, radius);
+                float k = 0.52 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(close_edge, 0.0) / (reach * 0.10));
+                rgb *= 1.0 - saturate(k * shadow);
+            }
+        }
+        if (cover > 0.0) { rgb = lerp(rgb, recording(px), cover); }
+    }
+    rgb = splashLayers(px, count, far, rgb);
+    splashPointer(px, rgb);
     return saturate(rgb);
 }
 

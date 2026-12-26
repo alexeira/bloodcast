@@ -213,7 +213,72 @@ pub fn Project.frame(p: Project, poses: Vec<Pose>, t: f64, step: f64, w: f64, h:
     let was = pose_at(poses, std.num.max<f64>(t - step * 0.5, since))
     let c = p.take.cursor_at(t)
     let cursor: Option<Cursor> = if c < p.take.cursors.len() { .Some(p.take.cursors[c]) } else { .None }
-    (uniforms(p.look, p.take, w, h, now, was, cursor, p.crop_box()), c)
+    let crop = p.crop_box()
+    let stage = p.stage(w, h)
+    let (st_w, _) = p.source_size()
+    let cuts = p.played_cuts()
+    // Clicks in the crop's own coordinates, without those that fell in a removed stretch.
+    let visible: Vec<Sample> = []
+    for click in p.take.clicks {
+        let gone = false
+        for cut in cuts {
+            if click.t >= cut.start && click.t < cut.end { gone = true }
+        }
+        if gone { continue }
+        match crop {
+            .Some(k) => {
+                if !k.inside(click.x, click.y) { continue }
+                let (lx, ly) = k.local(click.x, click.y)
+                visible.push(Sample { t: click.t, x: lx, y: ly })
+            }
+            .None => visible.push(Sample { t: click.t, x: click.x, y: click.y })
+        }
+    }
+    let press = if p.look.splash { click_press(visible, t) } else { 1.0 }
+    let hits: Vec<SplashHit> = []
+    if p.look.splash {
+        let lasts = splash_lasts(p.look.splash_kind)
+        let live: Vec<Sample> = []
+        for click in visible {
+            let age = t - click.t
+            if age >= 0.0 && age < lasts { live.push(click) }
+        }
+        let start: u64 = if live.len() > 4 { live.len() - 4 } else { 0 }
+        for i in start..live.len() {
+            let click = live[i]
+            let (px, py) = stage.spot(now, click.x, click.y)
+            hits.push(SplashHit { x: px.to_f32(), y: py.to_f32(), age: (t - click.t).to_f32(), kind: p.look.splash_kind })
+        }
+    }
+    let ghosts: Vec<SplashGhost> = []
+    let shutter = p.look.blur * step * 0.5
+    if cursor is .Some(cur) && shutter > 0.0005 {
+        let from_t = std.num.max<f64>(t - shutter, since)
+        if t > from_t + 0.0000001 {
+            let early = pose_at(poses, from_t)
+            let (_, _, nw, nh) = stage.card(now)
+            let moved = std.f64.hypot((now.x - early.x) * nw, (now.y - early.y) * nh)
+            if moved > 0.05 {
+                let (x0, y0) = stage.spot(early, early.x, early.y)
+                let (x1, y1) = stage.spot(now, now.x, now.y)
+                let travel = std.f64.hypot(x1 - x0, y1 - y0)
+                let n = clamp(std.f64.ceil(travel / 2.0), 2.0, 16.0).to_u64()
+                for i in 0..n {
+                    let frac = i.to_f64() / (n - 1).to_f64()
+                    let tau = from_t + (t - from_t) * frac
+                    let pose = pose_at(poses, tau)
+                    let (cx, cy, cw, ch) = stage.card(pose)
+                    let press_i = if p.look.splash { click_press(visible, tau) } else { 1.0 }
+                    let size_i = stage.point(p.take, st_w, p.look, pose.zoom) * press_i
+                    let gx = cx + pose.x * cw - cur.hot_x * size_i
+                    let gy = cy + pose.y * ch - cur.hot_y * size_i
+                    let alpha = (0.40 * (0.20 + 0.80 * frac)).to_f32()
+                    ghosts.push(SplashGhost { x: gx.to_f32(), y: gy.to_f32(), alpha, press: press_i.to_f32() })
+                }
+            }
+        }
+    }
+    (uniforms(p.look, p.take, w, h, now, was, cursor, crop, hits, ghosts, press), c)
 }
 
 /// The whole recording at rest, with no zoom, pointer or splash, for crop mode.
