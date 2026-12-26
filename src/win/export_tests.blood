@@ -45,3 +45,40 @@ test "an export with cuts is as long as what is kept, and draws the first frame 
         }
     }
 }
+
+test "an export at 120 draws the moving camera between the recording's frames, up to 4K" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-120-export-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                still_recording(gpu, dir)?
+                let p = bloodcast.Project.blank()
+                p.take.w = 640
+                p.take.h = 360
+                p.take.duration = 10.0
+                p.to = 2.0
+                p.zooms = [bloodcast.Zoom { start: 0.25, end: 1.5, scale: 2.0, manual: true, x: 0.8, y: 0.3 }]
+                for how in [bloodcast.Render { short: 2160, fps: 120, codec: .Hevc }, bloodcast.Render { short: 1080, fps: 120, codec: .H264 }] {
+                    let made = render(p, dir, "$dir/out.mp4", how) { _ => true }?
+                    assert made.frames == 240
+                    let (w, h) = bloodcast.canvas(p.look, p.take, how.short)
+                    let out = Reader.open_file(gpu, "$dir/out.mp4", w, h, 0.0)?
+                    let at: Vec<u64> = []
+                    while out.ahead is .Some(shot) {
+                        at.push(std.f64.round(shot.t * 120.0).to_u64())
+                        release(shot.sample)
+                        out.ahead = out.pull()?
+                    }
+                    out.close()
+                    // While the zoom moves, every one of the 120 is its own picture.
+                    for i in 36..66u64 { assert at.contains(i) }
+                }
+                close_gpu(gpu)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}
