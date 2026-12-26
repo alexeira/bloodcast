@@ -1,0 +1,118 @@
+/// Writes a text's letters into a bitmap with Core Text, from the app's own font files.
+namespace bloodcast.mac
+
+@derive(Copy) @repr(C)
+pub struct CfRange { pub location: i64, pub length: i64 }
+
+@target(os: "macos")
+pub extern service Glyphs {
+    fn descriptors(url: Obj) -> Option<Obj> = "CTFontManagerCreateFontDescriptorsFromURL"
+    fn font_from(descriptor: Obj, size: f64, matrix: Option<Obj>) -> Obj = "CTFontCreateWithFontDescriptor"
+    fn system_font(kind: u32, size: f64, language: Option<Obj>) -> Option<Obj> = "CTFontCreateUIFontForLanguage"
+    fn attributed(alloc: Option<Obj>, words: Obj, attributes: Obj) -> Obj = "CFAttributedStringCreate"
+    fn attributed_copy(alloc: Option<Obj>, room: i64, words: Obj) -> Obj = "CFAttributedStringCreateMutableCopy"
+    fn set_attribute(words: Obj, move range: CfRange, name: Obj, value: Obj) = "CFAttributedStringSetAttribute"
+    fn line(words: Obj) -> Obj = "CTLineCreateWithAttributedString"
+    fn line_width(line: Obj, mut ascent: f64, mut descent: f64, mut leading: f64) -> f64 = "CTLineGetTypographicBounds"
+    fn line_draw(line: Obj, context: Obj) = "CTLineDraw"
+    fn bitmap_over(@ptr mut pixels: [u8], w: u64, h: u64, bits: u64, row: u64, space: Obj, info: u32) -> Option<Obj> = "CGBitmapContextCreate"
+    fn save(context: Obj) = "CGContextSaveGState"
+    fn restore(context: Obj) = "CGContextRestoreGState"
+    fn translate(context: Obj, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(context: Obj, x: f64, y: f64) = "CGContextScaleCTM"
+    fn text_position(context: Obj, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn fill_color(context: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn smooth_fonts(context: Obj, on: bool) = "CGContextSetShouldSmoothFonts"
+    fn place_between_pixels(context: Obj, on: bool) = "CGContextSetShouldSubpixelPositionFonts"
+    fn round_places(context: Obj, on: bool) = "CGContextSetShouldSubpixelQuantizeFonts"
+}
+
+/// The system's interface font in its heavier weight.
+const EMPHASIZED_SYSTEM: u32 = 3
+
+/// The face of a text at the size of its letters, and the one that writes what it has no letter for.
+/// What neither has, Core Text takes from the system's fonts.
+@derive(Copy)
+pub struct Face { priv font: Obj, priv stand_in: Obj }
+
+/// The font in the app's file `name`, for this program alone: nothing is installed.
+fn own_font(name: str, size: f64) -> Obj needs { Mac, Glyphs } fails { bloodcast.Fault } {
+    let beside = string_of(Mac.bundle_path(Mac.bundle(Mac.NSBundle())))
+    for dir in ["$beside/fonts", "$beside/assets/fonts", "assets/fonts"] {
+        let .Some(found) = Glyphs.descriptors(file_url("$dir/$name")) else { continue }
+        defer Mac.release(found)
+        if Mac.count(found) > 0 { return Glyphs.font_from(Mac.at(found, 0), size, .None) }
+    }
+    fail bloodcast.Fault { why: "the font $name is missing" }
+}
+
+pub fn Face.open(font: bloodcast.TextFont, size: f64) -> Face needs { Mac, Glyphs } fails { bloodcast.Fault } {
+    let main = if font is .System {
+        Glyphs.system_font(EMPHASIZED_SYSTEM, size, .None) ?? fail bloodcast.Fault { why: "there is no system font" }
+    } else {
+        own_font(bloodcast.font_file(font), size)?
+    }
+    let stand_in = if font is .MonoCondensed { own_font(bloodcast.font_file(.Mono), size)? } else { NONE }
+    Face { font: main, stand_in }
+}
+
+pub fn Face.close(f: Face) needs { Mac } {
+    Mac.release(f.font)
+    if f.stand_in != NONE { Mac.release(f.stand_in) }
+}
+
+/// A line of `words`, ready to be measured or drawn. The caller releases it.
+fn Face.line(f: Face, words: str, borrowed: Vec<bloodcast.TextToken>) -> Obj needs { Mac, Glyphs, std.Unsafe } {
+    let attributes = Mac.dict_new(Mac.NSMutableDictionary())
+    let font_key = constant(c"kCTFontAttributeName")
+    Mac.dict_set(attributes, f.font, font_key)
+    Mac.dict_set(attributes, yes(true), constant(c"kCTForegroundColorFromContextAttributeName"))
+    let plain = Glyphs.attributed(.None, text(words), attributes)
+    defer Mac.release(plain)
+    if borrowed.is_empty() || f.stand_in == NONE { return Glyphs.line(plain) }
+    let mixed = Glyphs.attributed_copy(.None, 0, plain)
+    defer Mac.release(mixed)
+    for r in borrowed {
+        let from = bloodcast.utf16_units(words, r.from)
+        let range = CfRange { location: from.cast_signed(), length: (bloodcast.utf16_units(words, r.to) - from).cast_signed() }
+        Glyphs.set_attribute(mixed, range, font_key, f.stand_in)
+    }
+    Glyphs.line(mixed)
+}
+
+/// How far `words` reach, at the size of the face.
+pub fn Face.width(f: Face, font: bloodcast.TextFont, words: str) -> f64 needs { Mac, Glyphs, std.Unsafe } {
+    let line = f.line(words, bloodcast.borrowed_ranges(font, words))
+    defer Mac.release(line)
+    let (a, b, c) = (0.0f64, 0.0f64, 0.0f64)
+    Glyphs.line_width(line, mut a, mut b, mut c)
+}
+
+/// `lines` in `color` on a clear bitmap of `shape`: premultiplied RGBA, rows from the top.
+pub fn Face.letters(f: Face, lines: Vec<bloodcast.InkLine>, shape: bloodcast.InkShape, color: u32) -> buf<u8>
+    needs { Mac, Gpu, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
+    let (w, h) = (shape.w, shape.h)
+    let pixels: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    let space = Gpu.rgb_space()
+    defer Mac.release(space)
+    let premultiplied_last: u32 = 1
+    let context = Glyphs.bitmap_over(mut std.buf.slice_u8_mut(mut pixels, 0, w * h * 4), w, h, 8, w * 4, space, premultiplied_last)
+        ?? fail bloodcast.Fault { why: "no memory for a text" }
+    // Smoothing for a screen's stripes would colour the edges, and rounding would move letters between sizes.
+    Glyphs.smooth_fonts(context, false)
+    Glyphs.place_between_pixels(context, true)
+    Glyphs.round_places(context, false)
+    Glyphs.fill_color(context, bloodcast.shade(color, 16), bloodcast.shade(color, 8), bloodcast.shade(color, 0), 1.0)
+    for l in lines {
+        let line = f.line(l.words, l.borrowed)
+        Glyphs.save(context)
+        Glyphs.translate(context, l.x, h.to_f64() - l.baseline)
+        Glyphs.scale(context, shape.scale, shape.scale)
+        Glyphs.text_position(context, 0.0, 0.0)
+        Glyphs.line_draw(line, context)
+        Glyphs.restore(context)
+        Mac.release(line)
+    }
+    Mac.release(context)
+    pixels
+}

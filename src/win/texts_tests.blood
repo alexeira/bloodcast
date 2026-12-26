@@ -1,0 +1,99 @@
+namespace bloodcast.win
+
+/// The side of the test recording.
+const SIDE: u64 = 320
+
+/// Two seconds of a screen on which nothing moves.
+priv fn black_recording(gpu: Gpu, dir: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let movie = Movie.open(gpu, "$dir/${bloodcast.MOVIE}", Format { w: SIDE, h: SIDE, fps: 60, codec: .H264, bits: 2_000_000, keyframes: 30 })?
+    defer movie.close()
+    for i in [0u64, 60] {
+        let .Some(blank) = movie.frame()? else { fail bloodcast.Fault { why: "no frame to write" } }
+        movie.submit(blank, frame_ticks(i, 60))?
+    }
+    movie.finish(frame_ticks(120, 60))?
+}
+
+/// The pixels of a still of `p` at `t` that are nearly white.
+priv fn whites(p: bloodcast.Project, dir: str, t: f64) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = still_png(p, dir, t, SIDE, SIDE, "$dir/still.png")?
+    let (pixels, w, h) = read_png("$dir/still.png")?
+    defer Kernel.free(pixels)
+    let n: u64 = 0
+    for i in 0..w * h {
+        let rgba = peek32(pixels + i * 4)
+        if (rgba & 255) > 230 && (rgba >> 8 & 255) > 230 && (rgba >> 16 & 255) > 230 { n += 1 }
+    }
+    n
+}
+
+test "every face writes the accents and signs of Spanish from the app's own files" {
+    // Needs DirectWrite and Direct2D, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { Services } {
+                let _ = Dx.initialize_runtime(1)
+                let s = Scribe {}
+                defer s.close()
+                for font in [bloodcast.TextFont.Anton, .Mono, .MonoItalic, .MonoBold, .MonoCondensed, .System] {
+                    let text = bloodcast.Text { words: "¿Añó? ¡Üí!", font }
+                    let face = s.face(font, text.em())?
+                    let layout = bloodcast.lay_out(text, 1920.0) { said => s.width(face, said) }
+                    assert layout.lines.len() == 1 && layout.width > 200.0
+                    let shape = bloodcast.ink_shape(layout, 0.5)
+                    let pixels = s.letters(face, bloodcast.ink_lines(text, layout, shape), shape, 0xFF_00_00)?
+                    let red: u64 = 0
+                    for i in 0..shape.w * shape.h {
+                        // Premultiplied, so no channel is ever above the cover, and only the asked colour is in it.
+                        assert pixels[i * 4] <= pixels[i * 4 + 3] && pixels[i * 4 + 1] == 0 && pixels[i * 4 + 2] == 0
+                        if pixels[i * 4] > 200 { red += 1 }
+                    }
+                    assert red > 500
+                }
+            }
+        }
+    }
+}
+
+test "texts are laid on the frame, at most 32 of them, and an export encodes the frames that only differ by one" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-texts-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                black_recording(gpu, dir)?
+                let p = bloodcast.Project.blank()
+                p.take.w = SIDE
+                p.take.h = SIDE
+                p.take.duration = 2.0
+                p.to = 2.0
+                p.look.shape = .Square
+                p.look.padding = 0.0
+                p.look.radius = 0.0
+                let how = bloodcast.Render { short: SIDE, codec: .H264 }
+                let bare = render(p, dir, "$dir/bare.mp4", how) { _ => true }?
+                assert whites(p, dir, 1.5)? == 0
+                p.texts = [bloodcast.Text { words: "HOLA", start: 1.0, end: 2.0, size: 0.3, y: 0.5 }]
+                assert whites(p, dir, 0.5)? == 0 && whites(p, dir, 1.5)? > 1000
+                let told = render(p, dir, "$dir/told.mp4", how) { _ => true }?
+                // A quarter of a second coming and another going, at 60 frames a second.
+                assert told.frames == bare.frames && told.written >= bare.written + 20
+
+                for i in 0..40u64 { p.texts.push(bloodcast.Text { words: "$i" }) }
+                let r = Renderer.new(gpu)?
+                let (u, _) = p.frame(p.poses(), 0.5, 0.0, SIDE.to_f64(), SIDE.to_f64())
+                let l = r.letter(p.texts_at(p.poses(), 0.5), u, SIDE, SIDE)? ?? fail bloodcast.Fault { why: "nothing" }
+                assert l.sheet.count == 32 && r.inks.len() == 32
+                // The same words and look make no new bitmap, moved or not.
+                p.texts[1].x = 0.2
+                let _ = r.letter(p.texts_at(p.poses(), 0.6), u, SIDE, SIDE)?
+                assert r.inks.len() == 32
+                r.close()
+                close_gpu(gpu)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

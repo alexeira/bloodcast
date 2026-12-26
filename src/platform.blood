@@ -221,9 +221,21 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } {
 pub struct Player { priv mac: bloodcast.mac.Player = bloodcast.mac.Player.none(), priv win: Vec<bloodcast.win.Player> = [] }
 
 /// `painter` is the one that will show it: on Windows they share the graphics card's device, and the
-/// frames are cut to the size of `take`.
-pub fn Player.open(dir: str, take: Take, painter: Painter) -> Player needs { Native } {
-    if std.os.target() is .Windows { Player { win: [bloodcast.win.Player.open(painter.win[0].gpu, dir, take.w, take.h)] } } else { Player { mac: bloodcast.mac.Player.open(dir) } }
+/// frames are cut to the size of `take`. It plays the recording without `cuts`, which `Project.played_cuts` gives.
+pub fn Player.open(dir: str, take: Take, painter: Painter, cuts: Vec<Cut> = []) -> Player needs { Native } {
+    if std.os.target() is .Windows {
+        Player { win: [bloodcast.win.Player.open(painter.win[0].gpu, dir, take.w, take.h, take.duration, cuts)] }
+    } else {
+        Player { mac: bloodcast.mac.Player.open(dir, take.duration, cuts) }
+    }
+}
+/// Plays the recording, `duration` seconds long, without `cuts` from now on, and stays where it was.
+pub fn Player.recut(mut player: Player, duration: f64, cuts: Vec<Cut>) needs { Native } {
+    if std.os.target() is .Windows {
+        if player.win.len() > 0 { player.win[0].recut(duration, cuts) }
+    } else {
+        player.mac.recut(duration, cuts)
+    }
 }
 pub fn Player.close(p: Player) needs { Native } {
     if std.os.target() is .Windows { for w in p.win { w.close() } } else { p.mac.close() }
@@ -276,12 +288,20 @@ pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, 
 }
 /// The frame `player` last took, composed, with the camera where `camera` says. `Project.inset` says that.
 pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: Uniforms, cursor: u64,
-    camera: Option<CameraInset> = .None) needs { Native, ui.WindowHost } fails { Fault } {
+    camera: Option<CameraInset> = .None, texts: Option<TextScene> = .None) needs { Native, ui.WindowHost } fails { Fault } {
     if std.os.target() is .Windows {
-        if player.win.len() > 0 { p.win[0].preview(mut w, slot, player.win[0], wide, high, u, cursor, camera)? }
+        if player.win.len() > 0 { p.win[0].preview(mut w, slot, player.win[0], wide, high, u, cursor, camera, texts)? }
     } else {
-        p.mac[0].preview(mut w, slot, player.mac, wide, high, u, cursor, camera)?
+        p.mac[0].preview(mut w, slot, player.mac, wide, high, u, cursor, camera, texts)?
     }
+}
+/// Where the texts on screen at `t` are on a `w` by `h` canvas in any unit, the topmost last, measured as they
+/// are drawn. `text_under` picks one and `Project.text_dragged` moves it.
+pub fn Painter.text_places(mut p: Painter, project: Project, poses: Vec<Pose>, t: f64, w: f64, h: f64) -> Vec<TextPlace>
+    needs { Native } fails { Fault } {
+    let scene = project.texts_at(poses, t)
+    let card = project.text_card(poses, t, w, h)
+    if std.os.target() is .Windows { p.win[0].text_places(scene, card, w, h)? } else { p.mac[0].text_places(scene, card, w, h)? }
 }
 /// The newest picture of `eye` as the video will show it, `side` pixels square. Says whether there was one.
 pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
@@ -293,9 +313,9 @@ pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, hig
     needs { Native, ui.WindowHost } fails { Fault } {
     if std.os.target() is .Windows { p.win[0].still(mut w, slot, wide, high, dir, at, u)? } else { p.mac[0].still(mut w, slot, wide, high, dir, at, to, u)? }
 }
-pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: Vein, zooms: Vec<Zoom>, clicks: Vec<Sample>, lit: Option<u64>)
+pub fn Painter.artery(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, v: Vein, zooms: Vec<Zoom>, clicks: Vec<Sample>, lit: Option<u64>, marks: Marks)
     needs { Native, ui.WindowHost } fails { Fault } {
-    if std.os.target() is .Windows { p.win[0].artery(mut w, slot, wide, high, v, zooms, clicks, lit)? } else { p.mac[0].artery(mut w, slot, wide, high, v, zooms, clicks, lit)? }
+    if std.os.target() is .Windows { p.win[0].artery(mut w, slot, wide, high, v, zooms, clicks, lit, marks)? } else { p.mac[0].artery(mut w, slot, wide, high, v, zooms, clicks, lit, marks)? }
 }
 pub fn Painter.drop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, d: Drop) needs { Native, ui.WindowHost } fails { Fault } {
     if std.os.target() is .Windows { p.win[0].drop(mut w, slot, wide, high, d)? } else { p.mac[0].drop(mut w, slot, wide, high, d)? }
@@ -320,9 +340,9 @@ pub struct Job { priv mac: Vec<bloodcast.mac.Job>, priv win: Vec<bloodcast.win.J
 
 pub fn Job.start(p: Project, dir: str, out: str, how: Render) -> Job needs { Native } {
     if std.os.target() is .Windows {
-        Job { mac: [], win: [bloodcast.win.Job.start(p, dir, out, how)], out: out.clone(), length: p.to - p.from }
+        Job { mac: [], win: [bloodcast.win.Job.start(p, dir, out, how)], out: out.clone(), length: p.kept().length() }
     } else {
-        Job { mac: [bloodcast.mac.Job.start(p, dir, out, how)], win: [], out: out.clone(), length: p.to - p.from }
+        Job { mac: [bloodcast.mac.Job.start(p, dir, out, how)], win: [], out: out.clone(), length: p.kept().length() }
     }
 }
 pub fn Job.state(j: Job) -> JobState needs { Native } {

@@ -1,0 +1,325 @@
+namespace bloodcast
+
+/// A face whose every character is 50 wide, so that lines can be worked out by hand.
+fn fifty(s: str) -> f64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        at = character_end(s, at)
+        n += 1
+    }
+    n.to_f64() * 50.0
+}
+
+fn said(lines: Vec<TextLine>) -> Vec<str> { [l.words.clone() for l in lines] }
+
+fn timed(animation: TextAnimation, start: f64, end: f64) -> Text {
+    Text { words: "uno dos tres", start, end, animation }
+}
+
+test "a cast saved before texts loads with none, and texts come back as they were saved" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/a.cast")?
+        assert p.texts.is_empty()
+        p.texts = [
+            Text.new("¿Qué tal?\nAquí", 1.5)
+            Text { words: "caja", font: .MonoCondensed, color: 0x12_34_56, align: .Right, backing: .Some(TextBacking { color: 0xFF_00_00, opacity: 0.5 }), animation: .Words, attached: true }
+        ]
+        p.save("/a.cast")?
+        assert Project.load("/a.cast")?.texts == p.texts
+    }
+}
+
+test "a text written by hand needs only its words" {
+    let t = std.json.decode<Text>("{\"words\":\"hola\"}")?
+    assert t == Text { words: "hola" }
+    assert t.font is .Anton && t.color == 0xFF_FF_FF && t.backing is .None && !t.attached && t.animation is .Rise
+    assert Text.new("hola", 2.0).start == 2.0 && Text.new("hola", 2.0).end == 5.0
+}
+
+test "lines wrap at spaces and new lines, and no wider than asked" {
+    assert said(wrap_text("uno dos tres", 500.0, fifty)) == ["uno dos", "tres"]
+    assert said(wrap_text("uno dos tres", 700.0, fifty)) == ["uno dos tres"]
+    assert said(wrap_text("uno\ndos\n\ntres", 700.0, fifty)) == ["uno", "dos", "", "tres"]
+    assert said(wrap_text("uno  \n  dos", 700.0, fifty)) == ["uno", "  dos"]
+    assert said(wrap_text("", 700.0, fifty)) == [""]
+}
+
+test "a word wider than the line is broken between its characters, keeping marks and families whole" {
+    assert said(wrap_text("abcdefgh ij", 150.0, fifty)) == ["abc", "def", "gh", "ij"]
+    // An `e` with a combining accent, a family joined into one, and a flag of two letters.
+    let e = "e\u{301}"
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    let flag = "\u{1F1E8}\u{1F1F1}"
+    assert said(wrap_text("$e$family$flag", 50.0, fifty)) == [e, family, flag]
+    // Narrower than one character still takes one a line rather than none.
+    assert said(wrap_text("ab", 10.0, fifty)) == ["a", "b"]
+}
+
+test "scripts without spaces break anywhere, and each character is a word" {
+    assert text_tokens("画面録画 ok").len() == 5
+    assert said(wrap_text("画面録画です", 200.0, fifty)) == ["画面録画", "です"]
+}
+
+test "a line knows which words it holds and where each one is" {
+    let lines = wrap_text("uno dos tres", 500.0, fifty)
+    assert lines[0].spans == [TextWord { index: 0, from: 0.0, to: 150.0 }, TextWord { index: 1, from: 200.0, to: 350.0 }]
+    assert lines[1].spans == [TextWord { index: 2, from: 0.0, to: 200.0 }]
+}
+
+test "a text is on screen from its start until its end, and not a moment more" {
+    let t = timed(.Cut, 2.0, 4.0)
+    assert text_motion(t, 3, 1.999) is .None && text_motion(t, 3, 4.0) is .None
+    assert text_motion(t, 3, 2.0) == .Some(TextMotion { opacity: 1.0 })
+    assert text_motion(timed(.Rise, 3.0, 3.0), 3, 3.0) is .None
+    assert text_motion(timed(.Rise, 3.0, 2.0), 3, 2.5) is .None
+}
+
+test "a rising text climbs into place as it fades in, and fades out" {
+    let t = timed(.Rise, 1.0, 4.0)
+    let .Some(first) = text_motion(t, 3, 1.0) else { fail Fault { why: "not there" } }
+    let .Some(half) = text_motion(t, 3, 1.125) else { fail Fault { why: "not there" } }
+    let .Some(there) = text_motion(t, 3, 1.25) else { fail Fault { why: "not there" } }
+    let .Some(going) = text_motion(t, 3, 3.875) else { fail Fault { why: "not there" } }
+    assert first.opacity == 0.0 && first.rise > 0.0
+    assert half.opacity == 0.5 && half.rise > 0.0 && half.rise < first.rise
+    assert there.opacity == 1.0 && there.rise == 0.0
+    assert going.opacity == 0.5 && going.rise == 0.0
+}
+
+fn words_by(text: Text, t: f64) -> f64 { if text_motion(text, 3, t) is .Some(m) { m.words } else { -1.0 } }
+
+test "words come one after another" {
+    let t = timed(.Words, 0.0, 5.0)
+    assert words_by(t, 0.0) == 0.0
+    assert std.f64.abs(words_by(t, 0.075) - 0.5) < 0.000001
+    assert std.f64.abs(words_by(t, 0.225) - 1.5) < 0.000001
+    assert words_by(t, 0.45) >= 3.0 && words_by(t, 2.0) >= 3.0
+    let many = text_spans(.Words, 200, 60.0)
+    assert many.0 == 1.6
+}
+
+test "a text shorter than its coming and going shares its time out between them" {
+    assert text_spans(.Rise, 1, 2.0) == (TEXT_FADE, TEXT_FADE)
+    assert text_spans(.Rise, 1, 0.3) == (0.15, 0.15)
+    assert text_spans(.Cut, 1, 0.3) == (0.0, 0.0)
+    let (a, b) = text_spans(.Words, 8, 0.29)
+    assert a + b <= 0.29 + 0.000001 && a > b
+    let .Some(middle) = text_motion(timed(.Rise, 0.0, 0.3), 3, 0.15) else { fail Fault { why: "not there" } }
+    assert middle.opacity == 1.0
+}
+
+test "for any text and moment the opacity stays within 0 and 1 and nothing shows outside its time" (seed: u64, mut random: std.Tape) {
+    for _ in 0..200u64 {
+        let animation: TextAnimation = match random.pick(3) { 0 => .Rise, 1 => .Words, _ => .Cut }
+        let start = random.pick(2000).to_f64() / 97.0 - 3.0
+        let end = start + random.pick(900).to_f64() / 113.0 - 1.0
+        let t = start + random.pick(1200).to_f64() / 131.0 - 2.0
+        let words = random.pick(40)
+        let text = Text { words: "a", start, end, animation, opacity: random.pick(300).to_f64() / 100.0 - 1.0 }
+        let (a, b) = text_spans(animation, words, end - start)
+        assert a >= 0.0 && b >= 0.0 && a + b <= std.num.max<f64>(end - start, 0.0) + 0.000001
+        match text_motion(text, words, t) {
+            .None => assert !(t >= start && t < end)
+            .Some(m) => {
+                assert t >= start && t < end
+                assert m.opacity >= 0.0 && m.opacity <= 1.0 && m.backing >= 0.0 && m.backing <= 1.0
+                assert m.rise >= 0.0 && m.words >= 0.0
+            }
+        }
+    }
+}
+
+fn lettered(move texts: Vec<Text>) -> Project {
+    let p = Project.blank()
+    p.take.duration = 20.0
+    p.take.w = 1600
+    p.take.h = 900
+    p.to = 20.0
+    p.texts = texts
+    p
+}
+
+test "only the texts of the moment are shown, at most 32, and more is said" {
+    let p = lettered([])
+    assert p.texts_at([], 1.0).shown.is_empty() && p.most_texts_together() == 0
+    for i in 0..40u64 { p.texts.push(Text.new("$i", 1.0)) }
+    p.texts.push(Text.new("later", 10.0))
+    p.texts.push(Text.new("", 10.0))
+    let scene = p.texts_at([], 2.0)
+    assert scene.shown.len() == MOST_TEXTS && scene.shown[31].index == 31
+    assert p.most_texts_together() == 40
+    let later = p.texts_at([], 10.5)
+    assert later.shown.len() == 1 && later.shown[0].index == 40
+}
+
+test "a cut inside a text leaves its course as it was: nothing starts again at the join" {
+    let p = lettered([timed(.Rise, 1.0, 9.0)])
+    p.cuts = [Cut { start: 4.0, end: 5.0 }]
+    let kept = p.kept()
+    let (join, _) = kept.edited(4.0)
+    let before = kept.moment(join - 1.0 / 60.0).t
+    let after = kept.moment(join).t
+    assert before < 4.0 && after == 5.0
+    assert p.texts_at([], before).shown[0].motion == TextMotion { opacity: 1.0 }
+    assert p.texts_at([], after).shown[0].motion == TextMotion { opacity: 1.0 }
+}
+
+test "a fixed text stays put while the camera zooms and an attached one goes with the recording" {
+    let rest = TextCard { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }
+    let still = TextCard { x: 192.0, y: 108.0, w: 1536.0, h: 864.0 }
+    // Twice as close, around a point left of the middle.
+    let near = TextCard { x: -300.0, y: -200.0, w: 3072.0, h: 1728.0 }
+    let fixed = Text { words: "a", x: 0.3, y: 0.6 }
+    let held = Text { words: "a", x: 0.3, y: 0.6, attached: true }
+    assert text_seat(fixed, 1920.0, 1080.0, near, rest) == TextSeat { x: 0.3 * 1920.0, y: 0.6 * 1080.0, scale: 1.0 }
+    let at_rest = text_seat(held, 1920.0, 1080.0, still, rest)
+    assert std.f64.abs(at_rest.x - 576.0) < 0.001 && std.f64.abs(at_rest.y - 648.0) < 0.001 && at_rest.scale == 1.0
+    let zoomed = text_seat(held, 1920.0, 1080.0, near, rest)
+    assert std.f64.abs(zoomed.scale - 2.0) < 0.000001
+    // The same point of the recording: as far into the card as at rest.
+    assert std.f64.abs((zoomed.x - near.x) / near.w - (at_rest.x - still.x) / still.w) < 0.000001
+    assert std.f64.abs((zoomed.y - near.y) / near.h - (at_rest.y - still.y) / still.h) < 0.000001
+    let (x, y) = text_place(true, zoomed.x, zoomed.y, 1920.0, 1080.0, near, rest)
+    assert std.f64.abs(x - 0.3) < 0.000001 && std.f64.abs(y - 0.6) < 0.000001
+    assert text_place(false, 576.0, 648.0, 1920.0, 1080.0, near, rest) == (0.3, 0.6)
+}
+
+test "an attached text is made for the closest the camera comes while it shows" {
+    let p = lettered([Text { words: "a", start: 1.0, end: 4.0, attached: true }, Text { words: "b", start: 1.0, end: 4.0 }])
+    p.zooms = [Zoom { start: 2.0, end: 3.5, scale: 2.0 }]
+    let scene = p.texts_at(p.poses(), 1.5)
+    assert scene.shown[0].peak > 1.8 && scene.shown[1].peak == 1.0
+}
+
+fn laid(text: Text) -> TextLayout { lay_out(text, 1920.0, fifty) }
+
+test "the room of a text is its lines, with the ground behind it" {
+    let plain = Text { words: "uno dos\ntres" }
+    let l = laid(plain)
+    assert l.lines.len() == 2 && l.width == 350.0 && l.words == 3 && l.em == 108.0
+    assert std.f64.abs(l.height - 2.0 * 1.3 * 108.0) < 0.000001
+    let seat = TextSeat { x: 960.0, y: 540.0, scale: 0.5 }
+    let r = text_rect(plain, l, seat)
+    assert std.f64.abs(r.w - 175.0) < 0.000001 && std.f64.abs(r.x + r.w / 2.0 - 960.0) < 0.000001
+    let boxed = Text { words: "uno dos\ntres", backing: .Some(TextBacking { padding: 0.5 }) }
+    let b = text_rect(boxed, l, seat)
+    assert std.f64.abs(b.w - (r.w + 54.0)) < 0.000001 && std.f64.abs(b.h - (r.h + 54.0)) < 0.000001
+    assert l.indent(.Left, 1) == 0.0 && l.indent(.Right, 1) == 150.0 && l.indent(.Centre, 1) == 75.0
+}
+
+test "the text under a point is the one on top" {
+    let places: Vec<TextPlace> = [TextPlace { index: 3, rect: TextRect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 } }, TextPlace { index: 5, rect: TextRect { x: 40.0, y: 10.0, w: 100.0, h: 50.0 } }]
+    assert text_under(places, 50.0, 20.0) == .Some(5)
+    assert text_under(places, 10.0, 20.0) == .Some(3)
+    assert text_under(places, 300.0, 20.0) is .None
+}
+
+test "condensed borrows the letters it lacks from another face, and no other face does" {
+    assert borrowed_ranges(.MonoCondensed, "Canción ¿sí?") == [TextToken { from: 5, to: 7 }, TextToken { from: 9, to: 11 }, TextToken { from: 12, to: 14 }]
+    assert borrowed_ranges(.MonoCondensed, "plain · — ok").is_empty()
+    assert borrowed_ranges(.Anton, "Canción ¿sí?").is_empty()
+}
+
+test "a bitmap holds its block with room around it, and is never too large" {
+    let l = laid(Text { words: "uno dos" })
+    let one = ink_shape(l, 1.0)
+    assert one.scale == 1.0 && one.margin == std.f64.ceil(0.4 * 108.0)
+    assert one.w == (350.0 + 2.0 * one.margin).to_u64() && one.h.to_f64() >= l.height + 2.0 * one.margin
+    let huge = ink_shape(l, 100.0)
+    assert huge.w <= 8192 && huge.h <= 8192 && huge.scale < 100.0
+    let drawn = ink_lines(Text { words: "uno dos" }, l, one)
+    assert drawn.len() == 1 && drawn[0].x == one.margin && drawn[0].baseline == std.f64.round(one.margin + l.baseline)
+}
+
+test "a bitmap is made again when the words or the look change, and only then" {
+    let shown = ShownText { index: 0, text: Text { words: "a" }, motion: TextMotion { opacity: 1.0 } }
+    let key = ink_key(shown, 1920.0, 1920.0, 1080.0)
+    let moved = ShownText { index: 4, text: Text { words: "a", x: 0.1, y: 0.2, start: 3.0, end: 9.0, opacity: 0.4, attached: true, backing: .Some(TextBacking {}) }, motion: TextMotion { opacity: 0.2, rise: 0.1 } }
+    assert ink_key(moved, 1920.0, 1920.0, 1080.0) == key
+    for other in [Text { words: "b" }, Text { words: "a", size: 0.2 }, Text { words: "a", color: 1 }, Text { words: "a", font: .System }, Text { words: "a", shadow: 0.0 }, Text { words: "a", wrap: 0.5 }, Text { words: "a", align: .Left }] {
+        assert ink_key(ShownText { index: 0, text: other.clone(), motion: shown.motion }, 1920.0, 1920.0, 1080.0) != key
+    }
+    assert ink_key(shown, 1920.0, 3840.0, 2160.0).scale == 2.0
+}
+
+fn quad_of(text: Text, motion: TextMotion, seat: TextSeat) -> TextQuad {
+    let l = laid(text)
+    text_quad(ShownText { index: 0, text: text.clone(), motion }, l, ink_shape(l, 1.0), seat)
+}
+
+test "a bitmap drawn at its own size lands on whole pixels, and a shrunk one is read more than once" {
+    let still = quad_of(Text { words: "uno" }, TextMotion { opacity: 1.0 }, TextSeat { x: 960.3, y: 540.7, scale: 1.0 })
+    assert still.x == std.f32.floor(still.x) && still.y == std.f32.floor(still.y) && still.taps == 1.0
+    let small = quad_of(Text { words: "uno" }, TextMotion { opacity: 1.0 }, TextSeat { x: 960.0, y: 540.0, scale: 0.4 })
+    assert small.taps == 3.0 && small.w < still.w
+    let rising = quad_of(Text { words: "uno" }, TextMotion { opacity: 0.5, rise: 0.2 }, TextSeat { x: 960.3, y: 540.7, scale: 1.0 })
+    assert rising.y > still.y && rising.alpha == 0.5
+}
+
+test "while words come, those still to come are hidden and the ground is there behind them" {
+    let text = Text { words: "uno dos tres", wrap: 0.21, backing: .Some(TextBacking { opacity: 1.0 }), animation: .Words }
+    let seat = TextSeat { x: 960.0, y: 540.0, scale: 1.0 }
+    let all = quad_of(text, TextMotion { opacity: 1.0 }, seat)
+    assert all.line_top >= 100000000.0 && all.ground_alpha == 1.0
+    // Halfway into the second word, on the first of two lines.
+    let q = quad_of(text, TextMotion { opacity: 1.0, words: 1.5 }, seat)
+    assert q.line_top < -100000000.0 && q.line_bottom > 0.0 && q.line_bottom < 1080.0
+    assert q.word_from < q.word_to && q.word_alpha == 0.5 && q.side == 1.0
+    let third = quad_of(text, TextMotion { opacity: 1.0, words: 2.0 }, seat)
+    assert third.line_top == q.line_bottom && third.line_bottom >= 100000000.0 && third.word_alpha == 0.0
+}
+
+test "what a text can change on the canvas is inside it and on even pixels" {
+    let q = quad_of(Text { words: "uno", x: 0.0, y: 0.0 }, TextMotion { opacity: 1.0 }, TextSeat { x: 0.0, y: 0.0, scale: 1.0 })
+    let .Some((left, top, right, bottom)) = quad_region(q, 1920, 1080) else { fail Fault { why: "nothing" } }
+    assert left == 0 && top == 0 && right % 2 == 0 && bottom % 2 == 0 && right.to_f32() >= q.x + q.w && bottom.to_f32() >= q.y + q.h
+    assert quad_region(quad_of(Text { words: "uno" }, TextMotion { opacity: 1.0 }, TextSeat { x: -5000.0, y: 0.0, scale: 1.0 }), 1920, 1080) is .None
+}
+
+test "a shadow darkens around and below the letters, and leaves their colour alone" {
+    let (w, h): (u64, u64) = (60, 60)
+    let pixels: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    for y in 20..30u64 {
+        for x in 20..40u64 {
+            for c in 0..4u64 { pixels[(y * w + x) * 4 + c] = 255 }
+        }
+    }
+    add_shadow(mut pixels, w, h, 80.0, 1.0)
+    let (middle, under, over, corner) = ((25 * w + 30) * 4, (34 * w + 30) * 4, (15 * w + 30) * 4, (55 * w + 2) * 4)
+    assert pixels[middle] == 255 && pixels[middle + 3] == 255
+    assert pixels[under] == 0 && pixels[over] == 0 && pixels[under + 3] > pixels[over + 3] && pixels[under + 3] > 30
+    assert pixels[corner] == 0 && pixels[corner + 3] == 0
+    let bare: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    bare[(25 * w + 30) * 4 + 3] = 255
+    add_shadow(mut bare, w, h, 80.0, 0.0)
+    assert bare[(29 * w + 30) * 4 + 3] == 0
+}
+
+fn measured(_: Text, words: str) -> f64 { fifty(words) }
+
+test "the interface finds each text on the canvas, picks the top one and moves it where it is dragged" {
+    let p = lettered([
+        Text { words: "uno", x: 0.5, y: 0.5 }
+        Text { words: "dos", x: 0.5, y: 0.5 }
+        Text { words: "far", x: 0.2, y: 0.2, end: 9.0, attached: true }
+        Text { words: "later", start: 10.0, end: 12.0 }
+    ])
+    p.zooms = [Zoom { start: 1.0, end: 9.0, scale: 2.0 }]
+    let poses = p.poses()
+    let places = p.text_places(poses, 0.5, 960.0, 540.0, measured)
+    assert places.len() == 3 && places[0].index == 0 && places[2].index == 2
+    assert std.f64.abs(places[0].rect.w - 75.0) < 0.000001 && std.f64.abs(places[0].rect.x + 37.5 - 480.0) < 0.000001
+    assert text_under(places, 480.0, 270.0) == .Some(1)
+    assert text_under(places, 5.0, 5.0) is .None
+    for t in [0.5f64, 4.0] {
+        let (x, y) = p.text_dragged(2, poses, t, 300.0, 200.0, 960.0, 540.0)
+        p.texts[2].x = x
+        p.texts[2].y = y
+        let now = p.text_places(poses, t, 960.0, 540.0, measured)
+        let r = now[now.len() - 1].rect
+        assert std.f64.abs(r.x + r.w / 2.0 - 300.0) < 0.01 && std.f64.abs(r.y + r.h / 2.0 - 200.0) < 0.01
+    }
+}

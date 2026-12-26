@@ -120,3 +120,39 @@ test "a picture that moved, faded or appeared is a change, and one at rest is no
     assert !camera_unmoved(.Some(a), .Some(moved)) && !camera_unmoved(.Some(a), .Some(faded))
     assert !camera_unmoved(.None, .Some(a)) && !camera_unmoved(.Some(a), .None)
 }
+
+test "a cast of 0.3.1 loads with nothing cut, and cuts come back from disk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/a.cast")?
+        assert p.cuts.len() == 0 && p.kept().pieces == [KeptPiece { from: 0.5, to: 15.0, at: 0.0 }]
+        p.cuts = [Cut { start: 2.0, end: 3.0 }]
+        p.save("/a.cast")?
+        let q = Project.load("/a.cast")?
+        assert q.cuts == p.cuts && q.kept().length() == 13.5 && q.from == 0.5 && q.to == 15.0
+    }
+}
+
+test "a picture of a removed moment shows the first one kept after it, and playing stops short of a cut at the end" {
+    let p = Project.blank()
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.cuts = [Cut { start: 2.0, end: 4.0 }]
+    assert p.moment_at(1.5) == Moment { t: 1.5, piece: 0, since: 0.0 }
+    assert p.moment_at(3.0) == Moment { t: 4.0, piece: 1, since: 4.0 }
+    assert p.moment_at(7.0) == Moment { t: 7.0, piece: 1, since: 4.0 }
+    assert p.playing_ends() == 10.0
+    p.cuts = [Cut { start: 8.0, end: 10.0 }]
+    assert p.playing_ends() == 8.0 - 1.0 / CUT_HZ
+}
+
+test "motion blur does not look across a join" {
+    let p = Project.blank()
+    let poses = [Pose { zoom: 1.0 + i.to_f64() / 600.0, focus_x: 0.5, focus_y: 0.5 } for i in 0..600u64]
+    let step = 1.0 / 60.0
+    let (across, _) = p.frame(poses, 2.0, step, 1920.0, 1080.0)
+    let (joined, _) = p.frame(poses, 2.0, step, 1920.0, 1080.0, 2.0)
+    let (still, _) = p.frame(poses, 2.0, 0.0, 1920.0, 1080.0)
+    assert joined.was_w == still.was_w && across.was_w < still.was_w && joined.card_w == across.card_w
+}

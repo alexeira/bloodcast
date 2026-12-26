@@ -253,3 +253,56 @@ test "the player's sound is in step with the picture's clock, also after a seek"
         }
     }
 }
+
+/// As above, with cuts: what leaves the silent output is in the video's time, and nothing of what is cut.
+test "the player's sound passes over the cuts in step with the picture's clock" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("BLOODCAST_LIVE_PLAYER") is .Some(dir) && silent_output() is .Some(id) {
+                    let _ = Dx.initialize_runtime(1)
+                    assert Mf.startup(0x0002_0070, 0) >= 0
+                    let path = "$dir/${bloodcast.SOUND_FILE}"
+                    let data = click_track(2)
+                    let file = Aac.open(path, 2)?
+                    file.write(data, 8 * 48_000)?
+                    assert file.finish(path)
+                    Kernel.free(data)
+                    let project = bloodcast.Project.blank()
+                    project.take.duration = 8.0
+                    project.tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+                    project.save(dir)?
+                    let intake = Intake.open(.Endpoint { id: id.clone(), of_played: true })?
+                    defer intake.close()
+                    let since = now_ns()
+                    // The clicks at 1, 2.5 and 4 s and the tone at 5 s are heard at 1, 2, 3 and 4 s.
+                    let speaker = Speaker.start(dir, since, id.clone(), 0.002, [bloodcast.Cut { start: 1.5, end: 2.0 }, bloodcast.Cut { start: 3.0, end: 3.5 }])
+                    let last: i64 = 0
+                    let found: u64 = 0
+                    while now_ns() - since < 4_500_000_000 {
+                        while intake.next()? is .Some(p) {
+                            let from = std.ffi.MutPtr.from_raw<f32>(p.data)
+                            for i in 0..p.frames {
+                                if p.silent || std.f64.abs(from.read_at(i * 2).to_f64()) <= 0.0004 { continue }
+                                let at = p.from_ns + (i * 1_000_000 / 48).cast_signed()
+                                if at - last > 300_000_000 {
+                                    let heard = (at - since).to_f64() / 1_000_000_000.0
+                                    dbg(heard)
+                                    let near = 100.0
+                                    for wanted in [1.0f64, 2.0, 3.0, 4.0] { near = std.num.min<f64>(near, std.f64.abs(heard - wanted)) }
+                                    assert near < 0.04
+                                    found += 1
+                                }
+                                last = at
+                            }
+                            intake.done(p)
+                        }
+                        Kernel.sleep(5)
+                    }
+                    speaker.stop()
+                    assert found == 4
+                }
+            }
+        }
+    }
+}

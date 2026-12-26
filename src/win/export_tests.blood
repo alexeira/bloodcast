@@ -1,0 +1,47 @@
+namespace bloodcast.win
+
+/// A recording of ten seconds in which the screen changes once, at nine: what a still desktop leaves.
+priv fn still_recording(gpu: Gpu, dir: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let movie = Movie.open(gpu, "$dir/${bloodcast.MOVIE}", Format { w: 640, h: 360, fps: 60, codec: .H264, bits: 4_000_000, keyframes: 30 })?
+    defer movie.close()
+    for i in [0u64, 540] {
+        let .Some(blank) = movie.frame()? else { fail bloodcast.Fault { why: "no frame to write" } }
+        movie.submit(blank, frame_ticks(i, 60))?
+    }
+    movie.finish(frame_ticks(600, 60))?
+}
+
+test "an export with cuts is as long as what is kept, and draws the first frame after each join" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-cut-export-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                still_recording(gpu, dir)?
+                let p = bloodcast.Project.blank()
+                p.take.w = 640
+                p.take.h = 360
+                p.take.duration = 10.0
+                p.to = 10.0
+                // Joins 1.25 s and 3.75 s into the video, off the half seconds a still picture is drawn at.
+                // The second cut is long enough to be jumped over.
+                p.cuts = [bloodcast.Cut { start: 1.25, end: 1.75 }, bloodcast.Cut { start: 4.25, end: 8.25 }]
+                let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360, codec: .H264 }) { _ => true }?
+                assert made.frames == 330
+                let out = Reader.open_file(gpu, "$dir/out.mp4", 640, 360, 0.0)?
+                let at: Vec<u64> = []
+                while out.ahead is .Some(shot) {
+                    at.push(std.f64.round(shot.t * 60.0).to_u64())
+                    release(shot.sample)
+                    out.ahead = out.pull()?
+                }
+                out.close()
+                close_gpu(gpu)
+                assert at.contains(75) && at.contains(225)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

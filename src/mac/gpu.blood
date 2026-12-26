@@ -57,6 +57,9 @@ pub extern service Gpu {
     fn pixel_format(b: Obj) -> u32 = "CVPixelBufferGetPixelFormatType"
     fn attachment(b: Obj, key: Obj, mut mode: u32) -> Option<Obj> = "CVBufferCopyAttachment"
     @objc("setBytes:length:atIndex:") fn use_glazing(e: Obj, g: Glazing, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_sheet(e: Obj, s: bloodcast.TextSheet, len: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn use_corner(e: Obj, c: Corner, len: u64, i: u64)
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn upload_pixels(t: Obj, move r: Region, level: u64, @ptr pixels: [u8], row: u64)
 }
 
 const R8: u64 = 10
@@ -93,6 +96,11 @@ pub struct Renderer {
     priv inset_bgra: Obj = NONE
     priv inset_nv12: Obj = NONE
     priv inset_alone: Obj = NONE
+    /// Built when a text is first drawn.
+    priv text_bgra: Obj = NONE
+    priv text_nv12: Obj = NONE
+    priv inks: Vec<Ink> = []
+    priv faces: Vec<OpenFace> = []
 }
 
 pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -185,7 +193,8 @@ fn run(e: Obj, p: Obj, u: bloodcast.Uniforms, w: u64, h: u64) needs { Gpu } {
 
 /// Starts drawing `u` into `target`: a BGRA surface, or the encoder's own planes when `planar`.
 /// `video` is a frame of the recording, or `NONE` for the backdrop alone.
-pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool, over: Option<Overlay> = .None) -> Drawing
+pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Uniforms, cursor: u64, planar: bool, over: Option<Overlay> = .None,
+    lettering: Option<Lettering> = .None) -> Drawing
     needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
     let w = Gpu.buffer_width(target)
     let h = Gpu.buffer_height(target)
@@ -227,12 +236,15 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         Gpu.use_texture(e, Gpu.wrapped(holds[2]), 4)
         run(e, r.bgra, shown, w, h)
     }
+    let camera: Option<Glazing> = .None
     if over is .Some(o) {
-        let (luma, chroma) = r.lay(e, o, w, h, planar)?
+        let (luma, chroma, glazing) = r.lay(e, o, w, h, planar)?
         holds[5] = luma
         holds[6] = chroma
         holds[7] = Mac.retain(o.image)
+        camera = .Some(glazing)
     }
+    if lettering is .Some(l) { r.inscribe(e, l, camera, w, h, planar)? }
     Gpu.end(e)
     Gpu.commit(commands)
     Drawing { commands, target, holds }

@@ -1,0 +1,253 @@
+/// What is being typed in a field: the caret, the selection and the field's own undo. The words themselves are
+/// the caller's, so that typing changes the project at once.
+namespace bloodcast
+
+/// The most steps the field undoes.
+const ENTRY_STEPS: u64 = 100
+
+/// The fields of the texts' panel.
+@derive(Copy, Eq, Show)
+pub enum Field { Words, Colour, BoxColour }
+
+struct Snapshot { value: str, caret: u64, anchor: u64 }
+
+pub struct Entry {
+    pub field: Field
+    /// Bytes of the value. The selection runs between the two.
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// What an input method shows at the caret and has not committed.
+    pub composing: str = ""
+    priv done: Vec<Snapshot> = []
+    priv undone: Vec<Snapshot> = []
+    /// Letters typed one after another are undone together.
+    priv running: bool = false
+}
+
+pub fn Entry.new(field: Field, value: str) -> Entry { Entry { field, caret: value.len(), anchor: value.len() } }
+
+pub fn Entry.from(e: Entry) -> u64 { std.num.min<u64>(e.caret, e.anchor) }
+pub fn Entry.to(e: Entry) -> u64 { std.num.max<u64>(e.caret, e.anchor) }
+
+pub fn Entry.select_all(mut e: Entry, value: str) {
+    e.anchor = 0
+    e.caret = value.len()
+    e.running = false
+}
+
+/// Where the character before `at` starts.
+pub fn character_start(s: str, at: u64) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let end = character_end(s, i)
+        if end >= at { return i }
+        i = end
+    }
+    i
+}
+
+/// Puts the caret at `at`, taking the selection with it unless it is being extended.
+pub fn Entry.place(mut e: Entry, at: u64, extend: bool) {
+    e.caret = at
+    if !extend { e.anchor = at }
+    e.running = false
+}
+
+fn Entry.remember(mut e: Entry, value: str, running: bool) {
+    if !(running && e.running) {
+        e.done.push(Snapshot { value: value.clone(), caret: e.caret, anchor: e.anchor })
+        if e.done.len() > ENTRY_STEPS { let _ = try e.done.remove(0) }
+    }
+    e.running = running
+    e.undone.clear()
+}
+
+fn Entry.splice(mut e: Entry, mut value: str, from: u64, to: u64, words: str) {
+    let out = ""
+    out.push(value[0..from])
+    out.push(words)
+    out.push(value[to..value.len()])
+    value = out
+    e.caret = from + words.len()
+    e.anchor = e.caret
+}
+
+/// Writes `words` over the selection. `typed` says that a key did it.
+pub fn Entry.insert(mut e: Entry, mut value: str, words: str, typed: bool) {
+    e.composing = ""
+    if words.is_empty() && e.caret == e.anchor { return }
+    let letter = typed && e.caret == e.anchor && words != " " && words != "\n"
+    e.remember(value, letter)
+    e.splice(mut value, e.from(), e.to(), words)
+}
+
+/// How far a key reaches.
+@derive(Copy, Eq, Show)
+pub enum Stride { Character, Word, Line }
+
+fn blank(value: str, from: u64) -> bool { let b = value.byte(from); b == 32 || b == 10 || b == 9 }
+
+fn stride_back(value: str, at: u64, stride: Stride) -> u64 {
+    match stride {
+        .Character => character_start(value, at)
+        .Word => {
+            let i = at
+            while i > 0 && blank(value, character_start(value, i)) { i = character_start(value, i) }
+            while i > 0 && !blank(value, character_start(value, i)) { i = character_start(value, i) }
+            i
+        }
+        .Line => {
+            let i = at
+            while i > 0 && value.byte(i - 1) != 10 { i = character_start(value, i) }
+            i
+        }
+    }
+}
+
+fn stride_on(value: str, at: u64, stride: Stride) -> u64 {
+    match stride {
+        .Character => if at < value.len() { character_end(value, at) } else { at }
+        .Word => {
+            let i = at
+            while i < value.len() && blank(value, i) { i = character_end(value, i) }
+            while i < value.len() && !blank(value, i) { i = character_end(value, i) }
+            i
+        }
+        .Line => {
+            let i = at
+            while i < value.len() && value.byte(i) != 10 { i = character_end(value, i) }
+            i
+        }
+    }
+}
+
+/// Removes the selection, or else what a stride from the caret covers.
+pub fn Entry.erase(mut e: Entry, mut value: str, forward: bool, stride: Stride) {
+    let from = e.from()
+    let to = e.to()
+    if from == to {
+        if forward { to = stride_on(value, from, stride) } else { from = stride_back(value, to, stride) }
+    }
+    if from == to { return }
+    e.remember(value, false)
+    e.splice(mut value, from, to, "")
+}
+
+/// Moves the caret one stride. A selection that is not being extended is left at its end that way.
+pub fn Entry.step(mut e: Entry, value: str, forward: bool, stride: Stride, extend: bool) {
+    let at = if !extend && e.caret != e.anchor && stride is .Character {
+        if forward { e.to() } else { e.from() }
+    } else if forward { stride_on(value, e.caret, stride) } else { stride_back(value, e.caret, stride) }
+    e.place(at, extend)
+}
+
+pub fn Entry.undo(mut e: Entry, mut value: str) {
+    let before = e.done.pop() ?? return
+    e.undone.push(Snapshot { value: value.clone(), caret: e.caret, anchor: e.anchor })
+    value = before.value.clone()
+    e.caret = before.caret
+    e.anchor = before.anchor
+    e.running = false
+}
+
+pub fn Entry.redo(mut e: Entry, mut value: str) {
+    let after = e.undone.pop() ?? return
+    e.done.push(Snapshot { value: value.clone(), caret: e.caret, anchor: e.anchor })
+    value = after.value.clone()
+    e.caret = after.caret
+    e.anchor = after.anchor
+    e.running = false
+}
+
+/// The word around `at`, for a double click.
+pub fn Entry.select_word(mut e: Entry, value: str, at: u64) {
+    let from = at
+    let to = at
+    while from > 0 && !blank(value, character_start(value, from)) { from = character_start(value, from) }
+    while to < value.len() && !blank(value, to) { to = character_end(value, to) }
+    e.anchor = from
+    e.caret = to
+    e.running = false
+}
+
+/// A line of a field: its bytes of the value, without the new line or the space it was broken at.
+@derive(Copy, Eq, Show)
+pub struct Row { pub from: u64, pub to: u64 }
+
+/// How many columns a character takes in the mono face: those written without spaces take two.
+fn columns(value: str, at: u64) -> u64 { if std.text.decode_char(value, at).c >= 0x2E80 { 2 } else { 1 } }
+
+/// The value as a field `room` columns wide shows it: broken at its new lines, and at a space, or inside a
+/// word too long for a line.
+pub fn field_rows(value: str, room: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let from: u64 = 0
+    let used: u64 = 0
+    let space: Option<u64> = .None
+    let at: u64 = 0
+    while at < value.len() {
+        if value.byte(at) == 10 {
+            rows.push(Row { from, to: at })
+            from = at + 1
+            at = from
+            used = 0
+            space = .None
+            continue
+        }
+        let wide = columns(value, at)
+        if used + wide > room && at > from {
+            if value.byte(at) == 32 {
+                rows.push(Row { from, to: at })
+                from = at + 1
+                at = from
+            } else if space is .Some(s) {
+                rows.push(Row { from, to: s })
+                from = s + 1
+                at = from
+            } else {
+                rows.push(Row { from, to: at })
+                from = at
+            }
+            used = 0
+            space = .None
+            continue
+        }
+        if value.byte(at) == 32 { space = .Some(at) }
+        used += wide
+        at = character_end(value, at)
+    }
+    rows.push(Row { from, to: value.len() })
+    rows
+}
+
+/// The line that holds the caret.
+pub fn field_row_of(rows: Vec<Row>, at: u64) -> u64 {
+    for i in 0..rows.len() {
+        if at <= rows[i].to && (i + 1 == rows.len() || at < rows[i + 1].from) { return i }
+    }
+    rows.len() - 1
+}
+
+/// The columns from the start of `row` to `at`.
+pub fn column_of(value: str, row: Row, at: u64) -> u64 {
+    let n: u64 = 0
+    let i = row.from
+    while i < at && i < row.to {
+        n += columns(value, i)
+        i = character_end(value, i)
+    }
+    n
+}
+
+/// The place in `row` nearest to `column`, which may fall between two.
+pub fn at_column(value: str, row: Row, column: f64) -> u64 {
+    let n = 0.0f64
+    let i = row.from
+    while i < row.to {
+        let wide = columns(value, i).to_f64()
+        if column < n + wide / 2.0 { break }
+        n += wide
+        i = character_end(value, i)
+    }
+    i
+}

@@ -1,0 +1,485 @@
+namespace bloodcast
+
+fn texts_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .FieldKey { field, key, mods })
+}
+
+fn type_words(mut s: State, words: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Typed { field: .Words, text: words.clone() })
+}
+
+/// A text from `start` to `end`, in the middle of the picture, added as a file would hold it.
+fn put_text(mut s: State, words: str, start: f64, end: f64) {
+    let text = Text.new(words, start)
+    text.end = end
+    text.y = 0.5
+    s.project.texts.push(move text)
+    s.begin_history()
+}
+
+fn press_at(mut s: State, x: f64, y: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Picture { touch: .Down, x, y })
+    send(mut s, .Picture { touch: .Up, x, y })
+}
+
+fn drag_picture(mut s: State, x: f64, y: f64, u: f64, v: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Picture { touch: .Down, x, y })
+    for k in 1..9u64 { send(mut s, .Picture { touch: .Move, x: x + (u - x) * k.to_f64() / 8.0, y: y + (v - y) * k.to_f64() / 8.0 }) }
+    send(mut s, .Picture { touch: .Up, x: u, y: v })
+}
+
+/// The pointer on the lane, at the moment `t` and `y` points from its top.
+fn lane(mut s: State, touch: Touch, t: f64, y: f32 = 10.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    send(mut s, .Vein { touch, x: s.vein_x(t), y: VEIN_H + y })
+}
+
+fn drag_lane(mut s: State, from: f64, to: f64, y: f32 = 10.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    lane(mut s, .Down, from, y)
+    for k in 1..9u64 { lane(mut s, .Move, from + (to - from) * k.to_f64() / 8.0, y) }
+    lane(mut s, .Up, to, y)
+}
+
+test "a new text is at the playhead, selected, with the sample word selected for typing over" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 3.0, LANE)
+        s.head = 5.0
+        send(mut s, .AddText)
+        assert s.project.texts.len() == 1 && s.picked_text() == .Some(0) && s.zoom is .None && s.panel == 4
+        assert s.project.texts[0].start == 5.0 && s.project.texts[0].end == 8.0
+        assert s.desk.typing && s.desk.entry.from() == 0 && s.desk.entry.to() == s.project.texts[0].words.len()
+        type_words(mut s, "Hello")
+        assert s.project.texts[0].words == "Hello"
+        texts_key(mut s, .Words, .Enter)
+        type_words(mut s, "world")
+        assert s.project.texts[0].words == "Hello\nworld" && Project.blank().texts.is_empty()
+        texts_key(mut s, .Words, .Escape)
+        assert !s.desk.typing && s.picked_text() == .Some(0)
+        send(mut s, .Deselect)
+        assert s.picked_text() is .None
+    } } }
+}
+
+test "a new text with the playhead in a removed stretch or at the end goes to where the video has it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 6.0, end: 9.0 }]
+        s.head = 7.0
+        send(mut s, .AddText)
+        assert s.project.texts[0].start == 9.0 && s.head == 9.0
+        s.head = 20.0
+        send(mut s, .AddText)
+        assert s.project.texts[1].start == 19.0 && s.project.texts[1].end == 20.0 && s.head == 19.0
+    } } }
+}
+
+test "a click on a text selects it, a click elsewhere lets go before it plays" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.look.camera.on = false
+        put_text(mut s, "title", 0.0, 4.0)
+        click_vein(mut s, 3.0, LANE)
+        assert s.zoom == .Some(0)
+        s.head = 1.0
+        press_at(mut s, 0.5, 0.5)
+        assert s.picked_text() == .Some(0) && s.zoom is .None && s.panel == 4 && !s.desk.typing
+        press_at(mut s, 0.05, 0.05)
+        assert s.picked_text() is .None && !s.player.playing()
+        // With nothing selected the same click plays, as it always did.
+        press_at(mut s, 0.05, 0.05)
+        assert s.framing.beside == false
+        press_at(mut s, 0.5, 0.5)
+        send(mut s, .Screened)
+        assert s.picked_text() is .None
+    } } }
+}
+
+test "a second click on a text puts the caret in its field with everything selected" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "a title", 0.0, 4.0)
+        s.head = 1.0
+        press_at(mut s, 0.5, 0.5)
+        send(mut s, .PictureTwice { x: 0.5, y: 0.5 })
+        send(mut s, .Picture { touch: .Up, x: 0.5, y: 0.5 })
+        assert s.desk.typing && s.desk.entry.from() == 0 && s.desk.entry.to() == 7
+        type_words(mut s, "other")
+        assert s.project.texts[0].words == "other"
+    } } }
+}
+
+test "the text is taken before the camera under it, and the camera is where it was" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "over", 0.0, 4.0)
+        s.head = 1.0
+        let (w, h) = view_size(s)
+        let (cx, cy) = shown_middle(s)
+        s.project.texts[0].x = cx / w
+        s.project.texts[0].y = cy / h
+        let camera = s.project.look.camera
+        drag_picture(mut s, cx / w, cy / h, 0.4, 0.4)
+        assert s.picked_text() == .Some(0) && s.project.look.camera == camera
+        assert about(s.project.texts[0].x, 0.4)
+        // The text has left: the same press takes the camera, and lets go of the text.
+        drag_picture(mut s, cx / w, cy / h, 0.2, 0.2)
+        assert s.picked_text() is .None && s.project.look.camera != camera
+    } } }
+}
+
+test "a text is taken before the frame that aims a zoom" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "over", 0.0, 6.0)
+        click_vein(mut s, 3.0, LANE)
+        send(mut s, .Manual(true))
+        assert s.aiming() == .Some(0)
+        let zoom = s.project.zooms[0]
+        send(mut s, .Aim { touch: .Down, x: 0.5, y: 0.5 })
+        send(mut s, .Aim { touch: .Move, x: 0.3, y: 0.3 })
+        send(mut s, .Aim { touch: .Up, x: 0.3, y: 0.3 })
+        assert s.picked_text() == .Some(0) && s.project.zooms[0] == zoom && about(s.project.texts[0].x, 0.3) && !s.desk.from_aim
+    } } }
+}
+
+test "dragging moves a text as one step, snapping to the centre and the margins with a guide" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.look.camera.on = false
+        put_text(mut s, "move me", 0.0, 4.0)
+        s.head = 1.0
+        let before = s.snapshot()
+        drag_picture(mut s, 0.5, 0.5, 0.3, 0.3)
+        assert about(s.project.texts[0].x, 0.3) && about(s.project.texts[0].y, 0.3) && s.history.done.len() == 1
+        assert s.desk.upright is .None && Project.load(CUTTING_DIR)?.texts == s.project.texts
+        send(mut s, .Undo)
+        assert s.snapshot() == before
+        let (w, h) = view_size(s)
+        send(mut s, .Picture { touch: .Down, x: 0.5, y: 0.5 })
+        send(mut s, .Picture { touch: .Move, x: 0.3, y: 0.3 })
+        send(mut s, .Picture { touch: .Move, x: 0.5 + 5.0 / w, y: 0.5 - 5.0 / h })
+        assert s.project.texts[0].x == 0.5 && s.project.texts[0].y == 0.5
+        assert s.desk.upright == .Some(0.5) && s.desk.level == .Some(0.5)
+        send(mut s, .Picture { touch: .Move, x: 0.0, y: 0.0 })
+        let room = s.desk.places[0].rect
+        send(mut s, .Picture { touch: .Move, x: (room.w / 2.0 + h * 0.05 + 4.0) / w, y: 0.3 })
+        assert about(s.desk.places[0].rect.x, h * 0.05) && s.desk.upright is .Some(_) && s.desk.level is .None
+        send(mut s, .Picture { touch: .Up, x: 0.3, y: 0.3 })
+        assert s.desk.upright is .None
+    } } }
+}
+
+test "a corner of the selected text sizes its letters" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.look.camera.on = false
+        put_text(mut s, "grow", 0.0, 4.0)
+        s.head = 1.0
+        press_at(mut s, 0.5, 0.5)
+        let (w, h) = view_size(s)
+        let r = s.desk.places[0].rect
+        let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        // Twice as far from the middle, twice the size.
+        drag_picture(mut s, (r.x + r.w - 1.0) / w, (r.y + r.h - 1.0) / h, (mx + r.w - 2.0) / w, (my + r.h - 2.0) / h)
+        assert about(s.project.texts[0].size, 0.2) && s.project.texts[0].x == 0.5
+        assert s.history.done.len() == 1
+        send(mut s, .Undo)
+        assert s.project.texts[0].size == 0.1
+    } } }
+}
+
+test "arrows move the selected text by a pixel of 1080, ten with shift, and leave the playhead" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "nudge", 0.0, 4.0)
+        send(mut s, .PickText(0))
+        send(mut s, .Arrow { dx: 1, dy: 0, big: false })
+        send(mut s, .Arrow { dx: 0, dy: -1, big: true })
+        assert std.f64.abs(s.project.texts[0].x - 0.5 - 1.0 / 1920.0) < 0.000001
+        assert std.f64.abs(s.project.texts[0].y - 0.5 + 10.0 / 1080.0) < 0.000001
+        assert s.head == 0.0 && s.history.done.len() == 1
+    } } }
+}
+
+test "a text attached to the recording is dragged to where the pointer is while the camera is close" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.look.camera.on = false
+        put_text(mut s, "pinned", 0.0, 8.0)
+        s.head = 3.0
+        send(mut s, .PickText(0))
+        let (w, h) = view_size(s)
+        let before = s.desk.places[0].rect
+        send(mut s, .Attached(true))
+        let after = s.desk.places[0].rect
+        assert s.project.texts[0].attached
+        assert std.f64.abs(before.x + before.w / 2.0 - after.x - after.w / 2.0) < 1.0
+        let (cx, cy) = (after.x + after.w / 2.0, after.y + after.h / 2.0)
+        drag_picture(mut s, cx / w, cy / h, 0.3, 0.35)
+        let r = s.desk.places[0].rect
+        assert std.f64.abs(r.x + r.w / 2.0 - 0.3 * w) < 1.0 && std.f64.abs(r.y + r.h / 2.0 - 0.35 * h) < 1.0
+    } } }
+}
+
+test "in the lane a click selects, the body moves and the edges set the times, never under 0.3 s" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "when", 5.0, 9.0)
+        lane(mut s, .Down, 7.0)
+        lane(mut s, .Up, 7.0)
+        assert s.picked_text() == .Some(0) && s.panel == 4 && s.zoom is .None && about(s.head, 7.0) && s.history.done.is_empty()
+        drag_lane(mut s, 7.0, 10.0)
+        assert about(s.project.texts[0].start, 8.0) && about(s.project.texts[0].end, 12.0) && s.history.done.len() == 1
+        drag_lane(mut s, 8.0, 6.0)
+        assert about(s.project.texts[0].start, 6.0) && about(s.project.texts[0].end, 12.0)
+        drag_lane(mut s, 12.0, 2.0)
+        assert about(s.project.texts[0].end - s.project.texts[0].start, MIN_TEXT)
+        send(mut s, .Undo)
+        drag_lane(mut s, 9.0, 40.0)
+        assert s.project.texts[0].end == 20.0 && about(s.project.texts[0].start, 14.0)
+        assert Project.load(CUTTING_DIR)?.texts == s.project.texts
+        lane(mut s, .Down, 2.0)
+        lane(mut s, .Up, 2.0)
+        assert s.picked_text() is .None && about(s.head, 2.0)
+    } } }
+}
+
+test "start here and end here take the playhead" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "when", 5.0, 9.0)
+        send(mut s, .PickText(0))
+        s.head = 6.0
+        send(mut s, .StartHere)
+        s.head = 11.0
+        send(mut s, .EndHere)
+        assert s.project.texts[0].start == 6.0 && s.project.texts[0].end == 11.0
+        s.head = 15.0
+        send(mut s, .StartHere)
+        assert s.project.texts[0].start == 15.0 && about(s.project.texts[0].end, 15.3)
+        s.head = 0.0
+        send(mut s, .EndHere)
+        assert about(s.project.texts[0].start, 0.0) && about(s.project.texts[0].end, 0.3)
+    } } }
+}
+
+test "texts that overlap take up to three rows, and the selected one always has one" {
+    let spans: Vec<Cut> = [Cut { start: 0.0, end: 4.0 }, Cut { start: 1.0, end: 5.0 }, Cut { start: 2.0, end: 6.0 }, Cut { start: 3.0, end: 7.0 }, Cut { start: 4.0, end: 8.0 }]
+    assert stack_rows(spans, .None) == [.Some(0u64), .Some(1u64), .Some(2u64), .None, .Some(0u64)]
+    assert stack_rows(spans, .Some(3))[3] == .Some(0)
+}
+
+test "whatever the texts, no two in a row overlap and a fourth is left out only under three others" (seed: u64) {
+    let random = seed + 1
+    let spans: Vec<Cut> = []
+    for _ in 0..1 + draw_number(mut random, 12) {
+        let start = draw_number(mut random, 40).to_f64() / 2.0
+        spans.push(Cut { start, end: start + 0.3 + draw_number(mut random, 12).to_f64() / 2.0 })
+    }
+    let first = draw_number(mut random, spans.len())
+    let rows = stack_rows(spans, .Some(first))
+    assert rows[first] == .Some(0)
+    for i in 0..spans.len() {
+        let taken: [bool; 3] = [false, false, false]
+        for k in 0..spans.len() {
+            if k == i || !(spans[i].start < spans[k].end && spans[k].start < spans[i].end) { continue }
+            if rows[k] is .Some(row) {
+                taken[row] = true
+                assert rows[i] != .Some(row)
+            }
+        }
+        if rows[i] is .None { assert taken[0] && taken[1] && taken[2] }
+    }
+}
+
+test "delete takes the selected text and nothing else, and undo brings it back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "one", 0.0, 4.0)
+        put_text(mut s, "two", 5.0, 9.0)
+        let zooms = s.project.zooms.len()
+        send(mut s, .PickText(1))
+        send(mut s, .Remove)
+        assert s.project.texts.len() == 1 && s.project.texts[0].words == "one" && s.picked_text() is .None && s.project.zooms.len() == zooms
+        assert Project.load(CUTTING_DIR)?.texts.len() == 1
+        send(mut s, .Undo)
+        assert s.project.texts.len() == 2 && s.project.texts[1].words == "two"
+        send(mut s, .PickText(0))
+        send(mut s, .DeleteText)
+        assert s.project.texts.len() == 1 && s.project.texts[0].words == "two"
+    } } }
+}
+
+test "one stay in the field is one step, and undo inside it is the field's own" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.head = 2.0
+        send(mut s, .AddText)
+        assert s.history.done.len() == 1
+        for c in ["n", "e", "w", " ", "o", "n", "e"] { type_words(mut s, c) }
+        assert s.history.done.len() == 1 && s.project.texts[0].words == "new one"
+        texts_key(mut s, .Words, .Char { ch: 'z' }, ui.Mods { cmd: true })
+        assert s.project.texts[0].words == "new " && s.project.texts.len() == 1
+        texts_key(mut s, .Words, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+        texts_key(mut s, .Words, .Backspace)
+        assert s.project.texts[0].words == "new on" && s.history.done.len() == 1
+        send(mut s, .Panel(4))
+        assert !s.desk.typing && s.history.done.len() == 2
+        send(mut s, .Undo)
+        assert s.project.texts[0].words == "text"
+        send(mut s, .Undo)
+        assert s.project.texts.is_empty() && s.picked_text() is .None
+        send(mut s, .Redo)
+        send(mut s, .Redo)
+        assert s.project.texts[0].words == "new on"
+    } } }
+}
+
+test "each choice about a text changes it, is saved and is undone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "choose", 0.0, 4.0)
+        send(mut s, .PickText(0))
+        let before = s.snapshot()
+        let choices: Vec<Msg> = [.Font(.MonoBold), .Align(.Right), .TextColour(0xdc1f3a), .Boxed(true), .Comes(.Words), .Attached(true)]
+        for m in choices {
+            let was = s.snapshot()
+            send(mut s, m)
+            assert s.snapshot() != was && Project.load(CUTTING_DIR)?.texts == s.project.texts
+        }
+        send(mut s, .BoxColour(0x123456))
+        for knob in [Knob.TextSize, .TextShadow, .TextOpacity, .TextWrap, .BoxOpacity, .BoxRound, .BoxPadding] {
+            let was = s.snapshot()
+            send(mut s, .Turn { knob, share: 0.7 })
+            send(mut s, .Turn { knob, share: 0.6 })
+            send(mut s, .LetGo)
+            assert s.snapshot() != was && std.f64.abs(s.share(knob) - 0.6) < 0.01
+        }
+        assert s.history.done.len() == 14 && s.desk.recent == [0x123456u32]
+        while !s.history.done.is_empty() { send(mut s, .Undo) }
+        assert s.snapshot() == before
+    } } }
+}
+
+test "a colour is typed as hex, and only a whole one is taken" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "hex", 0.0, 4.0)
+        send(mut s, .PickText(0))
+        send(mut s, .FieldFocus(.Colour))
+        send(mut s, .Typed { field: .Colour, text: "#00ff8" })
+        assert s.project.texts[0].color == 0xFF_FF_FF && s.field_value(.Colour) == "#00ff8"
+        send(mut s, .Typed { field: .Colour, text: "0" })
+        send(mut s, .Typed { field: .Colour, text: "7" })
+        assert s.project.texts[0].color == 0x00_FF_80 && s.field_value(.Colour) == "#00ff80"
+        texts_key(mut s, .Colour, .Enter)
+        assert !s.desk.typing && s.field_value(.Colour) == "#00FF80" && s.desk.recent == [0x00_FF_80u32] && s.history.done.len() == 1
+        assert parse_hex("zzzzzz") is .None && parse_hex("  A0b1C2 ") == .Some(0xA0B1C2)
+    } } }
+}
+
+test "no key pressed in the field reaches the editor, and what is committed lands in it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        click_vein(mut s, 3.0, LANE)
+        s.head = 6.0
+        let w = ui.Scene.open<Msg>(1024u64, 1240.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        let feed: Vec<ui.Input> = [.Key { key: .Char { ch: 't' } }]
+        for e in feed { w.input_with(mut s, e, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } }) }
+        assert s.project.texts.len() == 1 && s.desk.typing
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        assert w.focused() == words_field_id()
+        let (head, zooms) = (s.head, s.project.zooms.len())
+        let cmd = ui.Mods { cmd: true }
+        let keys: Vec<ui.Input> = [
+            .Commit { text: "ok" }, .Key { key: .Space }, .Key { key: .Char { ch: 's' } }, .Key { key: .Char { ch: 't' } }, .Key { key: .Char { ch: 'z' } }
+            .Key { key: .Left }, .Key { key: .Right, mods: ui.Mods { shift: true } }, .Key { key: .Delete }, .Key { key: .Backspace }
+            .Key { key: .Char { ch: 'z' }, mods: cmd }, .Key { key: .Char { ch: 'y' }, mods: cmd }, .Commit { text: "!" }
+        ]
+        for e in keys { w.input_with(mut s, e, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } }) }
+        assert s.project.texts.len() == 1 && s.project.splits.is_empty() && s.project.zooms.len() == zooms
+        assert s.head == head && !s.player.playing() && s.history.done.len() == 1
+        assert s.project.texts[0].words == "o!" && s.desk.typing
+        w.input_with(mut s, .Key { key: .Escape }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        assert !s.desk.typing && s.picked_text() == .Some(0) && s.history.done.len() == 2 && w.focused() == ui.Id.none()
+        // Out of the field, the same key is the editor's again.
+        w.input_with(mut s, .Key { key: .Char { ch: 't' } }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert s.project.texts.len() == 2
+    } } }
+}
+
+test "texts are taken where the picture shows them, which around a cut is not the playhead's moment" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "after", 9.0, 12.0)
+        s.project.cuts = [Cut { start: 6.0, end: 9.0 }]
+        s.head = 7.0
+        // Not yet given the whole recording, the picture is that of the first moment kept.
+        s.measure_texts()
+        assert s.moment().t == 9.0 && s.desk.places.len() == 1 && s.text_scene().shown.len() == 1
+        s.whole = true
+        s.measure_texts()
+        assert s.desk.places.is_empty() && s.text_scene().shown.is_empty()
+    } } }
+}
+
+test "a new text is placed clear of those seen with it, above them and then below" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.head = 5.0
+        for _ in 0..3u64 { send(mut s, .AddText) }
+        assert s.project.texts[0].y == 0.78 && s.project.texts[1].y < 0.78 && s.project.texts[2].y < s.project.texts[1].y
+        assert s.desk.places.len() == 3
+        for i in 0..3u64 {
+            for k in i + 1..3 {
+                let a = s.desk.places[i].rect
+                let b = s.desk.places[k].rect
+                assert a.y + a.h <= b.y || b.y + b.h <= a.y
+            }
+        }
+        // Placing it is part of adding it.
+        send(mut s, .Deselect)
+        send(mut s, .Undo)
+        assert s.project.texts.len() == 2 && s.history.done.len() == 2
+        s.head = 12.0
+        send(mut s, .AddText)
+        assert s.project.texts[2].y == 0.78
+    } } }
+}
+
+test "where there is no room above it goes below, and where there is none at all it stays" {
+    let room = TextRect { x: 100.0, y: 100.0, w: 200.0, h: 100.0 }
+    assert clear_middle(room, [], 1000.0, 50.0, 20.0) == 150.0
+    assert clear_middle(room, [TextRect { x: 500.0, y: 100.0, w: 200.0, h: 100.0 }], 1000.0, 50.0, 20.0) == 150.0
+    assert clear_middle(room, [room], 1000.0, 50.0, 20.0) == 270.0
+    let low = TextRect { x: 100.0, y: 600.0, w: 200.0, h: 100.0 }
+    assert clear_middle(low, [low], 1000.0, 50.0, 20.0) == 530.0
+    assert clear_middle(room, [TextRect { x: 0.0, y: 0.0, w: 1000.0, h: 1000.0 }], 1000.0, 50.0, 20.0) == 150.0
+}
+
+test "a new text that is let go of stays on the paused picture" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.head = 5.0
+        send(mut s, .AddText)
+        s.let_go_text()
+        let shown = s.text_scene().shown
+        assert shown.len() == 1 && shown[0].motion.opacity == 1.0
+        s.head = 5.1
+        assert s.text_scene().shown[0].motion.opacity < 1.0
+    } } }
+}
+
+test "the white of a new text is the one offered, not one more beside it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        send(mut s, .AddText)
+        s.remember_colours()
+        assert s.desk.recent.is_empty() && s.swatches_offered().contains(s.project.texts[0].color)
+    } } }
+}

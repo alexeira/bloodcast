@@ -10,7 +10,8 @@ struct Vein {
     float from, to, head, duration;
     float beat, fill, hover, margin;
     float zooms, clicks, flow, hot;
-    float edge, ghost_from, ghost_to, unused;
+    float edge, ghost_from, ghost_to, cuts;
+    float splits, gone, picked_from, picked_to;
 };
 struct Swell { float start, end, scale, lit; };
 struct Drop { float w, h, scale, time, px, py, near, press, bare; };
@@ -92,8 +93,16 @@ static float2 cell(constant Vein &v, float from, float to, float scale, float2 p
     return float2(length(p - float2(x, LANE)) - r * live, r);
 }
 
+// An upright bar across the artery, to take hold of an end.
+static float3 bar_across(float3 c, constant Vein &v, float2 p, float at_x, float2 half_size, float held) {
+    float2 q = abs(p - float2(at_x, ARTERY)) - half_size;
+    float grip = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
+    return mix(c, mix(float3(0.62), BONE, held), saturate(0.5 - grip * v.scale));
+}
+
 kernel void draw_vein(texture2d<float, access::write> out [[texture(0)]], constant Vein &v [[buffer(0)]], constant Swell *z [[buffer(1)]],
-                      constant float *clicks [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+                      constant float *clicks [[buffer(2)]], constant float2 *gones [[buffer(3)]], constant float *splits [[buffer(4)]],
+                      uint2 id [[thread_position_in_grid]]) {
     float2 p = (float2(id) + 0.5) / v.scale;
     float3 c = VOID;
     float t = (p.x - v.margin) / (v.w - 2.0 * v.margin) * v.duration;
@@ -106,9 +115,18 @@ kernel void draw_vein(texture2d<float, access::write> out [[texture(0)]], consta
     float2 f = vessel(v, clicks, p);
     float cover = saturate(0.5 - f.x * v.scale);
     float glow = exp(-max(f.x, 0.0) / 11.0) * 0.16;
-    bool alive = at >= v.from && at <= v.to;
+    int gone = -1;
+    for (int i = 0; i < int(v.cuts); i++) {
+        if (at >= gones[i].x && at < gones[i].y) { gone = i; }
+    }
+    bool alive = at >= v.from && at <= v.to && gone < 0;
     if (v.fill >= 0.0) { alive = alive && at <= mix(v.from, v.to, v.fill); }
-    if (alive) { c += RED * glow; }
+    // The glow dies away into a removed stretch instead of stopping at its edge.
+    float lit_by = alive ? 1.0 : 0.0;
+    if (gone >= 0 && at >= v.from && at <= v.to) {
+        lit_by = saturate(1.0 - min(p.x - to_x(v, gones[gone].x), to_x(v, gones[gone].y) - p.x) / 14.0);
+    }
+    c += RED * glow * lit_by;
 
     float inside_lane = step(v.margin, p.x) * step(p.x, v.w - v.margin);
     c = mix(c, float3(0.15), inside_lane * saturate(1.0 - abs(p.y - LANE) * v.scale + 0.25));
@@ -117,7 +135,9 @@ kernel void draw_vein(texture2d<float, access::write> out [[texture(0)]], consta
         if (p.x < ax - 30.0 || p.x > bx + 30.0 || p.y < LANE - 40.0) { continue; }
         float2 g = cell(v, z[i].start, z[i].end, z[i].scale, p);
         float hot = float(int(v.hot) == i);
-        c += RED * exp(-max(g.x, 0.0) / 8.0) * (0.10 + 0.14 * hot) * (1.0 - z[i].lit * 0.5);
+        // What a cut has of a zoom is dimmed.
+        float unseen = float(gone >= 0);
+        c += RED * exp(-max(g.x, 0.0) / 8.0) * (0.10 + 0.14 * hot) * (1.0 - z[i].lit * 0.5) * (1.0 - 0.85 * unseen);
         c = mix(c, BONE, z[i].lit * smoothstep(1.1, 0.4, abs(g.x - 3.0)));
         float skin = saturate(0.5 - g.x * v.scale);
         if (skin > 0.0) {
@@ -133,7 +153,7 @@ kernel void draw_vein(texture2d<float, access::write> out [[texture(0)]], consta
             float tall = step(abs(p.y - LANE), 5.5) * step(34.0, bx - ax);
             float wide = 0.9 + 0.6 * hot * float(int(v.edge) == (left < right ? 1 : 2));
             body = mix(body, BONE, show * tall * 0.92 * saturate((wide - min(left, right)) * v.scale + 0.5));
-            c = mix(c, body, skin);
+            c = mix(c, mix(body, VOID, 0.68 * unseen), skin);
         }
     }
     if (v.ghost_to > v.ghost_from) {
@@ -157,18 +177,42 @@ kernel void draw_vein(texture2d<float, access::write> out [[texture(0)]], consta
             inside = wet(slope, k, (0.72 + 0.52 * cells) * played);
         } else {
             float hatch = smoothstep(0.30, 0.42, abs(fract((p.x + p.y) / 5.0) - 0.5));
-            inside = mix(VOID, float3(0.17), hatch);
-            inside = mix(inside, float3(0.36), smoothstep(-1.5, -0.6, f.x));
+            float under = float(gone >= 0 && gone == int(v.gone));
+            inside = mix(VOID, float3(0.17 + 0.17 * under), hatch);
+            inside = mix(inside, float3(0.36 + 0.30 * under), smoothstep(-1.5, -0.6, f.x));
         }
         c = mix(c, inside, cover);
+    }
+
+    // Where the video is split: a slit through the artery.
+    for (int i = 0; i < int(v.splits); i++) {
+        float sx = to_x(v, splits[i]);
+        if (abs(p.x - sx) > 4.0) { continue; }
+        float tall = step(abs(p.y - spine(v, sx)), 15.0);
+        c = mix(c, VOID, tall * saturate((1.6 - abs(p.x - sx)) * v.scale + 0.5));
+        c = mix(c, BONE, tall * 0.75 * saturate((0.5 - abs(p.x - sx)) * v.scale + 0.5));
+    }
+
+    // The selected piece has the outline a selected zoom has.
+    if (v.picked_to > v.picked_from) {
+        float a = to_x(v, v.picked_from), b = to_x(v, v.picked_to);
+        float g = max(max(f.x - 3.0, a + 1.0 - p.x), p.x - max(b - 1.0, a + 3.0));
+        c = mix(c, BONE, smoothstep(1.1, 0.4, abs(g)));
+    }
+
+    // The ends of the removed stretch under the pointer.
+    if (v.gone >= 0.0 && int(v.gone) < int(v.cuts)) {
+        float2 cut = clamp(gones[int(v.gone)], v.from, v.to);
+        for (int i = 0; i < 2; i++) {
+            float held = float(int(v.edge) == 6 + i);
+            c = bar_across(c, v, p, to_x(v, i == 0 ? cut.x : cut.y), float2(0.3 + 0.9 * held, 11.0 + 3.0 * held), held);
+        }
     }
 
     for (int i = 0; i < 2; i++) {
         float at_x = to_x(v, i == 0 ? v.from : v.to) + (i == 0 ? -1.0 : 1.0);
         float held = float(int(v.edge) == 3 + i);
-        float2 q = abs(p - float2(at_x, ARTERY)) - float2(1.4 + 0.8 * held, 14.0 + 2.0 * held);
-        float grip = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 1.0;
-        c = mix(c, mix(float3(0.62), BONE, held), saturate(0.5 - grip * v.scale));
+        c = bar_across(c, v, p, at_x, float2(1.4 + 0.8 * held, 14.0 + 2.0 * held), held);
     }
 
     float hx = to_x(v, v.head);
@@ -364,6 +408,8 @@ pub struct Living {
     priv fall: Obj
     priv swells: std.ffi.MutPtr<bloodcast.Swell>
     priv drips: std.ffi.MutPtr<f32>
+    priv gones: std.ffi.MutPtr<f32>
+    priv slits: std.ffi.MutPtr<f32>
 }
 
 pub fn Living.new(r: Renderer) -> Living needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -373,6 +419,7 @@ pub fn Living.new(r: Renderer) -> Living needs { Mac, Gpu, std.Unsafe } fails { 
     Living {
         vein: pipeline(r.device, library, "draw_vein")?, drop: pipeline(r.device, library, "draw_drop")?, fall: pipeline(r.device, library, "draw_fall")?
         swells: std.ffi.MutPtr.from_raw<bloodcast.Swell>(Mac.calloc(MAX_SWELLS, 16)), drips: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(MAX_DRIPS, 4))
+        gones: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(bloodcast.MAX_CUTS, 8)), slits: std.ffi.MutPtr.from_raw<f32>(Mac.calloc(bloodcast.MAX_SPLITS, 4))
     }
 }
 
@@ -390,7 +437,7 @@ fn Living.paint(r: Renderer, target: Obj, pipe: Obj, bind: Obj -> ()) needs { Ma
 }
 
 /// Draws a project's timeline: the artery, and its zooms on the lane below. `lit` is the selected zoom.
-pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>) needs { Mac, Gpu, Plasma, std.Unsafe } fails { bloodcast.Fault } {
+pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: bloodcast.Vein, zooms: Vec<bloodcast.Zoom>, clicks: Vec<bloodcast.Sample>, lit: Option<u64>, marks: bloodcast.Marks) needs { Mac, Gpu, Plasma, std.Unsafe } fails { bloodcast.Fault } {
     let shown = v
     let zoom_count = std.num.min<u64>(zooms.len(), MAX_SWELLS)
     let click_count = std.num.min<u64>(clicks.len(), MAX_DRIPS)
@@ -401,10 +448,21 @@ pub fn Living.artery(l: Living, r: Renderer, target: Obj, v: bloodcast.Vein, zoo
         l.swells.write_at(i, bloodcast.Swell { start: z.start.to_f32(), end: z.end.to_f32(), scale: z.scale.to_f32(), lit: if lit == .Some(i) { 1.0 } else { 0.0 } })
     }
     for i in 0..click_count { l.drips.write_at(i, clicks[i].t.to_f32()) }
+    let cut_count = std.num.min<u64>(marks.cuts.len(), bloodcast.MAX_CUTS)
+    let split_count = std.num.min<u64>(marks.splits.len(), bloodcast.MAX_SPLITS)
+    shown.cuts = cut_count.to_f32()
+    shown.splits = split_count.to_f32()
+    for i in 0..cut_count {
+        l.gones.write_at(i * 2, marks.cuts[i].start.to_f32())
+        l.gones.write_at(i * 2 + 1, marks.cuts[i].end.to_f32())
+    }
+    for i in 0..split_count { l.slits.write_at(i, marks.splits[i].to_f32()) }
     Living.paint(r, target, l.vein) { e =>
         Plasma.use_vein(e, shown, std.mem.size_of<bloodcast.Vein>(), 0)
         Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.swells.raw()), MAX_SWELLS * 16, 1)
         Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.drips.raw()), MAX_DRIPS * 4, 2)
+        Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.gones.raw()), bloodcast.MAX_CUTS * 8, 3)
+        Plasma.use_raw(e, std.ffi.Ptr.from_raw<u8>(l.slits.raw()), bloodcast.MAX_SPLITS * 4, 4)
     }?
 }
 

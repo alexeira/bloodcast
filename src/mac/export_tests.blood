@@ -1,0 +1,54 @@
+namespace bloodcast.mac
+
+/// A recording of ten seconds in which the screen changes once, at nine: what a still desktop leaves.
+priv fn still_recording(dir: str) needs { Mac, Gpu, Cinema, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let err: u64 = 0
+    let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/${bloodcast.MOVIE}"), constant(c"AVFileTypeMPEG4"), mut err) ?? fail fault("no writer", .None)
+    defer Mac.release(writer)
+    let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(render_settings(640, 360, bloodcast.Render {})))
+    Mac.input_live(input, false)
+    let attrs = planar()
+    Mac.dict_set(attrs, int(640), constant(c"kCVPixelBufferWidthKey"))
+    Mac.dict_set(attrs, int(360), constant(c"kCVPixelBufferHeightKey"))
+    let adaptor = Mac.adaptor_new(Mac.AVAssetWriterInputPixelBufferAdaptor(), input, attrs)
+    Mac.writer_add(writer, input)
+    if !Mac.writer_start(writer) { fail fault("no encoder", Mac.error(writer)) }
+    Mac.writer_open(writer, CMTime.ns(0))
+    let buffers = Mac.adaptor_pool(adaptor) ?? fail bloodcast.Fault { why: "no buffers" }
+    for i in [0i64, 540] {
+        let target: u64 = 0
+        if Gpu.pool_buffer(.None, buffers, mut target) != 0 { fail bloodcast.Fault { why: "no memory" } }
+        while !Mac.input_ready(input) { let _ = Mac.usleep(150) }
+        if !Mac.adaptor_append(adaptor, Obj { raw: target }, CMTime { value: i, timescale: 60, flags: 1, epoch: 0 }) { fail fault("refused", Mac.error(writer)) }
+        Mac.release(Obj { raw: target })
+    }
+    Mac.input_finish(input)
+    Mac.writer_close(writer, CMTime { value: 600, timescale: 60, flags: 1, epoch: 0 })
+    finish(writer)?
+}
+
+test "an export with cuts is as long as what is kept, and draws the first frame after each join" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-cut-export")?.keep()
+        still_recording(dir)?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        // Joins 1.25 s and 3.75 s into the video, off the half seconds a still picture is drawn at. The second
+        // cut is long enough to be jumped over.
+        p.cuts = [bloodcast.Cut { start: 1.25, end: 1.75 }, bloodcast.Cut { start: 4.25, end: 8.25 }]
+        let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360 }) { _ => true }?
+        assert made.frames == 330
+        let out = Reader.of("$dir/out.mp4", "nothing was written", 0.0, 6.0)?
+        let at: Vec<u64> = []
+        while out.ahead is .Some(shot) {
+            at.push(std.f64.round(shot.t * 60.0).to_u64())
+            Mac.release(shot.sample)
+            out.ahead = out.pull()
+        }
+        out.close()
+        assert at.contains(75) && at.contains(225)
+    }
+}

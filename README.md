@@ -18,6 +18,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 - **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
 - **Records you too.** Your camera, a microphone and the sound of the computer, each in a file of its own, so all of it can
   still be changed afterwards. The camera steps aside before your pointer reaches it.
+- **Cuts and writes.** Take out any part with two clicks and bring it back with one, put titles over the video, and undo
+  anything. The recording itself is never touched.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Stays on your computer.** No account and no telemetry. The app you download asks GitHub once a day whether
@@ -107,11 +109,15 @@ On Windows, Ctrl takes the place of Cmd.
 | Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
 | Trim | drag either end of the artery |
+| Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
+| Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
+| Write on the video | T, then drag the text on the picture |
+| Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
 | Render | Cmd E |
 
 Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
 
-![The editor, with a zoom aimed by hand](assets/editor.png)
+![The editor, with a text over the video and a part cut out](assets/editor.png)
 
 ## How fast
 
@@ -162,7 +168,7 @@ blood build -o bloodcast
 
 ## Not there yet
 
-Cuts in the middle, captions, an app notarized by Apple, a signed one for Windows, Linux.
+Subtitles from your voice, an app notarized by Apple, a signed one for Windows, Linux.
 
 ## Contributing
 

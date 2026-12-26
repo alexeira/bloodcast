@@ -1,0 +1,64 @@
+namespace bloodcast.win
+
+/// Pumps the player as the editor does, for `secs` at most, until `done` says so.
+priv fn pump_until(mut p: Player, secs: f64, done: |f64| -> bool) needs { Services, std.Unsafe } {
+    let start = now_ns()
+    while seconds_since(start) < secs {
+        let _ = p.pump()
+        if !p.settling() && done(p.time()) { return }
+        Kernel.sleep(4)
+    }
+}
+
+test "the player passes over a cut, seeks in the recording's time and keeps its place through new cuts" {
+    // Needs the graphics card and its video encoder, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-cut-player-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let gpu = open_gpu()?
+                still_recording(gpu, dir)?
+                // Ten seconds, of which 0.5 s at the start and 0.5 s from 8.5 s on are played. No track: nothing sounds.
+                let p = Player.open(gpu, dir, 640, 360, 10.0, [bloodcast.Cut { start: 0.5, end: 8.5 }, bloodcast.Cut { start: 9.0, end: 10.0 }])
+                pump_until(mut p, 3.0) { _ => true }
+                p.seek(8.75)
+                pump_until(mut p, 3.0) { _ => true }
+                assert p.time() == 8.75
+                // A removed moment is asked for: it is the answer while paused.
+                p.seek(4.0)
+                pump_until(mut p, 3.0) { _ => true }
+                assert p.time() == 4.0
+                p.seek(0.0)
+                pump_until(mut p, 3.0) { _ => true }
+                let inside: u64 = 0
+                let began = now_ns()
+                p.set_playing(true)
+                pump_until(mut p, 3.0) { t =>
+                    if t > 0.51 && t < 8.49 { inside += 1 }
+                    t >= 8.9
+                }
+                // 0.9 s of video, not 8.9.
+                assert inside == 0 && p.time() >= 8.9 && seconds_since(began) < 2.5
+                p.set_playing(false)
+
+                p.seek(8.75)
+                pump_until(mut p, 3.0) { _ => true }
+                p.recut(10.0, [bloodcast.Cut { start: 1.0, end: 2.0 }])
+                pump_until(mut p, 3.0) { _ => true }
+                assert std.f64.abs(p.time() - 8.75) < 0.001
+                p.set_playing(true)
+                pump_until(mut p, 3.0) { t => t >= 9.0 }
+                // New cuts while playing: it goes on from where it was.
+                let was = p.time()
+                p.recut(10.0, [])
+                pump_until(mut p, 3.0) { _ => true }
+                assert p.playing && p.time() >= was && p.time() < was + 0.5
+                p.set_playing(false)
+                p.close()
+                close_gpu(gpu)
+                std.sys.Fs.remove_tree(dir)?
+            }
+        }
+    }
+}

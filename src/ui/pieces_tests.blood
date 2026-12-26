@@ -1,0 +1,68 @@
+namespace bloodcast
+
+test "a split falls on the cuts' steps and keeps a tenth of a second from every edge" {
+    let cuts: Vec<Cut> = [Cut { start: 5.0, end: 8.0 }]
+    assert split_at(1.0, 19.0, cuts, [], 3.004) == .Some(3.0)
+    for near in [0.5f64, 1.0, 1.05, 4.95, 5.0, 6.5, 8.0, 8.05, 18.95, 19.0, 19.5] { assert split_at(1.0, 19.0, cuts, [], near) is .None }
+    for clear in [1.1f64, 4.9, 8.1, 18.9] { assert split_at(1.0, 19.0, cuts, [], clear) is .Some(_) }
+    assert split_at(1.0, 19.0, cuts, [3.0], 3.05) is .None
+    assert split_at(1.0, 19.0, cuts, [3.0], 3.1) is .Some(_)
+}
+
+test "the pieces are the kept part divided at its splits, and a split under a cut is back when the cut goes" {
+    let splits: Vec<f64> = [12.0, 4.0]
+    assert pieces(0.0, 20.0, [], splits) == [Piece { start: 0.0, end: 4.0 }, Piece { start: 4.0, end: 12.0 }, Piece { start: 12.0, end: 20.0 }]
+    let cuts: Vec<Cut> = [Cut { start: 3.0, end: 6.0 }]
+    assert pieces(0.0, 20.0, cuts, splits) == [Piece { start: 0.0, end: 3.0 }, Piece { start: 6.0, end: 12.0 }, Piece { start: 12.0, end: 20.0 }]
+    assert splits_in_force(0.0, 20.0, cuts, splits) == [12.0]
+    assert splits_in_force(0.0, 20.0, [], splits) == [4.0, 12.0]
+}
+
+test "a removal that would leave less than half a second is not made, nor one past the most there may be" {
+    assert removal(0.0, 10.0, [], Piece { start: 0.0, end: 9.6 }, 8) is .TooShort
+    assert removal(0.0, 10.0, [], Piece { start: 0.0, end: 9.5 }, 8) is .Made(_)
+    assert removal(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }], Piece { start: 4.0, end: 5.0 }, 1) is .Full
+    // One that joins another makes no more of them.
+    assert removal(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }], Piece { start: 2.0, end: 5.0 }, 1) is .Made(_)
+}
+
+test "removing a piece that reaches a trim leaves no sliver of it" {
+    let from = 3.0137
+    let to = 15.9921
+    match removal(from, to, [], Piece { start: from, end: 6.0 }, 8) {
+        .Made(cuts) => assert kept_pieces(from, to, cuts).pieces.len() == 1 && kept_pieces(from, to, cuts).pieces[0].from == 6.0
+        _ => assert false
+    }
+    match removal(from, to, [], Piece { start: 9.0, end: to }, 8) {
+        .Made(cuts) => assert kept_pieces(from, to, cuts).pieces.len() == 1 && kept_pieces(from, to, cuts).end() == 9.0
+        _ => assert false
+    }
+    let dragged = drag_cut_edge(from, to, 16.0, [Cut { start: 9.0, end: 12.0 }], 0, .End, to - 0.001)
+    assert kept_pieces(from, to, dragged).pieces.len() == 1 && kept_pieces(from, to, dragged).end() == 9.0
+}
+
+test "the trims stop where half a second is left" {
+    let cuts: Vec<Cut> = [Cut { start: 2.0, end: 4.0 }, Cut { start: 9.0, end: 10.0 }]
+    assert latest_from(20.0, []) == 19.5 && earliest_to(1.0, 20.0, []) == 1.5
+    assert latest_from(10.0, cuts) == 8.5
+    assert earliest_to(1.75, 10.0, cuts) == 4.25
+    assert kept_pieces(latest_from(10.0, cuts), 10.0, cuts).length() == LEAST_KEPT
+}
+
+test "whatever is split, removed and brought back, pieces stay apart and half a second stays" (seed: u64, mut random: std.Tape) {
+    let cuts: Vec<Cut> = []
+    let splits: Vec<f64> = []
+    for _ in 0..random.pick(30) {
+        match random.pick(3) {
+            0 => if split_at(0.0, 12.0, cuts, splits, random.pick(1300).to_f64() / 100.0) is .Some(t) { splits.push(t) }
+            1 => {
+                let all = pieces(0.0, 12.0, cuts, splits)
+                if removal(0.0, 12.0, cuts, all[random.pick(all.len())], 128) is .Made(next) { cuts = next.clone() }
+            }
+            _ => if !cuts.is_empty() { cuts = remove_cut(cuts, random.pick(cuts.len())) }
+        }
+        let all = pieces(0.0, 12.0, cuts, splits)
+        assert kept_pieces(0.0, 12.0, cuts).length() >= LEAST_KEPT - 0.000001
+        for i in 0..all.len() { assert all[i].end - all[i].start >= SPLIT_ROOM - 0.000001 && (i == 0 || all[i].start >= all[i - 1].end) }
+    }
+}

@@ -1,0 +1,367 @@
+namespace bloodcast
+
+fn per_second(s: State) -> f32 { (s.win.w - 2.0 * MARGIN) / s.span().to_f32() }
+
+fn touch_x(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Env, std.sys.Fs } { send(mut s, .Vein { touch, x, y }) }
+
+/// A drag by points of the window: a timeline folded over cuts has no moment of its own under each.
+fn drag_x(mut s: State, from: f32, to: f32, y: f32 = 36.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    touch_x(mut s, .Down, from, y)
+    for k in 1..9u64 { touch_x(mut s, .Move, from + (to - from) * k.to_f32() / 8.0, y) }
+    touch_x(mut s, .Up, to, y)
+}
+
+fn click_x(mut s: State, x: f32, y: f32 = 36.0) needs { Native, std.sys.Env, std.sys.Fs } {
+    touch_x(mut s, .Down, x, y)
+    touch_x(mut s, .Up, x, y)
+}
+
+/// A click on the pin that takes `grip`, if there is one.
+fn press_pin(mut s: State, grip: Grip) needs { Native, std.sys.Env, std.sys.Fs } {
+    for pin in s.pins() {
+        if pin.grip == grip { return click_x(mut s, pin.x, 19.0) }
+    }
+}
+
+/// What the editor would do with a key pressed now.
+fn bound(s: State, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) -> Option<Msg> {
+    let v: ui.View<Msg> = ui.View.new(4096, s.win.w, s.win.h)
+    v.begin()
+    draw(.Main, s, mut v)
+    for k in v.decl.keys {
+        if k.key == key && k.mods == mods { return v.msgs.get_cloned(k.msg.to_u64()) }
+    }
+    .None
+}
+
+fn within_a_point(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.6 }
+
+test "the timeline closes over a cut, and everything on it is drawn where it falls" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.zooms = [Zoom { start: 3.0, end: 6.0, scale: 2.0 }, Zoom { start: 6.0, end: 8.0, scale: 2.0 }, Zoom { start: 10.0, end: 13.0, scale: 2.0 }]
+        s.project.take.clicks = [Sample { t: 6.0, x: 0.5, y: 0.5 }, Sample { t: 12.0, x: 0.5, y: 0.5 }]
+        // With nothing cut nor split, the artery has what the project has.
+        let (zooms, clicks, marks) = s.artery_marks()
+        assert zooms == s.project.zooms && clicks == s.project.take.clicks && marks.cuts.is_empty() && marks.splits.is_empty() && s.span() == 20.0
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        assert s.span() == 16.0 && s.vein_x(5.0) == s.vein_x(9.0) && within_a_point(s.vein_x(20.0), s.win.w - MARGIN)
+        assert about(s.vein_time(s.vein_x(12.0)), 12.0)
+        let (zooms, clicks, marks) = s.artery_marks()
+        // Half under the cut, as long as what is left; all under it, off the artery, and still second in the list.
+        assert zooms.len() == 3 && zooms[0].start == 3.0 && zooms[0].end == 5.0 && zooms[1].end < 0.0 && zooms[2].start == 6.0 && zooms[2].end == 9.0
+        assert clicks.len() == 1 && clicks[0].t == 8.0
+        assert marks.cuts.is_empty() && marks.splits == [5.0f64]
+        assert grip_on(s, 9.5, LANE) is .None
+        // The join is where the second half begins.
+        click_x(mut s, s.vein_x(5.0) + 12.0)
+        assert s.head > 9.0
+        send(mut s, .ShowCuts)
+        let (zooms, clicks, marks) = s.artery_marks()
+        assert zooms == s.project.zooms && clicks.len() == 2 && marks.cuts == s.project.cuts && s.span() == 20.0 && s.vein_x(5.0) < s.vein_x(9.0)
+    } } }
+}
+
+test "the playhead rests on the join, and inside a removed stretch only with the cuts shown" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 3.0, end: 5.0 }]
+        s.begin_history()
+        s.head = 4.0
+        send(mut s, .Deselect)
+        assert s.head == 5.0 && s.place(s.head) == 3.0
+        send(mut s, .ShowCuts)
+        drag_vein(mut s, 4.5, 4.0)
+        s.fit_player(false)
+        assert about(s.head, 4.0) && s.whole && s.moment().t == s.head
+        send(mut s, .ShowCuts)
+        s.fit_player(false)
+        assert s.head == 5.0 && !s.whole && !s.cuts_shown
+        // Looking is no step, and nothing of the project.
+        assert !s.can_undo() && s.project.cuts.len() == 1
+        // With nothing left to show, the next cut is folded again.
+        send(mut s, .ShowCuts)
+        click_vein(mut s, 4.0)
+        assert s.project.cuts.is_empty() && !s.cuts_shown
+        // A cut that reaches the end has nothing after it to rest on.
+        s.project.cuts = [Cut { start: 15.0, end: 20.0 }]
+        s.head = 17.0
+        send(mut s, .Deselect)
+        s.fit_player(false)
+        assert s.head == 15.0 && !s.whole && s.moment().t <= 15.0
+    } } }
+}
+
+test "a pin on each join brings back what was removed, and one on each split joins its pieces" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.project.splits = [14.0]
+        s.begin_history()
+        let pins = s.pins()
+        assert pins.len() == 2 && pins[0].grip == .Gone(0) && pins[1].grip == .SplitPin(14.0) && within_a_point(pins[0].x, s.vein_x(5.0))
+        assert s.removed_by(0) == 4.0
+        touch_x(mut s, .Move, pins[0].x, 19.0)
+        assert s.over == .Some(.Gone(0)) && s.shown(true, false) == .Point
+        s.head = 2.0
+        press_pin(mut s, .Gone(0))
+        assert s.project.cuts.is_empty() && s.head == 2.0 && Project.load(CUTTING_DIR)?.cuts.is_empty()
+        press_pin(mut s, .SplitPin(14.0))
+        assert s.project.splits.is_empty() && Project.load(CUTTING_DIR)?.splits.is_empty() && s.pins().is_empty()
+        // One step each.
+        send(mut s, .Undo)
+        assert s.project.splits == [14.0f64] && s.project.cuts.is_empty()
+        send(mut s, .Undo)
+        assert s.project.cuts == [Cut { start: 5.0, end: 9.0 }]
+        // What a trim also has of a cut is not counted as what comes back.
+        s.project.from = 6.0
+        assert s.removed_by(0) == 3.0
+        send(mut s, .ShowCuts)
+        assert s.pins().len() == 1
+    } } }
+}
+
+test "pins crowded together stand apart, each still its own to click" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.splits = [6.0, 6.1, 6.2]
+        let pins = s.pins()
+        assert pins.len() == 3 && pins[1].x - pins[0].x >= PIN_APART - 0.01 && pins[2].x - pins[1].x >= PIN_APART - 0.01
+        assert within_a_point(pins[1].x, pins[1].mark)
+        for i in 0..3u64 { assert s.grip_at(pins[i].x, 19.0) == pins[i].grip }
+    } } }
+}
+
+test "however marks crowd, their pins keep their order, their room and the window" (seed: u64, mut random: std.Tape) {
+    let marks: Vec<f32> = []
+    for _ in 0..random.pick(60) { marks.push(22.0 + random.pick(if random.pick(2) == 0 { 40 } else { 1000 }).to_f32()) }
+    marks.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out = spread(marks, 14.0, 22.0, 1022.0)
+    assert out.len() == marks.len()
+    let gap = if marks.len() > 1 { std.f32.min(14.0, 1000.0 / (marks.len() - 1).to_f32()) } else { 14.0f32 }
+    for i in 0..out.len() {
+        assert out[i] >= 21.99 && out[i] <= 1022.01
+        if i > 0 { assert out[i] - out[i - 1] >= gap - 0.01 }
+    }
+}
+
+test "the playhead's drop is taken above a pin, and as far down as before where there is none" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.splits = [6.0]
+        s.head = 6.0
+        assert grip_on(s, 6.0, 6.0) == .Head && grip_on(s, 6.0, 19.0) == .SplitPin(6.0)
+        s.head = 12.0
+        assert grip_on(s, 12.0, 19.0) == .Head
+    } } }
+}
+
+test "with the scissors out the preview follows them and a click cuts where it falls" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "a", 10.0, 12.0)
+        s.head = 1.0
+        send(mut s, .Tool)
+        assert s.tool && bound(s, .Escape) is .Some(.Tool)
+        touch_x(mut s, .Move, s.vein_x(7.0), 36.0)
+        assert s.peek is .Some(_) && about(s.moment().t, 7.0) && s.head == 1.0 && s.shown(false, false) == .Cross
+        click_vein(mut s, 7.0)
+        assert s.project.splits.len() == 1 && about(s.project.splits[0], 7.0) && s.head == 1.0 && s.tool && s.selected_piece() is .None
+        // Zooms, texts and pins do not answer.
+        let zooms = s.project.zooms.clone()
+        click_vein(mut s, 11.0, LANE)
+        drag_vein(mut s, 3.0, 8.0, LANE)
+        lane(mut s, .Down, 11.0)
+        lane(mut s, .Up, 11.0)
+        assert s.project.zooms == zooms && s.zoom is .None && s.picked_text() is .None && s.ghost() is .None
+        assert s.grip_at(s.vein_x(7.0), 19.0) == .None
+        click_x(mut s, s.vein_x(7.0), 19.0)
+        assert s.project.splits.len() == 1
+        touch_x(mut s, .Leave, 0.0, 0.0)
+        assert s.peek is .None && s.moment().t == 1.0
+        // The second cut selects what lies between, and removing it puts the scissors away.
+        click_vein(mut s, 9.0)
+        assert s.selected_piece() is .Some(_)
+        send(mut s, .Remove)
+        assert !s.tool && s.peek is .None && s.project.cuts.len() == 1
+        assert about(s.project.cuts[0].start, 7.0) && about(s.project.cuts[0].end, 9.0)
+        send(mut s, .Tool)
+        send(mut s, .Tool)
+        assert !s.tool && bound(s, .Escape) is .Some(.Deselect)
+    } } }
+}
+
+test "C, S and command B cut at the playhead without the scissors" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        assert bound(s, .Char { ch: 'c' }) is .Some(.Split) && bound(s, .Char { ch: 's' }) is .Some(.Split)
+        assert bound(s, .Char { ch: 'b' }, ui.Mods { cmd: true }) is .Some(.Split)
+        s.head = 6.0
+        send(mut s, .Play)
+        send(mut s, .Split)
+        assert s.project.splits == [6.0f64] && !s.tool
+    } } }
+}
+
+fn cut_at_head(mut s: State, t: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.head = t
+    send(mut s, .Split)
+}
+
+test "a second cut selects the stretch it closes with the first, in either order" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        for (first, second) in [(5.0f64, 8.0f64), (8.0, 5.0)] {
+            let s = cutting_cast()?
+            assert s.hint() == ""
+            cut_at_head(mut s, first)
+            assert s.selected_piece() is .None && s.hint() == CUT_AGAIN
+            cut_at_head(mut s, second)
+            assert s.selected_piece() == .Some(Piece { start: 5.0, end: 8.0 }) && s.hint() == PRESS_BACKSPACE
+            // Gone, the next cut is a first one again.
+            send(mut s, .Remove)
+            assert s.hint() == ""
+            cut_at_head(mut s, 14.0)
+            assert s.selected_piece() is .None && s.hint() == CUT_AGAIN
+            // A cut taken back leaves the one before it waiting.
+            send(mut s, .Undo)
+            assert s.hint() == ""
+            cut_at_head(mut s, 14.0)
+            cut_at_head(mut s, 17.0)
+            send(mut s, .Undo)
+            assert s.hint() == CUT_AGAIN
+        }
+        // With another split between the two, the piece beside the second.
+        for (first, second, start, end) in [(5.0f64, 9.0f64, 7.0f64, 9.0f64), (9.0, 5.0, 5.0, 7.0)] {
+            let s = cutting_cast()?
+            s.project.splits = [7.0]
+            cut_at_head(mut s, first)
+            cut_at_head(mut s, second)
+            assert s.selected_piece() == .Some(Piece { start, end })
+        }
+    } } }
+}
+
+test "the edge beside a join takes away more or brings back, on a scale that holds still" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.begin_history()
+        let join = s.vein_x(5.0)
+        assert s.grip_at(join - 4.0, 36.0) == .CutStart(0) && s.grip_at(join + 4.0, 36.0) == .CutEnd(0) && s.grip_at(join - 20.0, 36.0) == .None
+        let second = per_second(s)
+        // The end of the piece before: it goes with the hand, and what follows it moves along.
+        touch_x(mut s, .Down, join - 3.0, 36.0)
+        touch_x(mut s, .Move, join - 3.0 + second, 36.0)
+        s.fit_player(false)
+        assert about(s.project.cuts[0].start, 6.0) && s.project.cuts[0].end == 9.0 && s.span() == 16.0 && about(s.moment().t, 6.0)
+        assert within_a_point(s.vein_x(s.project.cuts[0].start), join + second)
+        touch_x(mut s, .Up, join - 3.0 + second, 36.0)
+        assert s.span() == 17.0 && s.head == 9.0 && s.history.done.len() == 1
+        // The start of the piece after: it goes with the hand, and what follows stays where it was.
+        let join = s.vein_x(6.0)
+        let second = per_second(s)
+        let after = s.vein_x(15.0)
+        touch_x(mut s, .Down, join + 3.0, 36.0)
+        touch_x(mut s, .Move, join + 3.0 - second, 36.0)
+        assert about(s.project.cuts[0].end, 8.0) && s.span() == 17.0 && within_a_point(s.vein_x(15.0), after)
+        assert within_a_point(s.vein_x(s.project.cuts[0].start), join - second)
+        touch_x(mut s, .Up, join + 3.0 - second, 36.0)
+        assert s.span() == 18.0 && about(s.head, 8.0) && s.history.done.len() == 2
+        // Pressed and not dragged, it is a click on the piece.
+        click_x(mut s, s.vein_x(6.0) + 3.0)
+        assert about(s.project.cuts[0].end, 8.0) && s.selected_piece() is .Some(_) && s.history.done.len() == 2
+        // Dragged all the way, nothing is left removed.
+        let join = s.vein_x(6.0)
+        drag_x(mut s, join - 3.0, join + 5.0 * per_second(s))
+        assert s.project.cuts.is_empty()
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.cuts == [Cut { start: 5.0, end: 9.0 }]
+    } } }
+}
+
+test "a zoom carried or pulled across a join stays under the hand" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.zooms = [Zoom { start: 2.0, end: 4.0, scale: 2.0 }]
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.begin_history()
+        let second = per_second(s)
+        let taken = s.vein_x(3.0)
+        // Wholly past the join.
+        drag_x(mut s, taken, taken + 4.0 * second, LANE)
+        assert about(s.project.zooms[0].start, 10.0) && about(s.project.zooms[0].end, 12.0)
+        // Across it: it still shows for two seconds.
+        let taken = s.vein_x(11.0)
+        drag_x(mut s, taken, taken - 2.0 * second, LANE)
+        let z = s.project.zooms[0]
+        assert about(z.start, 4.0) && about(z.end, 10.0) && about(s.place(z.end) - s.place(z.start), 2.0)
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.zooms[0] == Zoom { start: 2.0, end: 4.0, scale: 2.0 }
+        // An end let go on the join stops before what is removed.
+        drag_x(mut s, s.vein_x(4.0) - 2.0, s.vein_x(5.0), LANE)
+        assert about(s.project.zooms[0].end, 5.0) && s.project.zooms[0].start == 2.0
+        // Pressed and not moved, one half under a cut keeps the half that is not shown.
+        s.project.zooms = [Zoom { start: 4.0, end: 6.0, scale: 2.0 }]
+        s.begin_history()
+        let x = (s.vein_x(4.0) + s.vein_x(5.0)) / 2.0
+        click_x(mut s, x, LANE)
+        touch_x(mut s, .Down, x, LANE)
+        touch_x(mut s, .Move, x, LANE)
+        touch_x(mut s, .Up, x, LANE)
+        assert s.project.zooms[0] == Zoom { start: 4.0, end: 6.0, scale: 2.0 } && !s.can_undo()
+        // A new one beside a join shows for two seconds too.
+        s.project.zooms = []
+        s.add_zoom(9.2)
+        let z = s.project.zooms[0]
+        assert about(s.place(z.end) - s.place(z.start), 2.0) && z.start < 5.0 && z.end > 9.0
+    } } }
+}
+
+test "a text carried across a join stays under the hand, and one all removed has no bar" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        put_text(mut s, "carried", 2.0, 4.0)
+        s.project.cuts = [Cut { start: 5.0, end: 9.0 }]
+        s.begin_history()
+        let second = per_second(s)
+        let from = s.vein_x(3.0)
+        drag_x(mut s, from, from + 4.0 * second, VEIN_H + 10.0)
+        assert about(s.project.texts[0].start, 10.0) && about(s.project.texts[0].end, 12.0)
+        let from = s.vein_x(11.0)
+        drag_x(mut s, from, from - 2.0 * second, VEIN_H + 10.0)
+        assert about(s.project.texts[0].start, 4.0) && about(s.project.texts[0].end, 10.0)
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.texts[0].start == 2.0 && s.project.texts[0].end == 4.0
+        s.project.texts[0].start = 6.0
+        s.project.texts[0].end = 8.0
+        s.desk.picked = .None
+        assert s.bar_room(0, s.lane_rows()) is .None && s.texts_unshown() == 0
+        s.project.texts[0].start = 4.0
+        let .Some(r) = s.bar_room(0, s.lane_rows()) else { assert false; return }
+        assert within_a_point(r.w, per_second(s))
+    } } }
+}
+
+test "with the ends removed, the trims and the edges there still answer" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.project.cuts = [Cut { start: 0.0, end: 2.0 }, Cut { start: 18.0, end: 20.0 }]
+        s.begin_history()
+        assert s.span() == 16.0 && s.vein_x(0.0) == MARGIN && within_a_point(s.vein_x(20.0), s.win.w - MARGIN)
+        assert s.pins().len() == 2 && within_a_point(s.pins()[0].x, MARGIN)
+        assert s.grip_at(MARGIN + 4.0, 36.0) == .CutEnd(0) && s.grip_at(MARGIN - 4.0, 36.0) == .From
+        assert s.grip_at(s.win.w - MARGIN - 4.0, 36.0) == .CutStart(1) && s.grip_at(s.win.w - MARGIN + 4.0, 36.0) == .To
+        let second = per_second(s)
+        drag_x(mut s, MARGIN - 4.0, MARGIN + 5.0 * second)
+        assert about(s.project.from, 7.0) && s.span() == 16.0 && about(s.head, 7.0)
+        drag_x(mut s, s.win.w - MARGIN + 4.0, s.win.w - MARGIN - 3.0 * second)
+        assert about(s.project.to, 15.0) && s.span() == 16.0 && about(s.project.kept().length(), 8.0)
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.project.from == 0.0 && s.project.to == 20.0
+    } } }
+}

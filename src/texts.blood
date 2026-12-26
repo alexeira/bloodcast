@@ -1,0 +1,488 @@
+/// Words written over the video, at a place and for a time. Times are seconds of the recording, lengths are
+/// pixels of a canvas whose short side is 1080 unless said otherwise.
+namespace bloodcast
+
+/// The most texts drawn at one moment; those after it in the project are left out while it lasts.
+pub const MOST_TEXTS: u64 = 32
+/// How long a text takes to come or to go.
+pub const TEXT_FADE: f64 = 0.25
+/// One word of `Words` after another, and the longest all of them take.
+const WORD_EVERY: f64 = 0.15
+const WORDS_LONGEST: f64 = 1.6
+/// How far below its place a rising text starts, in sizes of its letters.
+const RISE: f64 = 0.3
+/// The short side of the canvas that lines are broken on, so that every output size breaks them alike.
+pub const PAGE: u64 = 1080
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextFont { Anton, Mono, MonoItalic, MonoBold, MonoCondensed, System }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextAlign { Left, Centre, Right }
+
+/// How a text comes and goes. `Rise` and `Words` leave by fading.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextAnimation { Rise, Words, Cut }
+
+/// The ground behind a text. `round` goes from square to a pill, `padding` is in sizes of the letters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TextBacking {
+    pub color: u32 = 0x0A_0A_0A
+    pub opacity: f64 = 0.75
+    pub round: f64 = 0.35
+    pub padding: f64 = 0.3
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Text {
+    pub words: str = ""
+    pub start: f64 = 0.0
+    pub end: f64 = 3.0
+    /// The middle of the text, as fractions of the canvas.
+    pub x: f64 = 0.5
+    pub y: f64 = 0.78
+    /// The size of the letters, as a fraction of the canvas's short side.
+    pub size: f64 = 0.1
+    pub font: TextFont = .Anton
+    /// `0xRRGGBB`.
+    pub color: u32 = 0xFF_FF_FF
+    pub align: TextAlign = .Centre
+    /// Where lines wrap, as a fraction of the canvas's width.
+    pub wrap: f64 = 0.84
+    pub backing: Option<TextBacking> = .None
+    pub shadow: f64 = 0.5
+    pub opacity: f64 = 1.0
+    pub animation: TextAnimation = .Rise
+    /// Moves and grows with the recording as the camera zooms, rather than staying put on the canvas.
+    pub attached: bool = false
+}
+
+/// A new text of three seconds from `at`.
+pub fn Text.new(words: str, at: f64) -> Text { Text { words: words.clone(), start: at, end: at + 3.0 } }
+
+/// A word of a text, as bytes of its words. A character of a script written without spaces is a word of its own.
+@derive(Copy, Eq, Show)
+pub struct TextToken { pub from: u64, pub to: u64 }
+
+fn is_space(c: u32) -> bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 0x3000 }
+
+/// Scripts that break anywhere: Chinese, Japanese and their signs.
+fn stands_alone(c: u32) -> bool {
+    c >= 0x2E80 && c <= 0x9FFF || c >= 0xF900 && c <= 0xFAFF || c >= 0xFF00 && c <= 0xFF60 || c >= 0x20000 && c <= 0x3FFFF
+}
+
+/// Whether `c` belongs to the character before it: marks, joiners, variations and skin tones.
+fn clings(c: u32) -> bool {
+    c >= 0x300 && c <= 0x36F || c >= 0x1AB0 && c <= 0x1AFF || c >= 0x20D0 && c <= 0x20FF || c >= 0xFE00 && c <= 0xFE0F
+        || c >= 0xFE20 && c <= 0xFE2F || c >= 0x1F3FB && c <= 0x1F3FF || c >= 0xE0000 && c <= 0xE007F || c == 0x200D
+        || c >= 0x3099 && c <= 0x309A
+}
+
+fn is_flag_half(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// Where the character starting at `at` ends, taking what clings to it along.
+pub fn character_end(s: str, at: u64) -> u64 {
+    let first = std.text.decode_char(s, at)
+    let end = at + first.len
+    let joined = false
+    let halves: u64 = if is_flag_half(first.c) { 1 } else { 0 }
+    while end < s.len() {
+        let next = std.text.decode_char(s, end)
+        let c: u32 = next.c
+        if clings(c) || joined {
+            joined = c == 0x200D
+        } else if halves == 1 && is_flag_half(c) {
+            halves = 2
+        } else {
+            break
+        }
+        end += next.len
+    }
+    end
+}
+
+pub fn text_tokens(s: str) -> Vec<TextToken> {
+    let out: Vec<TextToken> = []
+    let at: u64 = 0
+    let from: Option<u64> = .None
+    while at < s.len() {
+        let c: u32 = std.text.decode_char(s, at).c
+        let end = character_end(s, at)
+        if is_space(c) || stands_alone(c) {
+            if from is .Some(f) { out.push(TextToken { from: f, to: at }) }
+            from = .None
+            if stands_alone(c) { out.push(TextToken { from: at, to: end }) }
+        } else if from is .None {
+            from = .Some(at)
+        }
+        at = end
+    }
+    if from is .Some(f) { out.push(TextToken { from: f, to: s.len() }) }
+    out
+}
+
+/// A word of a line: which of the text's it is, and where its letters start and end from the line's start.
+@derive(Copy, Eq, Show)
+pub struct TextWord { pub index: u64, pub from: f64, pub to: f64 }
+
+@derive(Eq, Show)
+pub struct TextLine {
+    pub words: str
+    pub width: f64
+    pub spans: Vec<TextWord>
+}
+
+fn line_of(s: str, from: u64, to: u64, width: str -> f64, tokens: Vec<TextToken>, first: u64, end: u64) -> TextLine {
+    let words = s[from..to].clone()
+    let spans: Vec<TextWord> = []
+    for i in first..end {
+        let t = tokens[i]
+        let a = std.num.max<u64>(t.from, from)
+        let b = std.num.min<u64>(t.to, to)
+        if b <= a { continue }
+        let left = if a > from { width(s[from..a].clone()) } else { 0.0 }
+        spans.push(TextWord { index: i, from: left, to: width(s[from..b].clone()) })
+    }
+    let wide = if words.is_empty() { 0.0 } else { width(words.clone()) }
+    TextLine { words: move words, width: wide, spans }
+}
+
+/// Breaks `s` into lines no wider than `room`, at its spaces and new lines, measuring with `width`. A word wider
+/// than a line is broken between its characters.
+pub fn wrap_text(s: str, room: f64, width: str -> f64) -> Vec<TextLine> {
+    let tokens = text_tokens(s)
+    let lines: Vec<TextLine> = []
+    let start: u64 = 0
+    // The end of what the line holds so far, and the first token it holds.
+    let held: u64 = 0
+    let first: u64 = 0
+    let next: u64 = 0
+    loop {
+        let limit = if next < tokens.len() { tokens[next].from } else { s.len() }
+        let broke: Option<u64> = try { .Some(held + s[held..limit].find("\n")?) } catch { std.NotFound { .. } => .None }
+        if broke is .Some(at) {
+            lines.push(line_of(s, start, std.num.max<u64>(held, start), width, tokens, first, next))
+            start = at + 1
+            held = start
+            first = next
+            continue
+        }
+        if next >= tokens.len() { break }
+        let t = tokens[next]
+        if width(s[start..t.to].clone()) <= room {
+            held = t.to
+            next += 1
+            continue
+        }
+        if held > start && next > first {
+            lines.push(line_of(s, start, held, width, tokens, first, next))
+            start = t.from
+            held = start
+            first = next
+            continue
+        }
+        // Alone and still too wide.
+        let cut = character_end(s, t.from)
+        while cut < t.to {
+            let more = character_end(s, cut)
+            if width(s[start..more].clone()) > room { break }
+            cut = more
+        }
+        if cut >= t.to {
+            held = t.to
+            next += 1
+            continue
+        }
+        lines.push(line_of(s, start, cut, width, tokens, first, next + 1))
+        start = cut
+        held = cut
+        first = next
+        tokens[next] = TextToken { from: cut, to: t.to }
+    }
+    lines.push(line_of(s, start, held, width, tokens, first, next))
+    lines
+}
+
+/// The height of a line and where its baseline falls in it, in sizes of the letters. The same on every system,
+/// and set so that capitals sit in the middle.
+pub fn line_shape(font: TextFont) -> (f64, f64) {
+    match font {
+        .Anton => (1.3, 1.08)
+        .Mono | .MonoItalic | .MonoBold | .MonoCondensed => (1.25, 0.97)
+        .System => (1.25, 0.975)
+    }
+}
+
+/// Whether the file of `font` has a letter for `c`. Condensed has little beyond ASCII.
+pub fn font_covers(font: TextFont, c: u32) -> bool {
+    !(font is .MonoCondensed) || c < 0x7F || c == 0xB7 || c == 0x2013 || c == 0x2014 || c >= 0x2190 && c <= 0x2195
+}
+
+/// The bytes of `s` that `font` cannot write and another must, as ranges.
+pub fn borrowed_ranges(font: TextFont, s: str) -> Vec<TextToken> {
+    let out: Vec<TextToken> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = character_end(s, at)
+        if !font_covers(font, std.text.decode_char(s, at).c) {
+            let n = out.len()
+            if n > 0 && out[n - 1].to == at { out[n - 1].to = end } else { out.push(TextToken { from: at, to: end }) }
+        }
+        at = end
+    }
+    out
+}
+
+/// A text broken into lines. `em` is the size of its letters.
+@derive(Eq, Show)
+pub struct TextLayout {
+    pub lines: Vec<TextLine>
+    pub width: f64
+    pub height: f64
+    pub em: f64
+    pub advance: f64
+    pub baseline: f64
+    /// How many words it has.
+    pub words: u64
+}
+
+/// The size of the letters of `text` on the page its lines are broken on.
+pub fn Text.em(text: Text) -> f64 { clamp(text.size, 0.01, 1.0) * PAGE.to_f64() }
+
+/// Lays `text` out for a page `page_w` wide, measuring with `width` at the size `Text.em`.
+pub fn lay_out(text: Text, page_w: f64, width: str -> f64) -> TextLayout {
+    let em = text.em()
+    let (high, baseline) = line_shape(text.font)
+    let lines = wrap_text(text.words, clamp(text.wrap, 0.05, 4.0) * page_w, width)
+    let wide = 0.0
+    for l in lines { wide = std.num.max<f64>(wide, l.width) }
+    let height = lines.len().to_f64() * high * em
+    TextLayout { width: wide, height, em, advance: high * em, baseline: baseline * em, words: text_tokens(text.words).len(), lines }
+}
+
+/// Where line `i` starts from the left of the block.
+pub fn TextLayout.indent(l: TextLayout, align: TextAlign, i: u64) -> f64 {
+    let spare = l.width - l.lines[i].width
+    match align { .Left => 0.0, .Centre => spare / 2.0, .Right => spare }
+}
+
+/// How long a text of `words` words lasting `long` takes to come and to go. Together never more than `long`.
+pub fn text_spans(animation: TextAnimation, words: u64, long: f64) -> (f64, f64) {
+    let (a, b): (f64, f64) = match animation {
+        .Rise => (TEXT_FADE, TEXT_FADE)
+        .Words => (std.num.min<f64>(std.num.max<u64>(words, 1).to_f64() * WORD_EVERY, WORDS_LONGEST), TEXT_FADE)
+        .Cut => (0.0, 0.0)
+    }
+    if a + b <= long || a + b == 0.0 { return (a, b) }
+    let k = std.num.max<f64>(long, 0.0) / (a + b)
+    (a * k, b * k)
+}
+
+/// What a text looks like at one moment, beside its place.
+@derive(Copy, Eq, Show)
+pub struct TextMotion {
+    pub opacity: f64
+    /// How far below its place it is, in sizes of its letters.
+    pub rise: f64 = 0.0
+    /// The words that have come: each whole one, and the share of the one coming.
+    pub words: f64 = 1000000.0
+    /// How far the ground behind the words has come.
+    pub backing: f64 = 1.0
+}
+
+/// The look of `text`, which has `words` words, at `t`, or `.None` while it is not on screen.
+pub fn text_motion(text: Text, words: u64, t: f64) -> Option<TextMotion> {
+    if !(t >= text.start && t < text.end) { return .None }
+    let (a, b) = text_spans(text.animation, words, text.end - text.start)
+    let since = t - text.start
+    let came = if a > 0.0 { clamp(since / a, 0.0, 1.0) } else { 1.0 }
+    let out = if b > 0.0 { eased((text.end - t) / b) } else { 1.0 }
+    let full = clamp(text.opacity, 0.0, 1.0) * out
+    .Some(match text.animation {
+        .Rise => TextMotion { opacity: full * eased(came), rise: (1.0 - eased(came)) * RISE }
+        .Words => if came >= 1.0 { TextMotion { opacity: full } } else {
+            let count = std.num.max<u64>(words, 1).to_f64()
+            TextMotion { opacity: full, words: came * count, backing: eased(came * count) }
+        }
+        .Cut => TextMotion { opacity: full }
+    })
+}
+
+/// A text on screen at one moment.
+@derive(Eq, Show)
+pub struct ShownText {
+    /// Its place in `Project.texts`.
+    pub index: u64
+    pub text: Text
+    pub motion: TextMotion
+    /// The most the camera zooms while it is on screen, when it grows with it: its bitmap is made for that.
+    pub peak: f64 = 1.0
+}
+
+/// Left, top, width and height: of a canvas in its pixels, or as fractions of it.
+@derive(Copy, Eq, Show)
+pub struct TextCard { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 1.0, pub h: f64 = 1.0 }
+
+/// The texts of one moment, and what placing them needs beside the frame's own numbers.
+@derive(Eq, Show)
+pub struct TextScene {
+    pub shown: Vec<ShownText> = []
+    /// The width of the page lines are broken on.
+    pub page_w: f64 = 1920.0
+    /// The recording at rest, as fractions of the canvas.
+    pub rest: TextCard = TextCard {}
+}
+
+fn on_screen(text: Text, t: f64) -> bool { t >= text.start && t < text.end && !text.words.is_empty() }
+
+fn peak_zoom(poses: Vec<Pose>, from: f64, to: f64) -> f64 {
+    let peak = 1.0
+    if poses.is_empty() { return peak }
+    let last = (poses.len() - 1).to_f64()
+    let a = clamp(std.f64.floor(from * BAKE_HZ), 0.0, last).to_u64()
+    let b = clamp(std.f64.ceil(to * BAKE_HZ), 0.0, last).to_u64()
+    for i in a..b + 1 { peak = std.num.max<f64>(peak, poses[i].zoom) }
+    peak
+}
+
+/// The width of the page that the lines of `p`'s texts are broken on.
+pub fn Project.page_width(p: Project) -> f64 { canvas(p.look, p.take, PAGE).0.to_f64() }
+
+/// The texts on screen at the recording's `t`, at most `MOST_TEXTS`, the later ones on top.
+pub fn Project.texts_at(p: Project, poses: Vec<Pose>, t: f64) -> TextScene {
+    let scene = TextScene {}
+    if p.texts.is_empty() { return scene }
+    let (w, h) = canvas(p.look, p.take, PAGE)
+    scene.page_w = w.to_f64()
+    let (x, y, cw, ch) = Stage.new(p.look, w.to_f64(), h.to_f64(), p.take.w.to_f64(), p.take.h.to_f64()).rest()
+    scene.rest = TextCard { x, y, w: cw, h: ch }
+    for i in 0..p.texts.len() {
+        if scene.shown.len() >= MOST_TEXTS { break }
+        if !on_screen(p.texts[i], t) { continue }
+        let text = p.texts[i].clone()
+        let .Some(motion) = text_motion(text, text_tokens(text.words).len(), t) else { continue }
+        let peak = if text.attached { peak_zoom(poses, text.start, text.end) } else { 1.0 }
+        scene.shown.push(ShownText { index: i, text, motion, peak })
+    }
+    scene
+}
+
+/// The most texts that are on screen together at any moment, to say so when it is more than is drawn.
+pub fn Project.most_texts_together(p: Project) -> u64 {
+    let most: u64 = 0
+    for a in p.texts {
+        if !on_screen(a, a.start) { continue }
+        let n: u64 = 0
+        for b in p.texts { if on_screen(b, a.start) { n += 1 } }
+        most = std.num.max<u64>(most, n)
+    }
+    most
+}
+
+/// A rectangle of a canvas, in its pixels.
+@derive(Copy, Eq, Show)
+pub struct TextRect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub fn TextRect.has(r: TextRect, x: f64, y: f64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// Where a text is on a canvas: the middle of its block and how many of its pixels one of the page's takes.
+@derive(Copy, Eq, Show)
+pub struct TextSeat { pub x: f64, pub y: f64, pub scale: f64 }
+
+/// Where `text` sits on a `w` by `h` canvas whose recording is at `card` now and rests at `rest`: `rest` in
+/// fractions of the canvas, `card` in its pixels.
+pub fn text_seat(text: Text, w: f64, h: f64, card: TextCard, rest: TextCard) -> TextSeat {
+    let seat = TextSeat { x: text.x * w, y: text.y * h, scale: std.num.min<f64>(w, h) / PAGE.to_f64() }
+    if !text.attached || rest.w <= 0.0 { return seat }
+    let zoom = card.w / (rest.w * w)
+    TextSeat { x: card.x + (seat.x - rest.x * w) * zoom, y: card.y + (seat.y - rest.y * h) * zoom, scale: seat.scale * zoom }
+}
+
+/// The `x` and `y` that put an attached or fixed text's middle at `at_x`, `at_y` of the canvas: what a drag stores.
+pub fn text_place(attached: bool, at_x: f64, at_y: f64, w: f64, h: f64, card: TextCard, rest: TextCard) -> (f64, f64) {
+    if !attached || card.w <= 0.0 || rest.w <= 0.0 { return (at_x / w, at_y / h) }
+    let zoom = card.w / (rest.w * w)
+    (rest.x + (at_x - card.x) / zoom / w, rest.y + (at_y - card.y) / zoom / h)
+}
+
+/// The room a text takes at its seat: its block, and the ground behind it when it has one.
+pub fn text_rect(text: Text, layout: TextLayout, seat: TextSeat) -> TextRect {
+    let pad = if text.backing is .Some(b) { std.num.max<f64>(b.padding, 0.0) * layout.em } else { 0.0 }
+    let w = (layout.width + 2.0 * pad) * seat.scale
+    let h = (layout.height + 2.0 * pad) * seat.scale
+    TextRect { x: seat.x - w / 2.0, y: seat.y - h / 2.0, w, h }
+}
+
+/// A text on the canvas, for selecting and dragging it.
+@derive(Copy, Eq, Show)
+pub struct TextPlace { pub index: u64, pub rect: TextRect }
+
+/// The topmost text under a point of the canvas.
+pub fn text_under(places: Vec<TextPlace>, x: f64, y: f64) -> Option<u64> {
+    for k in 0..places.len() {
+        let p = places[places.len() - 1 - k]
+        if p.rect.has(x, y) { return .Some(p.index) }
+    }
+    .None
+}
+
+/// The recording's place on a `w` by `h` canvas at `t`, whatever unit the canvas is measured in.
+pub fn Project.text_card(p: Project, poses: Vec<Pose>, t: f64, w: f64, h: f64) -> TextCard {
+    let (u, _) = p.frame(poses, t, 0.0, w, h)
+    u.card()
+}
+
+/// Where the texts of a scene are on a `w` by `h` canvas whose recording is at `card`, given the layout of each,
+/// in the order of the scene. A text that is rising counts where it is going.
+pub fn TextScene.places(scene: TextScene, layouts: Vec<TextLayout>, card: TextCard, w: f64, h: f64) -> Vec<TextPlace> {
+    let out: Vec<TextPlace> = []
+    for i in 0..std.num.min<u64>(scene.shown.len(), layouts.len()) {
+        let text = scene.shown[i].text
+        out.push(TextPlace { index: scene.shown[i].index, rect: text_rect(text, layouts[i], text_seat(text, w, h, card, scene.rest)) })
+    }
+    out
+}
+
+/// The room of every text on screen at `t` on a `w` by `h` canvas, the topmost last, for selecting and dragging
+/// them. `width` measures a piece of a text's words at the size `Text.em`.
+pub fn Project.text_places(p: Project, poses: Vec<Pose>, t: f64, w: f64, h: f64, width: (Text, str) -> f64) -> Vec<TextPlace> {
+    let scene = p.texts_at(poses, t)
+    let layouts: Vec<TextLayout> = []
+    for s in scene.shown { layouts.push(lay_out(s.text, scene.page_w) { words => width(s.text, words) }) }
+    scene.places(layouts, p.text_card(poses, t, w, h), w, h)
+}
+
+/// The `x` and `y` that put the middle of the text at `index` on the point `at_x`, `at_y` of the canvas at `t`.
+pub fn Project.text_dragged(p: Project, index: u64, poses: Vec<Pose>, t: f64, at_x: f64, at_y: f64, w: f64, h: f64) -> (f64, f64) {
+    let scene = p.texts_at(poses, t)
+    let attached = index < p.texts.len() && p.texts[index].attached
+    text_place(attached, at_x, at_y, w, h, p.text_card(poses, t, w, h), scene.rest)
+}
+
+/// The file among the app's fonts that writes `font`. The system's own face has none.
+pub fn font_file(font: TextFont) -> str {
+    match font {
+        .Anton => "anton.ttf"
+        .Mono => "openmono-kinky-400.ttf"
+        .MonoItalic => "openmono-kinky-400i.ttf"
+        .MonoBold => "openmono-brand-700.ttf"
+        .MonoCondensed => "openmono-cond-500.ttf"
+        .System => ""
+    }
+}
+
+/// The UTF-16 units that the bytes of `s` before `at` take, as both systems count a place in a string.
+pub fn utf16_units(s: str, at: u64) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < at && i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        units += if c > 0xFFFF { 2 } else { 1 }
+        i += d.len
+    }
+    units
+}
+
+/// Where the frame that `u` draws has the recording.
+pub fn Uniforms.card(u: Uniforms) -> TextCard { TextCard { x: u.card_x.to_f64(), y: u.card_y.to_f64(), w: u.card_w.to_f64(), h: u.card_h.to_f64() } }

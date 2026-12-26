@@ -1,0 +1,78 @@
+/// The pins over the artery: one on each join, to bring back what was removed there, and a quieter one on each
+/// split, to join its pieces.
+namespace bloodcast
+
+/// The band of the pins, from the top of the artery.
+const PIN_TOP: f32 = 13.0
+const PIN_FOOT: f32 = 27.0
+/// The closest two pins stand, middle to middle.
+const PIN_APART: f32 = 14.0
+
+/// A pin: where it stands, where what it marks is, and what a press on it takes.
+@derive(Copy)
+pub struct Pin { pub x: f32, pub mark: f32, pub grip: Grip }
+
+/// Places marks given in order at least `apart` from each other, each crowd of them about its own middle, from
+/// `low` to `high`. Where there is no room for that, they stand closer.
+pub fn spread(marks: Vec<f32>, apart: f32, low: f32, high: f32) -> Vec<f32> {
+    if marks.is_empty() { return [] }
+    let gap = if marks.len() > 1 { std.f32.min(apart, (high - low) / (marks.len() - 1).to_f32()) } else { apart }
+    // Each crowd is how many it has and the sum of where each would have its first one stand.
+    let counts: Vec<u64> = []
+    let sums: Vec<f32> = []
+    for mark in marks {
+        let (count, sum) = (1u64, mark)
+        while !counts.is_empty() {
+            let last = counts.len() - 1
+            let before = std.f32.clamp(sums[last] / counts[last].to_f32(), low, std.f32.max(low, high - (counts[last] - 1).to_f32() * gap))
+            let here = std.f32.clamp(sum / count.to_f32(), low, std.f32.max(low, high - (count - 1).to_f32() * gap))
+            if before + counts[last].to_f32() * gap <= here { break }
+            sum = sums[last] + sum - (count * counts[last]).to_f32() * gap
+            count += counts[last]
+            let _ = try counts.pop()
+            let _ = try sums.pop()
+        }
+        counts.push(count)
+        sums.push(sum)
+    }
+    let out: Vec<f32> = []
+    for i in 0..counts.len() {
+        let first = std.f32.clamp(sums[i] / counts[i].to_f32(), low, std.f32.max(low, high - (counts[i] - 1).to_f32() * gap))
+        for k in 0..counts[i] { out.push(first + k.to_f32() * gap) }
+    }
+    out
+}
+
+/// The pins as the timeline shows them, from left to right. A removed stretch shown in place needs none.
+pub fn State.pins(s: State) -> Vec<Pin> {
+    let out: Vec<Pin> = []
+    if !s.cuts_shown {
+        for i in 0..s.project.cuts.len() {
+            let x = s.vein_x(s.project.cuts[i].start)
+            out.push(Pin { x, mark: x, grip: .Gone(i) })
+        }
+    }
+    for t in s.splits() {
+        let x = s.vein_x(t)
+        out.push(Pin { x, mark: x, grip: .SplitPin(t) })
+    }
+    out.sort_by { a, b => if a.mark < b.mark { .Less } else if a.mark > b.mark { .Greater } else { .Equal } }
+    let places = spread([pin.mark for pin in out], PIN_APART, MARGIN, s.win.w - MARGIN)
+    for i in 0..out.len() { out[i].x = places[i] }
+    out
+}
+
+/// The pin at `x`, `y`: the nearest of those the pointer is on.
+pub fn State.pin_at(s: State, x: f32, y: f32) -> Option<Grip> {
+    if y < PIN_TOP || y >= PIN_FOOT { return .None }
+    let near = PIN_APART / 2.0 + 1.0
+    let found: Option<Grip> = .None
+    for pin in s.pins() {
+        let off = std.f32.abs(pin.x - x)
+        if off <= near {
+            near = off
+            found = .Some(pin.grip)
+        }
+    }
+    found
+}
