@@ -8,6 +8,8 @@
 - Speed: click a piece of the video and choose from 0.25× to 16×. A voice keeps its pitch, and the sound of a piece is
   on until you turn it off.
 - Drag the mark of a cut to move it. What was removed there moves with it, as long as it was.
+- The controls over the timeline are icons with more room, with play in the middle, and none of them moves as you select
+  something. Each says what it does and its key under the pointer.
 - The camera moves as you like: calm, smooth, quick or eased, with its speed and the smoothing of the pointer.
 - Renders at 30, 60 or 120 frames a second. At 120 the video says that it is not slow motion, which QuickTime Player and
   Photos would take it for.
