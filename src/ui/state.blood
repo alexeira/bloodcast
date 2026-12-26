@@ -89,6 +89,15 @@ pub enum Msg {
     SheetLicences
     SheetNews
     SheetBackAbout
+    NewsFull(bool)
+    NewsSplash { x: f32, y: f32 }
+    NewsKind(SplashKind)
+    NewsCrop { touch: Touch, x: f32, y: f32 }
+    NewsPicker { part: PickerPart, touch: Touch, x: f32, y: f32 }
+    NewsPickColour(u32)
+    NewsSwatch(u64)
+    NewsColour(u32)
+    NewsRail(Section)
     Github
     Website
     Releases
@@ -227,6 +236,30 @@ pub struct Cast { pub name: str, pub dir: str }
 /// What the settings button has open.
 @derive(Copy, Eq, Show)
 pub enum Menu { Shut, Rows, Mics, Cameras }
+
+/// The live demos of What's new. Their state lives here, apart from projects and settings, so touching a
+/// card never changes anything the user keeps.
+pub struct NewsUi {
+    pub opened_at: f64 = 0.0
+    pub auto: bool = false
+    pub full: bool = false
+    pub dirty: bool = false
+    pub splash_kind: SplashKind = .Splatter
+    pub splash_at: f64 = -10.0
+    pub splash_x: f32 = 0.5
+    pub splash_y: f32 = 0.5
+    pub crop: Crop = Crop { x: 0.18, y: 0.16, w: 0.64, h: 0.68 }
+    pub crop_hand: Option<CropHand> = .None
+    pub crop_over: Option<CropGrip> = .None
+    pub pick_h: f64 = 0.97
+    pub pick_s: f64 = 0.87
+    pub pick_v: f64 = 0.88
+    pub pick_drag: Option<PickerPart> = .None
+    pub bd_kind: u64 = 0
+    pub bd_ground: u32 = 0xdc1f3a
+    pub bd_ink: u32 = 0x0a0a0a
+    pub rail: Section = .Backdrop
+}
 
 pub struct State {
     pub screen: Screen = .Home
@@ -382,6 +415,9 @@ pub struct State {
     pub sheet_up: bool = false
     /// Closing the sheet asks for the keyboard back.
     pub refocus: bool = false
+    /// The bundled What's new text and the state of its live cards.
+    pub news_doc: NewsDoc = NewsDoc {}
+    pub news: NewsUi = NewsUi {}
     /// The main display's points, and the system About names.
     pub main_screen: Spot = Spot {}
     pub system: str = ""
@@ -407,16 +443,40 @@ pub struct State {
 @derive(Eq)
 pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
 
-pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+/// What `State.new` builds: the saved settings and the bundled notes, seeded for a fresh or existing install.
+fn State.open_at(path: str, existed: bool) -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let painter = Painter.new()?
-    let settings = Settings.load(settings_file())
-    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: settings_file() }
+    let settings = Settings.load(path)
+    let changed = settings.adopt(VERSION, existed)
+    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: path.clone() }
     s.main_screen = main_display().spot
     s.system = system_words()
+    s.news_doc = NewsDoc.load(asset_dir(), VERSION)
     s.ready_models()
     s.check_folder()
     s.allowed = screen_allowed()
     s.screens = screens()
     s.read_displays()
+    if !path.is_empty() && changed {
+        try { s.settings.save(path)? } catch { std.sys.IoError { .. } => {} }
+    }
     s
+}
+
+pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let path = settings_file()
+    let existed = if path.is_empty() { false } else { std.sys.Fs.exists(path) ?? false }
+    State.open_at(path, existed)?
+}
+
+/// A tour never reads the user's settings. Without `BLOODCAST_TOUR_SETTINGS` it starts with defaults
+/// and keeps nothing; with it, that temp file is read and written like a real install.
+pub fn State.new_tour() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    match std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") {
+        .Some(path) => {
+            let existed = std.sys.Fs.exists(path) ?? false
+            State.open_at(path, existed)?
+        }
+        .None => State.open_at("", false)?
+    }
 }

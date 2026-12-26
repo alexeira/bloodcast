@@ -71,7 +71,7 @@ blood build -o "$app\Bloodcast.exe"
 Stop-Unless ($LASTEXITCODE -eq 0) "the build failed"
 
 Set-AppIcon (Resolve-Path "$app\Bloodcast.exe").Path "assets\icon.png"
-Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png "$app\assets"
+Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png, assets\news "$app\assets"
 Copy-Item (Get-Runtime) $app
 New-Item -ItemType Directory "$app\assets\shaders" | Out-Null
 $baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
