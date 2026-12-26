@@ -142,3 +142,44 @@ test "closing the render popover with a click outside does not reach what is und
         assert s2.section is .Zoom
     } } }
 }
+
+test "the first text opens Text on Titles with its field typing while its lane opens" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.lane_glides = true
+        s.time = 4.0
+        s.section = .Backdrop
+        s.text_page = .Captions
+        send_section(mut s, .AddText)
+        assert s.section is .Text && s.text_page is .Titles && s.desk.typing && s.desk.picked == .Some(0)
+        let .Some(g) = s.lane_glide else { fail Fault { why: "the first text did not start the lane glide" } }
+        assert g.since == 4.0 && g.from == 0.0 && s.text_lane_h() == 0.0
+        s.time = 4.08
+        let some = s.text_lane_h()
+        assert some > LANE_SHOWS && some < TEXT_LANE && s.text_lane_shows()
+        s.time = 4.1
+        assert s.text_lane_h() > some
+        s.time = 4.5
+        s.settle_lane()
+        assert s.lane_glide is .None && s.text_lane_h() == TEXT_LANE
+    } } }
+}
+
+test "closing the render popover starts no lane glide" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.lane_glides = true
+        s.time = 5.0
+        s.render_open = true
+        send_section(mut s, .RenderClose)
+        assert !s.render_open && s.lane_glide is .None && s.text_lane_h() == 0.0
+        s.render_open = true
+        send_section(mut s, .AddText)
+        let .Some(before) = s.lane_glide else { fail Fault { why: "the first text did not start the lane glide" } }
+        s.time = 5.06
+        send_section(mut s, .RenderClose)
+        let .Some(after) = s.lane_glide else { fail Fault { why: "closing the popover ended the lane glide" } }
+        assert !s.render_open && after.since == before.since && after.from == before.from
+        assert s.text_lane_h() > 0.0 && s.text_lane_h() < TEXT_LANE
+    } } }
+}
