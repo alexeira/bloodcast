@@ -52,11 +52,14 @@ pub fn caption_page(words: Vec<str>, word: u64, group: CaptionGroup, room: f64, 
 }
 
 /// What is drawn of a caption at one moment: the words on screen, laid out, and the bytes of the one being said.
+/// `from..to` are the phrase's words that it holds.
 @derive(Eq, Show)
 pub struct CaptionPlate {
     pub text: Text
     pub layout: TextLayout
     pub lit: TextToken
+    pub from: u64
+    pub to: u64
 }
 
 /// Lays out `shown` for a page `page_w` wide, measuring with `width` in the face and size of its style.
@@ -65,7 +68,16 @@ pub fn caption_plate(shown: CaptionShown, page_w: f64, width: str -> f64) -> Cap
     let words = [shown.words[i].clone() for i in from..to]
     let text = caption_text(shown.style, joined_words(words))
     let lit = word_bytes(words, if shown.word >= from { shown.word - from } else { 0 })
-    CaptionPlate { layout: lay_out(text, page_w, width), text, lit }
+    CaptionPlate { layout: lay_out(text, page_w, width), text, lit, from, to }
+}
+
+/// `plate` with the word `shown` is at lit, when it holds that word: nothing has to be measured again, and a
+/// page is measured at most once however many words it has.
+pub fn CaptionPlate.relit(plate: CaptionPlate, shown: CaptionShown) -> Option<CaptionPlate> {
+    if shown.word < plate.from || shown.word >= plate.to || plate.to > shown.words.len() { return .None }
+    let next = plate.clone()
+    next.lit = word_bytes([shown.words[i].clone() for i in plate.from..plate.to], shown.word - plate.from)
+    .Some(next)
 }
 
 /// The letters a bitmap of a caption is made of, and the pixels to one of the page it is made for.
@@ -162,6 +174,15 @@ pub fn finish_caption(mut pixels: buf<u8>, plate: CaptionPlate, shape: InkShape)
     let em = plate.layout.em * shape.scale
     add_edge(mut pixels, shape.w, shape.h, em, plate.text.shadow)
     add_shadow(mut pixels, shape.w, shape.h, em, plate.text.shadow)
+}
+
+/// Gives `lit`, the same letters in the highlight's colour, the edge and shadow that `finished` has, so that
+/// they are worked out once. A pixel keeps its own cover where that is the greater.
+pub fn finish_as(mut lit: buf<u8>, finished: buf<u8>, shape: InkShape) {
+    for i in 0..shape.w * shape.h {
+        let k = i * 4 + 3
+        if finished[k] > lit[k] { lit[k] = finished[k] }
+    }
 }
 
 /// Where the block of a caption is on a `w` by `h` canvas: it stays put on it while the camera zooms.
