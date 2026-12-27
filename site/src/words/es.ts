@@ -7,6 +7,12 @@ export const es: typeof en = {
   picture: { file: "/og-es.png", alt: "Bloodcast, el grabador de pantalla que mueve la cámara por ti" },
   skip: "Saltar al contenido",
   copy: { word: "Copiar", done: "Copiado", failed: "Selecciónalo" },
+  changelog: {
+    title: "Cambios de Bloodcast: qué hay de nuevo en cada versión",
+    description: (version) => `Todas las versiones de Bloodcast, el grabador de pantalla gratis para Mac y Windows, y qué cambió en cada una. La última es la ${version}.`,
+    heading: "Cambios",
+    lead: (version) => `La última versión es la ${version}. La app avisa cuando hay una más nueva.`,
+  },
   header: { home: "Bloodcast, inicio", main: "Principal", tryIt: "Probar", agents: "Agentes", changelog: "Cambios", questions: "Preguntas", get: "Descargar" },
   hero: {
     lines: ["El grabador", "de pantalla que", "mueve la cámara", "por ti"],
@@ -125,7 +131,7 @@ export const es: typeof en = {
   },
   footer: {
     label: "Pie de página",
-    links: { guide: "Guía para agentes (en inglés)", changelog: "Cambios (en inglés)", source: "Código", problem: "Avisar de un problema", licence: "Licencia" },
+    links: { guide: "Guía para agentes (en inglés)", changelog: "Cambios", source: "Código", problem: "Avisar de un problema", licence: "Licencia" },
     made: [", hecho por ", ". El aspecto es un homenaje a ", ". Este proyecto no forma parte de Blood."],
     sponsor: { why: "Bloodcast es gratis. Los tokens para hacerlo, no.", github: "Sponsor en GitHub", copy: "Copiar el tag" },
   },
