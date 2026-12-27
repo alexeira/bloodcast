@@ -95,13 +95,11 @@ fn State.tool_words(s: State, tool: Tool) -> str {
 
 /// A square to press at `x`, `y`, with `icon` in it. Without `msg` it is faint and does nothing. Says whether the
 /// pointer is on it.
-fn tool_button(mut v: ui.View<Msg>, key: str, x: f32, y: f32, icon: Icon, tint: u32, struck: bool, move msg: Option<Msg>, held: bool = false) -> bool {
+fn tool_button(mut v: ui.View<Msg>, key: str, x: f32, y: f32, icon: Icon, struck: bool, move msg: Option<Msg>, held: bool = false) -> bool {
     let hot = v.hover_within(v.scope_id().child(key).child("b"))
-    let live = msg is .Some(_)
-    let color = if !live { FAINT } else if held { VOID } else if hot { WHITE } else { tint }
-    let st = v.style(ui.Style { radius: 8.0, bg: if held { .Some(rgb(RED)) } else if hot && live { .Some(rgb(HOVER)) } else { .None } })
+    let color = if struck && !hot { AMBER } else { tone(held, hot, msg is .Some(_)) }
     put(mut v, key, x, y, TOOL_W, TOOL_W) { v =>
-        v.stack("b", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(TOOL_W), style: st }) { v =>
+        v.stack("b", ui.Box { w: .Fixed(TOOL_W), h: .Fixed(TOOL_W) }) { v =>
             if msg is .Some(m) { v.on_click(m.clone()) } else { v.on_click(.Nothing) }
             v.canvas_static("i", ui.Size { w: TOOL_W, h: TOOL_W }) { c =>
                 draw_icon(mut c, icon, (TOOL_W - 20.0) / 2.0, color)
@@ -123,10 +121,10 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
     let pace = s.selected_pace()
     let none: Option<Msg> = .None
 
-    if tool_button(mut v, "cut", tool_place(.Cut, w).0, y, .Scissors, SOFT, false, .Some(.Tool), s.tool) { over = .Some(.Cut) }
-    if tool_button(mut v, "text", tool_place(.Text, w).0, y, .Text, SOFT, false, .Some(.AddText)) { over = .Some(.Text) }
-    if tool_button(mut v, "undo", tool_place(.Undo, w).0, y, .StepBack, SOFT, false, if s.can_undo() { .Some(.Undo) } else { .None }) { over = .Some(.Undo) }
-    if tool_button(mut v, "redo", tool_place(.Redo, w).0, y, .StepForward, SOFT, false, if s.can_redo() { .Some(.Redo) } else { .None }) { over = .Some(.Redo) }
+    if tool_button(mut v, "cut", tool_place(.Cut, w).0, y, .Scissors, false, .Some(.Tool), s.tool) { over = .Some(.Cut) }
+    if tool_button(mut v, "text", tool_place(.Text, w).0, y, .Text, false, .Some(.AddText)) { over = .Some(.Text) }
+    if tool_button(mut v, "undo", tool_place(.Undo, w).0, y, .StepBack, false, if s.can_undo() { .Some(.Undo) } else { .None }) { over = .Some(.Undo) }
+    if tool_button(mut v, "redo", tool_place(.Redo, w).0, y, .StepForward, false, if s.can_redo() { .Some(.Redo) } else { .None }) { over = .Some(.Redo) }
 
     put(mut v, "at", tool_place(.Played, w).0, line, TIME_W, 24.0) { v =>
         v.row("r", ui.Box { w: .Fixed(TIME_W), h: .Fixed(24.0), align: .Center, justify: .End }) { v => say_in(mut v, "t", clock(s.place(s.head)), 14.0, WHITE) }
@@ -138,7 +136,7 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
             v.on_click(.Play)
             let playing = s.player.playing()
             v.canvas_static("i", ui.Size { w: PLAY_W, h: PLAY_W }) { c =>
-                let color = if hot { 0xf4475f } else { RED }
+                let color = if hot { EMBER } else { RED }
                 c.arc(ui.canvas.Pt.new(PLAY_W / 2.0, PLAY_W / 2.0), 17.0, 0.0, 2.0 * PI, pen(1.7, color))
                 draw_icon(mut c, if playing { .Pause } else { .Play }, (PLAY_W - 20.0) / 2.0, color)
             }
@@ -159,11 +157,10 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
         let live = pace is .Some(_)
         let hot = v.hover_within(v.scope_id().child("rate$i").child("b"))
         if hot { over = .Some(.Rate(i)) }
-        let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(rgb(RED)) } else if hot && live { .Some(rgb(HOVER)) } else { .None } })
         put(mut v, "rate$i", x, line - 2.0, wide, 28.0) { v =>
-            v.row("b", ui.Box { w: .Fixed(wide), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { v =>
+            v.row("b", ui.Box { w: .Fixed(wide), h: .Fixed(28.0), align: .Center, justify: .Center }) { v =>
                 if live { v.on_click(.Speed(SPEEDS[i])) } else { v.on_click(.Nothing) }
-                say_in(mut v, "t", rate_name(SPEEDS[i]), 14.0, if !live { FAINT } else if on { VOID } else if hot { WHITE } else { SOFT })
+                say_in(mut v, "t", rate_name(SPEEDS[i]), 14.0, tone(on, hot, live))
             }
         }
     }
@@ -180,9 +177,9 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
         }
     }
     let muted = if pace is .Some(p) { !p.sound } else { false }
-    if tool_button(mut v, "sound", tool_place(.Sound, w).0, y, .Sound, if muted { AMBER } else { SOFT }, muted, if pace is .Some(p) { .Some(.PieceSound(!p.sound)) } else { .None }) { over = .Some(.Sound) }
-    if tool_button(mut v, "remove", tool_place(.Remove, w).0, y, .Bin, RED, false, if s.removable_piece() is .Some(_) { .Some(.Remove) } else { .None }) { over = .Some(.Remove) }
-    if tool_button(mut v, "shown", tool_place(.Cuts, w).0, y, .Eye, if s.cuts_shown { WHITE } else { SOFT }, false, if s.project.cuts.is_empty() { none } else { .Some(.ShowCuts) }) { over = .Some(.Cuts) }
+    if tool_button(mut v, "sound", tool_place(.Sound, w).0, y, .Sound, muted, if pace is .Some(p) { .Some(.PieceSound(!p.sound)) } else { .None }) { over = .Some(.Sound) }
+    if tool_button(mut v, "remove", tool_place(.Remove, w).0, y, .Bin, false, if s.removable_piece() is .Some(_) { .Some(.Remove) } else { .None }) { over = .Some(.Remove) }
+    if tool_button(mut v, "shown", tool_place(.Cuts, w).0, y, .Eye, false, if s.project.cuts.is_empty() { none } else { .Some(.ShowCuts) }, s.cuts_shown) { over = .Some(.Cuts) }
 
     let .Some(tool) = over else { return }
     if !(s.grip is .None) || s.turning { return }
@@ -195,7 +192,7 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
 
 /// Words on a plate of their own, over whatever is there.
 fn draw_plate(mut v: ui.View<Msg>, key: str, x: f32, y: f32, wide: f32, words: str) {
-    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), blocks_input: false })
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: PANEL_ROUND, border_w: 1.0, border: .Some(rgb(EDGE)), blocks_input: false })
     put(mut v, key, x, y, wide, 22.0) { v =>
         v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", words, 12.0, WHITE) }
     }

@@ -1,4 +1,4 @@
-/// The look of blood-lang.org as widgets: one red, a mono face, stamped labels, brushed underlines, hatched bars.
+/// The look of blood-lang.org as widgets: one red, a mono face, stamped labels, hatched bars.
 namespace bloodcast
 
 pub const MONO: u8 = 16
@@ -10,6 +10,10 @@ pub const VOID: u32 = 0x0a0a0a
 pub const PLATE: u32 = 0x151413
 pub const LINE: u32 = 0x2b2927
 pub const RED: u32 = 0xdc1f3a
+/// What is chosen: `RED` is darker than the grey around it, and reads as off to who cannot tell the two apart.
+pub const EMBER: u32 = 0xf4475f
+/// `EMBER` under the pointer.
+pub const GLOW: u32 = 0xff8291
 pub const AMBER: u32 = 0xe8a33d
 pub const WHITE: u32 = 0xf2f2f2
 pub const SOFT: u32 = 0xa2a2a2
@@ -19,10 +23,22 @@ pub const FAINT: u32 = 0x474747
 /// The icons and values that are off or second to their labels.
 pub const MUTED: u32 = 0x8a8a8a
 pub const EDGE: u32 = 0x3a3532
-pub const HOVER: u32 = 0x201e1d
 pub const ERROR: u32 = 0xff4057
 
 pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The corners of the app's windows, and of what opens over or inside one.
+pub const WINDOW_ROUND: f32 = 14.0
+pub const PANEL_ROUND: f32 = 8.0
+
+/// The one way a control tells its state, in its icon or its word: red while chosen, white under the pointer,
+/// faint with nothing to do. No control gets a ground or a line for it.
+pub fn tone(on: bool, hot: bool, live: bool = true, rest: u32 = SOFT) -> u32 {
+    if !live { FAINT } else if on { if hot { GLOW } else { EMBER } } else if hot { WHITE } else { rest }
+}
+
+/// The same for what is a picture or a card, in its edge.
+pub fn edge_tone(on: bool, hot: bool) -> u32 { if on { EMBER } else if hot { SOFT } else { LINE } }
 
 pub fn face(f: u8, size: f32) -> ui.Font { ui.Font { face: f, explicit_face: true, size_pt: size } }
 
@@ -83,7 +99,7 @@ pub fn stamp_button<M>(mut v: ui.View<M>, key: str, word: str, size: f32, on: bo
     let hot = v.is_hovered(v.scope_id().child(key))
     let w = if wide > 0.0 { wide } else { text_w(word, BOLD, size) + size * 2.0 }
     let h = if high > 0.0 { high } else { size * 2.3 }
-    let color = if !on { rgb(0x4b1a26) } else if hot { rgb(0xf4475f) } else { rgb(RED) }
+    let color = if !on { rgb(0x4b1a26) } else if hot { rgb(EMBER) } else { rgb(RED) }
     let st = ink(mut v, BOLD, size, VOID)
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
         if on { v.on_click(move msg) }
@@ -101,27 +117,14 @@ pub fn link<M>(mut v: ui.View<M>, key: str, word: str, size: f32, color: u32, mo
     v.button_box(key, word, .Hug, .Hug, st, move msg)
 }
 
-/// A tab with a brushed underline when it is the open one. `tall` gives the pointer more to hit.
+/// A word to choose among others. `tall` gives the pointer more to hit.
 pub fn tab<M>(mut v: ui.View<M>, key: str, word: str, open: bool, move msg: M, tall: f32 = 0.0, size: f32 = 14.0) {
     let w = text_w(word, COND, size) + 1.0
     let hot = v.is_hovered(v.scope_id().child(key))
-    let st = ink(mut v, COND, size, if open || hot { WHITE } else { SOFT })
-    v.col(key, ui.Box { w: .Fixed(w), h: if tall > 0.0 { .Fixed(tall) } else { .Hug }, gap: if tall > 0.0 { 2.0 } else { 5.0 }, justify: .Center, pad: ui.Insets { left: 0.0, top: if tall > 0.0 { 8.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { v =>
+    let st = ink(mut v, COND, size, tone(open, hot))
+    v.col(key, ui.Box { w: .Fixed(w), h: if tall > 0.0 { .Fixed(tall) } else { .Hug }, justify: .Center, pad: ui.Insets.xy(0.0, if tall > 0.0 { 0.0 } else { 3.0 }) }) { v =>
         v.on_click(move msg)
         v.text("t", word, st)
-        v.canvas_static(if open { "brush" } else { "rule" }, ui.Size { w, h: 5.0 }) { c =>
-            if open {
-                let n = std.num.max<u64>(4, (w / 6.0).to_u64())
-                let step = w / n.to_f32()
-                for i in 0..n {
-                    let y = 2.0 + 0.55 * rough(i * 7 + w.to_u64())
-                    let x = i.to_f32() * step
-                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + step + 0.8, y + 0.25), ui.canvas.StrokeStyle { width: 2.6 + 0.5 * rough(i + 11), ink: rgb(RED) })
-                }
-            } else {
-                c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(w, 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x505050) })
-            }
-        }
     }
 }
 
@@ -137,7 +140,7 @@ pub fn bar<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, share: f32, hot: bool
             c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x - h, h), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x3a3836) })
         }
         c.clear_clip()
-        if full > 1.0 { press(mut c, full, h, rgb(if hot { 0xf4475f } else { RED }), 77, 0.4) }
+        if full > 1.0 { press(mut c, full, h, rgb(if hot { EMBER } else { RED }), 77, 0.4) }
     }
 }
 
