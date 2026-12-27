@@ -65,6 +65,12 @@ pub enum Edit {
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
     /// Takes out every pause of `min` seconds or more, leaving `air` seconds on each side.
     RemoveSilences { min: f64 = SILENCE_PAUSE, air: f64 = SILENCE_AIR }
+    /// Cuts the words `from` through `to - 1` of all the captions' words, without clipping their neighbours.
+    CutWords { from: u64, to: u64 }
+    /// Brings back the cut that took the words `from` through `to - 1`.
+    RestoreWords { from: u64, to: u64 }
+    /// Cuts every clear filler word, and any optional or repeated ones asked for.
+    RemoveFillers { language: Option<str> = .None, optional: bool = false, repeats: bool = false }
     /// The part of the picture that shows, 0 to 1 of the recording. Nothing said shows all of it.
     Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
     /// An image of this computer, copied into the recording and put behind it.
@@ -112,6 +118,12 @@ fn stretch_of(start: f64, end: f64, duration: f64) -> Piece fails { Fault } {
     let last = std.num.min<f64>(end, duration)
     if !(last > start) { refuse("a stretch ends after it starts, and $start to $end does not")? }
     Piece { start, end: last }
+}
+
+fn word_range_asked(from: u64, to: u64, count: u64) -> WordRange fails { Fault } {
+    if from >= to { refuse(NO_WORDS_PICKED)? }
+    if to > count { refuse(if count == 0 { "there are no words: write captions first" } else { "there are no words from $from to ${to - 1}: the words go from 0 to ${count - 1}" })? }
+    WordRange { from, to }
 }
 
 fn known(what: str, index: u64, count: u64) fails { Fault } {
@@ -391,6 +403,34 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             let airing = asked_within("air", .Some(air), SILENCE_AIR, LEAST_AIR, MOST_AIR)?
             let plan = silence_plan(p, peaks, pause, airing, unread)
             if plan.count == 0 { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .CutWords { from, to } => {
+            let phrases = p.phrases()?
+            let words = caption_words_flat(phrases)
+            let range = word_range_asked(from, to, words.len())?
+            let plan = word_cut_plan(p, words, [range], sounding_peaks(p, peaks))
+            if !plan.why.is_empty() { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .RestoreWords { from, to } => {
+            let phrases = p.phrases()?
+            let words = caption_words_flat(phrases)
+            let range = word_range_asked(from, to, words.len())?
+            let plan = word_restore_plan(p, words, [range])
+            if !plan.why.is_empty() { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .RemoveFillers { language, optional, repeats } => {
+            let .Some(was) = p.captions else { fail Fault { why: NO_CAPTIONS } }
+            let phrases = was.phrases.clone()
+            let lang = language ?? was.language.clone()
+            let items = filler_items(phrases.clone(), lang)
+            if items.is_empty() { refuse(NO_FILLERS_FOUND)? }
+            let chosen: Vec<bool> = [item.kind is .Clear || optional && item.kind is .Optional || repeats && item.kind is .Repeated for item in items.clone()]
+            if !chosen.contains(true) { refuse(NO_FILLERS_FOUND)? }
+            let plan = filler_cut_plan(p, phrases, items, chosen, sounding_peaks(p, peaks))
+            if !plan.why.is_empty() { refuse(plan.why)? }
             p.cuts = plan.cuts.clone()
         }
         .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?

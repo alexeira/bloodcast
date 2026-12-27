@@ -109,6 +109,8 @@ pub struct CastView {
 @derive(std.Json)
 pub struct PhraseView {
     pub index: u64
+    /// Its first word among all the captions' words.
+    pub first_word: u64 = 0
     pub start: f64
     pub end: f64
     pub text: str
@@ -119,7 +121,18 @@ pub struct PhraseView {
 }
 
 @derive(std.Json)
-pub struct TranscriptView { pub recording: str, pub revision: str, pub phrases: Vec<PhraseView>, pub pauses: Vec<Cut> }
+pub struct TranscriptView {
+    pub recording: str
+    pub revision: str
+    pub phrases: Vec<PhraseView>
+    pub pauses: Vec<Cut>
+    /// The language fillers are looked for in: the caption language, or the one the words look like.
+    pub language: str = ""
+    /// The words the video does not have, as ranges of all the captions' words.
+    pub cut_words: Vec<WordRange> = []
+    /// The filler words that remove_fillers would offer, clear and otherwise.
+    pub fillers: Vec<FillerItem> = []
+}
 
 /// The name of a recording: its folder's, without `.cast`.
 pub fn cast_name(dir: str) -> str {
@@ -200,11 +213,24 @@ pub fn Project.transcript(p: Project, dir: str, revision: str, each_word: bool) 
     for i in 0..phrases.len() {
         let words = phrases[i].words
         if words.is_empty() { continue }
+        let first_word = all.len()
         for w in words { all.push(w.clone()) }
         told.push(PhraseView {
-            index: i, start: to_milliseconds(words[0].start), end: to_milliseconds(words[words.len() - 1].end), text: phrases[i].text()
+            index: i, first_word, start: to_milliseconds(words[0].start), end: to_milliseconds(words[words.len() - 1].end), text: phrases[i].text()
             in_video: !heard_words(phrases[i], kept).is_empty(), words: if each_word { words.clone() } else { [] }
         })
     }
-    TranscriptView { recording: cast_name(dir), revision: revision.clone(), phrases: told, pauses: pauses(all, p.take.duration) }
+    let cut_words: Vec<WordRange> = []
+    let opened: Option<u64> = .None
+    for entry in words_with_state(phrases.clone(), kept) {
+        let i = entry.0
+        let started = entry.2
+        if started {
+            if opened is .Some(a) { cut_words.push(WordRange { from: a, to: i }); opened = .None }
+        } else if opened is .None { opened = .Some(i) }
+    }
+    if opened is .Some(a) { cut_words.push(WordRange { from: a, to: all.len() }) }
+    let language = if p.captions is .Some(c) { filler_language(c.language.clone(), phrases.clone()) } else { "" }
+    let fillers = if language.is_empty() { [] } else { filler_items(phrases.clone(), language.clone()) }
+    TranscriptView { recording: cast_name(dir), revision: revision.clone(), phrases: told, pauses: pauses(all, p.take.duration), language, cut_words, fillers }
 }

@@ -90,6 +90,10 @@ apart, when the computer's sound holds every pause back, or when there are more 
 {"recording": "demo", "revision": "…", "edits": [{"op": "cut", "start": 4.4, "end": 6.9}, {"op": "cut", "start": 12.1, "end": 13.0}]}
 ```
 
+**Cut by words.** `get_transcript` with `"words": true` gives every word with its time, each phrase's `first_word`, the `cut_words` already out of the video, and the `fillers` it would offer. Word indices run from 0 through all the caption words in order. `{"op": "cut_words", "from": 7, "to": 9}` cuts those words, reaching at most 0.25 s beyond the first and last word and less when a neighbour is nearer, with air at each end and snapped to the quietest nearby sound when peaks are read, never clipping the words that stay. Silence between words in one selection goes with them. `{"op": "restore_words", "from": 7, "to": 9}` brings back only the stretch of those words, splitting a longer cut and dropping slivers; a cut made for exactly those words goes whole. Neighbouring words in one range are cut as one stretch; the half-second and cut limits hold, and a refusal changes nothing.
+
+**Remove filler words.** `{"op": "remove_fillers"}` cuts clear fillers such as um, uh, eh, ehm, em, mmm and uhm (and er in English) in the language the speech model heard, or one told apart among English, Spanish, Portuguese, French, German and Italian. Only English and Spanish clear fillers are chosen by default; other languages offer fillers unselected. `"optional": true` adds ambiguous words such as like, you know, este and bueno; `"repeats": true` adds a repeated neighbouring word such as the the. Words with an apostrophe such as 'em are never clear. The `fillers` in `get_transcript` list the same candidates first, with their kind and word range; if none are found it says speech models often leave fillers out rather than promising none are there.
+
 **Speed up a wait** instead of cutting it: `{"op": "speed", "start": 20, "end": 41, "rate": 8, "sound": false}`.
 
 **Point at something.** A zoom held on a place, and words over it:
@@ -153,7 +157,7 @@ Everything decided about a recording: its length, trim, cuts, zooms, texts, mark
 
 *only reads*
 
-The captions of a recording with their times, and the pauses between words, which are good places to cut. Needs write_captions first.
+The captions of a recording with their times and pauses between words, which are good places to cut. With words, each phrase gives its first_word and its words; cut_words lists the ranges already cut out and fillers previews what remove_fillers would cut. Needs write_captions first.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `words` (boolean): Give the times of each word too
@@ -186,6 +190,8 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - remove_silences {min? 0.2-3, air? 0-0.5}: cuts every pause where every sound track that is on is quiet (the microphone by the captions' words when there are any, else by its peaks; the computer's sound always by its peaks) that lasts min seconds or more, leaving air seconds on each side
 - shortcuts {on?, size? 0.025-0.09}: whether the recording's shortcuts show over the video, and their size; shortcut_visible {index, visible}: shows or hides one of them without removing it
 - apply_style {name}: applies one of the saved styles by its name, with its look, zoom amount, caption look and backdrop image
+- cut_words {from, to}, restore_words {from, to}: cuts or restores the words from through to - 1 of all the captions' words, as get_transcript numbers them. A cut reaches at most 0.25 s beyond the first and last selected word, less when a neighbour is nearer, with air at both ends and snapped to the quietest nearby sound when peaks are read, never clipping remaining words. Silence between selected words goes with them. restore_words brings back only the stretch of the selected words, splitting a longer cut and dropping slivers; a cut made for exactly those words goes whole. Both follow the half-second and cut limits
+- remove_fillers {language? "en"|"es"|"pt"|"fr"|"de"|"it", optional? true|false, repeats? true|false}: cuts clear filler words (um, uh, eh and the like) in the caption language the model heard, or one detected among en, es, pt, fr, de and it. Only English and Spanish clear fillers are chosen by default; other languages are offered unselected and need optional. optional adds ambiguous words such as like, you know, este, bueno; repeats adds a repeated neighbouring word. Words with an apostrophe such as 'em are never clear. get_transcript lists the same fillers before any cut
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `edits` (array, needed)

@@ -1,0 +1,167 @@
+namespace bloodcast
+
+fn rv_words(line: str, from: f64, each: f64, hold: f64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        out.push(Word { start, end: start + hold, text: parts[i].clone() })
+    }
+    out
+}
+
+fn rv_cast(words: Vec<Word>, duration: f64 = 20.0) -> Project {
+    let p = Project.blank()
+    p.take.duration = duration
+    p.to = duration
+    p.captions = .Some(Captions { phrases: [Caption { words: words.clone() }] })
+    p
+}
+
+fn rv_line(line: str, language: str) -> Vec<Caption> {
+    [Caption { words: rv_words(line, 1.0, 0.5, 0.4) }]
+}
+
+test "cutting a word takes only a short reach past its ends, not the silence to the next word" {
+    let words: Vec<Word> = [Word { start: 2.0, end: 2.4, text: "two".clone() }, Word { start: 30.0, end: 30.4, text: "three".clone() }]
+    let p = rv_cast(words.clone(), 40.0)
+    let plan = word_cut_plan(p, words.clone(), [WordRange { from: 0, to: 1 }], [])
+    assert plan.why.is_empty() && plan.cuts.len() == 1
+    let cut = plan.cuts[0]
+    assert cut.start >= 1.75 - 0.01 && cut.start <= 2.0
+    assert cut.end >= 2.4 && cut.end <= 2.65 + 0.01
+    assert cut.end - cut.start <= 0.92
+    let reach = word_cut_stretch(p, words.clone(), WordRange { from: 0, to: 1 }) ?? Piece { start: 0.0, end: 0.0 }
+    assert std.f64.abs(reach.start - 1.75) < 0.02 && std.f64.abs(reach.end - 2.65) < 0.02
+
+    // A word well into the recording leaves the silence before it.
+    let late: Vec<Word> = [Word { start: 5.0, end: 5.4, text: "one".clone() }, Word { start: 6.0, end: 6.4, text: "two".clone() }]
+    let p2 = rv_cast(late.clone())
+    let one = word_cut_plan(p2, late.clone(), [WordRange { from: 0, to: 1 }], [])
+    assert one.why.is_empty() && one.cuts[0].start >= 4.74 && one.cuts[0].start <= 5.0 && one.cuts[0].end <= 5.66
+    // A word near the end reaches only a little past it, not to the trim.
+    let p3 = rv_cast(late.clone())
+    let two = word_cut_plan(p3, late.clone(), [WordRange { from: 1, to: 2 }], [])
+    assert two.why.is_empty() && two.cuts[0].end <= 6.66 && two.cuts[0].end >= 6.4
+
+    // A nearer neighbour narrows the reach.
+    let close: Vec<Word> = [Word { start: 1.0, end: 1.4, text: "one".clone() }, Word { start: 1.5, end: 1.9, text: "two".clone() }, Word { start: 2.0, end: 2.4, text: "three".clone() }]
+    let p4 = rv_cast(close.clone())
+    let near = word_cut_plan(p4, close.clone(), [WordRange { from: 1, to: 2 }], [])
+    assert near.why.is_empty()
+    assert near.cuts[0].start >= 1.4 && near.cuts[0].start <= 1.5 && near.cuts[0].end >= 1.9 && near.cuts[0].end <= 2.0
+
+    // Between words of one selection all of the silence goes, and its amount is told.
+    let long: Vec<Word> = [
+        Word { start: 1.0, end: 1.4, text: "one".clone() }, Word { start: 2.0, end: 2.4, text: "two".clone() },
+        Word { start: 10.0, end: 10.4, text: "three".clone() }, Word { start: 11.0, end: 11.4, text: "four".clone() }
+    ]
+    let p5 = rv_cast(long.clone())
+    let both = word_cut_plan(p5, long.clone(), [WordRange { from: 1, to: 3 }], [])
+    assert both.why.is_empty() && both.cuts.len() == 1 && both.cuts[0].end - both.cuts[0].start >= 8.8
+    assert std.f64.abs(word_long_pause(long.clone(), WordRange { from: 1, to: 3 }) - 7.6) < 0.001
+    let span = word_cut_stretch(p5, long.clone(), WordRange { from: 1, to: 3 }) ?? Piece { start: 0.0, end: 0.0 }
+    assert std.f64.abs(span.end - span.start - 8.9) < 0.06
+}
+
+test "restoring a word inside a long cut brings back only its reach and splits the cut" {
+    let words: Vec<Word> = [
+        Word { start: 5.0, end: 5.4, text: "one".clone() }, Word { start: 6.0, end: 6.4, text: "two".clone() },
+        Word { start: 15.0, end: 15.4, text: "three".clone() }
+    ]
+    let p = rv_cast(words.clone())
+    p.cuts = [Cut { start: 0.0, end: 20.0 }]
+    let back = word_restore_plan(p, words.clone(), [WordRange { from: 1, to: 2 }])
+    assert back.why.is_empty() && back.cuts.len() == 2
+    assert std.f64.abs(back.cuts[0].end - 5.75) < 0.03 && std.f64.abs(back.cuts[1].start - 6.65) < 0.03
+    let kept = kept_pieces(p.from, p.to, back.cuts, p.paces)
+    assert !word_mostly_kept(kept, words[0]) && word_mostly_kept(kept, words[1]) && !word_mostly_kept(kept, words[2])
+
+    // A nearer neighbour bounds the restored stretch too.
+    let close: Vec<Word> = [
+        Word { start: 5.0, end: 5.4, text: "one".clone() }, Word { start: 5.5, end: 5.9, text: "two".clone() },
+        Word { start: 6.0, end: 6.4, text: "three".clone() }
+    ]
+    let pq = rv_cast(close.clone())
+    pq.cuts = [Cut { start: 0.0, end: 20.0 }]
+    let near = word_restore_plan(pq, close, [WordRange { from: 1, to: 2 }])
+    assert near.cuts.len() == 2 && std.f64.abs(near.cuts[0].end - 5.4) < 0.03 && std.f64.abs(near.cuts[1].start - 6.0) < 0.03
+
+    // A cut made for exactly these words goes whole.
+    let clean = rv_cast(words.clone())
+    let made = word_cut_plan(clean, words.clone(), [WordRange { from: 1, to: 2 }], [])
+    let pq2 = clean.clone()
+    pq2.cuts = made.cuts.clone()
+    assert word_restore_plan(pq2, words.clone(), [WordRange { from: 1, to: 2 }]).cuts.is_empty()
+
+    // A one-frame piece left beside the restored stretch is dropped, not left as a sliver.
+    let ps = rv_cast(words.clone())
+    ps.cuts = [Cut { start: 5.75 - 1.0 / CUT_HZ, end: 20.0 }]
+    let sliver = word_restore_plan(ps, words, [WordRange { from: 1, to: 2 }])
+    assert sliver.why.is_empty() && sliver.cuts.len() == 1 && sliver.cuts[0].start >= 6.6
+}
+
+test "a cut capital is raised only when the phrase began with one, for accented letters and opening signs" {
+    let lower = rv_line("um, a screen recorder", "en")
+    let p = rv_cast(caption_words_flat(lower.clone()))
+    // Keep "a screen recorder" and cut the leading "um,".
+    p.cuts = [Cut { start: 0.9, end: 1.45 }]
+    assert caption_wording(lower[0].clone(), p.kept()) == ["a", "screen", "recorder"]
+
+    let upper: Vec<Caption> = [Caption { words: rv_words("Today we make um, a screen recorder", 1.0, 0.5, 0.4) }]
+    let p2 = rv_cast(caption_words_flat(upper.clone()))
+    p2.cuts = [Cut { start: 0.9, end: 2.95 }]
+    assert caption_wording(upper[0].clone(), p2.kept()) == ["A", "screen", "recorder"]
+
+    let accents: Vec<Caption> = [Caption { words: rv_words("Último ñandú árbol", 1.0, 0.5, 0.4) }]
+    let pa = rv_cast(caption_words_flat(accents.clone()))
+    pa.cuts = [Cut { start: 0.9, end: 1.45 }]
+    assert caption_wording(accents[0].clone(), pa.kept()) == ["Ñandú", "árbol"]
+
+    let signs: Vec<Caption> = [Caption { words: rv_words("Hola ¿cómo estás?", 1.0, 0.5, 0.4) }]
+    let ps = rv_cast(caption_words_flat(signs.clone()))
+    ps.cuts = [Cut { start: 0.9, end: 1.45 }]
+    assert caption_wording(signs[0].clone(), ps.kept()) == ["¿Cómo", "estás?"]
+
+    let lower_signs: Vec<Caption> = [Caption { words: rv_words("¿cómo estás?", 1.0, 0.5, 0.4) }]
+    let pl = rv_cast(caption_words_flat(lower_signs.clone()))
+    pl.cuts = [Cut { start: 0.9, end: 1.45 }]
+    assert caption_wording(lower_signs[0].clone(), pl.kept()) == ["estás?"]
+}
+
+test "fillers are not preselected for Portuguese, German and other languages, nor for apostrophe words" {
+    let pt = rv_line("Isto é um teste de gravação do ecrã para ver o que fica no vídeo depois de editar", "")
+    assert filler_language("", pt.clone()) == "pt"
+    assert filler_language("auto", pt.clone()) == "pt"
+    let pt_items = filler_items(pt, "auto")
+    assert pt_items.find_index { f => f.kind is .Clear } is .None
+    assert pt_items.find_index { f => f.text == "um" } is .None
+
+    let de = rv_line("Das ist ein Test und wir wollen um den Tisch gehen er hat das gemacht", "")
+    assert filler_language("", de.clone()) == "de"
+    let de_items = filler_items(de, "")
+    assert de_items.find_index { f => f.kind is .Clear } is .None
+    assert de_items.find_index { f => f.text == "um" || f.text == "er" } is .None
+
+    let fr = rv_line("Je pense que c'est très bien pour nous mais il faut faire un peu plus attention", "")
+    assert filler_language("", fr.clone()) == "fr"
+    let it = rv_line("Questo è un test molto semplice ma noi vogliamo fare tutto bene con il tempo che abbiamo", "")
+    assert filler_language("", it.clone()) == "it"
+    let en = rv_line("Today um we make a screen recorder and it stays on your computer", "")
+    assert filler_language("", en.clone()) == "en"
+    let es = rv_line("Hola que tal este video de la pantalla para los demas", "")
+    assert filler_language("", es) == "es"
+    assert filler_items(fr, "auto").find_index { f => f.kind is .Clear } is .None
+    assert filler_items(it, "auto").find_index { f => f.kind is .Clear } is .None
+    assert filler_items(en.clone(), "auto").contains(FillerItem { from: 1, to: 2, text: "um".clone(), kind: .Clear })
+    assert filler_items(en, "en").contains(FillerItem { from: 1, to: 2, text: "um".clone(), kind: .Clear })
+
+    let told = rv_line("Isto é um teste de gravação do ecrã para ver o que fica no vídeo depois de editar", "pt")
+    assert filler_language("pt", told.clone()) == "pt"
+    assert filler_items(told, "pt").find_index { f => f.kind is .Clear } is .None
+
+    let app = rv_line("get 'em em now", "en")
+    let ap = filler_items(app, "en")
+    assert ap.find_index { f => f.text == "'em" && f.kind is .Clear } is .None
+    assert ap.contains(FillerItem { from: 2, to: 3, text: "em".clone(), kind: .Clear })
+}

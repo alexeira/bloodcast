@@ -61,6 +61,7 @@ pub struct Chore {
     priv recorder: Vec<Recorder> = []
     priv job: Vec<Job> = []
     priv hearing: Vec<Hearing> = []
+    priv language: str = ""
 }
 
 pub struct Pilot { priv films: bool, priv chores: Vec<Chore> = [], priv models: Vec<Models> = [] }
@@ -225,7 +226,7 @@ fn open_cast(dir: str) -> OpenCast needs { std.sys.Fs } fails { Fault } {
 enum CastChange {
     Edits(Vec<Edit>)
     /// `replace` lets them take the place of captions that a hand has changed.
-    Words { words: Vec<Word>, replace: bool }
+    Words { words: Vec<Word>, replace: bool, language: str = "" }
 }
 
 /// The largest file taken as an image, in bytes.
@@ -254,7 +255,7 @@ fn pictures_of(edits: Vec<Edit>) -> Vec<Vec<u8>> needs { Native, std.sys.Fs } fa
 
 /// The peaks of the sound files `edits` needs to remove silences, read before the project changes.
 fn peaks_for_edits(dir: str, edits: Vec<Edit>) -> (Vec<TrackPeaks>, Vec<str>) needs { Native, std.sys.Fs } fails { Fault } {
-    if (edits.find_index { e => e is .RemoveSilences { .. } }) is .None { return ([], []) }
+    if (edits.find_index { e => e is .RemoveSilences { .. } | .CutWords { .. } | .RemoveFillers { .. } }) is .None { return ([], []) }
     let cast = open_cast(dir)?
     let out: Vec<TrackPeaks> = []
     let failed: Vec<str> = []
@@ -338,10 +339,15 @@ fn bring_plan(dir: str, plan: PlannedEdit, current: u64) -> (Vec<u64>, Vec<Style
 fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>, styles: Vec<StyleUse>, peaks: Vec<TrackPeaks>, unread: Vec<str>) -> (Project, str) fails { Fault } {
     match change {
         .Edits(edits) => p.edited_by_with(edits, images, styles, peaks, unread)?
-        .Words { words, replace } => {
+        .Words { words, replace, language } => {
             if !replace && p.captions is .Some(c) && c.edited { refuse(HAND_CHANGED)? }
             let next = p.clone()
             if !next.take_words(words) { refuse(NOTHING_SAID)? }
+            if next.captions is .Some(was) {
+                let c = was.clone()
+                c.language = language.clone()
+                next.captions = .Some(move c)
+            }
             (next, "")
         }
     }
@@ -365,7 +371,7 @@ fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8
                     } }
                     made
                 }
-                .Words { words, replace } => was.project.changed_by(.Words { words: words.clone(), replace }, [], [], [], [])?
+                .Words { words, replace, language } => was.project.changed_by(.Words { words: words.clone(), replace, language: language.clone() }, [], [], [], [])?
             }
             next.save(dir)?
             OpenCast { dir: dir.clone(), revision: revision_of(std.json.encode(next)), project: next, note }
@@ -561,7 +567,7 @@ fn Pilot.transcribe(mut p: Pilot, asked: TakesHearing) -> Told needs { Native, s
     let .Some(path) = m.path(id) else { fail Fault { why: "the model $id is not on this computer: download_model gets it" } }
     let language = if takes_language(m.catalog[i]) { asked.language.clone() } else { "auto" }
     let hearing = Hearing.start(cast.project, cast.dir, path, language)
-    p.follow(Chore { id: "", kind: .Transcription, about: cast.dir.clone(), started_ns: now_ns(), replace: asked.replace, hearing: [hearing] })
+    p.follow(Chore { id: "", kind: .Transcription, about: cast.dir.clone(), started_ns: now_ns(), replace: asked.replace, hearing: [hearing], language })
 }
 
 fn Pilot.render(mut p: Pilot, asked: TakesRender) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
@@ -710,7 +716,7 @@ fn Chore.move_on(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
                 c.hearing = []
                 c.share = 1.0
                 try {
-                    let cast = change_cast(c.about, "", .Words { words, replace: c.replace })?
+                    let cast = change_cast(c.about, "", .Words { words, replace: c.replace, language: c.language.clone() })?
                     c.result = ChoreResult { recording: cast_name(c.about), revision: cast.revision.clone() }
                     c.state = .Done
                 } catch { Fault { why } => c.fail_with(why) }
