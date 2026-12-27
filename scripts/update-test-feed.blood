@@ -1,0 +1,68 @@
+// A feed of updates for `scripts/update-test-windows.ps1`, on this computer alone: `blood run scripts/update-test-feed.blood
+// -- FOLDER PORT`. The file `mode` in the folder says how it answers: good, badsig,
+// badhash, cut or slow. With stop, the next request ends it.
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { (try { std.sys.Fs.read_text(path)? } catch { _ => "" }).trim() }
+
+/// The file of the lab that answers `path`, or nothing for a path that no feed has.
+fn file_for(root: str, path: str, mode: str) -> Option<str> needs { std.sys.Fs } {
+    let feed = "$root/feed"
+    match path {
+        "/update.json" | "/update.json.sig" | "/update-windows.json" | "/update-windows.json.sig" => {
+            .Some(match mode { "badsig" => "$feed/bad$path", "badhash" => "$feed/badhash$path", _ => "$feed$path" })
+        }
+        "/Bloodcast.zip" => .Some("$feed$path")
+        "/Bloodcast-windows.zip" => .Some(if std.sys.Fs.exists("$feed$path") ?? false { "$feed$path" } else { "$feed/Bloodcast.zip" })
+        _ => .None
+    }
+}
+
+/// The path of the request that `socket` brings, without what follows a `?`.
+fn asked(socket: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while !(heard.to_str() ?? "").contains("\r\n\r\n") && heard.len() < 65_536 {
+        if std.sys.Net.recv_upto(socket, mut heard, 4096)? == 0 { break }
+    }
+    let words = (heard.to_str() ?? "").split(" ")
+    if words.len() < 2 { "" } else { words[1].split("?")[0].clone() }
+}
+
+fn answer(socket: std.os.Fd, root: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let path = asked(socket)?
+    let mode = text_of("$root/mode")
+    let log = text_of("$root/requests.log")
+    std.sys.Fs.write("$root/requests.log", std.bytes.of_str("${if log.is_empty() { "" } else { "$log\n" }}${if mode.is_empty() { "good" } else { mode }} $path\n"))?
+    let file = file_for(root, path, mode) ?? ""
+    let body = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => {
+        std.sys.Net.send(socket, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())?
+        return
+    } }
+    std.sys.Net.send(socket, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n").view_of())?
+    let zip = path.ends_with(".zip")
+    let end = if zip && mode == "cut" { body.len() / 3 } else { body.len() }
+    let step = if zip && mode == "slow" { std.num.max<u64>(1, body.len() / 40) } else { std.num.max<u64>(1, end) }
+    let at: u64 = 0
+    while at < end {
+        let to = std.num.min<u64>(at + step, end)
+        std.sys.Net.send(socket, body.slice(at, to))?
+        at = to
+        if step < end { std.sys.Clock.sleep(std.time.millis(60)) }
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let port = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    if port == 0 || port > 65_535 {
+        std.sys.Stdio.eprintln("usage: blood run scripts/update-test-feed.blood -- FOLDER PORT")
+        return
+    }
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port: port.to_u16() }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    while text_of("${args[0]}/mode") != "stop" {
+        let socket = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue }
+        // Whoever gives up half way, as the lab does, does not end the feed.
+        let _ = try answer(socket, args[0])
+        std.sys.Net.close_quiet(move socket)
+    }
+}

@@ -45,12 +45,51 @@ fn mcp_answer(call: mcp.Tool.Call) -> mcp.Tool.Result needs { Helm, std.sys.Fs }
     }
 }
 
+/// A call that waits for the end of a job. What else arrives is heard meanwhile, its own cancellation included.
+struct Waiting { call: mcp.CallId, job: str, until_ns: u64 }
+
+/// How the job of a `get_job` goes, unless it is over or nobody waits for it.
+fn still_going(told: Told) -> Option<ChoreView> {
+    let view = std.json.decode<ChoreView>(told.json) catch { std.json.Bad { .. } => return .None }
+    if view.state is .Running | .Paused { .Some(view) } else { .None }
+}
+
+/// Puts `call` to wait when it asks for the end of a job that goes on. Says whether it did.
+fn mcp_waits_for(mut waits: Vec<Waiting>, call: mcp.Tool.Call) -> bool needs { Helm, std.sys.Clock } {
+    if call.name != "get_job" { return false }
+    let asked = std.json.decode<TakesJob>(call.arguments_raw) catch { std.json.Bad { .. } => return false }
+    if !(asked.wait > 0.0 && asked.wait <= LONGEST_WAIT) { return false }
+    let told = Helm.call(call.name, call.arguments_raw) catch { Fault { .. } => return false }
+    if still_going(told) is .None { return false }
+    waits.push(Waiting { call: call.id, job: asked.job.clone(), until_ns: std.sys.Clock.now() + (asked.wait * 1_000_000_000.0).to_u64() })
+    true
+}
+
+/// Answers the calls whose job is over or whose time is, and tells the others how it goes.
+fn mcp_look_at_waits(mut session: mcp.Session, mut waits: Vec<Waiting>) needs { Helm, std.sys.Clock } {
+    let left: Vec<Waiting> = []
+    std.mem.swap(mut left, mut waits)
+    for w in left {
+        let result = try {
+            let told = Helm.call("get_job", "{\"job\":${std.json.encode(w.job)}}")?
+            if still_going(told) is .Some(view) && std.sys.Clock.now() < w.until_ns {
+                if view.progress is .Some(share) { let _ = session.notify_progress(w.call, mcp.Progress { progress: share, total: .Some(1.0) }) }
+                waits.push(Waiting { call: w.call, job: w.job.clone(), until_ns: w.until_ns })
+                continue
+            }
+            mcp.Tool.Result.text(told.json.clone())
+        } catch { Fault { why } => mcp.Tool.Result.error(why.clone()) }
+        let _ = session.reply_tool(w.call, result)
+    }
+}
+
 /// Answers one message, which is a line without its end.
-fn mcp_hear(mut session: mcp.Session, line: [u8]) needs { Helm, std.sys.Fs } {
+fn mcp_hear(mut session: mcp.Session, mut waits: Vec<Waiting>, line: [u8]) needs { Helm, std.sys.Fs, std.sys.Clock } {
     let heard = session.feed(line)
     if move heard is .Some(event) {
         match move event {
-            .CallTool(call) => { let _ = session.reply_tool(call.id, mcp_answer(call)) }
+            .CallTool(call) => if !mcp_waits_for(mut waits, call) { let _ = session.reply_tool(call.id, mcp_answer(call)) }
+            .Cancelled { call: .Some(id), .. } => waits.retain { w => w.call != id }
             .ReadResource(read) => {
                 let _ = if read.uri == GUIDE_URI {
                     session.reply_resource_contents(read.id, [.Text { uri: GUIDE_URI, mime_type: .Some("text/markdown"), text: agent_guide() }])
@@ -86,14 +125,14 @@ fn read_input(pieces: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Stdio }
 }
 
 /// Feeds `piece` to the session, line by line.
-fn mcp_take(mut session: mcp.Session, mut framer: mcp.LineFramer, piece: [u8]) -> bool needs { Helm, std.sys.Fs, std.sys.Stdio } {
+fn mcp_take(mut session: mcp.Session, mut framer: mcp.LineFramer, mut waits: Vec<Waiting>, piece: [u8]) -> bool needs { Helm, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let at: u64 = 0
     let line = std.bytes.Bytes.new()
     while at < piece.len() {
         match framer.feed(piece[at..piece.len()], mut line) {
             .Line(n) => {
                 at += n
-                mcp_hear(mut session, line.view_of())
+                mcp_hear(mut session, mut waits, line.view_of())
             }
             .TooLong(n) => {
                 at += n
@@ -106,24 +145,43 @@ fn mcp_take(mut session: mcp.Session, mut framer: mcp.LineFramer, piece: [u8]) -
     true
 }
 
+/// Takes a last line that the end of the input left without its own.
+fn mcp_take_last(mut session: mcp.Session, mut framer: mcp.LineFramer) needs { Helm, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    // Nobody will hear how a job ended, so nothing waits any more.
+    let waits: Vec<Waiting> = []
+    match framer.finish_into(mut line) {
+        .Line => mcp_hear(mut session, mut waits, line.view_of())
+        .TooLong => session.reject_oversized()
+        .Empty => return
+    }
+    let _ = mcp_say(mut session)
+}
+
 /// Serves until the input ends, nobody reads the output or the system asks the program to leave.
-pub fn serve_mcp(films: bool) needs { Helm, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc } fails { Fault, std.sys.IoError } {
+pub fn serve_mcp(films: bool) needs { Helm, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc } fails { Fault, std.sys.IoError } {
     let session = mcp_session(films) catch { mcp.Error { message, .. } => fail Fault { why: message.clone() } }
     let framer = mcp.LineFramer.new(LONGEST_MESSAGE) catch { mcp.Error { message, .. } => fail Fault { why: message.clone() } }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer signals.close() ?? ()
+    let waits: Vec<Waiting> = []
     let pieces = std.sync.Channel.new<std.bytes.Bytes>(16)
     scope {
         let reader = fork { read_input(pieces) }
         loop {
             match pieces.recv_timeout(BEAT_NS) {
-                .Ok(piece) => if !mcp_take(mut session, mut framer, piece.view_of()) { leave_now() }
+                .Ok(piece) => if !mcp_take(mut session, mut framer, mut waits, piece.view_of()) { leave_now() }
                 .Err(.Timeout) => Helm.turn()
                 .Err(.Closed) => break
+            }
+            if !waits.is_empty() {
+                mcp_look_at_waits(mut session, mut waits)
+                if !mcp_say(mut session) { leave_now() }
             }
             if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { leave_now() }
         }
         std.tasks.Task.join_ok(move reader)
+        mcp_take_last(mut session, mut framer)
     }
     std.sync.Channel.release(move pieces)
     Helm.close()

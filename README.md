@@ -64,15 +64,43 @@ New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 
 ## Let your agent edit
 
-Connect Claude Code, or [anything that speaks MCP](docs/agents.md#connect):
+Install Bloodcast, and paste this in Claude Code, Codex, Cursor or any agent that speaks MCP:
 
-```sh
-claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```text
+Connect yourself to Bloodcast, the screen recorder on this computer: https://github.com/alexeira/bloodcast/blob/main/docs/agents.md
 ```
 
-On Windows it is the `Bloodcast.exe` of its folder.
+<details>
+<summary>Or connect it yourself</summary>
 
-And ask for the video you want:
+```sh
+claude mcp add --scope user bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+```sh
+codex mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+```sh
+gemini mcp add --scope user bloodcast /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+```sh
+opencode mcp add --global bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+Cursor, Claude Desktop and most others take it in their settings:
+
+```json
+{ "mcpServers": { "bloodcast": { "command": "/Applications/Bloodcast.app/Contents/MacOS/Bloodcast", "args": ["mcp"] } } }
+```
+
+On Windows the command is the `Bloodcast.exe` of its folder. The app has all of these ready to copy, with its own path, in the
+settings, under Agents.
+
+</details>
+
+Then ask for the video you want:
 
 ```text
 Clean up my last Bloodcast recording: cut the silences, add captions and a short title,
@@ -81,7 +109,13 @@ put sunset.png behind it and give the clicks a yellow splatter.
 
 It looks at frames of its own work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
 
-The same tools are commands, for a script. On Windows they are those of `bloodcast-cli.exe`:
+The same tools are commands, for you or a script. On a Mac this gives them their name; on Windows they are those of
+`bloodcast-cli.exe`:
+
+```sh
+printf '#!/bin/sh\nexec /Applications/Bloodcast.app/Contents/MacOS/Bloodcast "$@"\n' | sudo tee /usr/local/bin/bloodcast >/dev/null
+sudo chmod +x /usr/local/bin/bloodcast
+```
 
 ```sh
 bloodcast list-recordings --limit 5
@@ -96,8 +130,8 @@ bloodcast serve
 ```
 
 An agent cannot record your screen unless you add `--allow-recording`. What it reads or sees of a recording goes to
-whoever runs its model. [docs/agents.md](docs/agents.md) is written for agents: how to connect, how to have `bloodcast` as a
-command, recipes, and every tool.
+whoever runs its model. [docs/agents.md](docs/agents.md) is written for agents: how to
+connect, recipes, and every tool.
 
 ## Use it
 

@@ -1,0 +1,47 @@
+/// Writes `assets/news/VERSION.json`, what the app tells of this version, from its part of `CHANGELOG.md` and the cards
+/// below. `scripts/news.sh` runs it, and a test fails when the file falls behind.
+namespace bloodcast
+
+/// What there is to try in this version, five at most. Each `id` is a live piece of `draw_news_card`.
+fn cards_of_this_version() -> Vec<NewsCard> {
+    [
+        NewsCard { id: "connect", title: "Let your agent edit", desc: "Paste this in any agent. It cannot film your screen." },
+        NewsCard { id: "ask", title: "Ask for the video you want", desc: "You see each change as it lands, and can undo it." }
+    ]
+}
+
+/// A line of the changelog as a title and what it says: `**Title.** Words`, or words alone.
+fn news_note_of(line: str) -> NewsNote {
+    let end: Option<u64> = if line.starts_with("**") { try line[2..].find("**") } else { .None }
+    if end is .Some(n) { return NewsNote { title: "${line[2..2 + n]}", body: line[n + 4..].trim() } }
+    NewsNote { title: "", body: line.clone() }
+}
+
+/// What `changelog` says of `version`, one note for each of its points.
+pub fn notes_of(changelog: str, version: str) -> Vec<NewsNote> {
+    let points: Vec<str> = []
+    let inside = false
+    // The app shows plain words.
+    for line in changelog.replace("`", "").lines() {
+        if line.starts_with("## ") {
+            if inside { break }
+            inside = line == "## $version"
+        } else if inside && line.starts_with("- ") {
+            points.push(line[2..].trim())
+        } else if inside && line.starts_with("  ") && points.len() > 0 {
+            points[points.len() - 1] = "${points[points.len() - 1]} ${line.trim()}"
+        }
+    }
+    [news_note_of(p) for p in points]
+}
+
+const HOW_MANY: [str; 6] = ["No", "One thing", "Two things", "Three things", "Four things", "Five things"]
+
+/// The page of this version as the app reads it.
+pub fn news_page(changelog: str) -> str fails { Fault } {
+    let cards = cards_of_this_version()
+    let notes = notes_of(changelog, VERSION)
+    if notes.is_empty() { fail Fault { why: "CHANGELOG.md says nothing of $VERSION" } }
+    let sub = if cards.is_empty() { "" } else { "${HOW_MANY[cards.len()]} to try, right here." }
+    std.json.encode_pretty(NewsDoc { version: VERSION.clone(), sub, cards, changelog: notes })
+}

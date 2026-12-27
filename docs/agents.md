@@ -18,15 +18,23 @@ printf '#!/bin/sh\nexec /Applications/Bloodcast.app/Contents/MacOS/Bloodcast "$@
 sudo chmod +x /usr/local/bin/bloodcast
 ```
 
-**MCP**, over standard input and output:
+**MCP**, over standard input and output. The settings of the app have these with the path of that copy, under Agents:
 
 ```sh
-claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+claude mcp add --scope user bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+codex mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+gemini mcp add --scope user bloodcast /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+opencode mcp add --global bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
 ```
+
+Cursor (`~/.cursor/mcp.json`), Claude Desktop and most others take it as settings:
 
 ```json
 { "mcpServers": { "bloodcast": { "command": "/Applications/Bloodcast.app/Contents/MacOS/Bloodcast", "args": ["mcp"] } } }
 ```
+
+An agent that was asked to connect itself does one of these for all its projects, tells the person to start it again if it
+needs that to see the tools, and does not add `--allow-recording` on its own.
 
 **Terminal.** The answer is JSON on the output; progress and errors go to the error output, with exit code 1. A command
 that starts a job waits for its end. Hyphens and underscores are the same.
@@ -119,7 +127,7 @@ The recordings on this computer, newest first.
 
 *only reads*
 
-Everything decided about a recording: its length, trim, cuts, zooms, texts, tracks and look, the clicks in it, and how the video maps to it. Read it before editing.
+Everything decided about a recording: its length, trim, cuts, zooms, texts, tracks and look, the clicks in it (the first 200), and how the video maps to it. Read it before editing.
 
 - `recording` (string, needed): Its name, as list_recordings gives it, or the path of its .cast folder
 
@@ -151,9 +159,9 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - add_zoom {start, end, scale? 1.2-4, x?, y?}: follows the pointer unless x, y (0-1 of the recording) hold it on a point. change_zoom {index, start?, end?, scale?, x?, y?, follow?}, remove_zoom {index}, auto_zooms {scale?}: replaces all the zooms with one for each burst of clicks. zoom_amount {scale}: gives every zoom, and new ones, the same scale
 - add_text {words, start, end, style?}, change_text {index, words?, start?, end?, style?}, remove_text {index}. style: {x, y (middle, 0-1 of the canvas), size 0.02-0.3, font Anton|Mono|MonoItalic|MonoBold|MonoCondensed|System, color "#RRGGBB", align Left|Centre|Right, wrap 0.2-1, opacity 0-1, shadow 0-1, animation Rise|Words|Cut, attached (moves with the zooms), box_color "#RRGGBB"|"none", box_opacity 0-1}
 - caption_words {index, words}, remove_caption {index}, caption_style {font?, size? 0.03-0.14, color?, highlight? "#RRGGBB"|"none", box_color?, shadow? 0-1, group? Phrase|Few, y? 0-1, hidden?}
-- look {shape? Wide|Square|Tall|Source, background? 0 void, 1 fluid, 2 halftone, 3 bone, 4 clot, 5 hatch, 6 solid, ground? and ink? "#RRGGBB": the colours of the background, original_colors? true: puts its own back, padding? 0-0.2, radius? 0-0.06, shadow? 0-1, cursor? 1-4: the size of the pointer and of its splash, blur? 0-2, splash? true|false, splash_kind? Ring|Ripple|Pulse|Streaks|Splatter: what a click draws, splash_color? "#RRGGBB", camera_speed? 0.4-2.5, pointer_smoothing? 0.34-3, soft_start?}
+- look {shape? Wide|Square|Tall|Source, background? 0 void, 1 fluid, 2 halftone, 3 bone, 4 clot, 5 hatch, 6 solid (an answer says 7 when it is an image), ground? and ink? "#RRGGBB": the colours of the background, original_colors? true: puts its own back, padding? 0-0.2, radius? 0-0.06, shadow? 0-1, cursor? 1-4: the size of the pointer and of its splash, blur? 0-2, splash? true|false, splash_kind? Ring|Ripple|Pulse|Streaks|Splatter: what a click draws, splash_color? "#RRGGBB", camera_speed? 0.4-2.5, pointer_smoothing? 0.34-3, soft_start?}
 - backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
-- crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
+- crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
 
@@ -186,10 +194,11 @@ Renders the finished video beside the recording, over an earlier render of the s
 
 ### save_subtitles
 
-Writes the captions as an .srt file in the video's time, beside the recording or to a new file.
+Writes the captions as an .srt file in the video's time, beside the recording or to a new file. One that is there already is kept unless replace says otherwise.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `output` (string): A new .srt file to write instead
+- `replace` (boolean): Write over the one beside the recording
 
 ### list_models
 
@@ -249,7 +258,7 @@ Ends the recording under way and keeps it, with a zoom for each burst of clicks.
 How a job goes: running, paused, done, failed or cancelled, its progress from 0 to 1, and its result.
 
 - `job` (string, needed)
-- `wait` (number): Answer when it ends, or after this many seconds
+- `wait` (number): Seconds to wait for its end, up to 30. Only MCP waits: over HTTP the answer comes at once, so ask again each second
 
 ### cancel_job
 
