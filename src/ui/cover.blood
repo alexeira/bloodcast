@@ -1,4 +1,4 @@
-/// Covers in the editor: choosing one, dragging its frame on the picture, its panel and its lane.
+/// Covers and marks in the editor: choosing one, dragging its frame on the picture, its panels and its lane.
 namespace bloodcast
 
 /// How near a side or corner of a cover's frame the pointer takes it, in points of the preview.
@@ -6,7 +6,14 @@ const COVER_REACH: f64 = 12.0
 const COVER_SLOP: f64 = 3.0
 const COVER_BAR_REACH: f32 = 8.0
 const COVER_BAR_NARROW: f32 = 6.0
+const BAR_MARK: u32 = 0x74212c
+const BAR_MARK_HOT: u32 = 0x96303d
 pub const COVERS_FULL: str = "this recording has all the covers it can show at once."
+pub const POINTERS_FULL: str = "this recording has all the marks it can show at once."
+
+/// The two lists the Cover rail item holds.
+@derive(Copy, Eq, Show)
+pub enum CoverPage { Covers, Marks }
 
 @derive(Copy, Eq, Show)
 pub enum CoverPart { Start, End, Body }
@@ -38,13 +45,25 @@ pub struct CoverDesk {
     pub over: Option<CoverGrip> = .None
     pub bar: Option<CoverBarHand> = .None
     pub over_bar: Option<CoverSpot> = .None
+    pub page: CoverPage = .Covers
     /// The press let go of a cover, and the rest of it is for nobody.
     pub swallow: bool = false
 }
 
-pub fn State.picked_cover(s: State) -> Option<u64> {
+/// The selected cover or mark, whichever it is.
+pub fn State.picked_mark(s: State) -> Option<u64> {
     let .Some(i) = s.cover.picked else { return .None }
     if i < s.project.marks.len() { .Some(i) } else { .None }
+}
+
+pub fn State.picked_cover(s: State) -> Option<u64> {
+    let .Some(i) = s.picked_mark() else { return .None }
+    if s.project.marks[i].kind.is_cover() { .Some(i) } else { .None }
+}
+
+pub fn State.picked_pointer(s: State) -> Option<u64> {
+    let .Some(i) = s.picked_mark() else { return .None }
+    if s.project.marks[i].kind.is_pointer() { .Some(i) } else { .None }
 }
 
 fn State.cover_changed(mut s: State) {
@@ -61,11 +80,12 @@ pub fn State.let_go_cover(mut s: State) {
     s.cover.swallow = false
 }
 
-/// Selects the cover `i`, and nothing else.
+/// Selects the mark `i`, and nothing else.
 pub fn State.pick_cover(mut s: State, i: u64) {
     if i >= s.project.marks.len() { return }
     s.let_go_text()
     s.cover.picked = .Some(i)
+    s.cover.page = if s.project.marks[i].kind.is_cover() { .Covers } else { .Marks }
     s.zoom = .None
     s.piece = .None
     s.over_frame = .None
@@ -74,7 +94,7 @@ pub fn State.pick_cover(mut s: State, i: u64) {
     s.dirty = true
 }
 
-/// Moves the playhead into the cover `i` when it is elsewhere, so that it can be seen.
+/// Moves the playhead into the mark `i` when it is elsewhere, so that it can be seen.
 fn State.show_cover(mut s: State, i: u64) needs { Native } {
     if i >= s.project.marks.len() { return }
     let m = s.project.marks[i].held(s.project.take.duration)
@@ -83,10 +103,11 @@ fn State.show_cover(mut s: State, i: u64) needs { Native } {
     s.seek(m.start)
 }
 
-/// Where the cover `i` shows on a `w` by `h` preview, in fractions of the canvas, and whether it shows now.
+/// Where the mark `i` shows on a `w` by `h` preview, in fractions of the canvas, and whether it shows now.
 fn State.cover_rect_at(s: State, i: u64, w: f64, h: f64) -> Option<(f64, f64, f64, f64)> {
     if i >= s.project.marks.len() { return .None }
     let m = s.project.marks[i].held(s.project.take.duration)
+    if m.kind is .Arrow { return .None }
     let now = s.moment()
     if !m.covers(now.t) { return .None }
     let pose = pose_at(s.shown_poses(), now.t)
@@ -94,7 +115,19 @@ fn State.cover_rect_at(s: State, i: u64, w: f64, h: f64) -> Option<(f64, f64, f6
     .Some(mark_canvas_rect(m, s.preview_crop(), stage, pose, w, h))
 }
 
-/// The covers showing now, in points of a `w` by `h` preview, lowest first.
+/// Where an arrow's tail and tip land on a `w` by `h` canvas, as fractions of that canvas.
+fn State.arrow_points_at(s: State, i: u64, w: f64, h: f64) -> Option<((f64, f64), (f64, f64))> {
+    if i >= s.project.marks.len() { return .None }
+    let m = s.project.marks[i].held(s.project.take.duration)
+    if !(m.kind is .Arrow) { return .None }
+    let now = s.moment()
+    if !m.covers(now.t) { return .None }
+    let pose = pose_at(s.shown_poses(), now.t)
+    let stage = s.project.stage(w, h)
+    .Some(mark_arrow_canvas(m, s.preview_crop(), stage, pose, w, h))
+}
+
+/// The marks with a rectangle showing now, in points of a `w` by `h` preview, lowest first.
 fn State.cover_frames(s: State, w: f64, h: f64) -> Vec<(u64, ui.Rect)> {
     let out: Vec<(u64, ui.Rect)> = []
     if s.project.marks.is_empty() { return out }
@@ -104,30 +137,57 @@ fn State.cover_frames(s: State, w: f64, h: f64) -> Vec<(u64, ui.Rect)> {
     let crop = s.preview_crop()
     for i in 0..s.project.marks.len() {
         let m = s.project.marks[i].held(s.project.take.duration)
-        if !m.covers(now.t) { continue }
+        if m.kind is .Arrow || !m.covers(now.t) { continue }
         let (x, y, mw, mh) = mark_canvas_rect(m, crop, stage, pose, w, h)
         out.push((i, ui.Rect.new((x * w).to_f32(), (y * h).to_f32(), (mw * w).to_f32(), (mh * h).to_f32())))
     }
     out
 }
 
+/// The arrows showing now, in points of a `w` by `h` preview, lowest first.
+fn State.arrow_frames(s: State, w: f64, h: f64) -> Vec<(u64, f32, f32, f32, f32)> {
+    let out: Vec<(u64, f32, f32, f32, f32)> = []
+    if s.project.marks.is_empty() { return out }
+    let now = s.moment()
+    let pose = pose_at(s.shown_poses(), now.t)
+    let stage = s.project.stage(w, h)
+    let crop = s.preview_crop()
+    for i in 0..s.project.marks.len() {
+        let m = s.project.marks[i].held(s.project.take.duration)
+        if !(m.kind is .Arrow) || !m.covers(now.t) { continue }
+        let ((ax, ay), (bx, by)) = mark_arrow_canvas(m, crop, stage, pose, w, h)
+        out.push((i, (ax * w).to_f32(), (ay * h).to_f32(), (bx * w).to_f32(), (by * h).to_f32()))
+    }
+    out
+}
+
+fn near_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, reach: f64) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = dx * dx + dy * dy
+    let t = if len > 0.000001 { clamp(((px - ax) * dx + (py - ay) * dy) / len, 0.0, 1.0) } else { 0.0 }
+    std.f64.hypot(px - (ax + dx * t), py - (ay + dy * t)) <= reach
+}
+
 fn cover_grip_of(g: CropGrip) -> CoverGrip {
     match g { .Move => .Move, .Edge { across, down } => .Edge { across, down }, .Corner { across, down } => .Corner { across, down } }
 }
 
-/// Updates the cover `i`, refusing when more than `MOST_MARKS` would show at one moment.
+/// Updates the mark `i`, refusing when its own kind has no room for one more at once.
 fn State.set_cover(mut s: State, i: u64, m: Mark) -> bool {
     if i >= s.project.marks.len() { return false }
     let long = s.project.take.duration
     let next = s.project.marks.clone()
     next[i] = m.held(long)
-    if too_many_marks(next, long) is .Some(_) {
-        s.notice = COVERS_FULL
+    let cover = next[i].kind.is_cover()
+    let full = if cover { too_many_marks(next, long) is .Some(_) } else { too_many_pointers(next, long) is .Some(_) }
+    if full {
+        s.notice = if cover { COVERS_FULL } else { POINTERS_FULL }
         s.dirty = true
         return false
     }
     s.project.marks[i] = next[i]
-    if s.notice == COVERS_FULL { s.notice = "" }
+    if s.notice == COVERS_FULL || s.notice == POINTERS_FULL { s.notice = "" }
     s.cover_changed()
     true
 }
@@ -150,44 +210,127 @@ fn State.drag_cover(mut s: State, g: CoverHand, px: f64, py: f64) {
     let _ = s.set_cover(g.index, m)
 }
 
-/// The pointer touched the preview at `x`, `y`, fractions of the canvas. Says whether a cover took it.
+/// Where the recording's card shows in a `w` by `h` preview, clipped to the preview itself.
+fn State.card_clip_points(s: State, w: f32, h: f32) -> ui.Rect {
+    let now = s.moment()
+    let pose = pose_at(s.shown_poses(), now.t)
+    let stage = s.project.stage(w.to_f64(), h.to_f64())
+    let (cx, cy, cw, ch) = stage.card(pose)
+    let l = std.f32.max(0.0, cx.to_f32())
+    let t = std.f32.max(0.0, cy.to_f32())
+    let r = std.f32.min(w, (cx + cw).to_f32())
+    let b = std.f32.min(h, (cy + ch).to_f32())
+    ui.Rect.new(l, t, std.f32.max(0.0, r - l), std.f32.max(0.0, b - t))
+}
+
+fn in_rect(r: ui.Rect, x: f64, y: f64) -> bool {
+    x >= r.x.to_f64() && x <= (r.x + r.w).to_f64() && y >= r.y.to_f64() && y <= (r.y + r.h).to_f64()
+}
+
+fn fill_clipped(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, color: ui.Color, clip: ui.Rect) {
+    let x0 = std.f32.max(x, clip.x)
+    let y0 = std.f32.max(y, clip.y)
+    let x1 = std.f32.min(x + w, clip.x + clip.w)
+    let y1 = std.f32.min(y + h, clip.y + clip.h)
+    if x1 > x0 && y1 > y0 { fill(mut v, key, x0, y0, x1 - x0, y1 - y0, color) }
+}
+
+/// The grip under `px`, `py` on the selected mark, or none. A handle outside the visible card and preview is out of reach.
+fn State.grip_cover(s: State, i: u64, px: f64, py: f64, w: f64, h: f64) -> Option<CoverGrip> {
+    let clip = s.card_clip_points(w.to_f32(), h.to_f32())
+    if !in_rect(clip, px, py) { return .None }
+    let m = s.project.marks[i].held(s.project.take.duration)
+    if m.kind is .Arrow {
+        let found = s.arrow_frames(w, h).find { t => t.0 == i } ?? return .None
+        let (_, ax, ay, bx, by) = found
+        let (ax, ay, bx, by) = (ax.to_f64(), ay.to_f64(), bx.to_f64(), by.to_f64())
+        let in_a = in_rect(clip, ax, ay)
+        let in_b = in_rect(clip, bx, by)
+        let dt = if in_a { std.f64.hypot(px - ax, py - ay) } else { 1e9 }
+        let db = if in_b { std.f64.hypot(px - bx, py - by) } else { 1e9 }
+        if dt <= COVER_REACH || db <= COVER_REACH { return .Some(if dt <= db { .Tail } else { .Tip }) }
+        return .None
+    }
+    let r = s.cover_rect_at(i, w, h) ?? return .None
+    let (l, t, e, b) = (r.0 * w, r.1 * h, (r.0 + r.2) * w, (r.1 + r.3) * h)
+    match crop_grip_between(l, t, e, b, COVER_REACH, px, py) {
+        .Some(g) => {
+            let grip = cover_grip_of(g)
+            let reachable = match grip {
+                .Corner { across, down } => {
+                    let hx = if across < 0 { l } else { e }
+                    let hy = if down < 0 { t } else { b }
+                    in_rect(clip, hx, hy)
+                }
+                .Edge { across, down } => {
+                    let hx = if across < 0 { l } else if across > 0 { e } else { (l + e) / 2.0 }
+                    let hy = if down < 0 { t } else if down > 0 { b } else { (t + b) / 2.0 }
+                    in_rect(clip, hx, hy)
+                }
+                _ => true
+            }
+            if reachable { .Some(grip) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+
+/// The pointer touched the preview at `x`, `y`, fractions of the canvas. Says whether a mark took it.
 pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool needs { Native, std.sys.Fs } {
     if s.project.marks.is_empty() { return false }
     let (w, h) = s.preview_points()
     let (px, py) = (x * w, y * h)
+    let inside = x >= -0.000001 && x <= 1.000001 && y >= -0.000001 && y <= 1.000001
+    let clip = s.card_clip_points(w.to_f32(), h.to_f32())
+    if !inside || !in_rect(clip, px, py) {
+        if touch is .Down { return false }
+        if s.cover.hand is .None {
+            if s.cover.over is .Some(_) { s.cover.over = .None; s.dirty = true }
+            return false
+        }
+    }
     match touch {
         .Down => {
             s.cover.swallow = false
             if s.job is .Some(_) { return false }
-            let frames = s.cover_frames(w, h)
-            if s.picked_cover() is .Some(i) {
-                for k in 0..frames.len() {
-                    let (at, r) = frames[k]
-                    if at != i { continue }
-                    let (l, t, e, b) = (r.x.to_f64(), r.y.to_f64(), (r.x + r.w).to_f64(), (r.y + r.h).to_f64())
-                    if crop_grip_between(l, t, e, b, COVER_REACH, px, py) is .Some(g) {
-                        s.play(false)
-                        s.hold_cover(i, cover_grip_of(g), px, py, w, h)
-                        return true
-                    }
+            if s.picked_mark() is .Some(i) {
+                if s.grip_cover(i, px, py, w, h) is .Some(g) {
+                    s.play(false)
+                    s.hold_cover(i, g, px, py, w, h)
+                    return true
                 }
             }
-            let hit: Option<u64> = if frames.len() > 0 {
-                let found: Option<u64> = .None
-                for k in 0..frames.len() {
-                    let (i, r) = frames[frames.len() - 1 - k]
+            let hit: Option<(u64, CoverGrip)> = .None
+            let frames = s.cover_frames(w, h)
+            let arrows = s.arrow_frames(w, h)
+            for k in 0..s.project.marks.len() {
+                let i = s.project.marks.len() - 1 - k
+                let m = s.project.marks[i].held(s.project.take.duration)
+                if m.kind is .Arrow {
+                    let found = arrows.find_index { t => t.0 == i } ?? continue
+                    let (_, ax, ay, bx, by) = arrows[found]
+                    let (ax, ay, bx, by) = (ax.to_f64(), ay.to_f64(), bx.to_f64(), by.to_f64())
+                    let in_a = in_rect(clip, ax, ay)
+                    let in_b = in_rect(clip, bx, by)
+                    let dt = if in_a { std.f64.hypot(px - ax, py - ay) } else { 1e9 }
+                    let db = if in_b { std.f64.hypot(px - bx, py - by) } else { 1e9 }
+                    if dt <= COVER_REACH || db <= COVER_REACH { hit = .Some((i, if dt <= db { .Tail } else { .Tip })); break }
+                    if near_segment(px, py, ax, ay, bx, by, COVER_REACH) { hit = .Some((i, .Move)); break }
+                } else {
+                    let found = frames.find_index { t => t.0 == i } ?? continue
+                    let r = frames[found].1
                     let (l, t, e, b) = (r.x.to_f64(), r.y.to_f64(), (r.x + r.w).to_f64(), (r.y + r.h).to_f64())
-                    if px >= l && px <= e && py >= t && py <= b { found = .Some(i); break }
+                    if px >= l && px <= e && py >= t && py <= b { hit = .Some((i, .Move)); break }
                 }
-                found
-            } else { .None }
-            if hit is .Some(i) {
+            }
+            if hit is .Some((i, grip)) {
                 s.play(false)
                 s.pick_cover(i)
-                s.hold_cover(i, .Move, px, py, w, h)
+                s.hold_cover(i, grip, px, py, w, h)
                 return true
             }
-            if s.picked_cover() is .Some(_) {
+            if s.picked_mark() is .Some(_) {
                 s.let_go_cover()
                 s.cover.swallow = true
                 return true
@@ -204,17 +347,7 @@ pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool nee
                 return true
             }
             // The pointer over the selected frame says which part it would take.
-            let over: Option<CoverGrip> = if s.picked_cover() is .Some(i) {
-                let found: Option<CoverGrip> = .None
-                let frames = s.cover_frames(w, h)
-                for k in 0..frames.len() {
-                    let (at, r) = frames[k]
-                    if at != i { continue }
-                    let (l, t, e, b) = (r.x.to_f64(), r.y.to_f64(), (r.x + r.w).to_f64(), (r.y + r.h).to_f64())
-                    if crop_grip_between(l, t, e, b, COVER_REACH, px, py) is .Some(g) { found = .Some(cover_grip_of(g)) }
-                }
-                found
-            } else { .None }
+            let over: Option<CoverGrip> = if s.picked_mark() is .Some(i) { s.grip_cover(i, px, py, w, h) } else { .None }
             if over != s.cover.over { s.cover.over = over; s.dirty = true }
             s.cover.swallow
         }
@@ -235,19 +368,24 @@ pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool nee
 }
 
 /// Adds a cover at the playhead, selects it and opens Cover.
-fn State.add_cover(mut s: State) needs { Native, std.sys.Fs } {
+pub fn State.add_cover(mut s: State) needs { Native, std.sys.Fs } { s.add_mark(.Blur) }
+
+/// Adds a cover, arrow, box or spotlight at the playhead, selects it and opens its page.
+pub fn State.add_mark(mut s: State, kind: MarkKind) needs { Native, std.sys.Fs } {
     if s.job is .Some(_) || s.cropping { return }
     let long = s.project.take.duration
     let at = s.text_moment()
-    let m = Mark.new(.Blur, at, long)
+    let m = if kind.is_cover() { Mark.new(kind, at, long) } else { Mark.pointer(kind, at, long) }
     let next = s.project.marks.clone()
     next.push(m)
-    if too_many_marks(next, long) is .Some(_) {
-        s.notice = COVERS_FULL
+    let cover = kind.is_cover()
+    let full = if cover { too_many_marks(next, long) is .Some(_) } else { too_many_pointers(next, long) is .Some(_) }
+    if full {
+        s.notice = if cover { COVERS_FULL } else { POINTERS_FULL }
         s.dirty = true
         return
     }
-    if s.notice == COVERS_FULL { s.notice = "" }
+    if s.notice == COVERS_FULL || s.notice == POINTERS_FULL { s.notice = "" }
     s.play(false)
     s.project.marks.push(m)
     let i = s.project.marks.len() - 1
@@ -260,7 +398,7 @@ fn State.add_cover(mut s: State) needs { Native, std.sys.Fs } {
 
 pub fn State.delete_cover(mut s: State) needs { std.sys.Fs } {
     if s.job is .Some(_) { return }
-    let .Some(i) = s.picked_cover() else { return }
+    let .Some(i) = s.picked_mark() else { return }
     s.let_go_cover()
     let _ = try s.project.marks.remove(i)
     s.cover.over_bar = .None
@@ -268,9 +406,9 @@ pub fn State.delete_cover(mut s: State) needs { std.sys.Fs } {
     s.save()
 }
 
-/// Sets the selected cover to last the whole recording.
+/// Sets the selected mark to last the whole recording.
 fn State.cover_whole(mut s: State) needs { std.sys.Fs } {
-    let .Some(i) = s.picked_cover() else { return }
+    let .Some(i) = s.picked_mark() else { return }
     let m = s.project.marks[i]
     m.start = 0.0
     m.end = s.project.take.duration
@@ -278,15 +416,33 @@ fn State.cover_whole(mut s: State) needs { std.sys.Fs } {
 }
 
 fn State.set_cover_kind(mut s: State, kind: MarkKind) needs { std.sys.Fs } {
-    let .Some(i) = s.picked_cover() else { return }
-    if s.project.marks[i].kind == kind { return }
+    let .Some(i) = s.picked_mark() else { return }
+    let was = s.project.marks[i].kind
+    if was == kind { return }
     let m = s.project.marks[i]
+    if kind is .Arrow {
+        if !(was is .Arrow) {
+            m.to_x = clamp(m.x + m.w, 0.0, 1.0)
+            m.to_y = clamp(m.y + m.h, 0.0, 1.0)
+        }
+    } else if was is .Arrow {
+        let x0 = std.num.min<f64>(m.x, m.to_x)
+        let y0 = std.num.min<f64>(m.y, m.to_y)
+        let x1 = std.num.max<f64>(m.x, m.to_x)
+        let y1 = std.num.max<f64>(m.y, m.to_y)
+        let w = clamp(x1 - x0, 0.08, 1.0)
+        let h = clamp(y1 - y0, 0.06, 1.0)
+        m.x = clamp(x0, 0.0, 1.0 - w)
+        m.y = clamp(y0, 0.0, 1.0 - h)
+        m.w = w
+        m.h = h
+    }
     m.kind = kind
     if s.set_cover(i, m) { s.save() }
 }
 
 pub fn State.cover_share(s: State) -> f64 {
-    match s.picked_cover() {
+    match s.picked_mark() {
         .Some(i) => s.project.marks[i].strength
         .None => 0.5
     }
@@ -294,30 +450,53 @@ pub fn State.cover_share(s: State) -> f64 {
 
 /// Turns the selected cover's strength, as a share of its range.
 pub fn State.turn_cover(mut s: State, share: f64) {
-    let .Some(i) = s.picked_cover() else { return }
+    let .Some(i) = s.picked_mark() else { return }
     let m = s.project.marks[i]
     m.strength = clamp(share, 0.0, 1.0)
     let _ = s.set_cover(i, m)
 }
 
-/// The messages about covers.
+pub fn State.cover_thickness_share(s: State) -> f64 {
+    let value = match s.picked_mark() {
+        .Some(i) => s.project.marks[i].thickness
+        .None => MARK_THICKNESS
+    }
+    clamp((value - THICKNESS_SMALLEST) / (THICKNESS_LARGEST - THICKNESS_SMALLEST), 0.0, 1.0)
+}
+
+/// Turns the selected mark's line width, as a share of its range.
+pub fn State.turn_cover_thickness(mut s: State, share: f64) {
+    let .Some(i) = s.picked_mark() else { return }
+    let m = s.project.marks[i]
+    m.thickness = THICKNESS_SMALLEST + clamp(share, 0.0, 1.0) * (THICKNESS_LARGEST - THICKNESS_SMALLEST)
+    let _ = s.set_cover(i, m)
+}
+
+/// The messages about covers and marks.
 fn State.on_cover(mut s: State, msg: Msg) needs { Native, std.sys.Fs } {
     match msg {
         .AddCover => s.add_cover()
+        .AddMark(kind) => s.add_mark(kind)
         .PickCover(i) => { s.pick_cover(i); s.show_cover(i) }
         .DeleteCover => s.delete_cover()
         .CoverKind(k) => s.set_cover_kind(k)
-        .CoverWhole => s.cover_whole()
+        .CoverWhole | .MarkWhole => s.cover_whole()
+        .MarkColour(color) => if s.picked_mark() is .Some(_) {
+            s.set_colour(.MarkColour, color)
+            s.remember_colour(color)
+            s.save()
+        }
+        .CoverPage(page) => { s.cover.page = page; s.section = .Cover; s.dirty = true }
         _ => {}
     }
 }
 
-/// The covers' lane, under the captions'.
+/// The marks' lane, under the captions'.
 pub fn State.cover_lane_h(s: State) -> f32 { if s.project.marks.is_empty() { 0.0 } else { TEXT_LANE } }
 
 pub fn State.cover_lane_top(s: State) -> f32 { VEIN_H + s.text_lane_h() + s.caption_lane_h() }
 
-/// Whether `y`, from the top of the timeline, is on the covers' lane.
+/// Whether `y`, from the top of the timeline, is on the marks' lane.
 pub fn State.on_cover_lane(s: State, y: f32) -> bool {
     if s.project.marks.is_empty() { return false }
     let top = s.cover_lane_top()
@@ -327,7 +506,7 @@ const COVER_LANE: f32 = TEXT_LANE;
 
 fn State.cover_hidden(s: State, i: u64) -> bool { s.hidden(s.project.marks[i].start, s.project.marks[i].end) }
 
-/// The row of each cover's bar. The selected one always has one.
+/// The row of each mark's bar. The selected one always has one.
 pub fn State.cover_rows(s: State) -> Vec<Option<u64>> {
     let spans: Vec<Cut> = []
     for i in 0..s.project.marks.len() {
@@ -337,11 +516,11 @@ pub fn State.cover_rows(s: State) -> Vec<Option<u64>> {
         spans.push(span)
     }
     let rows = stack_rows(spans, .None)
-    if s.picked_cover() is .Some(i) && rows[i] is .None { return stack_rows(spans, .Some(i)) }
+    if s.picked_mark() is .Some(i) && rows[i] is .None { return stack_rows(spans, .Some(i)) }
     rows
 }
 
-/// Where a cover's bar is in its lane, from its top left: left, top, width and height.
+/// Where a mark's bar is in its lane, from its top left: left, top, width and height.
 pub fn State.cover_bar_room(s: State, i: u64, rows: Vec<Option<u64>>) -> Option<ui.Rect> {
     let .Some(row) = rows[i] else { return .None }
     if s.cover_hidden(i) { return .None }
@@ -352,7 +531,7 @@ pub fn State.cover_bar_room(s: State, i: u64, rows: Vec<Option<u64>>) -> Option<
     .Some(ui.Rect.new(a, 1.0 + row.to_f32() * (high + 2.0), std.f32.max(b - a, COVER_BAR_NARROW), high))
 }
 
-/// The bar, and the part of it, at `x`, `y` of the covers' lane.
+/// The bar, and the part of it, at `x`, `y` of the marks' lane.
 pub fn State.cover_bar_at(s: State, x: f32, y: f32) -> Option<CoverSpot> {
     let rows = s.cover_rows()
     for i in 0..s.project.marks.len() {
@@ -384,7 +563,7 @@ fn State.drag_cover_bar(mut s: State, g: CoverBarHand, t: f64) {
     }
 }
 
-/// The pointer touched the covers' lane at `x`, `y` from its top.
+/// The pointer touched the marks' lane at `x`, `y` from its top.
 pub fn State.touch_cover_lane(mut s: State, touch: Touch, x: f32, y: f32) needs { Native, std.sys.Fs } {
     let t = s.vein_time(x)
     match touch {
@@ -433,7 +612,7 @@ pub fn State.touch_cover_lane(mut s: State, touch: Touch, x: f32, y: f32) needs 
     s.dirty = true
 }
 
-/// The covers that have no bar.
+/// The marks that have no bar.
 pub fn State.covers_unshown(s: State) -> u64 {
     let n: u64 = 0
     for r in s.cover_rows() { if r is .None { n += 1 } }
@@ -450,9 +629,11 @@ pub fn draw_cover_lane(s: State, mut v: ui.View<Msg>) {
     v.stack("covers", ui.Box { w: .Fixed(w), h: .Fixed(COVER_LANE) }) { v =>
         for i in 0..s.project.marks.len() {
             let .Some(r) = s.cover_bar_room(i, rows) else { continue }
+            let kind = s.project.marks[i].kind
+            let pointer = kind.is_pointer()
             let picked = s.cover.picked == .Some(i)
             let hot = if held is .Some(h) { h.index == i } else { false }
-            let color = if picked { rgb(BAR_PICKED) } else if hot { rgb(BAR_HOT) } else { rgb(BAR_INK) }
+            let color = if picked { rgb(BAR_PICKED) } else if pointer { if hot { rgb(BAR_MARK_HOT) } else { rgb(BAR_MARK) } } else if hot { rgb(BAR_HOT) } else { rgb(BAR_INK) }
             v.stack_at("bar", i, ui.Box { w: .Fixed(r.x + r.w), h: .Fixed(r.y + r.h), pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { v =>
                 v.canvas_static("ink", ui.Size { w: r.w, h: r.h }) { c =>
                     press(mut c, r.w, r.h, color, i * 13 + 7, 0.7)
@@ -465,7 +646,7 @@ pub fn draw_cover_lane(s: State, mut v: ui.View<Msg>) {
             let inside: f32 = r.w - 14.0
             if inside < 24.0 { continue }
             let size: f32 = if r.h < 18.0 { 10.0 } else { 11.0 }
-            let label = s.project.marks[i].kind.word()
+            let label = kind.word()
             let unseen = (cuts.find_index { k => k.start <= s.project.marks[i].start && k.end >= s.project.marks[i].end }) is .Some(_)
             let ink_of = if unseen { if picked { LINE } else { SOFT } } else if picked { VOID } else { WHITE }
             v.row_at("word", i, ui.Box { w: .Fixed(r.x + r.w), h: .Fixed(r.y + r.h), align: .Center, pad: ui.Insets { left: r.x + 8.0, top: r.y, right: 0.0, bottom: 0.0 } }) { v =>
@@ -482,68 +663,119 @@ pub fn draw_cover_lane(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// The covers' frame on the picture: thin outlines while Cover is open, and the handles of the selected one.
+fn draw_cover_handles(mut v: ui.View<Msg>, r: ui.Rect, active: Option<CoverGrip>, w: f32, h: f32, clip: ui.Rect) {
+    let (l, t, e, b) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    v.canvas("cover-frame", ui.Size { w, h }) { mut c, _ =>
+        c.set_clip(clip)
+        let thin = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(RED) }
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(e, t), thin)
+        c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(e, b), thin)
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(l, b), thin)
+        c.line(ui.canvas.Pt.new(e, t), ui.canvas.Pt.new(e, b), thin)
+        let arm = std.f32.min(22.0, std.f32.min(r.w, r.h) / 3.0)
+        let bold = ui.canvas.StrokeStyle { width: 3.5, ink: rgb(WHITE) }
+        let hot_st = ui.canvas.StrokeStyle { width: 4.5, ink: rgb(RED) }
+        let corners: [(f32, f32, f32, f32, CoverGrip); 4] = [
+            (l, t, 1.0, 1.0, CoverGrip.Corner { across: -1, down: -1 })
+            (e, t, -1.0, 1.0, CoverGrip.Corner { across: 1, down: -1 })
+            (l, b, 1.0, -1.0, CoverGrip.Corner { across: -1, down: 1 })
+            (e, b, -1.0, -1.0, CoverGrip.Corner { across: 1, down: 1 })
+        ]
+        for (x, y, dx, dy, grip) in corners {
+            let st = if active == .Some(grip) { hot_st } else { bold }
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx * arm, y), st)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy * arm), st)
+        }
+        let (mx, my) = ((l + e) / 2.0, (t + b) / 2.0)
+        let eh = std.f32.min(9.0, arm * 0.6)
+        let top_st = if active == .Some(CoverGrip.Edge { across: 0, down: -1 }) { hot_st } else { bold }
+        c.line(ui.canvas.Pt.new(mx - eh, t), ui.canvas.Pt.new(mx + eh, t), top_st)
+        let bottom_st = if active == .Some(CoverGrip.Edge { across: 0, down: 1 }) { hot_st } else { bold }
+        c.line(ui.canvas.Pt.new(mx - eh, b), ui.canvas.Pt.new(mx + eh, b), bottom_st)
+        let left_st = if active == .Some(CoverGrip.Edge { across: -1, down: 0 }) { hot_st } else { bold }
+        c.line(ui.canvas.Pt.new(l, my - eh), ui.canvas.Pt.new(l, my + eh), left_st)
+        let right_st = if active == .Some(CoverGrip.Edge { across: 1, down: 0 }) { hot_st } else { bold }
+        c.line(ui.canvas.Pt.new(e, my - eh), ui.canvas.Pt.new(e, my + eh), right_st)
+        c.clear_clip()
+    }
+}
+
+fn draw_arrow_handles(mut v: ui.View<Msg>, ax: f32, ay: f32, bx: f32, by: f32, active: Option<CoverGrip>, w: f32, h: f32, clip: ui.Rect) {
+    v.canvas("arrow-frame", ui.Size { w, h }) { mut c, _ =>
+        c.set_clip(clip)
+        let thin = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(RED) }
+        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), thin)
+        for (x, y, grip) in [(ax, ay, CoverGrip.Tail), (bx, by, CoverGrip.Tip)] {
+            let on = active == .Some(grip)
+            let centre = ui.canvas.Pt.new(x, y)
+            c.arc(centre, 7.5, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 5.5, ink: rgb(VOID), caps: ui.CAP_ROUND })
+            c.arc(centre, 7.5, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(if on { RED } else { WHITE }), caps: ui.CAP_ROUND })
+            if on { c.arc(centre, 2.2, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(RED), caps: ui.CAP_ROUND }) }
+        }
+        c.clear_clip()
+    }
+}
+
+/// The marks' frames on the picture: thin outlines while the Cover section is open, and the handles of the selected one.
 pub fn draw_cover_overlay(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
     if s.project.marks.is_empty() || s.cropping { return }
-    if !(s.section is .Cover) && s.picked_cover() is .None { return }
-    let frames = s.cover_frames(w.to_f64(), h.to_f64())
-    for (i, r) in frames {
-        let picked = s.picked_cover() == .Some(i)
-        if picked {
-            let active: Option<CoverGrip> = match s.cover.hand {
-                .Some(g) => .Some(g.grip),
-                .None => s.cover.over
+    let picked = s.picked_mark()
+    if !(s.section is .Cover) && picked is .None { return }
+    let clip = s.card_clip_points(w, h)
+    if clip.w <= 0.0 || clip.h <= 0.0 { return }
+    let page_covers = s.cover.page is .Covers
+    let active: Option<CoverGrip> = match s.cover.hand {
+        .Some(g) => .Some(g.grip),
+        .None => s.cover.over
+    }
+    let window = v.style(ui.Style { clip_children: true })
+    v.stack("mark-window", ui.Box { w: .Fixed(w), h: .Fixed(h), style: window }) { mut v =>
+        for (i, r) in s.cover_frames(w.to_f64(), h.to_f64()) {
+            if s.section is .Cover && (s.project.marks[i].kind.is_cover() != page_covers) { continue }
+            if picked == .Some(i) {
+                draw_cover_handles(mut v, r, active, w, h, clip)
+            } else if s.section is .Cover {
+                let edge = ui.Color.from_rgb(WHITE, 0.35)
+                fill_clipped(mut v, "cover-top", r.x, r.y, r.w, 1.0, edge, clip)
+                fill_clipped(mut v, "cover-foot", r.x, r.y + r.h - 1.0, r.w, 1.0, edge, clip)
+                fill_clipped(mut v, "cover-left", r.x, r.y, 1.0, r.h, edge, clip)
+                fill_clipped(mut v, "cover-right", r.x + r.w - 1.0, r.y, 1.0, r.h, edge, clip)
             }
-            let (l, t, e, b) = (r.x, r.y, r.x + r.w, r.y + r.h)
-            v.canvas("cover-frame", ui.Size { w, h }) { mut c, _ =>
-                let thin = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(RED) }
-                c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(e, t), thin)
-                c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(e, b), thin)
-                c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(l, b), thin)
-                c.line(ui.canvas.Pt.new(e, t), ui.canvas.Pt.new(e, b), thin)
-                let arm = std.f32.min(22.0, std.f32.min(r.w, r.h) / 3.0)
-                let bold = ui.canvas.StrokeStyle { width: 3.5, ink: rgb(WHITE) }
-                let hot_st = ui.canvas.StrokeStyle { width: 4.5, ink: rgb(RED) }
-                let corners: [(f32, f32, f32, f32, CoverGrip); 4] = [
-                    (l, t, 1.0, 1.0, CoverGrip.Corner { across: -1, down: -1 })
-                    (e, t, -1.0, 1.0, CoverGrip.Corner { across: 1, down: -1 })
-                    (l, b, 1.0, -1.0, CoverGrip.Corner { across: -1, down: 1 })
-                    (e, b, -1.0, -1.0, CoverGrip.Corner { across: 1, down: 1 })
-                ]
-                for (x, y, dx, dy, grip) in corners {
-                    let st = if active == .Some(grip) { hot_st } else { bold }
-                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx * arm, y), st)
-                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy * arm), st)
-                }
-                let (mx, my) = ((l + e) / 2.0, (t + b) / 2.0)
-                let eh = std.f32.min(9.0, arm * 0.6)
-                let top_st = if active == .Some(CoverGrip.Edge { across: 0, down: -1 }) { hot_st } else { bold }
-                c.line(ui.canvas.Pt.new(mx - eh, t), ui.canvas.Pt.new(mx + eh, t), top_st)
-                let bottom_st = if active == .Some(CoverGrip.Edge { across: 0, down: 1 }) { hot_st } else { bold }
-                c.line(ui.canvas.Pt.new(mx - eh, b), ui.canvas.Pt.new(mx + eh, b), bottom_st)
-                let left_st = if active == .Some(CoverGrip.Edge { across: -1, down: 0 }) { hot_st } else { bold }
-                c.line(ui.canvas.Pt.new(l, my - eh), ui.canvas.Pt.new(l, my + eh), left_st)
-                let right_st = if active == .Some(CoverGrip.Edge { across: 1, down: 0 }) { hot_st } else { bold }
-                c.line(ui.canvas.Pt.new(e, my - eh), ui.canvas.Pt.new(e, my + eh), right_st)
+        }
+        for (i, ax, ay, bx, by) in s.arrow_frames(w.to_f64(), h.to_f64()) {
+            if s.section is .Cover && (s.project.marks[i].kind.is_cover() != page_covers) { continue }
+            if picked == .Some(i) {
+                draw_arrow_handles(mut v, ax, ay, bx, by, active, w, h, clip)
+            } else if s.section is .Cover {
+                let edge = ui.Color.from_rgb(WHITE, 0.55)
+                fill_clipped(mut v, "arrow-a", ax - 1.5, ay - 1.5, 3.0, 3.0, edge, clip)
+                fill_clipped(mut v, "arrow-b", bx - 1.5, by - 1.5, 3.0, 3.0, edge, clip)
             }
-        } else {
-            let edge = ui.Color.from_rgb(WHITE, 0.35)
-            fill(mut v, "cover-top", r.x, r.y, r.w, 1.0, edge)
-            fill(mut v, "cover-foot", r.x, r.y + r.h - 1.0, r.w, 1.0, edge)
-            fill(mut v, "cover-left", r.x, r.y, 1.0, r.h, edge)
-            fill(mut v, "cover-right", r.x + r.w - 1.0, r.y, 1.0, r.h, edge)
         }
     }
 }
 
+fn State.cover_rows_panel(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.project.marks.len() { if s.project.marks[i].kind.is_cover() { out.push(i) } }
+    out
+}
+
+fn State.pointer_rows_panel(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.project.marks.len() { if s.project.marks[i].kind.is_pointer() { out.push(i) } }
+    out
+}
+
 pub fn draw_cover_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let covers = s.cover_rows_panel()
     v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
         v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
-            if s.project.marks.is_empty() {
+            if covers.is_empty() {
                 say_in(mut v, "none", "hide a key, an email or a customer.", 13.0, DIM)
                 link(mut v, "add", "add a cover here", 13.0, RED, .AddCover)
             } else {
-                for i in 0..s.project.marks.len() {
+                for i in covers {
                     let m = s.project.marks[i]
                     let on = s.picked_cover() == .Some(i)
                     let hot = v.is_hovered(v.id_at("cover", i))
@@ -577,6 +809,59 @@ pub fn draw_cover_panel(s: State, mut v: ui.View<Msg>, w: f32) {
             let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
             v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
             prose(mut v, "note", "the finished video hides it, but the original recording still keeps it.", 12.0, DIM, w)
+        }
+    }
+}
+
+pub fn draw_mark_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let pointers = s.pointer_rows_panel()
+    v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+            if pointers.is_empty() {
+                say_in(mut v, "none", "point at what matters with an arrow, a box or a spotlight.", 13.0, DIM)
+            } else {
+                for i in pointers {
+                    let m = s.project.marks[i]
+                    let on = s.picked_pointer() == .Some(i)
+                    let hot = v.is_hovered(v.id_at("mark", i))
+                    v.row_at("mark", i, ui.Box { w: .Fixed(w), align: .Center, gap: 6.0 }) { v =>
+                        v.on_click(.PickCover(i))
+                        say_in(mut v, "n", "${i + 1}", 12.0, tone(on, hot, true, DIM))
+                        say_in(mut v, "k", m.kind.word(), 12.0, tone(on, hot, true, WHITE))
+                        v.space()
+                        say_in(mut v, "t", "${clock(m.start)}–${clock(m.end)}", 11.0, if on { WHITE } else { DIM })
+                    }
+                }
+            }
+            if s.picked_pointer() is .Some(i) {
+                let m = s.project.marks[i]
+                v.row("kinds", ui.Box { w: .Fixed(w), gap: 14.0, align: .Center }) { v =>
+                    tab(mut v, "arrow", "ARROW", m.kind is .Arrow, .CoverKind(.Arrow), 0.0, 12.0)
+                    tab(mut v, "box", "BOX", m.kind is .Box, .CoverKind(.Box), 0.0, 12.0)
+                    tab(mut v, "spot", "SPOTLIGHT", m.kind is .Spotlight, .CoverKind(.Spotlight), 0.0, 12.0)
+                }
+                if !(m.kind is .Spotlight) { draw_colours(s, mut v, "colour", .MarkColour, m.color, w) }
+                if m.kind is .Spotlight {
+                    dial(mut v, "dark", "darkness", "${(m.strength * 100.0).to_u64()}%", w, s.cover_share().to_f32(), .LetGo) { x => .Turn { knob: .Cover, share: x } }
+                    dial(mut v, "soft", "softness", "${std.f64.round(m.thickness * 1000.0).to_u64()}", w, s.cover_thickness_share().to_f32(), .LetGo) { x => .Turn { knob: .Thickness, share: x } }
+                } else {
+                    dial(mut v, "thick", "thickness", "${std.f64.round(m.thickness * 1000.0).to_u64()}", w, s.cover_thickness_share().to_f32(), .LetGo) { x => .Turn { knob: .Thickness, share: x } }
+                }
+                v.row("whole", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                    let whole = m.start == 0.0 && m.end == s.project.take.duration
+                    link(mut v, "whole", "whole recording", 12.0, if whole { RED } else { DIM }, .MarkWhole)
+                    v.space()
+                    link(mut v, "remove", "remove", 13.0, RED, .DeleteCover)
+                }
+            }
+            v.col("adds", ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+                link(mut v, "arrow", "add an arrow here", 13.0, RED, .AddMark(.Arrow))
+                link(mut v, "box", "add a box here", 13.0, RED, .AddMark(.Box))
+                link(mut v, "spot", "add a spotlight here", 13.0, RED, .AddMark(.Spotlight))
+            }
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            prose(mut v, "note", "they stay on what they point at through zoom and crop.", 12.0, DIM, w)
         }
     }
 }

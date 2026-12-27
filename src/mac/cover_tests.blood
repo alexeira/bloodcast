@@ -185,6 +185,7 @@ test "the high-contrast board is legible until a cover hides it, for every kind 
                 }
                 .Blur => assert cover_rough(middle, l, top, r, b) < 5.0
                 .Solid => assert cover_rough(middle, l, top, r, b) < 0.5
+                _ => {}
             }
             // What lies beyond the rounded-out edge is exactly as it was without the cover.
             let (edge_l, edge_t, edge_r, edge_b) = cover_rect_px(p, 1.0, -20.0)
@@ -222,6 +223,7 @@ test "a cover stays unreadable in the middle of a zoom, and still leaves outside
                 }
                 .Blur => assert cover_rough(shown, l, top, r, b) < 5.0
                 .Solid => assert cover_rough(shown, l, top, r, b) < 0.5
+                _ => {}
             }
             let (edge_l, edge_t, edge_r, edge_b) = cover_rect_px(p, 1.0, -20.0)
             for y in 0..COVER_SIDE {
@@ -277,6 +279,7 @@ test "the exported movie keeps every cover at its first, middle and last frames,
                         }
                         .Blur => assert cover_rough(px, l, top, r, b) < 10.0
                         .Solid => assert cover_rough(px, l, top, r, b) < 4.0
+                        _ => {}
                     }
                 }
             }
@@ -532,5 +535,180 @@ test "more than sixteen covers at once refuses stills and render with a clear re
         assert still_why.contains("17 covers") && still_why.contains("16")
         let render_why = try { let _ = render(p, at, "$at/no.mp4", bloodcast.Render { short: 320 }) { _ => true }?; "it was made" } catch { bloodcast.Fault { why } => why.clone() }
         assert render_why.contains("17 covers") && render_why.contains("16")
+    }
+}
+
+/// The largest luma change between `base` and `img` around a fraction of the 320 point board.
+fn mark_spot_diff(base: Vec<f64>, img: Vec<f64>, fx: f64, fy: f64, radius: u64) -> f64 {
+    let cx = (fx * COVER_SIDE.to_f64()).round().to_u64()
+    let cy = (fy * COVER_SIDE.to_f64()).round().to_u64()
+    let worst = 0.0
+    for y in cy.saturating_sub(radius)..std.num.min<u64>(COVER_SIDE, cy + radius + 1) {
+        for x in cx.saturating_sub(radius)..std.num.min<u64>(COVER_SIDE, cx + radius + 1) {
+            let k = y * COVER_SIDE + x
+            worst = std.f64.max(worst, std.f64.abs(base[k] - img[k]))
+        }
+    }
+    worst
+}
+
+test "an arrow grows from its tail to its tip any way, fades out, and leaves no frame behind" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-arrow")?.keep()
+        let bare = cover_recording(at)?
+        let base = cover_luma(bare, at, 1.0, "bare")?
+        let up = bare.clone()
+        up.marks = [bloodcast.Mark { kind: .Arrow, x: 0.2, y: 0.8, to_x: 0.8, to_y: 0.2, start: 0.5, end: 1.5, w: 0.0, h: 0.0 }]
+        let before = cover_luma(up, at, 0.49, "up-before")?
+        let first = cover_luma(up, at, 0.5, "up-first")?
+        let growing = cover_luma(up, at, 0.55, "up-grow")?
+        let full = cover_luma(up, at, 0.75, "up-full")?
+        let leaving = cover_luma(up, at, 1.425, "up-leave")?
+        let after = cover_luma(up, at, 1.5, "up-after")?
+        assert mark_spot_diff(base, before, 0.5, 0.5, 20) < 4.0 && mark_spot_diff(base, first, 0.5, 0.5, 20) < 4.0
+        // Half grown, the tail has ink and the tip has none.
+        assert mark_spot_diff(base, growing, 0.25, 0.75, 5) > 18.0
+        assert mark_spot_diff(base, growing, 0.75, 0.25, 5) < 4.0
+        assert mark_spot_diff(base, full, 0.25, 0.75, 5) > 18.0 && mark_spot_diff(base, full, 0.75, 0.25, 5) > 18.0
+        let tail_full = mark_spot_diff(base, full, 0.25, 0.75, 5)
+        let tail_leaving = mark_spot_diff(base, leaving, 0.25, 0.75, 5)
+        assert tail_leaving > 4.0 && tail_leaving < tail_full
+        assert mark_spot_diff(base, after, 0.5, 0.5, 20) < 4.0
+        // An arrow pointing the other way grows from the other corner.
+        let down = bare.clone()
+        down.marks = [bloodcast.Mark { kind: .Arrow, x: 0.8, y: 0.2, to_x: 0.2, to_y: 0.8, start: 0.5, end: 1.5, w: 0.0, h: 0.0 }]
+        let down_grow = cover_luma(down, at, 0.55, "down-grow")?
+        assert mark_spot_diff(base, down_grow, 0.75, 0.25, 5) > 18.0 && mark_spot_diff(base, down_grow, 0.25, 0.75, 5) < 4.0
+    }
+}
+
+test "boxes draw a stroked frame, and spotlights darken only outside their areas and never over a cover" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-pointers")?.keep()
+        let bare = cover_recording(at)?
+        let base = cover_luma(bare, at, 1.0, "bare")?
+        let box = bare.clone()
+        box.marks = [bloodcast.Mark { kind: .Box, x: 0.25, y: 0.25, w: 0.5, h: 0.5, start: 0.5, end: 1.5 }]
+        let boxed = cover_luma(box, at, 1.0, "box")?
+        let border = std.f64.abs(base[160 * COVER_SIDE + 80] - boxed[160 * COVER_SIDE + 80])
+        let centre = std.f64.abs(base[160 * COVER_SIDE + 160] - boxed[160 * COVER_SIDE + 160])
+        assert border > 18.0 && centre < 4.0
+        let spot = bare.clone()
+        spot.marks = [bloodcast.Mark { kind: .Spotlight, x: 0.25, y: 0.25, w: 0.5, h: 0.5, start: 0.5, end: 1.5 }]
+        let lit = cover_luma(spot, at, 1.0, "spot")?
+        assert std.f64.abs(base[160 * COVER_SIDE + 160] - lit[160 * COVER_SIDE + 160]) < 4.0
+        assert lit[10 * COVER_SIDE + 10] < base[10 * COVER_SIDE + 10] * 0.85
+        let _ = still_png(spot, at, 1.0, COVER_SIDE, COVER_SIDE, "$at/spot-rgb.png")?
+        let rgb = read_png("$at/spot-rgb.png")?
+        defer Mac.release(rgb)
+        let _ = Gpu.lock(rgb, 1)
+        defer { let _ = Gpu.unlock(rgb, 1) }
+        let rp = std.ffi.MutPtr.from_raw<u8>(Gpu.base(rgb).raw())
+        let rrow = Gpu.row_bytes(rgb)
+        let rk = 10 * rrow + 40
+        let (pb, pg, pr) = (rp.read_at(rk).to_f64(), rp.read_at(rk + 1).to_f64(), rp.read_at(rk + 2).to_f64())
+        assert std.f64.max(pr, std.f64.max(pg, pb)) - std.f64.min(pr, std.f64.min(pg, pb)) < 8.0
+        let strong = spot.clone()
+        strong.marks[0].strength = 1.0
+        let dark = cover_luma(strong, at, 1.0, "spot-strong")?
+        assert dark[10 * COVER_SIDE + 10] < lit[10 * COVER_SIDE + 10] * 0.6
+        let weak = spot.clone()
+        weak.marks[0].strength = 0.0
+        let clear = cover_luma(weak, at, 1.0, "spot-weak")?
+        assert std.f64.abs(clear[10 * COVER_SIDE + 10] - base[10 * COVER_SIDE + 10]) < 4.0
+        for k in 0..base.len() { assert lit[k] <= base[k] + 3.0 }
+        let two = bare.clone()
+        two.marks = [
+            bloodcast.Mark { kind: .Spotlight, x: 0.05, y: 0.05, w: 0.3, h: 0.3, start: 0.5, end: 1.5 }
+            bloodcast.Mark { kind: .Spotlight, x: 0.65, y: 0.65, w: 0.3, h: 0.3, start: 0.5, end: 1.5 }
+        ]
+        let both = cover_luma(two, at, 1.0, "spots")?
+        let (a_x, a_y) = ((0.2 * COVER_SIDE.to_f64()).to_u64(), (0.2 * COVER_SIDE.to_f64()).to_u64())
+        let (b_x, b_y) = ((0.8 * COVER_SIDE.to_f64()).to_u64(), (0.8 * COVER_SIDE.to_f64()).to_u64())
+        let (m_x, m_y) = ((0.5 * COVER_SIDE.to_f64()).to_u64(), (0.5 * COVER_SIDE.to_f64()).to_u64())
+        assert std.f64.abs(base[a_y * COVER_SIDE + a_x] - both[a_y * COVER_SIDE + a_x]) < 4.0
+        assert std.f64.abs(base[b_y * COVER_SIDE + b_x] - both[b_y * COVER_SIDE + b_x]) < 4.0
+        assert both[m_y * COVER_SIDE + m_x] < base[m_y * COVER_SIDE + m_x] * 0.85
+        for kind in [bloodcast.MarkKind.Blur, .Pixels, .Solid] {
+            let covered = bare.clone()
+            covered.marks = [bloodcast.Mark { kind, x: 0.25, y: 0.25, w: 0.5, h: 0.5, start: 0.5, end: 1.5, strength: 0.0 }]
+            let lit_cover = covered.clone()
+            lit_cover.marks.push(bloodcast.Mark { kind: .Spotlight, x: 0.2, y: 0.2, w: 0.6, h: 0.6, start: 0.5, end: 1.5 })
+            let one = cover_luma(covered, at, 1.0, "covered")?
+            let two_ = cover_luma(lit_cover, at, 1.0, "covered-spot")?
+            let (l, top, r, b) = cover_rect_px(covered, 1.0, 6.0)
+            let rough_one = cover_rough(one, l, top, r, b)
+            let rough_two = cover_rough(two_, l, top, r, b)
+            assert rough_two <= rough_one + 0.5
+            for y in top..b {
+                for x in l..r {
+                    let k = y * COVER_SIDE + x
+                    assert two_[k] <= one[k] + 3.0
+                }
+            }
+        }
+    }
+}
+
+test "skipping still frames still draws a pointer while it comes, grows and leaves, and a GIF does too" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-mark-skip")?.keep()
+        still_recording(dir)?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        p.marks = [bloodcast.Mark { kind: .Arrow, x: 0.2, y: 0.7, to_x: 0.8, to_y: 0.3, start: 3.0, end: 4.0, w: 0.0, h: 0.0 }]
+        let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360, fps: 30, codec: .H264 }) { _ => true }?
+        // The arrow moves for about ten frames in and five out, more than a skip that only saw its start and end.
+        assert made.written >= 10 && made.written < made.frames
+        let gif = render(p, dir, "$dir/out.gif", bloodcast.Render { short: 360, fps: 15, codec: .Gif }) { _ => true }?
+        assert gif.written >= 6 && gif.written < gif.frames
+    }
+}
+
+fn rounded_outside(cx: f64, cy: f64, cw: f64, ch: f64, r: f64, x: f64, y: f64) -> bool {
+    let (hx, hy) = (cw / 2.0, ch / 2.0)
+    let qx = std.f64.abs(x - (cx + hx)) - hx + r
+    let qy = std.f64.abs(y - (cy + hy)) - hy + r
+    let d = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.num.min<f64>(std.num.max<f64>(qx, qy), 0.0) - r
+    d > 2.0
+}
+
+test "pointers are clipped to the recording's card with its rounded corners under a crop" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-mark-crop")?.keep()
+        let p = cover_recording(at)?
+        p.look.padding = 0.25
+        p.look.radius = 0.04
+        p.crop = .Some(bloodcast.Crop { x: 0.5, y: 0.5, w: 0.5, h: 0.5 })
+        let base = cover_luma(p, at, 1.0, "crop-bare")?
+        let away = p.clone()
+        away.marks = [bloodcast.Mark { kind: .Arrow, x: 0.42, y: 0.42, to_x: 0.47, to_y: 0.47, w: 0.0, h: 0.0, start: 0.5, end: 1.5, thickness: 0.02 }]
+        let hidden = cover_luma(away, at, 1.0, "crop-away")?
+        let drift = 0.0
+        for k in 0..base.len() { drift = std.f64.max(drift, std.f64.abs(base[k] - hidden[k])) }
+        assert drift < 4.0
+        let edge = p.clone()
+        edge.marks = [bloodcast.Mark { kind: .Box, x: 0.5, y: 0.5, w: 0.2, h: 0.4, start: 0.5, end: 1.5, thickness: 0.02 }]
+        let boxed = cover_luma(edge, at, 1.0, "crop-box")?
+        let poses = edge.poses()
+        let pose = bloodcast.pose_at(poses, 1.0)
+        let stage = edge.stage(COVER_SIDE.to_f64(), COVER_SIDE.to_f64())
+        let (cx, cy, cw, ch) = stage.card(pose)
+        let rad = edge.look.radius * COVER_SIDE.to_f64() * pose.zoom
+        let spill = 0.0
+        let drawn = 0.0
+        for y in 0..COVER_SIDE {
+            for x in 0..COVER_SIDE {
+                let k = y * COVER_SIDE + x
+                let px = x.to_f64() + 0.5
+                let py = y.to_f64() + 0.5
+                let diff = std.f64.abs(base[k] - boxed[k])
+                if rounded_outside(cx, cy, cw, ch, rad, px, py) { spill = std.f64.max(spill, diff) } else { drawn = std.f64.max(drawn, diff) }
+            }
+        }
+        assert spill < 4.0 && drawn > 18.0
     }
 }

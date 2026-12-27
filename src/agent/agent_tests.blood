@@ -419,3 +419,42 @@ test "an agent's preview refuses a recording with more than sixteen covers at on
         assert why.contains("17 covers") && why.contains("16")
     } } }
 }
+
+test "arrows, boxes and spotlights are added, changed, removed and shown, with their own limit" {
+    let p = talk().edited_by(edits_of(r##"[
+        {"op":"add_cover","kind":"Arrow","x":0.8,"y":0.2,"to_x":0.1,"to_y":0.9,"start":1,"end":4,"color":"#FFFFFF","thickness":0.012},
+        {"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":4},
+        {"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.5,"height":0.5,"start":1,"end":4,"strength":0.2}
+    ]"##)?)?
+    assert p.marks.len() == 3 && p.marks[0].kind is .Arrow && p.marks[0].x == 0.8 && p.marks[0].to_x == 0.1 && p.marks[0].color == 0xffffff && p.marks[0].thickness == 0.012
+    assert p.marks[1].kind is .Box && p.marks[1].color == MARK_COLOUR && p.marks[1].thickness == MARK_THICKNESS
+    assert p.marks[2].kind is .Spotlight
+    let v = p.view("/x.cast", "rev")
+    assert v.covers.len() == 3 && v.covers[0].to_x == 0.1 && v.covers[0].to_y == 0.9 && v.covers[0].color == "#FFFFFF" && v.covers[0].thickness == 0.012
+    let q = p.edited_by(edits_of(r##"[{"op":"change_cover","index":0,"to_x":0.6,"to_y":0.4,"color":"#000000","thickness":0.02}]"##)?)?
+    assert q.marks[0].to_x == 0.6 && q.marks[0].to_y == 0.4 && q.marks[0].color == 0 && q.marks[0].thickness == 0.02
+    let r = q.edited_by(edits_of(r#"[{"op":"remove_cover","index":1}]"#)?)?
+    assert r.marks.len() == 2 && r.marks[1].kind is .Spotlight
+    assert why_not(p, r#"[{"op":"add_cover","kind":"Arrow","x":0.9,"y":0.2,"to_x":1.2,"to_y":0.1,"start":1,"end":3}]"#).contains("stays inside")
+    assert why_not(p, r#"[{"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":3,"thickness":0.5}]"#).contains("thickness")
+    let full = talk()
+    full.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    let with_box = full.edited_by(edits_of(r#"[{"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":3}]"#)?)?
+    assert with_box.marks.len() == 17 && with_box.cover_problem() is .None && with_box.mark_problem() is .None
+    let crowded = talk()
+    crowded.marks = [Mark { kind: .Arrow, x: 0.1, y: 0.1, to_x: 0.2, to_y: 0.2, w: 0.0, h: 0.0, start: 0.0, end: 20.0 } for i in 0..16u64]
+    assert why_not(crowded, r#"[{"op":"add_cover","kind":"Arrow","x":0.1,"y":0.1,"to_x":0.3,"to_y":0.3,"start":1,"end":3}]"#).contains("16 marks")
+}
+
+test "a spotlight's colour is refused for agents, while its strength is its darkness and its thickness is its softness" {
+    let p = talk()
+    assert why_not(p, r##"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"color":"#FFFFFF"}]"##).contains("spotlight")
+    assert why_not(p, r##"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"color":"#FFFFFF"}]"##).contains("color")
+    let q = p.edited_by(edits_of(r#"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"strength":0.7,"thickness":0.02}]"#)?)?
+    assert q.marks.len() == 1 && q.marks[0].kind is .Spotlight && q.marks[0].strength == 0.7 && q.marks[0].thickness == 0.02
+    assert why_not(q, r##"[{"op":"change_cover","index":0,"color":"#000000"}]"##).contains("spotlight")
+    assert why_not(q, r##"[{"op":"change_cover","index":0,"color":"#000000"}]"##).contains("color")
+    let as_box = q.edited_by(edits_of(r##"[{"op":"change_cover","index":0,"kind":"Box","color":"#00FF00"}]"##)?)?
+    assert as_box.marks[0].kind is .Box && as_box.marks[0].color == 0x00ff00
+    assert why_not(as_box, r##"[{"op":"change_cover","index":0,"kind":"Spotlight","color":"#00FF00"}]"##).contains("spotlight")
+}

@@ -196,6 +196,14 @@ pub fn State.remember_colours(mut s: State) {
     }
 }
 
+pub fn State.write_mark_colour(mut s: State, color: u32) -> bool {
+    let .Some(i) = s.picked_mark() else { return false }
+    let m = s.project.marks[i]
+    if m.color == color { return true }
+    m.color = color
+    s.set_cover(i, m)
+}
+
 pub fn State.write_text_colour(mut s: State, field: Field, color: u32) -> bool {
     let .Some(i) = s.picked_text() else { return false }
     if field is .BoxColour {
@@ -219,7 +227,8 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
     if field is .Ink { s.set_ink_colour(color); return }
     if field is .Splash { s.set_splash_colour(color); return }
     if field.of_captions() { return s.set_caption_colour(field, color) }
-    if s.write_text_colour(field, color) { s.text_changed() }
+    if field is .MarkColour { if s.write_mark_colour(color) { s.cover_changed() } }
+    else if s.write_text_colour(field, color) { s.text_changed() }
     s.sync_colour_picker(field, color)
 }
 
@@ -242,6 +251,10 @@ pub fn State.field_value(s: State, field: Field) -> str {
         return hex_words(s.project.look.splash_colour)
     }
     if field.of_captions() { return s.caption_field_value(field) }
+    if field is .MarkColour {
+        if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
+        return if s.picked_mark() is .Some(i) { hex_words(s.project.marks[i].color) } else { hex_words(MARK_COLOUR) }
+    }
     let .Some(i) = s.picked_text() else { return "" }
     if field is .Words { return s.project.texts[i].words.clone() }
     if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
@@ -252,7 +265,7 @@ pub fn State.field_value(s: State, field: Field) -> str {
 fn State.keep_value(mut s: State, move value: str) {
     if s.desk.entry.field.is_crop() { return s.keep_crop_value(move value) }
     if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
-    if s.desk.entry.field is .Ground | .Ink | .Splash {
+    if s.desk.entry.field is .Ground | .Ink | .Splash | .MarkColour {
         let changed = s.desk.hex != value
         s.desk.hex = move value
         s.dirty = true
@@ -277,7 +290,7 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if !(field is .Ground | .Ink | .Splash) && s.picked_text() is .None { return }
+    if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if field is .MarkColour { if s.picked_mark() is .None { return } } else if !(field is .Ground | .Ink | .Splash) && s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()

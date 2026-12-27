@@ -34,6 +34,11 @@ pub struct Uniforms {
     cell_xy: [[f32; 4]; 16] = [[0.0; 4]; 16]
     /// The side of each cover's cells in whole source pixels.
     cell_size: [f32; 16] = [0.0; 16]
+    /// Up to sixteen pointers showing now: each three float4s: (kind, x, y, w) or (kind, x, y, to_x),
+    /// (h or to_y, r, g, b), and (thickness, alpha, grow, strength).
+    pointers: [[f32; 4]; 48] = [[0.0; 4]; 48]
+    /// How many pointers are handed over.
+    pointer_meta: [f32; 4] = [0.0; 4]
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -245,22 +250,35 @@ pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cu
     } else {
         u.trail_meta = [0.0, 0.0, press.to_f32(), disp]
     }
-    let active = marks_at(marks, at, take.duration)
-    let n = std.num.min<u64>(active.len(), MOST_MARKS)
+    let active = marks_showing(marks, at, take.duration)
+    let n: u64 = 0
     let at_cells: u64 = 0
-    for i in 0..n {
-        let m = active[i]
-        u.marks[i * 2] = [mark_kind_code(m.kind), m.x.to_f32(), m.y.to_f32(), m.w.to_f32()]
-        u.marks[i * 2 + 1] = [m.h.to_f32(), m.start.to_f32(), m.end.to_f32(), m.strength.to_f32()]
-        let (wide, high) = (take.w.to_f64(), take.h.to_f64())
+    let (wide, high) = (take.w.to_f64(), take.h.to_f64())
+    for show in active {
+        let m = show.mark
+        if !m.kind.is_cover() || n >= MOST_MARKS { continue }
+        u.marks[n * 2] = [mark_kind_code(m.kind), m.x.to_f32(), m.y.to_f32(), m.w.to_f32()]
+        u.marks[n * 2 + 1] = [m.h.to_f32(), m.start.to_f32(), m.end.to_f32(), m.strength.to_f32()]
         let cell = mark_cell_px(m, wide, high)
         let (cols, rows) = mark_cells(m, wide, high)
-        u.cell_size[i] = cell.to_f32()
-        u.cell_xy[i] = [at_cells.to_f32(), 0.0, cols.to_f32(), rows.to_f32()]
+        u.cell_size[n] = cell.to_f32()
+        u.cell_xy[n] = [at_cells.to_f32(), 0.0, cols.to_f32(), rows.to_f32()]
         at_cells += cols * rows
+        n += 1
+    }
+    let pn: u64 = 0
+    for show in active {
+        let m = show.mark
+        if !m.kind.is_pointer() || pn >= MOST_POINTERS { continue }
+        let (a, c) = if m.kind is .Arrow { (m.to_x, m.to_y) } else { (m.w, m.h) }
+        u.pointers[pn * 3] = [mark_kind_code(m.kind), m.x.to_f32(), m.y.to_f32(), a.to_f32()]
+        u.pointers[pn * 3 + 1] = [c.to_f32(), rgb_r(m.color), rgb_g(m.color), rgb_b(m.color)]
+        u.pointers[pn * 3 + 2] = [m.thickness.to_f32(), show.alpha.to_f32(), show.grow.to_f32(), m.strength.to_f32()]
+        pn += 1
     }
     let rows_used = if at_cells == 0 { 0 } else { (at_cells + CELLS_W - 1) / CELLS_W }
     u.mark_meta = [n.to_f32(), at.to_f32(), rows_used.to_f32(), 0.0]
+    u.pointer_meta = [pn.to_f32(), 0.0, 0.0, 0.0]
     u
 }
 

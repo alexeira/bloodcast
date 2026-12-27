@@ -215,17 +215,17 @@ fn section_title(s: State) -> str {
         .Zoom => "ZOOM"
         .Pointer => "POINTER"
         .Camera => "CAMERA"
-        .Cover => "COVER"
+        .Cover => if s.cover.page is .Marks { "MARK" } else { "COVER" }
         .Text => "TEXT"
     }
 }
 
 /// One item of the rail: its icon over its name, red only in the icon while open. Shared with What's new.
-pub fn rail_piece(mut v: ui.View<Msg>, w: f32, key: str, label: str, icon: Icon, on: bool, move msg: Msg) {
+pub fn rail_piece(mut v: ui.View<Msg>, w: f32, key: str, label: str, icon: Icon, on: bool, move msg: Msg, high: f32 = RAIL_ITEM_H) {
     let hot = v.is_hovered(v.scope_id().child(key))
     let tint = tone(on, hot)
     let st = ink(mut v, COND, 10.0, SOFT)
-    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(RAIL_ITEM_H), gap: 5.0, align: .Center, justify: .Center }) { v =>
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(high), gap: 4.0, align: .Center, justify: .Center }) { v =>
         v.on_click(move msg)
         v.canvas_static("i", ui.Size { w: 20.0, h: 20.0 }) { c => draw_icon(mut c, icon, 0.0, tint) }
         v.text("n", label, st)
@@ -233,8 +233,8 @@ pub fn rail_piece(mut v: ui.View<Msg>, w: f32, key: str, label: str, icon: Icon,
 }
 
 /// One item of the editor's rail, which chooses its section.
-fn rail_item(mut v: ui.View<Msg>, w: f32, key: str, label: str, icon: Icon, on: bool, move section: Section) {
-    rail_piece(mut v, w, key, label, icon, on, .Section(section))
+fn rail_item(mut v: ui.View<Msg>, w: f32, key: str, label: str, icon: Icon, on: bool, move section: Section, high: f32 = RAIL_ITEM_H) {
+    rail_piece(mut v, w, key, label, icon, on, .Section(section), high)
 }
 
 /// The rail from top to foot: Camera only when the recording has one.
@@ -248,7 +248,11 @@ pub fn State.rail_sections(s: State) -> Vec<Section> {
 
 fn draw_rail(s: State, mut v: ui.View<Msg>, w: f32) {
     let current: Section = if s.section is .Camera && !s.has_camera() { .Backdrop } else { s.section }
-    for section in s.rail_sections() {
+    let sections = s.rail_sections()
+    let count = sections.len() + 1
+    let room = s.win.h - TOP - s.run_h() - (VEIN_H + s.lane_h()) - RUN_END - 20.0 - 2.0 * (count - 1).to_f32()
+    let high = std.f32.clamp(room / count.to_f32(), 38.0, RAIL_ITEM_H)
+    for section in sections {
         let (key, label, icon) = match section {
             .Backdrop => ("backdrop", "BACKDROP", Icon.Backdrop)
             .Zoom => ("zoom", "ZOOM", Icon.Zoom)
@@ -257,7 +261,12 @@ fn draw_rail(s: State, mut v: ui.View<Msg>, w: f32) {
             .Cover => ("cover", "COVER", Icon.Cover)
             .Text => ("text", "TEXT", Icon.Text)
         }
-        rail_item(mut v, w, key, label, icon, current == section, section)
+        if section is .Cover {
+            rail_item(mut v, w, key, label, icon, current == .Cover && s.cover.page is .Covers, section, high)
+            rail_piece(mut v, w, "mark", "MARK", Icon.Mark, current == .Cover && s.cover.page is .Marks, .CoverPage(.Marks), high)
+        } else {
+            rail_item(mut v, w, key, label, icon, current == section, section, high)
+        }
     }
 }
 
@@ -731,7 +740,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                             v.on_input { move e =>
                                 let (x, y) = ((e.x / w).to_f64(), (e.y / h).to_f64())
                                 match e.kind {
-                                    .Down { clicks, .. } => if clicks >= 2 { .Send(.PictureTwice { x, y }) } else { .Send(.Picture { touch: .Down, x, y }) }
+                                    .Down { clicks, .. } => if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { .Pass } else if clicks >= 2 { .Send(.PictureTwice { x, y }) } else { .Send(.Picture { touch: .Down, x, y }) }
                                     .Move => .Send(.Picture { touch: .Move, x, y })
                                     .Up { .. } => .Send(.Picture { touch: .Up, x, y })
                                     .Leave | .Cancel => .Send(.Picture { touch: .Leave, x, y })
@@ -774,7 +783,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                         .Zoom => draw_zoom_panel(s, mut v, inner)
                         .Pointer => draw_pointer_panel(s, mut v, inner)
                         .Camera => if s.has_camera() { draw_webcam_panel(s, mut v, inner) } else { draw_backdrop_panel(s, mut v, inner) }
-                        .Cover => draw_cover_panel(s, mut v, inner)
+                        .Cover => if s.cover.page is .Marks { draw_mark_panel(s, mut v, inner) } else { draw_cover_panel(s, mut v, inner) }
                         .Text => draw_text_section(s, mut v, inner)
                     }
                 }
