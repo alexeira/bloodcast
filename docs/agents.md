@@ -78,8 +78,13 @@ has to allow it: on a Mac the permission is that of the app that runs Bloodcast,
 
 ## Recipes
 
-**Take out the silences.** `write_captions`, wait for its job, and read `pauses` in `get_transcript`. Cut each one leaving a
-breath of about 0.2 s at both ends, all in one `edit_recording`. Pauses may hold clicks: `get_recording` tells when.
+**Take out the silences.** `{"op": "remove_silences", "min": 0.8, "air": 0.15}` cuts every pause where
+every sound track that is on is quiet, lasting `min` seconds or more, leaving `air` seconds on each side. The
+microphone is quiet by the captions' words when there are any, else by its peaks; the computer's sound always by its
+peaks. The threshold comes from each track's own noise floor and speech level, so quiet or loud recordings work alike.
+Tracks that are off do not count. It refuses when there is no voice, when the sound is too even to tell pauses
+apart, when the computer's sound holds every pause back, or when there are more pauses than the timeline can show.
+`get_transcript` still lists the pauses between words, as one `cut` each:
 
 ```json
 {"recording": "demo", "revision": "…", "edits": [{"op": "cut", "start": 4.4, "end": 6.9}, {"op": "cut", "start": 12.1, "end": 13.0}]}
@@ -165,6 +170,7 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
 - add_cover {kind? Blur|Pixels|Solid|Arrow|Box|Spotlight, x, y, start, end, width?, height?, strength? 0-1, to_x?, to_y?, color? "#RRGGBB", thickness? 0.002-0.03}: hides part of the picture, or points at it, for a stretch of the recording. Blur, Pixels and Solid use x, y, width and height (0-1 of the whole recording); Arrow runs from x, y to to_x, to_y (0-1, any direction); Box and Spotlight use x, y, width and height. color is brand red unless said and is refused for Spotlight; for Arrow and Box thickness is the line width as a share of the canvas short side; for Spotlight thickness is the softness of its edge and strength is how dark it gets (0.5 unless said). change_cover {index, kind?, x?, y?, width?, height?, start?, end?, strength?, to_x?, to_y?, color?, thickness?}, remove_cover {index}. At most 16 covers and 16 arrows, boxes and spotlights show at once, each counted apart
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
+- remove_silences {min? 0.2-3, air? 0-0.5}: cuts every pause where every sound track that is on is quiet (the microphone by the captions' words when there are any, else by its peaks; the computer's sound always by its peaks) that lasts min seconds or more, leaving air seconds on each side
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `edits` (array, needed)

@@ -1,0 +1,467 @@
+/// Pauses in the sound of a recording: their peaks, the silences they leave, and the cuts that take them out.
+/// Pure: the system decodes the files, and everything here works on the numbers it gives.
+namespace bloodcast
+
+/// Peaks a second: one every 20 ms, which is short enough to see a pause and long enough to stay small.
+pub const PEAKS_A_SECOND: f64 = 50.0
+/// Samples of the mix in each peak.
+pub const PEAK_SAMPLES: u64 = 960
+/// The peak a stretch must stay under to count for the reference level of quiet samples in tests and readings.
+pub const QUIET_LEVEL: f32 = 0.02
+/// Under this peak a stretch is inaudible, about -50 dBFS. A sound track is silent only under it, and the computer's sound is judged by it.
+pub const INAUDIBLE_LEVEL: f32 = 0.0031622777
+/// A sound shorter than this inside a pause is a click, and does not end it.
+const SHORT_NOISE: f64 = 0.06
+/// How far the speech level must stand above the noise floor before its two can be told apart.
+const SEPARATION: f64 = 6.0
+pub const SILENCE_PAUSE: f64 = 0.8
+pub const SILENCE_AIR: f64 = 0.15
+pub const LEAST_PAUSE: f64 = 0.2
+pub const MOST_PAUSE: f64 = 3.0
+pub const LEAST_AIR: f64 = 0.0
+pub const MOST_AIR: f64 = 0.5
+pub const NO_SOUND_TRACK: str = "no sound is on for this recording"
+pub const NO_PEAKS_YET: str = "the sound of this recording is still being read"
+pub const SOUND_UNREAD: str = "the sound of this recording could not be read"
+pub const NO_VOICE_FOUND: str = "there is no voice in this recording"
+pub const NO_CONTRAST: str = "the sound is too even to tell pauses apart"
+pub const COMPUTER_BLOCKS: str = "the computer's sound is loud through every pause"
+pub const COMPUTER_HOLDS: str = "the computer's sound holds some pauses back"
+pub const MIC_UNCLEAR: str = "the microphone is too even to tell pauses apart"
+pub const SYS_UNCLEAR: str = "the computer's sound is too even to tell pauses apart"
+pub const NO_PAUSES: str = "there are no pauses long enough to remove"
+const ALREADY_CUT: str = "there are no pauses left to remove"
+
+/// The loudest sample of each stretch of a sound file, `levels[0]` from its start.
+@derive(Eq, Show, std.Json)
+pub struct Peaks {
+    pub rate: f64 = PEAKS_A_SECOND
+    pub levels: Vec<f32> = []
+}
+
+/// Peaks of the file `file`, which starts `offset` seconds into the recording.
+@derive(Eq, Show)
+pub struct TrackPeaks {
+    pub file: str
+    pub offset: f64 = 0.0
+    pub peaks: Peaks = Peaks {}
+}
+
+/// Records `level` as the peak of `bucket`, growing `levels` as far as it needs.
+@inline
+pub fn peak_note(mut levels: Vec<f32>, bucket: u64, level: f32) {
+    while levels.len() <= bucket { levels.push(0.0) }
+    if level > levels[bucket] { levels[bucket] = level }
+}
+
+/// The two levels sound is told apart by: below `enter` a pause can start, above `leave` it ends.
+struct SoundLevels { pub enter: f32 = 1.0, pub leave: f32 = 1.0, pub ok: bool = false, pub why: str = "" }
+
+fn percentile(sorted: Vec<f32>, at: u64) -> f32 {
+    if sorted.is_empty() { return 0.0 }
+    sorted[std.num.min<u64>(at, sorted.len() - 1)]
+}
+
+/// Estimates the noise floor and the speech level from the peaks themselves, so a quiet or a loud recording
+/// is cut the same and soft endings between the two stay heard.
+/// The loudest stretch that lasts at least `SHORT_NOISE`, so one click does not look like a voice.
+fn audible_max(levels: Vec<f32>, rate: f64) -> f32 {
+    let short = std.num.max<u64>((SHORT_NOISE * rate).to_u64(), 2)
+    let best: f32 = 0.0
+    let i: u64 = 0
+    let n = levels.len()
+    while i < n {
+        if levels[i] < INAUDIBLE_LEVEL { i += 1; continue }
+        let start = i
+        let peak: f32 = 0.0
+        while i < n && levels[i] >= INAUDIBLE_LEVEL { peak = std.num.max<f32>(peak, levels[i]); i += 1 }
+        if i - start >= short { best = std.num.max<f32>(best, peak) }
+    }
+    best
+}
+
+fn sound_levels(levels: Vec<f32>, rate: f64) -> SoundLevels {
+    if levels.is_empty() { return SoundLevels { ok: false, why: NO_VOICE_FOUND.clone() } }
+    let hi = audible_max(levels, rate)
+    if !(hi > 0.0) || hi != hi { return SoundLevels { ok: false, why: NO_VOICE_FOUND.clone() } }
+    let sorted = levels.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    let lo = percentile(sorted, n / 10)
+    if hi.to_f64() < lo.to_f64() * SEPARATION { return SoundLevels { ok: false, why: NO_CONTRAST.clone() } }
+    // Measured up from the noise and not down from the loudest: a knock on the microphone would make a voice quiet.
+    let leave = std.num.max<f32>(lo * 4.0, std.num.min<f32>(INAUDIBLE_LEVEL, hi * 0.12))
+    SoundLevels { enter: leave * 0.6, leave, ok: true }
+}
+
+/// Raw quiet stretches of a peaks file, before the shortest pause and the air around it.
+struct QuietSet { pub spans: Vec<Cut> = [], pub why: str = "" }
+
+fn merge_quiet(spans: Vec<Cut>) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for s in spans {
+        if s.end <= s.start { continue }
+        let last = out.len()
+        if last > 0 && s.start - out[last - 1].end < SHORT_NOISE { out[last - 1].end = s.end } else { out.push(s) }
+    }
+    out
+}
+
+fn quiet_spans_from_peaks(peaks: Peaks, offset: f64, duration: f64) -> QuietSet {
+    let out = QuietSet {}
+    if !(duration > 0.0) || duration != duration { return out }
+    let rate = if peaks.rate > 0.0 && peaks.rate == peaks.rate { peaks.rate } else { PEAKS_A_SECOND }
+    let bounds = sound_levels(peaks.levels, rate)
+    if !bounds.ok { out.why = bounds.why.clone(); return out }
+    let shift = if offset == offset { offset } else { 0.0 }
+    let frames = std.f64.ceil(duration * rate).to_u64()
+    if frames < 2 { return out }
+    let n = peaks.levels.len()
+    let spans: Vec<Cut> = []
+    let quiet = false
+    let start: u64 = 0
+    for i in 0..frames {
+        let file_t = (i.to_f64() + 0.5) / rate - shift
+        let level: f32 = if file_t < 0.0 { 0.0 } else {
+            let idx = (file_t * rate).to_u64()
+            if idx < n { peaks.levels[idx] } else { 0.0 }
+        }
+        if i == 0 {
+            quiet = level < bounds.enter
+            start = 0
+        } else if quiet {
+            if level > bounds.leave {
+                if i > start { spans.push(Cut { start: start.to_f64() / rate, end: std.num.min<f64>(i.to_f64() / rate, duration) }) }
+                quiet = false
+            }
+        } else if level < bounds.enter {
+            quiet = true
+            start = i
+        }
+    }
+    if quiet {
+        let a = start.to_f64() / rate
+        if duration > a { spans.push(Cut { start: a, end: duration }) }
+    }
+    out.spans = merge_quiet(spans)
+    out
+}
+
+/// Raw quiet stretches of the computer's sound, judged by an absolute inaudible level. Anything audible is content.
+fn quiet_spans_from_system(peaks: Peaks, offset: f64, duration: f64) -> QuietSet {
+    let out = QuietSet {}
+    if !(duration > 0.0) || duration != duration { return out }
+    let rate = if peaks.rate > 0.0 && peaks.rate == peaks.rate { peaks.rate } else { PEAKS_A_SECOND }
+    let shift = if offset == offset { offset } else { 0.0 }
+    let frames = std.f64.ceil(duration * rate).to_u64()
+    if frames == 0 { return out }
+    let n = peaks.levels.len()
+    let spans: Vec<Cut> = []
+    let quiet = true
+    let start: u64 = 0
+    for i in 0..frames {
+        let file_t = (i.to_f64() + 0.5) / rate - shift
+        let level: f32 = if file_t < 0.0 { 0.0 } else {
+            let idx = (file_t * rate).to_u64()
+            if idx < n { peaks.levels[idx] } else { 0.0 }
+        }
+        if quiet {
+            if level > INAUDIBLE_LEVEL {
+                if i > start { spans.push(Cut { start: start.to_f64() / rate, end: std.num.min<f64>(i.to_f64() / rate, duration) }) }
+                quiet = false
+            }
+        } else if level <= INAUDIBLE_LEVEL {
+            quiet = true
+            start = i
+        }
+    }
+    if quiet {
+        let a = start.to_f64() / rate
+        if duration > a { spans.push(Cut { start: a, end: duration }) }
+    }
+    out.spans = spans
+    out
+}
+
+fn quiet_spans_from_words(words: Vec<Word>, duration: f64) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    if !(duration > 0.0) || duration != duration { return out }
+    let quiet_from = 0.0
+    for w in words {
+        let start = clamp(w.start, 0.0, duration)
+        let end = clamp(w.end, 0.0, duration)
+        if start > quiet_from + 0.000001 { out.push(Cut { start: quiet_from, end: start }) }
+        if end > quiet_from { quiet_from = end }
+    }
+    if duration > quiet_from + 0.000001 { out.push(Cut { start: quiet_from, end: duration }) }
+    out
+}
+
+fn intersect_quiet(a: Vec<Cut>, b: Vec<Cut>) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let start = std.num.max<f64>(a[i].start, b[j].start)
+        let end = std.num.min<f64>(a[i].end, b[j].end)
+        if end > start { out.push(Cut { start, end }) }
+        if a[i].end < b[j].end { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+pub struct CandidateCuts { pub marks: Vec<Cut> = [], pub cuts: Vec<Cut> = [] }
+
+fn candidates(spans: Vec<Cut>, pause: f64, air: f64, from: f64, to: f64) -> CandidateCuts {
+    let out = CandidateCuts {}
+    let min = std.num.max<f64>(if pause == pause { pause } else { SILENCE_PAUSE }, 0.0)
+    let pad = std.num.max<f64>(if air == air { air } else { 0.0 }, 0.0)
+    for q in spans {
+        if q.end - q.start < min { continue }
+        let mark_start = clamp(q.start, from, to)
+        let mark_end = clamp(q.end, from, to)
+        let a = clamp(q.start + pad, from, to)
+        let b = clamp(q.end - pad, from, to)
+        if b - a > 0.001 {
+            if mark_end > mark_start { out.marks.push(Cut { start: mark_start, end: mark_end }) }
+            out.cuts.push(Cut { start: a, end: b })
+        }
+    }
+    out
+}
+
+/// The pauses between `words` that last `pause` or more, each cut short by `air` on both sides.
+pub fn silences_from_words(words: Vec<Word>, duration: f64, pause: f64, air: f64) -> Vec<Cut> {
+    candidates(quiet_spans_from_words(words, duration), pause, air, 0.0, duration).cuts
+}
+
+/// The quiet stretches of `peaks`, which starts `offset` seconds into a recording `duration` long, that last
+/// `pause` or more, each cut short by `air` on both sides.
+pub fn silences_from_peaks(peaks: Peaks, offset: f64, duration: f64, pause: f64, air: f64) -> Vec<Cut> {
+    let quiet = quiet_spans_from_peaks(peaks, offset, duration)
+    if !quiet.why.is_empty() { return [] }
+    if quiet.spans.len() == 1 && quiet.spans[0].start <= 0.0001 && quiet.spans[0].end >= duration - 0.0001 { return [] }
+    candidates(quiet.spans, pause, air, 0.0, duration).cuts
+}
+
+/// The loudest peak of `peaks` between `from` and `to` seconds of the recording, for a track that starts at
+/// `offset`. 0 when the track has nothing there.
+pub fn peak_between(peaks: Peaks, offset: f64, from: f64, to: f64) -> f32 {
+    let n = peaks.levels.len()
+    if n == 0 { return 0.0 }
+    let shift = if offset == offset { offset } else { 0.0 }
+    let rate = if peaks.rate > 0.0 && peaks.rate == peaks.rate { peaks.rate } else { PEAKS_A_SECOND }
+    let a = from - shift
+    let b = to - shift
+    let lo = std.num.min<f64>(a, b)
+    let hi = std.num.max<f64>(a, b)
+    if hi <= 0.0 { return 0.0 }
+    let first = if lo <= 0.0 { 0 } else { (lo * rate).to_u64() }
+    if first >= n { return 0.0 }
+    let end_at = std.f64.ceil(hi * rate).to_u64()
+    let last = std.num.min<u64>(n, if end_at > first { end_at } else { first + 1 })
+    let peak: f32 = 0.0
+    for i in first..last { peak = std.num.max<f32>(peak, peaks.levels[i]) }
+    peak
+}
+
+/// The loudest peak between `x0` and `x1` seconds of the folded timeline, where `cuts` and `paces` bend the
+/// recording `long`. This is the mapping the artery draws by.
+pub fn wave_between(peaks: Peaks, offset: f64, cuts: Vec<Cut>, long: f64, x0: f64, x1: f64, paces: Vec<Pace> = []) -> f32 {
+    let t0 = folded_recorded(cuts, long, x0, paces)
+    let t1 = folded_recorded(cuts, long, x1, paces)
+    peak_between(peaks, offset, std.num.min<f64>(t0, t1), std.num.max<f64>(t0, t1))
+}
+
+/// The sound tracks of `p` that are not the camera.
+pub fn project_sound_tracks(p: Project) -> Vec<Track> {
+    [t.clone() for t in p.tracks if !(t.kind is .Camera)]
+}
+
+/// The sound track silences are found in: the microphone when it is on, else the computer's sound.
+pub fn silence_track(p: Project) -> Option<Track> {
+    for kind in [TrackKind.Microphone, TrackKind.SystemAudio] {
+        for t in p.tracks {
+            if t.kind == kind && t.enabled { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
+
+/// The words of the captions, when there are any.
+pub fn caption_words(p: Project) -> Option<Vec<Word>> {
+    let .Some(c) = p.captions else { return .None }
+    let out: Vec<Word> = []
+    for phrase in c.phrases { for w in phrase.words { out.push(w.clone()) } }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub struct SilencePlan {
+    /// The pauses found, clipped to what is kept, to mark on the timeline.
+    pub marks: Vec<Cut>
+    /// The cuts the recording has afterwards.
+    pub cuts: Vec<Cut>
+    pub count: u64
+    /// Recording seconds that the new cuts take out.
+    pub seconds: f64
+    /// Why there is nothing to remove, when there is nothing.
+    pub why: str = ""
+    /// What holds some pauses back, when some can still be cut.
+    pub note: str = ""
+}
+
+pub fn empty_silence_plan() -> SilencePlan {
+    SilencePlan { marks: [], cuts: [], count: 0, seconds: 0.0 }
+}
+
+fn refused_plan(existing: Vec<Cut>, why: str) -> SilencePlan {
+    SilencePlan { marks: [], cuts: existing.clone(), count: 0, seconds: 0.0, why: why.clone(), note: "" }
+}
+
+fn overlap_len(a: Cut, b: Cut) -> f64 {
+    let lo = std.num.max<f64>(a.start, b.start)
+    let hi = std.num.min<f64>(a.end, b.end)
+    if hi > lo { hi - lo } else { 0.0 }
+}
+
+fn covered_len(c: Cut, cuts: Vec<Cut>) -> f64 {
+    let out = 0.0
+    for x in cuts { out += overlap_len(c, x) }
+    out
+}
+
+fn cuts_length(cuts: Vec<Cut>) -> f64 {
+    let out = 0.0
+    for c in cuts { out += std.num.max<f64>(c.end - c.start, 0.0) }
+    out
+}
+
+fn peaks_named(peaks: Vec<TrackPeaks>, file: str) -> Option<u64> {
+    peaks.find_index { k => k.file == file }
+}
+
+fn is_unread(unread: Vec<str>, file: str) -> bool {
+    (unread.find_index { f => f == file }) is .Some(_)
+}
+
+fn whole_quiet(spans: Vec<Cut>, duration: f64) -> bool {
+    spans.len() == 1 && spans[0].start <= 0.0001 && spans[0].end >= duration - 0.0001
+}
+
+/// What removing the silences of `p` would do, with `pause` seconds at least and `air` seconds left on each side.
+/// `peaks` are the sound files read before; `unread` those that could not be read. A pause needs every track that
+/// is on to be quiet: the microphone by the captions' words when there are any, else by its peaks, and the
+/// computer's sound always by its peaks.
+/// What removing the silences of `p` would do, with `pause` seconds at least and `air` seconds left on each side.
+/// `peaks` are the sound files read before; `unread` those that could not be read. A pause needs every track that
+/// is on to be quiet: the microphone by the captions' words when there are any, else by its peaks, and the
+/// computer's sound always by its peaks. A track that cannot be judged refuses the whole plan.
+pub fn silence_plan(p: Project, peaks: Vec<TrackPeaks>, pause: f64, air: f64, unread: Vec<str> = []) -> SilencePlan {
+    let min = clamp(if pause == pause { pause } else { SILENCE_PAUSE }, LEAST_PAUSE, MOST_PAUSE)
+    let pad = clamp(if air == air { air } else { SILENCE_AIR }, LEAST_AIR, MOST_AIR)
+    let long = p.take.duration
+    let existing = tidy_cuts(p.cuts)
+    let mic_i = p.tracks.find_index { t => t.kind == .Microphone && t.enabled }
+    let sys_i = p.tracks.find_index { t => t.kind == .SystemAudio && t.enabled }
+    if mic_i is .None && sys_i is .None { return refused_plan(existing, NO_SOUND_TRACK.clone()) }
+
+    let words = caption_words(p)
+    let mic_on = mic_i is .Some(_)
+    let sys_on = sys_i is .Some(_)
+    let mic_spans: Vec<Cut> = []
+    let mic_quiet_all = false
+    let mic_silent = false
+    if mic_i is .Some(i) {
+        let track = p.tracks[i]
+        if words is .Some(ws) {
+            mic_spans = quiet_spans_from_words(ws, long)
+        } else {
+            if is_unread(unread, track.file) { return refused_plan(existing, SOUND_UNREAD.clone()) }
+            let .Some(k) = peaks_named(peaks, track.file) else { return refused_plan(existing, NO_PEAKS_YET.clone()) }
+            let q = quiet_spans_from_peaks(peaks[k].peaks, peaks[k].offset, long)
+            if q.why == NO_VOICE_FOUND {
+                mic_silent = true
+                mic_quiet_all = true
+            } else if !q.why.is_empty() {
+                return refused_plan(existing, if q.why == NO_CONTRAST { MIC_UNCLEAR.clone() } else { q.why.clone() })
+            } else if whole_quiet(q.spans, long) {
+                mic_silent = true
+                mic_quiet_all = true
+            } else {
+                mic_spans = q.spans
+            }
+        }
+    }
+    let sys_spans: Vec<Cut> = []
+    let sys_quiet_all = false
+    let sys_silent = false
+    if sys_i is .Some(i) {
+        let track = p.tracks[i]
+        if is_unread(unread, track.file) { return refused_plan(existing, SOUND_UNREAD.clone()) }
+        let .Some(k) = peaks_named(peaks, track.file) else { return refused_plan(existing, NO_PEAKS_YET.clone()) }
+        let q = quiet_spans_from_system(peaks[k].peaks, peaks[k].offset, long)
+        if whole_quiet(q.spans, long) {
+            sys_silent = true
+            sys_quiet_all = true
+        } else {
+            sys_spans = q.spans
+        }
+    }
+
+    let mic_alone = if mic_on && !mic_silent { candidates(mic_spans, min, pad, p.from, p.to) } else { CandidateCuts {} }
+    let mic_alone_free: Vec<Cut> = [c for c in mic_alone.cuts if covered_len(c, existing) < c.end - c.start - 0.001]
+
+    // A track quiet from end to end adds no pause of its own when another track has content, and is no voice
+    // when every track is like that.
+    let all_silent = (!mic_on || mic_silent) && (!sys_on || sys_silent)
+    if all_silent { return refused_plan(existing, NO_VOICE_FOUND.clone()) }
+
+    let combined: Vec<Cut> = []
+    let have_one = false
+    if mic_on && !mic_quiet_all {
+        combined = mic_spans.clone()
+        have_one = true
+    }
+    if sys_on && !sys_quiet_all {
+        if have_one { combined = intersect_quiet(combined, sys_spans) } else { combined = sys_spans.clone(); have_one = true }
+    }
+    if !have_one { return refused_plan(existing, NO_VOICE_FOUND.clone()) }
+    if whole_quiet(combined, long) { return refused_plan(existing, NO_VOICE_FOUND.clone()) }
+
+    let found = candidates(combined, min, pad, p.from, p.to)
+    let fresh = found.cuts
+    let adding: Vec<Cut> = [c for c in fresh if covered_len(c, existing) < c.end - c.start - 0.001]
+    if adding.is_empty() {
+        if !found.marks.is_empty() { return refused_plan(existing, ALREADY_CUT.clone()) }
+        if sys_on && mic_alone_free.len() > 0 { return refused_plan(existing, COMPUTER_BLOCKS.clone()) }
+        return refused_plan(existing, NO_PAUSES.clone())
+    }
+    let final_cuts = existing.clone()
+    for c in adding.clone() { final_cuts = add_cut(p.from, p.to, final_cuts, c.clone(), p.paces) }
+    let before = cuts_in_force(p.from, p.to, existing)
+    let seconds = std.num.max<f64>(cuts_length(final_cuts) - cuts_length(before), 0.0)
+    if seconds <= 0.001 { return refused_plan(existing, NO_PAUSES.clone()) }
+    if final_cuts.len() > MAX_CUTS {
+        let many = "${final_cuts.len()} pauses are more than the timeline can show ($MAX_CUTS cuts at most)"
+        return refused_plan(existing, many)
+    }
+    let note = ""
+    if mic_on && sys_on && mic_alone_free.len() > adding.len() { note = COMPUTER_HOLDS.clone() }
+    SilencePlan { marks: found.marks, cuts: final_cuts, count: adding.len(), seconds, why: "", note }
+}
+
+/// The pause length a share of its dial gives, in steps of 0.05 s.
+pub fn pause_from_share(share: f64) -> f64 {
+    let x = clamp(share, 0.0, 1.0) * (MOST_PAUSE - LEAST_PAUSE) + LEAST_PAUSE
+    std.f64.round(x / 0.05) * 0.05
+}
+
+pub fn pause_share(pause: f64) -> f64 { clamp((clamp(pause, LEAST_PAUSE, MOST_PAUSE) - LEAST_PAUSE) / (MOST_PAUSE - LEAST_PAUSE), 0.0, 1.0) }
+
+/// The air a share of its dial gives, in steps of 0.01 s.
+pub fn air_from_share(share: f64) -> f64 {
+    let x = clamp(share, 0.0, 1.0) * (MOST_AIR - LEAST_AIR) + LEAST_AIR
+    std.f64.round(x / 0.01) * 0.01
+}
+
+pub fn air_share(air: f64) -> f64 { clamp((clamp(air, LEAST_AIR, MOST_AIR) - LEAST_AIR) / (MOST_AIR - LEAST_AIR), 0.0, 1.0) }

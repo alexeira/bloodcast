@@ -1,0 +1,162 @@
+/// The AUDIO panel: each sound track heard or not and how loudly, and taking out the pauses.
+namespace bloodcast
+
+fn gain_words(gain: f64) -> str { "${std.f64.round(gain * 100.0).to_u64()}%" }
+
+fn brief_seconds(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    if n % 10 == 0 { "${n / 100}.${n / 10 % 10}" } else { "${n / 100}.${n / 10 % 10}${n % 10}" }
+}
+
+fn track_name(kind: TrackKind) -> str {
+    match kind { .SystemAudio => "computer", .Microphone => "microphone", .Camera => "camera" }
+}
+
+/// The sound tracks the recording has, without the camera.
+fn State.sound_tracks(s: State) -> Vec<Track> {
+    [t.clone() for t in s.project.tracks if !(t.kind is .Camera)]
+}
+
+fn State.track_index(s: State, kind: TrackKind) -> Option<u64> {
+    s.project.tracks.find_index { t => t.kind == kind }
+}
+
+/// Marks the silence plan and waveform as needing to be worked out again.
+pub fn State.audio_changed(mut s: State) {
+    s.audio_dirty = true
+    s.wave_dirty = true
+}
+
+/// Reads the peaks of the sound tracks, away from the interface thread. Says whether anything arrived or failed.
+pub fn State.turn_waves(mut s: State) -> bool needs { Native } {
+    if s.screen != .Edit || s.dir.is_empty() { return false }
+    let (arrived, failed) = s.waves.turn(s.dir, s.project.tracks.clone())
+    let changed = !arrived.is_empty() || !failed.is_empty()
+    while !arrived.is_empty() {
+        let p = arrived.pop() catch { std.NotFound { .. } => break }
+        if (s.peaks.find_index { k => k.file == p.file }) is .None { s.peaks.push(move p) }
+    }
+    let left = failed.clone()
+    while !left.is_empty() {
+        let f = left.pop() catch { std.NotFound { .. } => break }
+        if (s.peaks_failed.find_index { k => k == f }) is .None { s.peaks_failed.push(f) }
+    }
+    if changed { s.audio_changed() }
+    changed
+}
+
+/// Hears the sound tracks as the project has them now, if that changed.
+pub fn State.turn_sound(mut s: State) needs { Native } {
+    if s.screen != .Edit { return }
+    let key = std.text.join(["${t.kind}:${t.enabled}:${t.gain}" for t in s.project.tracks if !(t.kind is .Camera)], ",")
+    if key == s.sound_seen { return }
+    s.sound_seen = key
+    let tracks = s.project.tracks.clone()
+    s.player.sounds(tracks)
+}
+
+pub fn State.set_audio_on(mut s: State, kind: TrackKind, on: bool) needs { Native } {
+    let .Some(i) = s.track_index(kind) else { return }
+    s.project.tracks[i].enabled = on
+    s.audio_changed()
+    s.turn_sound()
+    s.player.flush_sounds()
+    s.dirty = true
+}
+
+pub fn State.set_audio_gain(mut s: State, kind: TrackKind, share: f64) needs { Native } {
+    let .Some(i) = s.track_index(kind) else { return }
+    let gain = std.f64.round(clamp(share, 0.0, 1.0) * LOUDEST_GAIN * 100.0) / 100.0
+    s.project.tracks[i].gain = gain
+    s.turn_sound()
+    s.stale = true
+    s.touched = s.time
+    s.dirty = true
+}
+
+pub fn State.set_audio_full(mut s: State, kind: TrackKind) needs { Native } {
+    let .Some(i) = s.track_index(kind) else { return }
+    s.project.tracks[i].gain = 1.0
+    s.turn_sound()
+    s.player.flush_sounds()
+    s.dirty = true
+}
+
+/// Recomputes the silence plan only when something it depends on changed.
+pub fn State.turn_silences(mut s: State) {
+    if !s.audio_dirty { return }
+    s.audio_dirty = false
+    s.silence_plan = silence_plan(s.project, s.peaks, s.pause_min, s.pause_air, s.peaks_failed)
+}
+
+/// Gives the silence plan as it is now.
+pub fn State.silence_plan_now(s: State) -> SilencePlan {
+    silence_plan(s.project, s.peaks, s.pause_min, s.pause_air, s.peaks_failed)
+}
+
+
+/// Cuts every pause the plan finds, as one change.
+pub fn State.remove_silences(mut s: State) needs { Native, std.sys.Fs } {
+    if !(s.job is .None) { return }
+    s.forgive()
+    let plan = s.silence_plan_now()
+    if plan.count == 0 {
+        s.notice = plan.why
+        s.silence_marks = []
+        s.dirty = true
+        return
+    }
+    s.project.cuts = plan.cuts.clone()
+    s.cuts_shown = false
+    s.piece = .None
+    s.over = .None
+    s.silence_marks = []
+    s.notice = ""
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+    s.save()
+    s.audio_changed()
+}
+
+fn draw_audio_track(t: Track, i: u64, s: State, mut v: ui.View<Msg>, w: f32) {
+    v.col_at("track", i, ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+        v.row("name", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+            say_in(mut v, "n", track_name(t.kind), 13.0, if t.enabled { SOFT } else { DIM })
+            v.space()
+            tab(mut v, "on", "ON", t.enabled, .AudioOn { kind: t.kind, on: true }, 0.0, 12.0)
+            v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
+            tab(mut v, "off", "OFF", !t.enabled, .AudioOn { kind: t.kind, on: false }, 0.0, 12.0)
+        }
+        dial(mut v, "gain", "volume", gain_words(t.gain), w, clamp(t.gain / LOUDEST_GAIN, 0.0, 1.0).to_f32(), .LetGo) { x =>
+            .AudioGain { kind: t.kind, share: x }
+        }
+        if std.f64.abs(t.gain - 1.0) > 0.001 {
+            v.row("full", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                v.space()
+                link(mut v, "hundred", "back to 100%", 12.0, RED, .AudioFull(t.kind))
+            }
+        }
+    }
+}
+
+/// The AUDIO panel's body.
+pub fn draw_audio_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.scroll("audio", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 10.0 }) { v =>
+            let tracks = s.sound_tracks()
+            for i in 0..tracks.len() { draw_audio_track(tracks[i], i, s, mut v, w) }
+            if tracks.is_empty() { prose(mut v, "none", NO_SOUND_TRACK, 12.0, DIM, w) }
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            say_in(mut v, "silences", "remove silences", 13.0, SOFT)
+            let plan = s.silence_plan
+            let words: str = if plan.count > 0 { "${plan.count} ${if plan.count == 1 { "pause" } else { "pauses" }}, ${tenth(plan.seconds)} s" } else if plan.why.len() > 0 { plan.why } else { NO_PAUSES }
+            prose(mut v, "found", words, 12.0, if plan.count > 0 { WHITE } else if plan.why == SOUND_UNREAD { ERROR } else { DIM }, w)
+            if plan.count > 0 && plan.note.len() > 0 { prose(mut v, "note", plan.note, 11.0, AMBER, w) }
+            dial(mut v, "pause", "shortest pause", "${brief_seconds(s.pause_min)} s", w, pause_share(s.pause_min).to_f32(), .LetGo) { x => .PauseMin(x) }
+            dial(mut v, "air", "air each side", "${brief_seconds(s.pause_air)} s", w, air_share(s.pause_air).to_f32(), .LetGo) { x => .PauseAir(x) }
+            stamp_button(mut v, "remove", "REMOVE PAUSES", 13.0, plan.count > 0, .RemoveSilences)
+        }
+    }
+}
