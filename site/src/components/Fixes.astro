@@ -1,0 +1,195 @@
+---
+import { LONG, SILENCE, WAIT } from "../data/raw.ts";
+import { langOf, wordsOf } from "../words/index.ts";
+import { liveWords } from "../words/live.ts";
+const lang = langOf(Astro.currentLocale);
+const t = wordsOf(lang).edit;
+const place = ([from, to]: readonly [number, number]) => `left:${(from / LONG) * 100}%;width:${((to - from) / LONG) * 100}%`;
+---
+
+<section id="edit" class="section wrap" aria-labelledby="edit-title">
+  <div class="intro" data-reveal-group>
+    <h2 id="edit-title" class="poster title-m" data-reveal>{t.title}</h2>
+    <p class="lead soft" data-reveal>{t.lead}</p>
+  </div>
+  <div class="desk" data-fixes>
+    <div class="video">
+      <div class="frame" role="img" aria-label={t.video}>
+        <canvas data-wall aria-hidden="true"></canvas>
+        <div class="paper" aria-hidden="true">
+          <i style="width:44%"></i><i style="width:88%"></i><i style="width:76%"></i><i style="width:82%"></i>
+          <div class="save" data-save={t.save} data-saving={t.saving} data-saved={t.saved}><b></b><span>{t.save}</span></div>
+        </div>
+        <p class="line poster" aria-hidden="true">{t.lines.map((line) => <span hidden>{line.split(" ").map((word) => <><b>{word}</b>{" "}</>)}</span>)}</p>
+        <span class="rate poster" hidden aria-hidden="true">8×</span>
+      </div>
+      <div class="vein">
+        <canvas data-vein aria-hidden="true"></canvas>
+        <span class="mark" style={place(SILENCE)}>{t.marks[0]}</span>
+        <span class="mark" style={place(WAIT)}>{t.marks[1]}</span>
+      </div>
+    </div>
+    <div class="panel">
+      {t.fixes.map(({ name, text }, i) => (
+        <button type="button" class="fix" aria-pressed={i === 2 ? "true" : "false"} data-fix={i}>
+          <i aria-hidden="true"></i><span><b>{name}</b><span class="soft">{text}</span></span>
+        </button>
+      ))}
+      <div class="total">
+        <p><span class="soft">{t.length}</span><output class="poster num" data-total>0:14.0</output></p>
+        <button type="button" class="play" data-run aria-label={liveWords(lang).pause}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6v12M16 6v12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  import { animate } from "motion";
+  import { LONG, RATE, SAID, SILENCE, WAIT } from "../data/raw.ts";
+  import { calm, living } from "../gl/living.ts";
+  import { press } from "../gl/press.ts";
+  import { liveWords } from "../words/live.ts";
+
+  const root = document.querySelector<HTMLElement>("[data-fixes]")!;
+  const get = <T extends Element = HTMLElement>(what: string) => root.querySelector<T>(what)!;
+  const live = liveWords(document.documentElement.lang);
+  const lines = [...root.querySelectorAll<HTMLElement>(".line > span")];
+  const save = get(".save");
+  const bar = get(".save b");
+  const saveWord = get(".save span");
+  const total = get("[data-total]");
+  const run = get("[data-run]");
+
+  let [cut, fast, captions] = [false, false, true];
+  let now = calm.matches ? 1.4 : 0;
+  let playing = !calm.matches;
+  let before = 0;
+  let flow = 0;
+  let opened = 0;
+  let shown = LONG;
+
+  const length = () => LONG - (cut ? SILENCE[1] - SILENCE[0] : 0) - (fast ? (WAIT[1] - WAIT[0]) * (1 - 1 / RATE) : 0);
+  const waiting = () => now >= WAIT[0] && now < WAIT[1];
+
+  function paint() {
+    const spoken = SAID.findIndex(([from, to]) => now >= from && now < to + 0.2);
+    lines.forEach((line, i) => {
+      line.hidden = !captions || i !== spoken;
+      if (line.hidden) return;
+      const [from, to] = SAID[i];
+      const at = Math.floor(((now - from) / (to - from)) * line.children.length);
+      [...line.children].forEach((word, j) => word.toggleAttribute("data-now", j === at));
+    });
+    const state = now < WAIT[0] ? "save" : waiting() ? "saving" : "saved";
+    if (save.dataset.state !== state) {
+      save.dataset.state = state;
+      saveWord.textContent = save.dataset[state]!;
+    }
+    bar.style.transform = `scaleX(${Math.min(Math.max((now - WAIT[0]) / (WAIT[1] - WAIT[0]), 0), 1)})`;
+    get(".rate").hidden = !(fast && waiting());
+  }
+
+  const vein = living(get<HTMLCanvasElement>("[data-vein]"), 2, (canvas, scale, seconds) => {
+    const dt = Math.min(Math.max(seconds - before, 0), 0.1);
+    before = seconds;
+    if (playing) {
+      const rate = fast && waiting() ? RATE : 1;
+      now += dt * rate;
+      flow += dt * rate;
+      if (cut && now >= SILENCE[0] && now < SILENCE[1]) now = SILENCE[1];
+      if (now >= LONG) now = 0;
+    }
+    paint();
+    const middle = (SILENCE[0] + SILENCE[1]) / 2;
+    const half = ((SILENCE[1] - SILENCE[0]) / 2) * opened;
+    return press(canvas, "artery", {
+      u_time: seconds, u_flow: flow, u_duration: LONG, u_from: 0, u_to: LONG, u_head: now, u_beat: 0, u_margin: 0.01, u_pin: 1, u_bare: 1,
+      u_clicks: [-1], u_zooms: [0, 0, 0, 0], u_gone: opened > 0.001 ? [middle - half, middle + half] : [-2, -1],
+    }, scale);
+  });
+  let still = "";
+  living(get<HTMLCanvasElement>("[data-wall]"), 2, (canvas, scale) => {
+    if (still === `${canvas.width} ${canvas.height}`) return;
+    const drawn = press(canvas, "backdrop", { u_kind: 4 }, scale);
+    if (drawn) still = `${canvas.width} ${canvas.height}`;
+    return drawn;
+  });
+
+  let counting: { stop(): void } | undefined;
+  for (const button of root.querySelectorAll<HTMLButtonElement>("[data-fix]")) {
+    button.addEventListener("click", () => {
+      const on = button.ariaPressed !== "true";
+      button.ariaPressed = String(on);
+      const lasts = calm.matches ? 0 : 0.45;
+      const ease = [0.23, 1, 0.32, 1] as const;
+      // It goes to just before what was fixed, so the change is the next thing to be seen.
+      if (button.dataset.fix === "0") {
+        cut = on;
+        now = SILENCE[0] - 1;
+        animate(opened, on ? 1 : 0, { duration: lasts, ease, onUpdate: (v) => { opened = v; vein.refresh(); } });
+      } else if (button.dataset.fix === "1") {
+        fast = on;
+        now = WAIT[0] - 0.8;
+      } else {
+        captions = on;
+        if (on) now = SAID[0][0];
+      }
+      counting?.stop();
+      counting = animate(shown, length(), { duration: lasts, ease, onUpdate: (v) => { shown = v; total.textContent = `0:${v.toFixed(1).padStart(4, "0")}`; } });
+      vein.refresh();
+    });
+  }
+
+  const icon = () => {
+    run.ariaLabel = playing ? live.pause : live.play;
+    get("[data-run] path").setAttribute("d", playing ? "M8 6v12M16 6v12" : "M8.5 5.5l10 6.5-10 6.5z");
+  };
+  icon();
+  run.addEventListener("click", () => {
+    playing = !playing;
+    icon();
+    if (calm.matches && playing) {
+      // With reduced motion nothing plays by itself, but it was asked for.
+      const step = () => {
+        vein.refresh();
+        if (playing) requestAnimationFrame(step);
+      };
+      step();
+    }
+  });
+</script>
+
+<style>
+  .intro { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 1.5rem clamp(2rem, 5vw, 5rem); align-items: end; margin-bottom: clamp(2rem, 4vw, 3.5rem); }
+  .desk { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 2rem clamp(2rem, 5vw, 5rem); align-items: start; }
+  .frame { position: relative; aspect-ratio: 16 / 10; overflow: hidden; container-type: inline-size; background: var(--deep); }
+  .frame > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .paper { position: absolute; inset: 9% 13% 32%; background: #fbfaf7; border-radius: 1.4cqw; padding: 4.5cqw; display: grid; gap: 2.4cqw; align-content: start; box-shadow: 0 1cqw 4cqw rgb(0 0 0 / 0.35); color: var(--void); }
+  .paper > i { height: 1.7cqw; border-radius: 1cqw; background: rgb(10 10 10 / 0.13); }
+  .paper > i:first-child { height: 3.4cqw; background: rgb(10 10 10 / 0.75); }
+  .save { position: absolute; right: 4.5cqw; bottom: 4cqw; min-width: 21cqw; padding: 1.7cqw 2.4cqw; text-align: center; overflow: hidden; border-radius: 1.2cqw; background: #6b6764; color: #fff; font-weight: 700; font-size: 2.5cqw; line-height: 1.3; }
+  .save[data-state="save"] { background: var(--void); }
+  .save b { position: absolute; inset: 0; background: var(--void); transform: scaleX(0); transform-origin: left; }
+  .save span { position: relative; }
+  .line { position: absolute; inset: auto 5% 7%; text-align: center; font-size: 7.4cqw; line-height: 1.1; color: #fff; text-shadow: 0 0.3cqw 1.4cqw rgb(10 10 10 / 0.75); }
+  .line b { font-weight: 400; padding-inline: 0.08em; margin-inline: -0.08em; }
+  .line :global([data-now]) { background: var(--void); color: var(--red-lit); text-shadow: none; }
+  .rate { position: absolute; top: 5%; right: 3%; font-size: 7cqw; line-height: 1; background: var(--void); padding: 0.12em 0.25em; }
+  .vein { position: relative; height: 5.6rem; }
+  .vein canvas { width: 100%; height: 100%; }
+  .mark { position: absolute; bottom: 0.4rem; text-align: center; font-size: var(--text-s); line-height: 1.4; color: var(--soft); border-top: 1px solid var(--soft); padding-top: 0.25rem; }
+  .fix { display: grid; grid-template-columns: 3.25rem minmax(0, 1fr); gap: 1.1rem; width: 100%; text-align: left; padding-block: 1.1rem; border-top: 1px solid var(--line); }
+  .fix > i { width: 3.25rem; height: 1.75rem; background: var(--hatch); box-shadow: inset 0 0 0 1px var(--edge); position: relative; transition: background-color 150ms ease; }
+  .fix > i::after { content: ""; position: absolute; inset: 0.25rem auto 0.25rem 0.25rem; width: 1.25rem; background: var(--soft); transition: transform 200ms var(--ease-out), background-color 150ms ease; }
+  .fix[aria-pressed="true"] > i { background: var(--red); }
+  .fix[aria-pressed="true"] > i::after { transform: translateX(1.5rem); background: var(--white); }
+  .fix b { display: block; font-size: 1rem; line-height: 1.5; }
+  .total { display: flex; justify-content: space-between; align-items: end; gap: 1rem; border-top: 1px solid var(--line); padding-top: 1.35rem; }
+  .total p { display: grid; gap: 0.4rem; }
+  output { font-size: clamp(2.5rem, 4vw, 3.25rem); line-height: 1; color: var(--red); }
+  .play { width: 2.9rem; height: 2.9rem; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--red); display: grid; place-items: center; color: var(--red-lit); transition: color 150ms ease, transform 150ms var(--ease-out); }
+  .play:active { transform: scale(0.97); }
+  .play svg { width: 1.25rem; }
+  @media (hover: hover) and (pointer: fine) { .fix:hover b, .play:hover { color: var(--white); } .fix:hover > i { box-shadow: inset 0 0 0 1px var(--soft); } }
+  @media (max-width: 61.99rem) { .intro, .desk { grid-template-columns: minmax(0, 1fr); } }
+</style>

@@ -1,17 +1,22 @@
 export function copyButtons() {
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
-    const word = button.querySelector<HTMLElement>("[data-word]")!;
-    const asked = word.textContent!;
+    const said = button.querySelector<HTMLElement>("[data-said]")!;
+    const asked = button.title;
     let back = 0;
     button.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(button.dataset.copy!);
-        word.textContent = "Copied";
+        button.dataset.state = "done";
+        said.textContent = button.title = said.dataset.done!;
       } catch {
-        word.textContent = "Select it";
+        said.textContent = button.title = said.dataset.failed!;
       }
       clearTimeout(back);
-      back = window.setTimeout(() => (word.textContent = asked), 1500);
+      back = window.setTimeout(() => {
+        delete button.dataset.state;
+        said.textContent = "";
+        button.title = asked;
+      }, 1500);
     });
   }
 }

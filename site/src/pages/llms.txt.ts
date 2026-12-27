@@ -1,17 +1,17 @@
-import { DMG, INSTALL, QUESTIONS, RENDERS, REPO, SITE, VERSION, WHAT, WINDOWS_ZIP } from "../data/app.ts";
-import { app } from "../data/graph.ts";
+import { DMG, INSTALL, RENDERS, REPO, SITE, VERSION, WINDOWS_ZIP } from "../data/app.ts";
+import { en } from "../words/en.ts";
 
 const text = `# Bloodcast
 
-> ${WHAT}
+> ${en.what.answer}
 
 - Version: ${VERSION}, an early alpha
 - Price: free, MIT licence, no account and no telemetry
-- Systems: ${app.operatingSystem}. Not for Intel Macs or Linux
+- Systems: ${en.graph.systems}. Not for Intel Macs or Linux
 
 ## What it does
 
-${app.featureList.map((line) => `- ${line}`).join("\n")}
+${en.graph.features.map((line) => `- ${line}`).join("\n")}
 
 ## Install
 
@@ -23,16 +23,17 @@ ${app.featureList.map((line) => `- ${line}`).join("\n")}
 
 A 16 second window recording at 60 fps, on an M3 with 16 GB:
 
-${RENDERS.map((r) => `- ${r.output}: ${r.seconds}, ${r.times}x real time`).join("\n")}
+${RENDERS.map((r) => `- ${r.output}: ${r.seconds} s, ${r.times}x real time`).join("\n")}
 
 ## Questions
 
-${QUESTIONS.map(({ q, a }) => `### ${q}\n\n${a}`).join("\n\n")}
+${en.questions.list.map(({ q, a }) => `### ${q}\n\n${a}`).join("\n\n")}
 
 ## More
 
 - [Guide for agents](${SITE}/agents.md): how to connect over MCP, HTTP or the terminal, recipes and every tool
 - [Changelog](${SITE}/changelog/): what changed in each version
+- [En español](${SITE}/es/): this page in Spanish
 - [Source](${REPO}): the code and the issues
 `;
 export const GET = () => new Response(text);

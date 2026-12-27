@@ -1,3 +1,5 @@
+import { canPress } from "./press.ts";
+
 export const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
 interface Living {
@@ -6,7 +8,8 @@ interface Living {
   scale: number;
   seen: boolean;
   stale: boolean;
-  draw: (canvas: HTMLCanvasElement, scale: number, seconds: number) => void;
+  /** `false` when it could not draw yet, and has to be asked again. */
+  draw: (canvas: HTMLCanvasElement, scale: number, seconds: number) => boolean | void;
 }
 
 const all = new Map<Element, Living>();
@@ -16,8 +19,7 @@ function frame(now: number) {
   running = 0;
   for (const it of all.values()) {
     if (!it.seen || (calm.matches && !it.stale)) continue;
-    it.stale = false;
-    it.draw(it.canvas, it.scale, calm.matches ? 2 : now / 1000);
+    it.stale = it.draw(it.canvas, it.scale, calm.matches ? 2 : now / 1000) === false && canPress();
   }
   wake();
 }

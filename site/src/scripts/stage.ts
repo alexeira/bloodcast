@@ -1,6 +1,7 @@
 import { autoZooms, bake, poseAt, type Pose, type Sample, type Zoom } from "../camera/motion.ts";
 import { calm, living } from "../gl/living.ts";
 import { press } from "../gl/press.ts";
+import { liveWords, number } from "../words/live.ts";
 import { INK, LASTS, REACH, setPageSplash } from "./splash.ts";
 
 const MOST = 12;
@@ -14,7 +15,8 @@ interface Take { long: number; samples: Sample[]; clicks: Sample[]; acts: Act[] 
 type Mode = "demo" | "rec" | "take";
 
 const clock = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
-const many = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const lang = document.documentElement.lang;
+const live = liveWords(lang);
 
 export function stage(root: HTMLElement) {
   const get = <T extends Element = HTMLElement>(name: string) => root.querySelector<T>(`[data-${name}]`)!;
@@ -90,7 +92,7 @@ export function stage(root: HTMLElement) {
     for (const button of buttons) {
       const [kind, which] = button.dataset.act!.split(":");
       if (kind === "ship") {
-        button.textContent = shipped ? "Shipped" : "Ship it";
+        button.textContent = shipped ? live.shipped : live.ship;
         button.toggleAttribute("data-down", down);
         continue;
       }
@@ -124,7 +126,7 @@ export function stage(root: HTMLElement) {
         const pixels = Math.round(side * scale);
         if (canvas.width !== pixels) canvas.width = canvas.height = pixels;
         canvas.hidden = false;
-        Object.assign(canvas.style, { width: `${side}px`, height: `${side}px`, left: `${c.x * width - side / 2}px`, top: `${c.y * height - side / 2}px` });
+        Object.assign(canvas.style, { width: `${side}px`, height: `${side}px`, transform: `translate(${c.x * width - side / 2}px, ${c.y * height - side / 2}px)` });
         press(canvas, "splash", { u_time: since, u_kind: splash, u_far: far, u_ink: INK }, pixels / side);
       }
     }
@@ -151,14 +153,14 @@ export function stage(root: HTMLElement) {
   function setPlaying(next: boolean) {
     playing = next;
     icon.setAttribute("d", next ? PAUSE : PLAY);
-    playButton.ariaLabel = next ? "Pause" : "Play";
+    playButton.ariaLabel = next ? live.pause : live.play;
     artery.refresh();
   }
   function setMode(next: Mode) {
     mode = next;
     root.dataset.mode = next;
     mock.inert = next !== "rec";
-    word.textContent = next === "rec" ? "Stop" : next === "take" ? "Again" : "Record";
+    word.textContent = next === "rec" ? live.stop : next === "take" ? live.again : live.record;
     get("long").textContent = clock(next === "rec" ? MOST : take.long);
   }
 
@@ -176,7 +178,7 @@ export function stage(root: HTMLElement) {
     recordedFrom = performance.now();
     setMode("rec");
     setPlaying(true);
-    says.textContent = "Recording. Click things in the window.";
+    says.textContent = live.recording;
     if (matchMedia("(max-width: 61.99rem)").matches) scene.scrollIntoView({ block: "nearest" });
   }
   function stop() {
@@ -189,8 +191,8 @@ export function stage(root: HTMLElement) {
     setPlaying(true);
     const clicks = take.clicks.length;
     says.textContent = clicks
-      ? `${many(clicks, "click")} became ${many(zooms.length, "zoom")}. That was the whole edit.`
-      : "No clicks, so there was nothing to zoom on. Go again and click something.";
+      ? live.made(clicks, zooms.length)
+      : live.none;
     paint();
   }
 
@@ -200,7 +202,7 @@ export function stage(root: HTMLElement) {
   });
   scene.addEventListener("click", (event) => {
     if (mode !== "rec") {
-      says.textContent = "Press the drop first. Then this window is yours.";
+      says.textContent = live.first;
       return;
     }
     const button = (event.target as Element).closest<HTMLButtonElement>("[data-act]");
@@ -255,7 +257,7 @@ export function stage(root: HTMLElement) {
   dial.addEventListener("input", () => {
     amount = Number(dial.value);
     dial.style.setProperty("--share", `${((amount - 1.2) / 2.8) * 100}%`);
-    get("amount-shown").textContent = `${amount.toFixed(1)}×`;
+    get("amount-shown").textContent = `${number(amount, lang, 1)}×`;
     if (mode === "rec") return;
     rebake();
     paint();
@@ -300,15 +302,17 @@ export function stage(root: HTMLElement) {
     // The backdrop stands still, as in the app, so it is painted when it changes and not on each frame.
     const wanted = `${backdrop} ${canvas.width} ${canvas.height}`;
     if (wanted === stillGround) return;
-    stillGround = wanted;
-    press(canvas, "backdrop", { u_kind: backdrop }, scale);
+    const drawn = press(canvas, "backdrop", { u_kind: backdrop }, scale);
+    if (drawn) stillGround = wanted;
+    return drawn;
   });
   for (const canvas of root.querySelectorAll<HTMLCanvasElement>("[data-tile]")) {
     let still = "";
     living(canvas, 2, (canvas, scale) => {
       if (still === `${canvas.width}`) return;
-      still = `${canvas.width}`;
-      press(canvas, "backdrop", { u_kind: Number(canvas.dataset.tile) }, scale);
+      const drawn = press(canvas, "backdrop", { u_kind: Number(canvas.dataset.tile) }, scale);
+      if (drawn) still = `${canvas.width}`;
+      return drawn;
     });
   }
 
@@ -324,7 +328,7 @@ export function stage(root: HTMLElement) {
     clickList.set(take.clicks.slice(0, 24).map((c) => c.t));
     if (playing) flow += Math.min(Math.max(seconds - before, 0), 0.1);
     before = seconds;
-    press(canvas, "artery", {
+    return press(canvas, "artery", {
       u_time: seconds, u_duration: take.long, u_from: 0, u_to: mode === "rec" ? Math.max(now, 0.01) : take.long, u_head: now,
       u_beat: playing ? Math.abs(Math.sin(seconds * 3.1)) ** 6 : 0, u_flow: flow, u_margin: 10, u_pin: 1,
       u_zooms: zoomList, u_clicks: clickList, u_gone: [-2, -1],
@@ -344,7 +348,7 @@ export function stage(root: HTMLElement) {
   });
   living(drop, 2, (canvas, scale, seconds) => {
     near += ((hovered || mode === "rec" ? 1 : 0) - near) * 0.12;
-    press(canvas, "drop", { u_time: seconds, u_lean: [lean[0] * near, lean[1] * near], u_near: near }, scale);
+    return press(canvas, "drop", { u_time: seconds, u_lean: [lean[0] * near, lean[1] * near], u_near: near }, scale);
   });
 
   let seen = false;
@@ -352,7 +356,8 @@ export function stage(root: HTMLElement) {
   let last = 0;
   const run = (at: number) => {
     tick = seen && !document.hidden ? requestAnimationFrame(run) : 0;
-    const dt = Math.min((at - last) / 1000, 0.1);
+    // A frame can carry a time from before the one that woke it.
+    const dt = Math.min(Math.max(at - last, 0) / 1000, 0.1);
     last = at;
     if (mode === "rec") {
       now = recorded();

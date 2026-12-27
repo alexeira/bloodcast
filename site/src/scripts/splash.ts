@@ -1,4 +1,4 @@
-import { canPress, press } from "../gl/press.ts";
+import { canPress, prepare, press } from "../gl/press.ts";
 
 /** Seconds each one lasts and how far it reaches, as `kindDur` and `reachOf` say in the shader. */
 export const LASTS = [0.95, 1.1, 0.72, 0.66, 1.05];
@@ -32,7 +32,8 @@ function splashAt(x: number, y: number) {
 }
 
 export function splashOnClicks() {
-  addEventListener("click", (event) => {
+  setTimeout(() => prepare("splash"), 1500);
+  window.addEventListener("click", (event) => {
     if (kind < 0 || event.detail === 0 || matchMedia("(prefers-reduced-motion: reduce)").matches || !canPress()) return;
     if ((event.target as Element).closest("[data-own-splash], input")) return;
     splashAt(event.clientX, event.clientY);

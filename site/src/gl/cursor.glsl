@@ -37,10 +37,10 @@ vec3 room(vec3 r) {
     float window = smoothstep(0.80, 0.88, a) * (1.0 - 0.75 * smoothstep(0.945, 0.965, a));
     float lamp = smoothstep(0.935, 0.965, dot(r, normalize(vec3(0.78, -0.40, 0.46))));
     float low = smoothstep(0.90, 0.97, dot(r, normalize(vec3(-0.30, 0.86, 0.38))));
-    return vec3(1.0, 0.91, 0.90) * (window * 0.78 + lamp * 0.55 + low * 0.26);
+    return vec3(1.0, 0.91, 0.90) * (window * 0.60 + lamp * 0.55 + low * 0.26);
 }
 void main() {
-    float a = u_lean.x * 0.50 + 0.10 * sin(u_time * 0.50), b = u_lean.y * 0.42 + 0.08 * sin(u_time * 0.37 + 1.0);
+    float a = u_lean.x * 0.30 + 0.10 * sin(u_time * 0.50), b = u_lean.y * 0.24 + 0.08 * sin(u_time * 0.37 + 1.0);
     turn = mat3(cos(a), 0, sin(a), 0, 1, 0, -sin(a), 0, cos(a)) * mat3(1, 0, 0, 0, cos(b), -sin(b), 0, sin(b), cos(b));
     fall = fract(u_time / 5.2);
     float small = min(u_size.x, u_size.y);

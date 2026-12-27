@@ -1,5 +1,5 @@
 /* The timeline of src/mac/living.blood, in GLSL, with what the page needs of it. */
-uniform float u_duration, u_from, u_to, u_head, u_beat, u_flow, u_margin, u_pin;
+uniform float u_duration, u_from, u_to, u_head, u_beat, u_flow, u_margin, u_pin, u_bare;
 uniform vec4 u_zooms[8];
 uniform float u_clicks[24];
 uniform vec2 u_gone;
@@ -52,7 +52,7 @@ void main() {
     vec2 p = here();
     vec3 c = VOID;
     float wide = u_size.x - 2.0 * u_margin, t = (p.x - u_margin) / wide * u_duration, at = clamp(t, 0.0, u_duration);
-    float tick = abs(fract(t + 0.5) - 0.5) / u_duration * wide;
+    float tick = u_bare > 0.5 ? 9.0 : abs(fract(t + 0.5) - 0.5) / u_duration * wide;
     if (t > -0.01 && t < u_duration + 0.01) c += 0.16 * smoothstep(0.9, 0.3, tick) * step(u_size.y - 7.0, p.y);
 
     vec2 f = vessel(p);
@@ -62,7 +62,7 @@ void main() {
     if (gone) lit_by = sat(1.0 - min(p.x - to_x(u_gone.x), to_x(u_gone.y) - p.x) / 14.0);
     c += RED * exp(-max(f.x, 0.0) / 11.0) * 0.16 * lit_by;
 
-    float lane = step(0.5, u_zooms[0].w + u_pin);
+    float lane = step(0.5, u_zooms[0].w + u_pin - u_bare);
     c = mix(c, vec3(0.15), lane * step(u_margin, p.x) * step(p.x, u_size.x - u_margin) * sat(1.0 - abs(p.y - LANE) * u_scale + 0.25));
     for (int i = 0; i < 8; i++) {
         vec4 z = u_zooms[i];

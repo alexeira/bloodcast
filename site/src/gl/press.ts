@@ -15,6 +15,7 @@ interface Program {
 }
 
 const programs = new Map<Plate, Program>();
+const pending = new Map<Plate, WebGLProgram>();
 let gl: WebGL2RenderingContext | null | undefined;
 
 function context() {
@@ -23,13 +24,12 @@ function context() {
   gl?.canvas.addEventListener("webglcontextlost", () => {
     gl = null;
     programs.clear();
+    pending.clear();
   });
   return gl;
 }
 
-function compile(gl: WebGL2RenderingContext, plate: Plate): Program {
-  const known = programs.get(plate);
-  if (known) return known;
+function start(gl: WebGL2RenderingContext, plate: Plate) {
   const handle = gl.createProgram();
   const stages = [
     [gl.VERTEX_SHADER, "#version 300 es\nvoid main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0, 1); }"],
@@ -43,6 +43,21 @@ function compile(gl: WebGL2RenderingContext, plate: Plate): Program {
     gl.deleteShader(shader);
   }
   gl.linkProgram(handle);
+  pending.set(plate, handle);
+}
+
+/** The program, or nothing while the browser compiles it in the background: asking for it sooner would block the page. */
+function ready(gl: WebGL2RenderingContext, plate: Plate): Program | undefined {
+  const known = programs.get(plate);
+  if (known) return known;
+  const handle = pending.get(plate);
+  if (!handle) {
+    start(gl, plate);
+    return;
+  }
+  const parallel = gl.getExtension("KHR_parallel_shader_compile");
+  if (parallel && !gl.getProgramParameter(handle, parallel.COMPLETION_STATUS_KHR)) return;
+  pending.delete(plate);
   if (!gl.getProgramParameter(handle, gl.LINK_STATUS)) {
     const [, fragment] = gl.getAttachedShaders(handle) ?? [];
     throw new Error(`${plate}: ${fragment ? gl.getShaderInfoLog(fragment) : gl.getProgramInfoLog(handle)}`);
@@ -59,18 +74,26 @@ function compile(gl: WebGL2RenderingContext, plate: Plate): Program {
 
 export const canPress = () => context() !== null;
 
+/** Has a plate compiled before it is needed. */
+export function prepare(plate: Plate) {
+  const gl = context();
+  if (gl && !programs.has(plate) && !pending.has(plate)) start(gl, plate);
+}
+
 /**
  * Draws a plate onto a 2D canvas. Every living thing of the page shares one WebGL context: browsers
- * allow few, and a program is compiled once however many canvases use it.
+ * allow few, and a program is compiled once however many canvases use it. It is `false` if nothing was drawn.
  */
 export function press(target: HTMLCanvasElement, plate: Plate, uniforms: Uniforms, scale: number) {
   const gl = context();
   const { width, height } = target;
   if (!gl || !width || !height) return false;
+  const program = ready(gl, plate);
+  if (!program) return false;
   const room = gl.canvas;
   if (room.width < width) room.width = width;
   if (room.height < height) room.height = height;
-  const { handle, spots } = compile(gl, plate);
+  const { handle, spots } = program;
   gl.viewport(0, 0, width, height);
   gl.useProgram(handle);
   const all: Uniforms = { u_time: 0, ...uniforms, u_size: [width / scale, height / scale], u_scale: scale };
