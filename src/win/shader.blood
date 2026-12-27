@@ -18,6 +18,10 @@ cbuffer Frame : register(b0) {
     float4 clicks[4];
     float4 trail[16];
     float4 trail_meta;
+    float4 marks[32];
+    float4 mark_meta;
+    float4 cell_xy[16];
+    float cell_size[16];
 };
 
 Texture2D<float> luma : register(t0);
@@ -25,12 +29,14 @@ Texture2D<float2> chroma : register(t1);
 Texture2D<float4> back : register(t2);
 Texture2D<float4> cursor : register(t3);
 Texture2D<float4> picture : register(t4);
+Texture2D<float4> cells : register(t5);
 SamplerState bilinear : register(s0);
 SamplerState sprite : register(s1);
 RWTexture2D<unorm float4> out_rgb : register(u0);
 RWTexture2D<unorm float> out_y : register(u1);
 RWTexture2D<unorm float2> out_c : register(u2);
 RWTexture2D<float4> out_back : register(u3);
+RWTexture2D<float4> out_cells : register(u4);
 
 float hash(float2 p) {
     float3 q = frac(float3(p.xyx) * 0.1031);
@@ -174,6 +180,107 @@ float3 to_rgb(float y, float2 c) {
 
 float read_luma(float2 uv) { return luma.SampleLevel(bilinear, uv, 0.0); }
 
+// The recorded picture's own coordinates, before crop, zoom and margin.
+float2 picture_uv(float2 uv) {
+    if (crop_w < 0.999999 || crop_h < 0.999999 || crop_x > 0.000001 || crop_y > 0.000001) {
+        return float2(crop_x, crop_y) + uv * float2(crop_w, crop_h);
+    }
+    return uv;
+}
+
+static const uint CELLS_W = 1024;
+static const uint CELLS_H = 64;
+
+uint2 cell_tile(float index) {
+    uint i = uint(index + 0.5);
+    return uint2(i % CELLS_W, i / CELLS_W);
+}
+
+int cover_at(float2 whole, float pad) {
+    int n = clamp(int(mark_meta.x + 0.5), 0, 16);
+    float2 src = float2(src_w, src_h);
+    float2 px = whole * src;
+    int best = -1;
+    float best_cell = 0.0;
+    for (int i = 0; i < n; i++) {
+        float4 a = marks[i * 2], b = marks[i * 2 + 1];
+        float2 lo = float2(a.y, a.z) * src;
+        float2 hi = float2(a.y + a.w, a.z + b.x) * src;
+        if (px.x >= lo.x - pad && px.x <= hi.x + pad && px.y >= lo.y - pad && px.y <= hi.y + pad) {
+            if (a.x > 1.5) return i;
+            float cell = cell_size[i];
+            if (best < 0 || cell > best_cell) { best = i; best_cell = cell; }
+        }
+    }
+    return best;
+}
+
+float3 cover_cell_read(float off, float cols, float rows, float x, float y) {
+    float cx = clamp(x, 0.0, cols - 1.0);
+    float cy = clamp(y, 0.0, rows - 1.0);
+    uint idx = uint(off + 0.5) + uint(cy + 0.5) * uint(cols + 0.5) + uint(cx + 0.5);
+    return cells.Load(int3(int(idx % CELLS_W), int(idx / CELLS_W), 0)).rgb;
+}
+
+float3 cover_colour(float2 whole, int index) {
+    float4 a = marks[index * 2], b = marks[index * 2 + 1];
+    float4 g = cell_xy[index];
+    float kind = a.x;
+    if (kind > 1.5) { return float3(0.035, 0.032, 0.038); }
+    float2 src = float2(src_w, src_h);
+    float2 lo = float2(a.y, a.z) * src;
+    float2 px = whole * src;
+    float cell = cell_size[index];
+    float cols = max(g.z, 1.0), rows = max(g.w, 1.0);
+    float2 rel = (px - lo) / cell;
+    if (kind > 0.5) {
+        return cover_cell_read(g.x, cols, rows, floor(rel.x), floor(rel.y));
+    }
+    // The same cell colours, interpolated between cell centres, so blur holds no more detail.
+    float2 u = clamp(rel - 0.5, float2(0.0, 0.0), float2(cols - 1.0, rows - 1.0));
+    float2 base = floor(u);
+    float2 frac = u - base;
+    float3 c00 = cover_cell_read(g.x, cols, rows, base.x, base.y);
+    float3 c10 = cover_cell_read(g.x, cols, rows, base.x + 1.0, base.y);
+    float3 c01 = cover_cell_read(g.x, cols, rows, base.x, base.y + 1.0);
+    float3 c11 = cover_cell_read(g.x, cols, rows, base.x + 1.0, base.y + 1.0);
+    return lerp(lerp(c00, c10, frac.x), lerp(c01, c11, frac.x), frac.y);
+}
+
+[numthreads(16, 16, 1)]
+void paint_cells(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= CELLS_W || id.y >= CELLS_H) return;
+    uint idx = id.y * CELLS_W + id.x;
+    int n = clamp(int(mark_meta.x + 0.5), 0, 16);
+    float2 src = float2(src_w, src_h);
+    for (int i = 0; i < n; i++) {
+        float4 a = marks[i * 2], b = marks[i * 2 + 1];
+        float4 g = cell_xy[i];
+        uint off = uint(g.x + 0.5);
+        uint cols = uint(g.z + 0.5);
+        uint rows = uint(g.w + 0.5);
+        if (idx < off || idx >= off + cols * rows) continue;
+        if (a.x > 1.5) { out_cells[id.xy] = float4(0.035, 0.032, 0.038, 1.0); return; }
+        uint local = idx - off;
+        uint cx = local % cols;
+        uint cy = local / cols;
+        float cell = cell_size[i];
+        float2 lo = float2(a.y, a.z) * src;
+        float2 hi = float2(a.y + a.w, a.z + b.x) * src;
+        float2 x0 = lo + float2(float(cx), float(cy)) * cell;
+        float2 x1 = min(x0 + cell, hi);
+        float3 sum = float3(0.0, 0.0, 0.0);
+        for (int j = 0; j < 8; j++) {
+            for (int k = 0; k < 8; k++) {
+                float2 at = (x0 + (float2(float(k), float(j)) + 0.5) / 8.0 * (x1 - x0)) / src;
+                sum += to_rgb(read_luma(at), chroma.SampleLevel(bilinear, at, 0.0));
+            }
+        }
+        out_cells[id.xy] = float4(sum / 64.0, 1.0);
+        return;
+    }
+}
+
 // Catmull-Rom in nine bilinear reads: keeps text crisp when the camera moves in.
 float sharp(float2 uv, float2 size) {
     float2 p = uv * size, mid = floor(p - 0.5) + 0.5, f = p - mid;
@@ -204,19 +311,24 @@ float3 recording(float2 px) {
         uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
         old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
     }
+    float scale = card_w / max(src_w * crop_w, 1.0);
+    float pad = max(4.0, 2.0 / max(scale, 0.0001));
+    float2 whole = picture_uv(uv);
+    int hit = cover_at(whole, pad);
+    if (hit >= 0) { return cover_colour(whole, hit); }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + seed) - 0.5;
-        float y = 0.0;
-        float2 c = float2(0.0, 0.0);
+        float3 sum = float3(0.0, 0.0, 0.0);
         for (int i = 0; i < n; i++) {
             float2 at = lerp(uv, old, (float(i) + 0.5 + jitter) / float(n));
-            y += read_luma(at);
-            c += chroma.SampleLevel(bilinear, at, 0.0);
+            float2 w = picture_uv(at);
+            int covered = cover_at(w, pad);
+            if (covered >= 0) { sum += cover_colour(w, covered); }
+            else { sum += to_rgb(read_luma(at), chroma.SampleLevel(bilinear, at, 0.0)); }
         }
-        return to_rgb(y / float(n), c / float(n));
+        return sum / float(n);
     }
-    float scale = card_w / (src_w * crop_w);
     float2 c = chroma.SampleLevel(bilinear, uv, 0.0);
     if (scale > 1.02) { return to_rgb(sharp(uv, src), c); }
     if (scale > 0.98) { return to_rgb(read_luma(uv), c); }

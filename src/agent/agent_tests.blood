@@ -378,3 +378,44 @@ test "a recording that a newer version saved is left as it is" {
         assert std.sys.Fs.read_text("/a.cast/$PROJECT")? == was
     }
 }
+
+test "covers are added, changed, removed and shown in the recording's view, and refusals change nothing" {
+    let p = talk().edited_by(edits_of(r#"[{"op":"add_cover","kind":"Pixels","x":0.1,"y":0.2,"width":0.3,"height":0.4,"start":2,"end":6,"strength":0.25}]"#)?)?
+    assert p.marks == [Mark { kind: .Pixels, x: 0.1, y: 0.2, w: 0.3, h: 0.4, start: 2.0, end: 6.0, strength: 0.25 }]
+    let q = p.edited_by(edits_of(r#"[{"op":"change_cover","index":0,"kind":"Solid","width":0.5,"start":1,"end":5,"strength":1}]"#)?)?
+    assert q.marks[0] == Mark { kind: .Solid, x: 0.1, y: 0.2, w: 0.5, h: 0.4, start: 1.0, end: 5.0, strength: 1.0 }
+    let v = q.view("/x.cast", "rev")
+    assert v.covers.len() == 1 && v.covers[0].index == 0 && v.covers[0].kind is .Solid && v.covers[0].start == 1.0 && v.covers[0].end == 5.0
+    let r = q.edited_by(edits_of(r#"[{"op":"remove_cover","index":0}]"#)?)?
+    assert r.marks.len() == 0
+    let tools = agent_tools(true)
+    let i = tool_named(tools, "edit_recording") ?? 0
+    for op in ["add_cover", "change_cover", "remove_cover"] {
+        assert tools[i].takes.contains("\"$op\"") && tools[i].about.contains(op)
+    }
+}
+
+test "a cover outside the recording, too small, too short, too strong or over the limit is refused" {
+    let p = talk()
+    assert why_not(p, r#"[{"op":"add_cover","x":0.9,"y":0,"width":0.2,"height":0.1,"start":2,"end":4}]"#).contains("stays inside")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.001,"height":0.1,"start":2,"end":4}]"#).contains("1%")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":2.1}]"#).contains("at least")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":4,"strength":2}]"#).contains("strength")
+    assert why_not(p, r#"[{"op":"change_cover","index":3,"kind":"Blur"}]"#).contains("there is no cover 3")
+    let full = talk()
+    full.marks = [Mark { start: 0.0, end: 10.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    assert why_not(full, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":1,"end":2}]"#).contains("16 covers")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":4},{"op":"remove_cover","index":3}]"#) == "nothing was changed. edit 1: there is no cover 3: they go from 0 to 0"
+}
+
+@target(os = "macos")
+test "an agent's preview refuses a recording with more than sixteen covers at once" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/many.cast")?
+        let p = talk()
+        p.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005, strength: 0.0 } for i in 0..17u64]
+        p.save("/many.cast")?
+        let why = try { let _ = preview_frame(TakesFrame { recording: "/many.cast", at: 1.0, size: 320 })?; "it was made" } catch { Fault { why } => why.clone() }
+        assert why.contains("17 covers") && why.contains("16")
+    } } }
+}

@@ -1,0 +1,536 @@
+namespace bloodcast.mac
+
+const COVER_SIDE: u64 = 320
+const COVER_MS: i64 = 1_000_000
+
+@target(os: "macos")
+extern service CoverPlanes {
+    fn plane(b: Obj, i: u64) -> std.ffi.Ptr<u8> = "CVPixelBufferGetBaseAddressOfPlane"
+    fn plane_row(b: Obj, i: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane"
+}
+
+/// A high-contrast board of small squares, as a camera would deliver it.
+fn cover_pattern(w: u64, h: u64) -> Obj needs { Mac, Gpu, CoverPlanes, std.Unsafe } {
+    let attrs = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(attrs, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
+    let out: u64 = 0
+    assert Gpu.buffer_new(.None, w, h, VIDEO_RANGE.to_u32(), attrs, mut out) == 0
+    let b = Obj { raw: out }
+    let _ = Gpu.lock(b, 0)
+    let luma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 0).raw())
+    let row = CoverPlanes.plane_row(b, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let on = ((x / 4) + (y / 4)) % 2 == 0
+            luma.write_at(y * row + x, if on { 235 } else { 16 })
+        }
+    }
+    let chroma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 1).raw())
+    let crow = CoverPlanes.plane_row(b, 1)
+    for i in 0..crow * (h / 2) { chroma.write_at(i, 128) }
+    let _ = Gpu.unlock(b, 0)
+    b
+}
+
+/// Two seconds of the high-contrast board, writ large enough to read through the encoder.
+fn cover_recording(at: str) -> bloodcast.Project needs { Mac, Gpu, Audio, Cinema, CoverPlanes, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+    gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let film = CameraFilm { url: blank_file("$at/${bloodcast.MOVIE}").raw, gate: gate.raw() }
+    for i in 0..21u64 {
+        let pixels = cover_pattern(COVER_SIDE, COVER_SIDE)
+        for _ in 0..1000u64 {
+            if film.input == 0 || Mac.input_ready(Obj { raw: film.input }) { break }
+            let _ = Mac.usleep(1_000)
+        }
+        film.see(pixels, 1000 * COVER_MS + i.to_i64() * 100 * COVER_MS)
+        Mac.release(pixels)
+    }
+    let _ = film.close(1000 * COVER_MS, 3100 * COVER_MS) ?? fail bloodcast.Fault { why: "no movie" }
+    Mac.free(gate.raw())
+    let p = bloodcast.Project.blank()
+    p.take.w = COVER_SIDE
+    p.take.h = COVER_SIDE
+    p.take.duration = 2.0
+    p.to = 2.0
+    p.look.shape = .Square
+    p.look.padding = 0.0
+    p.look.radius = 0.0
+    p.look.splash = false
+    p
+}
+
+fn cover_luma(p: bloodcast.Project, at: str, t: f64, name: str) -> Vec<f64> needs { Mac, Gpu, Glyphs, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = still_png(p, at, t, COVER_SIDE, COVER_SIDE, "$at/$name.png")?
+    let b = read_png("$at/$name.png")?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 1)
+    defer { let _ = Gpu.unlock(b, 1) }
+    let base = std.ffi.MutPtr.from_raw<u8>(Gpu.base(b).raw())
+    let row = Gpu.row_bytes(b)
+    let out: Vec<f64> = []
+    for y in 0..COVER_SIDE {
+        for x in 0..COVER_SIDE {
+            let k = y * row + x * 4
+            let (blue, green, red) = (base.read_at(k).to_f64(), base.read_at(k + 1).to_f64(), base.read_at(k + 2).to_f64())
+            out.push(0.2126 * red + 0.7152 * green + 0.0722 * blue)
+        }
+    }
+    out
+}
+
+fn cover_rect_of(p: bloodcast.Project, i: u64, t: f64, inset: f64) -> (u64, u64, u64, u64) {
+    let poses = p.poses()
+    let pose = bloodcast.pose_at(poses, t)
+    let stage = p.stage(COVER_SIDE.to_f64(), COVER_SIDE.to_f64())
+    let (x, y, w, h) = bloodcast.mark_canvas_rect(p.marks[i], p.crop_box(), stage, pose, COVER_SIDE.to_f64(), COVER_SIDE.to_f64())
+    let l = (x * COVER_SIDE.to_f64()).ceil() + inset
+    let top = (y * COVER_SIDE.to_f64()).ceil() + inset
+    let r = ((x + w) * COVER_SIDE.to_f64()).floor() - inset
+    let b = ((y + h) * COVER_SIDE.to_f64()).floor() - inset
+    (l.to_u64(), top.to_u64(), r.to_u64(), b.to_u64())
+}
+
+fn cover_rect_px(p: bloodcast.Project, t: f64, inset: f64) -> (u64, u64, u64, u64) { cover_rect_of(p, 0, t, inset) }
+
+/// The average change from one pixel to the next, inside a rectangle of the luma image.
+fn cover_rough(px: Vec<f64>, l: u64, t: u64, r: u64, b: u64) -> f64 {
+    let sum = 0.0
+    let n: u64 = 0
+    for y in t..b {
+        for x in l..r {
+            let k = y * COVER_SIDE + x
+            sum += std.f64.abs(px[k] - px[k + 1]) + std.f64.abs(px[k] - px[k + COVER_SIDE])
+            n += 2
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+/// The largest change between pixels that fall in the same cell of cover `index`, in a still.
+fn cover_blocks_steady(p: bloodcast.Project, index: u64, t: f64, px: Vec<f64>, l: u64, top: u64, r: u64, b: u64) -> (f64, u64) {
+    let poses = p.poses()
+    let pose = bloodcast.pose_at(poses, t)
+    let stage = p.stage(COVER_SIDE.to_f64(), COVER_SIDE.to_f64())
+    let (src_w, src_h) = bloodcast.Project.source_size(p)
+    let m = p.marks[index].held(p.take.duration)
+    let block = bloodcast.mark_cell_px(m, src_w, src_h)
+    let origin = (m.x * src_w, m.y * src_h)
+    let src = src_w
+    let worst = 0.0
+    let checks: u64 = 0
+    for y in top..b {
+        for x in l..r {
+            let (wx, wy) = bloodcast.whole_from_canvas(p.crop_box(), stage, pose, COVER_SIDE.to_f64(), COVER_SIDE.to_f64(), (x.to_f64() + 0.5) / COVER_SIDE.to_f64(), (y.to_f64() + 0.5) / COVER_SIDE.to_f64())
+            let (nx, ny) = bloodcast.whole_from_canvas(p.crop_box(), stage, pose, COVER_SIDE.to_f64(), COVER_SIDE.to_f64(), (x.to_f64() + 1.5) / COVER_SIDE.to_f64(), (y.to_f64() + 0.5) / COVER_SIDE.to_f64())
+            let (vx, vy) = bloodcast.whole_from_canvas(p.crop_box(), stage, pose, COVER_SIDE.to_f64(), COVER_SIDE.to_f64(), (x.to_f64() + 0.5) / COVER_SIDE.to_f64(), (y.to_f64() + 1.5) / COVER_SIDE.to_f64())
+            let localx = wx * src_w - origin.0
+            let localy = wy * src_h - origin.1
+            let localrx = nx * src_w - origin.0
+            let localry = ny * src_h - origin.1
+            let localdx = vx * src_w - origin.0
+            let localdy = vy * src_h - origin.1
+            let cellx = (localx / block).floor()
+            let celly = (localy / block).floor()
+            let cell_rx = (localrx / block).floor()
+            let cell_ry = (localry / block).floor()
+            let cell_dx = (localdx / block).floor()
+            let cell_dy = (localdy / block).floor()
+            let fx = localx - cellx * block
+            let fy = localy - celly * block
+            let k = y * COVER_SIDE + x
+            // Far enough from a block's edge that an encoder's ringing cannot reach it.
+            if cellx == cell_rx && celly == cell_ry && fx > 4.0 && fx < block - 4.0 && fy > 4.0 && fy < block - 4.0 {
+                worst = std.f64.max(worst, std.f64.abs(px[k] - px[k + 1]))
+                checks += 1
+            }
+            if cellx == cell_dx && celly == cell_dy && fx > 4.0 && fx < block - 4.0 && fy > 4.0 && fy < block - 4.0 {
+                worst = std.f64.max(worst, std.f64.abs(px[k] - px[k + COVER_SIDE]))
+                checks += 1
+            }
+        }
+    }
+    (worst, checks)
+}
+
+test "the high-contrast board is legible until a cover hides it, for every kind at the lowest strength" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-covers")?.keep()
+        let bare = cover_recording(at)?
+        let base = cover_luma(bare, at, 1.0, "bare")?
+        // The uncovered board is full of sharp changes.
+        let raw = cover_rough(base, 20, 20, 90, 90)
+        assert raw > 20.0
+        for kind in [bloodcast.MarkKind.Blur, .Pixels, .Solid] {
+            let p = cover_recording(at)?
+            p.marks = [bloodcast.Mark { kind, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }]
+            let first = cover_luma(p, at, 0.5, "first")?
+            let middle = cover_luma(p, at, 1.0, "middle")?
+            let last = cover_luma(p, at, 1.5, "last")?
+            let (l, top, r, b) = cover_rect_px(p, 1.0, 6.0)
+            // First, middle and last covered frames show the same hidden picture.
+            let drift = 0.0
+            for y in top..b {
+                for x in l..r {
+                    let k = y * COVER_SIDE + x
+                    drift = std.f64.max(drift, std.f64.abs(first[k] - middle[k]))
+                    drift = std.f64.max(drift, std.f64.abs(middle[k] - last[k]))
+                }
+            }
+            assert drift <= 2.0
+            match kind {
+                .Pixels => {
+                    let (worst, checks) = cover_blocks_steady(p, 0, 1.0, middle, l, top, r, b)
+                    assert checks > 500 && worst <= 3.0
+                }
+                .Blur => assert cover_rough(middle, l, top, r, b) < 5.0
+                .Solid => assert cover_rough(middle, l, top, r, b) < 0.5
+            }
+            // What lies beyond the rounded-out edge is exactly as it was without the cover.
+            let (edge_l, edge_t, edge_r, edge_b) = cover_rect_px(p, 1.0, -20.0)
+            for y in 0..COVER_SIDE {
+                for x in 0..COVER_SIDE {
+                    if x >= edge_l && x < edge_r && y >= edge_t && y < edge_b { continue }
+                    let k = y * COVER_SIDE + x
+                    assert middle[k] == base[k]
+                }
+            }
+        }
+    }
+}
+
+test "a cover stays unreadable in the middle of a zoom, and still leaves outside it alone" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cover-zoom")?.keep()
+        let bare = cover_recording(at)?
+        let zoomed = cover_recording(at)?
+        zoomed.zooms = [bloodcast.Zoom { start: 0.0, end: 2.0, scale: 2.0, manual: true, x: 0.5, y: 0.5 }]
+        zoomed.take.samples = [bloodcast.Sample { t: 0.0, x: 0.5, y: 0.5 }, bloodcast.Sample { t: 2.0, x: 0.5, y: 0.5 }]
+        let zoom_base = cover_luma(zoomed, at, 1.0, "zoom-base")?
+        for kind in [bloodcast.MarkKind.Blur, .Pixels, .Solid] {
+            let p = cover_recording(at)?
+            p.zooms = zoomed.zooms.clone()
+            p.take.samples = zoomed.take.samples.clone()
+            p.marks = [bloodcast.Mark { kind, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }]
+            let shown = cover_luma(p, at, 1.0, "zoom")?
+            let (l, top, r, b) = cover_rect_px(p, 1.0, 6.0)
+            assert r - l > 100 && b - top > 100
+            match kind {
+                .Pixels => {
+                    let (worst, checks) = cover_blocks_steady(p, 0, 1.0, shown, l, top, r, b)
+                    assert checks > 500 && worst <= 3.0
+                }
+                .Blur => assert cover_rough(shown, l, top, r, b) < 5.0
+                .Solid => assert cover_rough(shown, l, top, r, b) < 0.5
+            }
+            let (edge_l, edge_t, edge_r, edge_b) = cover_rect_px(p, 1.0, -20.0)
+            for y in 0..COVER_SIDE {
+                for x in 0..COVER_SIDE {
+                    if x >= edge_l && x < edge_r && y >= edge_t && y < edge_b { continue }
+                    let k = y * COVER_SIDE + x
+                    assert shown[k] == zoom_base[k]
+                }
+            }
+        }
+    }
+}
+
+/// The luma plane of a decoded recording frame.
+fn cover_shot_luma(b: Obj) -> Vec<f64> needs { Mac, Gpu, CoverPlanes, std.Unsafe } {
+    let _ = Gpu.lock(b, 1)
+    defer { let _ = Gpu.unlock(b, 1) }
+    let luma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 0).raw())
+    let row = CoverPlanes.plane_row(b, 0)
+    let out: Vec<f64> = []
+    for y in 0..COVER_SIDE {
+        for x in 0..COVER_SIDE { out.push(luma.read_at(y * row + x).to_f64()) }
+    }
+    out
+}
+
+test "the exported movie keeps every cover at its first, middle and last frames, and none before or after" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cover-movie")?.keep()
+        let p = cover_recording(at)?
+        p.marks = [
+            bloodcast.Mark { kind: .Blur, x: 0.05, y: 0.3, w: 0.25, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }
+            bloodcast.Mark { kind: .Pixels, x: 0.35, y: 0.3, w: 0.25, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }
+            bloodcast.Mark { kind: .Solid, x: 0.65, y: 0.3, w: 0.25, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }
+        ]
+        let _ = render(p, at, "$at/covered.mp4", bloodcast.Render { short: 320 }) { _ => true }?
+        let movie = Reader.of("$at/covered.mp4", "no movie", 0.0, 2.0, 0x34323076)?
+        defer movie.close()
+        for t in [0.4f64, 0.5, 1.0, 1.5, 1.6] {
+            let (image, _) = movie.at(t)
+            assert image != NONE
+            let px = cover_shot_luma(image)
+            let covered = t >= 0.5 && t <= 1.5
+            for k in 0..3u64 {
+                let (l, top, r, b) = cover_rect_of(p, k, t, 6.0)
+                if !covered {
+                    assert cover_rough(px, l, top, r, b) > 10.0
+                } else {
+                    match p.marks[k].kind {
+                        .Pixels => {
+                            let (worst, checks) = cover_blocks_steady(p, k, t, px, l, top, r, b)
+                            assert checks > 500 && worst <= 8.0
+                        }
+                        .Blur => assert cover_rough(px, l, top, r, b) < 10.0
+                        .Solid => assert cover_rough(px, l, top, r, b) < 4.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Luma of a still of any size, laid row by row.
+fn cover_luma_sized(p: bloodcast.Project, at: str, t: f64, wide: u64, high: u64, name: str) -> Vec<f64> needs { Mac, Gpu, Glyphs, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = still_png(p, at, t, wide, high, "$at/$name.png")?
+    let b = read_png("$at/$name.png")?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 1)
+    defer { let _ = Gpu.unlock(b, 1) }
+    let base = std.ffi.MutPtr.from_raw<u8>(Gpu.base(b).raw())
+    let row = Gpu.row_bytes(b)
+    let out: Vec<f64> = []
+    for y in 0..high {
+        for x in 0..wide {
+            let k = y * row + x * 4
+            let (blue, green, red) = (base.read_at(k).to_f64(), base.read_at(k + 1).to_f64(), base.read_at(k + 2).to_f64())
+            out.push(0.2126 * red + 0.7152 * green + 0.0722 * blue)
+        }
+    }
+    out
+}
+
+fn cover_mad(a: Vec<f64>, b: Vec<f64>, wide: u64, l: u64, top: u64, r: u64, bottom: u64) -> f64 {
+    let sum = 0.0
+    let n: u64 = 0
+    for y in top..bottom {
+        for x in l..r {
+            let k = y * wide + x
+            sum += std.f64.abs(a[k] - b[k])
+            n += 1
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+// A high-contrast board with three letter-like forms whose ink is the same.
+const LETTER_W: u64 = 640
+const LETTER_H: u64 = 360
+
+fn letter_on(which: u64, row: u64, col: u64) -> bool {
+    if col == 0 || col == 4 { return true }
+    if which == 0 { return row == 3 && col >= 1 && col <= 3 }
+    row >= 1 && row <= 3 && col == row
+}
+
+fn letter_frame(which: u64, size: u64) -> Obj needs { Mac, Gpu, CoverPlanes, std.Unsafe } {
+    let attrs = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(attrs, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
+    let out: u64 = 0
+    assert Gpu.buffer_new(.None, LETTER_W, LETTER_H, VIDEO_RANGE.to_u32(), attrs, mut out) == 0
+    let b = Obj { raw: out }
+    let _ = Gpu.lock(b, 0)
+    let luma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 0).raw())
+    let row = CoverPlanes.plane_row(b, 0)
+    for i in 0..LETTER_H * row { luma.write_at(i, 235) }
+    let unit = size.to_f64() / 7.0
+    let total = 17.0 * unit
+    let x0 = (LETTER_W.to_f64() - total) / 2.0
+    let y0 = (LETTER_H.to_f64() - size.to_f64()) / 2.0
+    for letter in 0..3u64 {
+        for r in 0..7u64 {
+            for c in 0..5u64 {
+                if !letter_on(which, r, c) { continue }
+                let xa = (x0 + (letter * 6 + c).to_f64() * unit).floor().to_u64()
+                let xb = (x0 + (letter * 6 + c + 1).to_f64() * unit).ceil().to_u64()
+                let ya = (y0 + r.to_f64() * unit).floor().to_u64()
+                let yb = (y0 + (r + 1).to_f64() * unit).ceil().to_u64()
+                for y in ya..yb {
+                    for x in xa..xb { luma.write_at(y * row + x, 16) }
+                }
+            }
+        }
+    }
+    let chroma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 1).raw())
+    let crow = CoverPlanes.plane_row(b, 1)
+    for i in 0..crow * (LETTER_H / 2) { chroma.write_at(i, 128) }
+    let _ = Gpu.unlock(b, 0)
+    b
+}
+
+fn letter_recording(dir: str, which: u64, size: u64) -> bloodcast.Project needs { Mac, Gpu, Audio, Cinema, CoverPlanes, std.sys.Fs, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+    gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let film = CameraFilm { url: blank_file("$dir/${bloodcast.MOVIE}").raw, gate: gate.raw() }
+    for i in 0..7u64 {
+        let pixels = letter_frame(which, size)
+        for _ in 0..1000u64 {
+            if film.input == 0 || Mac.input_ready(Obj { raw: film.input }) { break }
+            let _ = Mac.usleep(1_000)
+        }
+        film.see(pixels, 1000 * COVER_MS + i.to_i64() * 100 * COVER_MS)
+        Mac.release(pixels)
+    }
+    let _ = film.close(1000 * COVER_MS, 1600 * COVER_MS) ?? fail bloodcast.Fault { why: "no letter movie" }
+    Mac.free(gate.raw())
+    let p = bloodcast.Project.blank()
+    p.take.w = LETTER_W
+    p.take.h = LETTER_H
+    p.take.duration = 0.6
+    p.to = 0.6
+    p.look.shape = .Wide
+    p.look.padding = 0.0
+    p.look.radius = 0.0
+    p.look.splash = false
+    p
+}
+
+fn letter_mark(size: u64, kind: bloodcast.MarkKind) -> bloodcast.Mark {
+    let unit = size.to_f64() / 7.0
+    let margin = 4.0
+    let wide = 17.0 * unit + 2.0 * margin
+    let high = size.to_f64() + 2.0 * margin
+    let x = (LETTER_W.to_f64() - wide) / 2.0
+    let y = (LETTER_H.to_f64() - high) / 2.0
+    bloodcast.Mark { kind, x: x / LETTER_W.to_f64(), y: y / LETTER_H.to_f64(), w: wide / LETTER_W.to_f64(), h: high / LETTER_H.to_f64(), start: 0.0, end: 0.6, strength: 0.0 }
+}
+
+fn cover_uniform_frame(w: u64, h: u64, luma: u8) -> Obj needs { Mac, Gpu, CoverPlanes, std.Unsafe } {
+    let attrs = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(attrs, Mac.dict_new(Mac.NSMutableDictionary()), constant(c"kCVPixelBufferIOSurfacePropertiesKey"))
+    let out: u64 = 0
+    assert Gpu.buffer_new(.None, w, h, VIDEO_RANGE.to_u32(), attrs, mut out) == 0
+    let b = Obj { raw: out }
+    let _ = Gpu.lock(b, 0)
+    let plane = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 0).raw())
+    let row = CoverPlanes.plane_row(b, 0)
+    for i in 0..row * h { plane.write_at(i, luma) }
+    let chroma = std.ffi.MutPtr.from_raw<u8>(CoverPlanes.plane(b, 1).raw())
+    let crow = CoverPlanes.plane_row(b, 1)
+    for i in 0..crow * (h / 2) { chroma.write_at(i, 128) }
+    let _ = Gpu.unlock(b, 0)
+    b
+}
+
+fn uniform_recording(dir: str, w: u64, h: u64, luma: u8) -> bloodcast.Project needs { Mac, Gpu, Audio, Cinema, CoverPlanes, std.sys.Fs, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let gate = std.ffi.MutPtr.from_raw<Gate>(Mac.calloc(1, std.mem.size_of<Gate>()))
+    gate.write(Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let film = CameraFilm { url: blank_file("$dir/${bloodcast.MOVIE}").raw, gate: gate.raw() }
+    for i in 0..7u64 {
+        let pixels = cover_uniform_frame(w, h, luma)
+        for _ in 0..1000u64 {
+            if film.input == 0 || Mac.input_ready(Obj { raw: film.input }) { break }
+            let _ = Mac.usleep(1_000)
+        }
+        film.see(pixels, 1000 * COVER_MS + i.to_i64() * 100 * COVER_MS)
+        Mac.release(pixels)
+    }
+    let _ = film.close(1000 * COVER_MS, 1600 * COVER_MS) ?? fail bloodcast.Fault { why: "no uniform movie" }
+    Mac.free(gate.raw())
+    let p = bloodcast.Project.blank()
+    p.take.w = w
+    p.take.h = h
+    p.take.duration = 0.6
+    p.to = 0.6
+    p.look.shape = .Wide
+    p.look.splash = false
+    p
+}
+
+test "two different words of the same ink look nearly alike under blur and pixels at 24, 60 and 120 px" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-letters")?.keep()
+        for size in [24u64, 60, 120] {
+            let dir_a = "$at/h-$size.cast"
+            let dir_b = "$at/n-$size.cast"
+            let pa = letter_recording(dir_a, 0, size)?
+            let pb = letter_recording(dir_b, 1, size)?
+            let m = letter_mark(size, .Blur)
+            let (l, top, r, b) = ((m.x * LETTER_W.to_f64()).ceil() + 4.0, (m.y * LETTER_H.to_f64()).ceil() + 4.0, ((m.x + m.w) * LETTER_W.to_f64()).floor() - 4.0, ((m.y + m.h) * LETTER_H.to_f64()).floor() - 4.0)
+            let (l, top, r, b) = (l.to_u64(), top.to_u64(), r.to_u64(), b.to_u64())
+            let raw_a = cover_luma_sized(pa, dir_a, 0.3, LETTER_W, LETTER_H, "raw-a")?
+            let raw_b = cover_luma_sized(pb, dir_b, 0.3, LETTER_W, LETTER_H, "raw-b")?
+            let raw = cover_mad(raw_a, raw_b, LETTER_W, l, top, r, b)
+            assert raw > 20.0
+            for kind in [bloodcast.MarkKind.Blur, .Pixels] {
+                pa.marks = [letter_mark(size, kind)]
+                pb.marks = [letter_mark(size, kind)]
+                let shown_a = cover_luma_sized(pa, dir_a, 0.3, LETTER_W, LETTER_H, "cover-a")?
+                let shown_b = cover_luma_sized(pb, dir_b, 0.3, LETTER_W, LETTER_H, "cover-b")?
+                let mad = cover_mad(shown_a, shown_b, LETTER_W, l, top, r, b)
+                assert mad < 5.0
+            }
+        }
+    }
+}
+
+test "where covers overlap a solid wins and otherwise the coarsest does" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-overlap")?.keep()
+        let p = cover_recording(at)?
+        let blur = bloodcast.Mark { kind: .Blur, x: 0.2, y: 0.2, w: 0.4, h: 0.4, start: 0.0, end: 0.6, strength: 0.0 }
+        let solid = bloodcast.Mark { kind: .Solid, x: 0.2, y: 0.2, w: 0.4, h: 0.4, start: 0.0, end: 0.6, strength: 0.0 }
+        p.marks = [blur, solid]
+        let a = cover_luma(p, at, 0.3, "solid-after")?
+        p.marks = [solid, blur]
+        let b = cover_luma(p, at, 0.3, "solid-before")?
+        let (l, top, r, bottom) = cover_rect_of(p, 0, 0.3, 6.0)
+        assert cover_rough(a, l, top, r, bottom) < 0.5
+        assert cover_mad(a, b, COVER_SIDE, l, top, r, bottom) < 0.5
+        let fine = bloodcast.Mark { kind: .Blur, x: 0.25, y: 0.25, w: 0.2, h: 0.2, start: 0.0, end: 0.6, strength: 0.0 }
+        let coarse = bloodcast.Mark { kind: .Blur, x: 0.2, y: 0.2, w: 0.4, h: 0.4, start: 0.0, end: 0.6, strength: 0.0 }
+        assert bloodcast.mark_cell_px(coarse, 320.0, 320.0) > bloodcast.mark_cell_px(fine, 320.0, 320.0)
+        let both = cover_recording(at)?
+        both.marks = [fine, coarse]
+        let with_both = cover_luma(both, at, 0.3, "both")?
+        let only = cover_recording(at)?
+        only.marks = [coarse]
+        let coarse_only = cover_luma(only, at, 0.3, "coarse")?
+        // A square well inside both covers behaves as the coarsest one alone.
+        let mad = cover_mad(with_both, coarse_only, COVER_SIDE, 100, 100, 120, 120)
+        assert mad < 0.5
+    }
+}
+
+test "padding grows to two output pixels in the source when the picture is made much smaller" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-padding")?.keep()
+        let p = uniform_recording(at, 1280, 720, 100)?
+        p.marks = [bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.01, h: 0.2, start: 0.0, end: 0.6, strength: 0.0 }]
+        let (w, h) = bloodcast.canvas(p.look, p.take, 240, p.crop_box())
+        let px = cover_luma_sized(p, at, 0.3, w, h, "pad")?
+        let poses = p.poses()
+        let pose = bloodcast.pose_at(poses, 0.3)
+        let stage = p.stage(w.to_f64(), h.to_f64())
+        let (mx, my, mw, mh) = bloodcast.mark_canvas_rect(p.marks[0], p.crop_box(), stage, pose, w.to_f64(), h.to_f64())
+        let right = (mx + mw) * w.to_f64()
+        let y = ((my + mh / 2.0) * h.to_f64()).to_u64()
+        let dark = 0u64
+        let far_light = false
+        for x in 0..w {
+            let center = x.to_f64() + 0.5
+            let luma = px[y * w + x]
+            if center > right && center <= right + 2.0 { if luma < 50.0 { dark += 1 } }
+            if center > right + 2.5 && center <= right + 3.5 { if luma > 70.0 { far_light = true } }
+        }
+        assert dark >= 2 && far_light
+    }
+}
+
+test "more than sixteen covers at once refuses stills and render with a clear reason" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-refuse")?.keep()
+        let p = cover_recording(at)?
+        p.marks = [bloodcast.Mark { start: 0.0, end: 2.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005, strength: 0.0 } for i in 0..17u64]
+        let still_why = try { let _ = still_png(p, at, 0.3, 320, 320, "$at/no.png")?; "it was made" } catch { bloodcast.Fault { why } => why.clone() }
+        assert still_why.contains("17 covers") && still_why.contains("16")
+        let render_why = try { let _ = render(p, at, "$at/no.mp4", bloodcast.Render { short: 320 }) { _ => true }?; "it was made" } catch { bloodcast.Fault { why } => why.clone() }
+        assert render_why.contains("17 covers") && render_why.contains("16")
+    }
+}

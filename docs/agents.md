@@ -163,6 +163,7 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
 - crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
+- add_cover {kind? Blur|Pixels|Solid, x, y, width, height (0-1 of the whole recording), start, end, strength? 0-1}: hides part of the picture for a stretch of the recording. change_cover {index, kind?, x?, y?, width?, height?, start?, end?, strength?}, remove_cover {index}. At most 16 covers show at once
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
 
 - `recording` (string, needed): Its name or the path of its .cast folder

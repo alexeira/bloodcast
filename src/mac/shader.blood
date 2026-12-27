@@ -24,6 +24,10 @@ struct Frame {
     float4 clicks[4];
     float4 trail[16];
     float4 trail_meta;
+    float4 marks[32];
+    float4 mark_meta;
+    float4 cell_xy[16];
+    float cell_size[16];
 };
 
 constexpr sampler smooth(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -170,6 +174,110 @@ static float3 to_rgb(float y, float2 c) {
     return float3(l + 1.5748 * u.y, l - 0.1873 * u.x - 0.4681 * u.y, l + 1.8556 * u.x);
 }
 
+// The recorded picture's own coordinates, before crop, zoom and margin.
+static float2 picture_uv(float2 uv, constant Frame &f) {
+    if (f.crop_w < 0.999999 || f.crop_h < 0.999999 || f.crop_x > 0.000001 || f.crop_y > 0.000001) {
+        return float2(f.crop_x, f.crop_y) + uv * float2(f.crop_w, f.crop_h);
+    }
+    return uv;
+}
+
+constant uint CELLS_W = 1024u;
+constant uint CELLS_H = 64u;
+
+static uint2 cell_tile(float index) {
+    uint i = uint(index + 0.5);
+    return uint2(i % CELLS_W, i / CELLS_W);
+}
+
+static int cover_at(constant Frame &f, float2 whole, float pad) {
+    int n = clamp(int(f.mark_meta.x + 0.5), 0, 16);
+    float2 src = float2(f.src_w, f.src_h);
+    float2 px = whole * src;
+    int best = -1;
+    float best_cell = 0.0;
+    for (int i = 0; i < n; i++) {
+        float4 a = f.marks[i * 2], b = f.marks[i * 2 + 1];
+        float2 lo = float2(a.y, a.z) * src;
+        float2 hi = float2(a.y + a.w, a.z + b.x) * src;
+        if (px.x >= lo.x - pad && px.x <= hi.x + pad && px.y >= lo.y - pad && px.y <= hi.y + pad) {
+            if (a.x > 1.5) return i;
+            float cell = f.cell_size[i];
+            if (best < 0 || cell > best_cell) { best = i; best_cell = cell; }
+        }
+    }
+    return best;
+}
+
+static float3 cover_cell_read(texture2d<float, access::read> cells, float off, float cols, float rows, float x, float y) {
+    float cx = clamp(x, 0.0, cols - 1.0);
+    float cy = clamp(y, 0.0, rows - 1.0);
+    uint idx = uint(off + 0.5) + uint(cy + 0.5) * uint(cols + 0.5) + uint(cx + 0.5);
+    return cells.read(cell_tile(float(idx))).rgb;
+}
+
+static float3 cover_colour(texture2d<float, access::read> cells, constant Frame &f, float2 whole, int index) {
+    float4 a = f.marks[index * 2];
+    float4 g = f.cell_xy[index];
+    float kind = a.x;
+    if (kind > 1.5) { return float3(0.035, 0.032, 0.038); }
+    float2 src = float2(f.src_w, f.src_h);
+    float2 lo = float2(a.y, a.z) * src;
+    float2 px = whole * src;
+    float cell = f.cell_size[index];
+    float cols = max(g.z, 1.0), rows = max(g.w, 1.0);
+    float2 rel = (px - lo) / cell;
+    if (kind > 0.5) {
+        return cover_cell_read(cells, g.x, cols, rows, floor(rel.x), floor(rel.y));
+    }
+    // The same cell colours, interpolated between cell centres, so blur holds no more detail.
+    float2 u = clamp(rel - 0.5, float2(0.0, 0.0), float2(cols - 1.0, rows - 1.0));
+    float2 base = floor(u);
+    float2 frac = u - base;
+    float3 c00 = cover_cell_read(cells, g.x, cols, rows, base.x, base.y);
+    float3 c10 = cover_cell_read(cells, g.x, cols, rows, base.x + 1.0, base.y);
+    float3 c01 = cover_cell_read(cells, g.x, cols, rows, base.x, base.y + 1.0);
+    float3 c11 = cover_cell_read(cells, g.x, cols, rows, base.x + 1.0, base.y + 1.0);
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+}
+
+kernel void paint_cells(texture2d<float, access::write> out [[texture(0)]],
+                        texture2d<float> luma [[texture(1)]],
+                        texture2d<float> chroma [[texture(2)]],
+                        constant Frame &f [[buffer(0)]],
+                        uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= CELLS_W || id.y >= CELLS_H) return;
+    uint idx = id.y * CELLS_W + id.x;
+    int n = clamp(int(f.mark_meta.x + 0.5), 0, 16);
+    float2 src = float2(f.src_w, f.src_h);
+    for (int i = 0; i < n; i++) {
+        float4 a = f.marks[i * 2], b = f.marks[i * 2 + 1];
+        float4 g = f.cell_xy[i];
+        uint off = uint(g.x + 0.5);
+        uint cols = uint(g.z + 0.5);
+        uint rows = uint(g.w + 0.5);
+        if (idx < off || idx >= off + cols * rows) continue;
+        if (a.x > 1.5) { out.write(float4(0.035, 0.032, 0.038, 1.0), id); return; }
+        uint local = idx - off;
+        uint cx = local % cols;
+        uint cy = local / cols;
+        float cell = f.cell_size[i];
+        float2 lo = float2(a.y, a.z) * src;
+        float2 hi = float2(a.y + a.w, a.z + b.x) * src;
+        float2 x0 = lo + float2(float(cx), float(cy)) * cell;
+        float2 x1 = min(x0 + cell, hi);
+        float3 sum = 0.0;
+        for (int j = 0; j < 8; j++) {
+            for (int k = 0; k < 8; k++) {
+                float2 at = (x0 + (float2(float(k), float(j)) + 0.5) / 8.0 * (x1 - x0)) / src;
+                sum += to_rgb(luma.sample(smooth, at).r, chroma.sample(smooth, at).rg);
+            }
+        }
+        out.write(float4(sum / 64.0, 1.0), id);
+        return;
+    }
+}
+
 // Catmull-Rom in nine bilinear reads: keeps text crisp when the camera moves in.
 static float sharp(texture2d<float> t, float2 uv, float2 size) {
     float2 p = uv * size, mid = floor(p - 0.5) + 0.5, f = p - mid;
@@ -190,7 +298,7 @@ static float sharp(texture2d<float> t, float2 uv, float2 size) {
     return s;
 }
 
-static float3 recording(texture2d<float> luma, texture2d<float> chroma, constant Frame &f, float2 px) {
+static float3 recording(texture2d<float> luma, texture2d<float> chroma, texture2d<float, access::read> cells, constant Frame &f, float2 px) {
     float2 src = float2(f.src_w, f.src_h), size = float2(f.card_w, f.card_h);
     float2 uv = (px - float2(f.card_x, f.card_y)) / size;
     float2 old = (px - float2(f.was_x, f.was_y)) / float2(f.was_w, f.was_h);
@@ -200,18 +308,24 @@ static float3 recording(texture2d<float> luma, texture2d<float> chroma, constant
         uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
         old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
     }
+    float scale = f.card_w / max(f.src_w * f.crop_w, 1.0);
+    float pad = max(4.0, 2.0 / max(scale, 0.0001));
+    float2 whole = picture_uv(uv, f);
+    int hit = cover_at(f, whole, pad);
+    if (hit >= 0) { return cover_colour(cells, f, whole, hit); }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + f.seed) - 0.5;
-        float y = 0.0; float2 c = 0.0;
+        float3 sum = 0.0;
         for (int i = 0; i < n; i++) {
             float2 at = mix(uv, old, (float(i) + 0.5 + jitter) / float(n));
-            y += luma.sample(smooth, at).r;
-            c += chroma.sample(smooth, at).rg;
+            float2 w = picture_uv(at, f);
+            int covered = cover_at(f, w, pad);
+            if (covered >= 0) { sum += cover_colour(cells, f, w, covered); }
+            else { sum += to_rgb(luma.sample(smooth, at).r, chroma.sample(smooth, at).rg); }
         }
-        return to_rgb(y / float(n), c / float(n));
+        return sum / float(n);
     }
-    float scale = f.card_w / (f.src_w * f.crop_w);
     float2 c = chroma.sample(smooth, uv).rg;
     if (scale > 1.02) { return to_rgb(sharp(luma, uv, src), c); }
     if (scale > 0.98) { return to_rgb(luma.sample(smooth, uv).r, c); }
@@ -908,7 +1022,7 @@ static void splashPointer(float2 px, constant Frame &f, texture2d<float> cursor,
         scene = mix(scene, sp.rgb, clamp(sp.a * f.cur_alpha, 0.0, 1.0));
     }
 }
-static float3 compose(float2 px, constant Frame &f, texture2d<float> luma, texture2d<float> chroma, texture2d<float> back, texture2d<float> cursor) {
+static float3 compose(float2 px, constant Frame &f, texture2d<float> luma, texture2d<float> chroma, texture2d<float> back, texture2d<float> cursor, texture2d<float, access::read> cells) {
     bool plain = f.trail_meta.y > 0.5;
     int count = clamp(int(f.splash_col.w + 0.5), 0, 4);
     float far = f.splash_size;
@@ -939,9 +1053,9 @@ static float3 compose(float2 px, constant Frame &f, texture2d<float> luma, textu
             if (count > 0) disp = splashDisp(px, f, count, far, kind, lasts, reach2);
             if (disp.x != 0.0 || disp.y != 0.0) {
                 float2 at = clamp(px + disp, float2(f.card_x, f.card_y), float2(f.card_x + f.card_w, f.card_y + f.card_h));
-                rgb = mix(rgb, recording(luma, chroma, f, at), cover);
+                rgb = mix(rgb, recording(luma, chroma, cells, f, at), cover);
             } else {
-                rgb = mix(rgb, recording(luma, chroma, f, px), cover);
+                rgb = mix(rgb, recording(luma, chroma, cells, f, px), cover);
             }
         }
     }
@@ -952,18 +1066,20 @@ static float3 compose(float2 px, constant Frame &f, texture2d<float> luma, textu
 
 kernel void to_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
                     texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
+                    texture2d<float, access::read> cells [[texture(40)]],
                     constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
-    out.write(float4(compose(float2(id) + 0.5, f, luma, chroma, back, cursor), 1.0), id);
+    out.write(float4(compose(float2(id) + 0.5, f, luma, chroma, back, cursor, cells), 1.0), id);
 }
 
 kernel void to_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
                     texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out_y [[texture(4)]],
                     texture2d<float, access::write> out_c [[texture(5)]],
+                    texture2d<float, access::read> cells [[texture(40)]],
                     constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
     float3 sum = 0.0;
     for (uint i = 0; i < 4; i++) {
         uint2 at = id * 2 + uint2(i & 1, i >> 1);
-        float3 rgb = compose(float2(at) + 0.5, f, luma, chroma, back, cursor);
+        float3 rgb = compose(float2(at) + 0.5, f, luma, chroma, back, cursor, cells);
         sum += rgb;
         out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
     }

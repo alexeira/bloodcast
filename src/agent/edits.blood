@@ -67,6 +67,13 @@ pub enum Edit {
     Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
     /// An image of this computer, copied into the recording and put behind it.
     BackdropImage { file: str }
+    AddCover { kind: MarkKind = .Blur, x: f64, y: f64, width: f64, height: f64, start: f64, end: f64, strength: f64 = 0.5 }
+    ChangeCover {
+        index: u64, kind: Option<MarkKind> = .None, x: Option<f64> = .None, y: Option<f64> = .None
+        width: Option<f64> = .None, height: Option<f64> = .None, start: Option<f64> = .None, end: Option<f64> = .None
+        strength: Option<f64> = .None
+    }
+    RemoveCover { index: u64 }
 }
 
 /// How many grounds there are to choose from by number. The one after them is an image.
@@ -200,6 +207,25 @@ fn Project.cropped(p: Project, x: f64, y: f64, width: f64, height: f64) -> Optio
     let (least_w, least_h) = (std.num.min<f64>(CROP_MIN.to_f64(), wide), std.num.min<f64>(CROP_MIN.to_f64(), high))
     if !(width * wide >= least_w - 0.5 && height * high >= least_h - 0.5) { refuse("a crop is at least $CROP_MIN pixels each way")? }
     crop_of_px(wide, high, x * wide, y * high, (x + width) * wide, (y + height) * high)
+}
+
+/// A cover held inside the recording, with a positive side and a stretch it lasts.
+fn Project.covered(p: Project, m: Mark) -> Mark fails { Fault } {
+    if !(m.x >= 0.0 && m.y >= 0.0 && m.x + m.w <= 1.000001 && m.y + m.h <= 1.000001) { refuse("a cover stays inside the recording: x + width and y + height are at most 1")? }
+    if !(m.w >= COVER_MIN - 0.000001 && m.h >= COVER_MIN - 0.000001) { refuse("a cover is at least 1% of the recording each way")? }
+    let s = stretch_of(m.start, m.end, p.take.duration)?
+    if s.end - s.start < MIN_MARK - 0.000001 { refuse("a cover lasts at least $MIN_MARK s")? }
+    let k = m
+    k.start = s.start
+    k.end = s.end
+    k.strength = asked_within("strength", .Some(m.strength), m.strength, 0.0, 1.0)?
+    k
+}
+
+/// `marks` when no moment has more than `MOST_MARKS` covers showing.
+fn Project.covering(mut p: Project, move marks: Vec<Mark>) -> Vec<Mark> fails { Fault } {
+    if too_many_marks(marks, p.take.duration) is .Some(t) { refuse("this recording has $MOST_MARKS covers at once at ${to_milliseconds(t)} s already: shorten or remove one")? }
+    marks
 }
 
 /// Makes the colours of the pattern the recording's own, so that changing one keeps the other.
@@ -339,6 +365,32 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
         .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?
+        .AddCover { kind, x, y, width, height, start, end, strength } => {
+            let m = p.covered(Mark { kind, x, y, w: width, h: height, start, end, strength })?
+            let next = p.marks.clone()
+            next.push(m)
+            p.marks = p.covering(move next)?
+        }
+        .ChangeCover { index, kind, x, y, width, height, start, end, strength } => {
+            known("cover", index, p.marks.len())?
+            let m = p.marks[index]
+            m.kind = kind ?? m.kind
+            m.x = x ?? m.x
+            m.y = y ?? m.y
+            m.w = width ?? m.w
+            m.h = height ?? m.h
+            m.start = start ?? m.start
+            m.end = end ?? m.end
+            m.strength = strength ?? m.strength
+            let checked = p.covered(m)?
+            let next = p.marks.clone()
+            next[index] = checked
+            p.marks = p.covering(move next)?
+        }
+        .RemoveCover { index } => {
+            known("cover", index, p.marks.len())?
+            let _ = try p.marks.remove(index)
+        }
         .BackdropImage { .. } => {
             p.look.image = images.remove(0) catch { std.NotFound { .. } => fail Fault { why: "the image was not copied" } }
             p.look.background = IMAGE_BACKGROUND
