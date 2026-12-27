@@ -1,0 +1,260 @@
+/// The Windows recovery probe: candidate container writers, what is left after a kill, and a plain text report.
+namespace bloodcast
+
+pub const PROBE_REPORT: str = "recovery-probe.txt"
+pub const PROBE_CURRENT: str = "current"
+pub const PROBE_FMP4: str = "fmp4"
+pub const PROBE_FPS: u64 = 60
+pub const PROBE_FRAMES: u64 = 720
+pub const PROBE_WIDTH: u64 = 1920
+pub const PROBE_HEIGHT: u64 = 1080
+pub const PROBE_TONE_HZ: f64 = 480.0
+
+/// One check of the app's own reader seeking.
+@derive(Eq, Show, std.Json)
+pub struct ProbeCheck {
+    pub ok: bool = false
+    pub detail: str = ""
+}
+
+/// What a complete synthetic encode wrote and how fast it ran.
+@derive(Eq, Show, std.Json)
+pub struct ProbeEncodeResult {
+    pub failed: str = ""
+    pub kind: str = ""
+    pub requested: u64 = 0
+    pub frames: u64 = 0
+    pub dropped: u64 = 0
+    pub elapsed_s: f64 = 0.0
+    pub encoder: str = ""
+    pub gpu: str = ""
+    pub gpu_ids: str = ""
+}
+
+/// What the app's own movie and sound readers find in a file.
+@derive(Eq, Show, std.Json)
+pub struct ProbeReadResult {
+    pub why: str = ""
+    pub bytes: u64 = 0
+    pub video: bool = false
+    pub video_why: str = ""
+    pub video_frames: u64 = 0
+    pub video_seconds: f64 = 0.0
+    pub video_first_s: f64 = 0.0
+    pub video_last_s: f64 = 0.0
+    pub audio: bool = false
+    pub audio_why: str = ""
+    pub audio_frames: u64 = 0
+    pub audio_seconds: f64 = 0.0
+    pub audio_first_s: f64 = 0.0
+    pub audio_last_s: f64 = 0.0
+    pub audio_rms: f64 = 0.0
+    pub audio_hz: f64 = 0.0
+    pub audio_aligned: bool = false
+    pub seek_start: ProbeCheck = ProbeCheck {}
+    pub seek_middle: ProbeCheck = ProbeCheck {}
+    pub seek_end: ProbeCheck = ProbeCheck {}
+    pub gpu: str = ""
+    pub gpu_ids: str = ""
+}
+
+/// One candidate's killed and complete runs.
+@derive(Eq, Show)
+pub struct ProbeBranch {
+    pub candidate: str = ""
+    pub label: str = ""
+    pub expected: str = ""
+    pub killed_at_s: f64 = 0.0
+    pub killed: bool = false
+    pub killed_early: bool = false
+    pub kill_confirmed: bool = false
+    pub kill_note: str = ""
+    pub leftover: ProbeReadResult = ProbeReadResult {}
+    pub complete: ProbeEncodeResult = ProbeEncodeResult {}
+    pub finished: ProbeReadResult = ProbeReadResult {}
+}
+
+@derive(Eq, Show)
+pub struct ProbeMeta {
+    pub windows: str = ""
+    pub gpu: str = ""
+    pub encoder: str = ""
+    pub total_s: f64 = 0.0
+}
+
+/// Quotes one argument as Windows CreateProcess parses it: paths with spaces and accents survive, and
+/// backslashes before a quote are doubled as the command-line rules require.
+pub fn probe_quote_arg(arg: str) -> str {
+    if arg.is_empty() { return "\"\"".clone() }
+    let simple = true
+    for c in arg.chars() {
+        if c == ' ' || c == '\t' || c == '"' || c == '\n' { simple = false }
+    }
+    if simple { return arg.clone() }
+    let out = "\""
+    let slashes: u64 = 0
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1
+            continue
+        }
+        if c == '"' {
+            for _ in 0..slashes * 2 + 1 { out.push("\\") }
+            out.push("\"")
+            slashes = 0
+            continue
+        }
+        for _ in 0..slashes { out.push("\\") }
+        slashes = 0
+        out.push_scalar(c)
+    }
+    for _ in 0..slashes * 2 { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+/// The command line of a child process, with the program at its head.
+pub fn probe_command_line(program: str, args: Vec<str>) -> str {
+    let line = probe_quote_arg(program)
+    for a in args { line.push(" "); line.push(probe_quote_arg(a)) }
+    line
+}
+
+pub fn probe_sanitize(text: str, path: str) -> str {
+    let clean = text.replace(path, "<file>")
+    let slashes = path.replace("/", "\\")
+    if slashes != path { clean.replace(slashes, "<file>") } else { clean }
+}
+
+pub fn probe_millis_per_frame(elapsed_s: f64, frames: u64) -> f64 {
+    if frames == 0 { return 0.0 }
+    elapsed_s * 1000.0 / frames.to_f64()
+}
+
+/// Whether the sound starts at the beginning and ends near the picture.
+pub fn probe_audio_aligned(audio_frames: u64, audio_first_s: f64, audio_last_s: f64, video_seconds: f64) -> bool {
+    if audio_frames == 0 || video_seconds <= 0.0 { return false }
+    std.f64.abs(audio_first_s) <= 0.15 && std.f64.abs(audio_last_s - video_seconds) <= 0.5
+}
+
+fn probe_fixed(value: f64, digits: u64) -> str {
+    let scale: i64 = match digits { 0 => 1, 1 => 10, 2 => 100, _ => 1000 }
+    let rounded = std.f64.round(value * scale.to_f64()).to_i64()
+    let neg = rounded < 0
+    let abs = if neg { 0 - rounded } else { rounded }
+    let whole = abs / scale
+    let frac = abs % scale
+    let tail = if digits == 0 { "" }
+        else if digits == 1 { ".$frac" }
+        else if digits == 2 { if frac < 10 { ".0$frac" } else { ".$frac" } }
+        else { if frac < 10 { ".00$frac" } else if frac < 100 { ".0$frac" } else { ".$frac" } }
+    "${if neg { "-" } else { "" }}$whole$tail"
+}
+
+fn probe_yes(ok: bool) -> str { if ok { "yes" } else { "no" } }
+
+fn probe_with_reason(base: str, reason: str) -> str {
+    if reason.is_empty() { base.clone() } else { "$base ($reason)" }
+}
+
+fn probe_check_line(label: str, check: ProbeCheck) -> str {
+    if check.detail == "not checked on leftover" { return "      seek $label: not checked" }
+    if check.ok {
+        let line = "      seek $label: ok"
+        probe_with_reason(line, check.detail)
+    } else {
+        let line = "      seek $label: failed"
+        probe_with_reason(line, check.detail)
+    }
+}
+
+fn probe_read_lines(prefix: str, r: ProbeReadResult) -> str {
+    let out = "${prefix} bytes: ${r.bytes}\n"
+    if !r.why.is_empty() { out.push("${prefix} failed: ${r.why}\n") }
+    if r.video {
+        let line = "${prefix} video: yes, ${r.video_frames} frames, ${probe_fixed(r.video_seconds, 2)} s, first ${probe_fixed(r.video_first_s, 3)} s, last ${probe_fixed(r.video_last_s, 3)} s"
+        out.push("${probe_with_reason(line, r.video_why)}\n")
+    } else {
+        let line = probe_with_reason("${prefix} video: no", r.video_why)
+        out.push("$line\n")
+    }
+    if r.audio {
+        let line = "${prefix} sound: yes, ${r.audio_frames} frames, ${probe_fixed(r.audio_seconds, 2)} s, first ${probe_fixed(r.audio_first_s, 3)} s, last ${probe_fixed(r.audio_last_s, 3)} s, rms ${probe_fixed(r.audio_rms, 3)}, tone ${probe_fixed(r.audio_hz, 1)} Hz, aligned ${probe_yes(r.audio_aligned)}"
+        out.push("${probe_with_reason(line, r.audio_why)}\n")
+    } else {
+        let line = probe_with_reason("${prefix} sound: no", r.audio_why)
+        out.push("$line\n")
+    }
+    out.push("${probe_check_line("start", r.seek_start)}\n")
+    out.push("${probe_check_line("middle", r.seek_middle)}\n")
+    out.push("${probe_check_line("end", r.seek_end)}\n")
+    out
+}
+
+fn probe_encode_line(prefix: str, e: ProbeEncodeResult) -> str {
+    if !e.failed.is_empty() { return "${prefix} failed: ${e.failed}\n" }
+    let ms = probe_millis_per_frame(e.elapsed_s, e.requested)
+    let line = "${prefix} encoded ${e.frames}/${e.requested} frames, dropped ${e.dropped}, wall ${probe_fixed(e.elapsed_s, 2)} s, ${probe_fixed(ms, 2)} ms/frame"
+    let made = if e.encoder.is_empty() { line } else { "$line, encoder ${e.encoder}" }
+    "$made\n"
+}
+
+/// The whole plain text report: no user names and no folder paths.
+pub fn probe_report(meta: ProbeMeta, branches: Vec<ProbeBranch>) -> str {
+    let out = "Bloodcast Windows recovery probe\n"
+    out.push("Windows: ${meta.windows}\n")
+    let gpu = if meta.gpu.is_empty() { "unknown" } else { meta.gpu }
+    let encoder = if meta.encoder.is_empty() { "unknown" } else { meta.encoder }
+    out.push("Graphics card: $gpu\n")
+    out.push("Encoder: $encoder\n")
+    let seconds = probe_fixed(PROBE_FRAMES.to_f64() / PROBE_FPS.to_f64(), 1)
+    let tone = probe_fixed(PROBE_TONE_HZ, 0)
+    out.push("Synthetic input: ${PROBE_WIDTH}x${PROBE_HEIGHT}, ${PROBE_FPS} fps, ${PROBE_FRAMES} frames ($seconds s), H.264 video and AAC stereo tone at $tone Hz\n")
+    out.push("Total probe time: ${probe_fixed(meta.total_s, 1)} s\n\n")
+    out.push("Candidates\n==========\n")
+    out.push("current (today's writer: IMFSinkWriter with MPEG4 container)\n")
+    out.push("  expected: complete run reads and seeks; a killed file likely has no final moov and cannot be opened.\n")
+    out.push("fmp4 (IMFSinkWriter with MF_TRANSCODE_CONTAINERTYPE = MFTranscodeContainerType_FMPEG4)\n")
+    out.push("  expected: an initialization segment and fragments are written as encoding goes, with fragment length left at the sink default; a killed file should open to the last flushed fragment, perhaps losing a short tail, with some overhead and no change to the frame queue.\n")
+    out.push("journal (encoded samples logged with timestamps and muxed on recovery)\n")
+    out.push("  expected: every flushed sample survives a kill, so recovery loses almost nothing; it needs encoded samples (SinkWriter hides them) and a hand-written H.264/AAC muxer. Today the recording journal only notes metadata and the MP4 helper only reads and patches existing boxes, so neither exists. Not run by this probe.\n")
+    out.push("How the app writes today: screen.mp4 is an IMFSinkWriter MPEG4 file with video only; system sound and microphone sound are separate IMFSinkWriter MPEG4 (m4a) files, all finalized on stop. The probe puts a synthetic AAC tone in the movie for every candidate so the sound track can be checked.\n\n")
+    out.push("Results\n=======\n")
+    let baseline_ms = -1.0
+    let baseline_dropped: u64 = 0
+    for b in branches {
+        out.push("\n[${b.candidate}] ${b.label}\n")
+        out.push("  expected: ${b.expected}\n")
+        if b.killed || b.killed_early {
+            let at = probe_fixed(b.killed_at_s, 2)
+            let line = if b.killed { "TerminateProcess at $at s" } else { "child exited by itself at $at s before the kill" }
+            out.push("  killed run: $line\n")
+            if !b.kill_note.is_empty() { out.push("  kill note: ${b.kill_note}\n") }
+            if b.killed { out.push("  kill confirmed: ${probe_yes(b.kill_confirmed)}\n") }
+        } else {
+            out.push("  killed run: not run\n")
+            if !b.kill_note.is_empty() { out.push("  kill note: ${b.kill_note}\n") }
+        }
+        out.push(probe_read_lines("  leftover", b.leftover))
+        out.push("  complete run:\n")
+        out.push(probe_encode_line("    ", b.complete))
+        if b.complete.failed.is_empty() {
+            let ms = probe_millis_per_frame(b.complete.elapsed_s, b.complete.requested)
+            if b.candidate == PROBE_CURRENT {
+                baseline_ms = ms
+                baseline_dropped = b.complete.dropped
+                out.push("    baseline for today's writer: ${probe_fixed(ms, 2)} ms/frame, ${b.complete.dropped} dropped\n")
+            } else if baseline_ms >= 0.0 {
+                let delta = ms - baseline_ms
+                let pct = if baseline_ms > 0.0 { delta * 100.0 / baseline_ms } else { 0.0 }
+                let dropped_delta = b.complete.dropped.to_i64() - baseline_dropped.to_i64()
+                let sign = if dropped_delta >= 0 { "+" } else { "" }
+                out.push("    vs current: ${probe_fixed(delta, 2)} ms/frame (${probe_fixed(pct, 1)}%), dropped $sign$dropped_delta\n")
+            }
+            out.push(probe_read_lines("  finished", b.finished))
+        }
+    }
+    out
+}
+
+

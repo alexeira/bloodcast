@@ -1,0 +1,635 @@
+/// The Windows recovery probe: a throwaway experiment comparing the current SinkWriter movie with a fragmented one.
+namespace bloodcast.win
+
+const PROBE_SHADER: str = r##"
+cbuffer Probe : register(b0) {
+    float phase;
+    float width;
+    float height;
+    float spare;
+};
+RWTexture2D<unorm float> luma_out : register(u0);
+RWTexture2D<unorm float2> chroma_out : register(u1);
+
+[numthreads(16, 16, 1)]
+void probe_luma(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)width || id.y >= (uint)height) { return; }
+    float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
+    float a = sin((uv.x * 5.0 + phase * 1.7) * 6.2831853);
+    float b = sin((uv.y * 3.0 + phase * 1.1) * 6.2831853);
+    float y = 0.18 + 0.28 * (a * 0.5 + 0.5) + 0.28 * (b * 0.5 + 0.5);
+    float2 spot = uv - float2(0.5 + 0.32 * sin(phase * 6.2831853), 0.5 + 0.27 * cos(phase * 6.2831853));
+    if (abs(spot.x) < 0.12 && abs(spot.y) < 0.12) { y = 0.86; }
+    luma_out[id.xy] = y;
+}
+
+[numthreads(16, 16, 1)]
+void probe_chroma(uint3 id : SV_DispatchThreadID) {
+    uint cw = (uint)(width * 0.5);
+    uint ch = (uint)(height * 0.5);
+    if (id.x >= cw || id.y >= ch) { return; }
+    float2 uv = (float2(id.xy) + 0.5) / float2(cw, ch);
+    chroma_out[id.xy] = float2(0.5 + 0.18 * sin((uv.x * 5.0 + phase * 1.7) * 6.2831853),
+                               0.5 + 0.18 * cos((uv.y * 3.0 + phase * 1.1) * 6.2831853));
+}
+"##
+
+
+@derive(Copy)
+@repr(C)
+struct ProbeFrame {
+    phase: f32
+    width: f32
+    height: f32
+    spare: f32
+}
+
+struct ChildKill {
+    pub started: bool = false
+    pub killed: bool = false
+    pub early: bool = false
+    pub confirmed: bool = false
+    pub elapsed_s: f64 = 0.0
+    pub note: str = ""
+}
+
+struct ChildEnd {
+    pub signalled: bool = false
+    pub timed_out: bool = false
+    pub code: u32 = 0
+    pub note: str = ""
+}
+
+fn candidate_label(kind: str) -> str {
+    if kind == bloodcast.PROBE_FMP4 {
+        "IMFSinkWriter with MF_TRANSCODE_CONTAINERTYPE = MFTranscodeContainerType_FMPEG4"
+    } else {
+        "IMFSinkWriter with MPEG4 container, today's writer"
+    }
+}
+
+fn candidate_expected(kind: str) -> str {
+    if kind == bloodcast.PROBE_FMP4 {
+        "an initialization segment and fragments are written as encoding goes (fragment length left at the sink default); a killed file should open to the last flushed fragment, perhaps losing a short tail, with some overhead and no change to the frame queue"
+    } else {
+        "complete run reads and seeks; a killed file likely has no final moov and cannot be opened"
+    }
+}
+
+fn probe_file_size(path: str) -> u64 needs { Kernel, std.Unsafe } {
+    let name = wide(path)
+    defer Kernel.free(name)
+    let read: u32 = 0x8000_0000
+    let share: u32 = 7
+    let existing: u32 = 3
+    let normal: u32 = 0x80
+    let file = Kernel.create_file(name, read, share, 0, existing, normal, 0)
+    if file == std.u64.MAX { return 0 }
+    defer Kernel.close(file)
+    let size: i64 = 0
+    if Kernel.seek_file(file, 0, mut size, 2) == 0 { return 0 }
+    size.cast_unsigned()
+}
+
+fn probe_exe() -> str needs { Kernel, std.Unsafe } {
+    let path = block(4096)
+    defer Kernel.free(path)
+    let length = Kernel.module_path(0, path, 2048)
+    if length == 0 || length >= 2048 { return "" }
+    utf8_of(path)
+}
+
+fn adapter_info(gpu: Gpu) -> (str, str) needs { Com, Kernel, std.Unsafe } {
+    let dxgi = query(gpu.device, "54ec77fa-1377-44e6-8c32-88fd5f44c84c") catch { bloodcast.Fault { .. } => 0 }
+    if dxgi == 0 { return ("", "") }
+    defer release(dxgi)
+    let adapter: u64 = 0
+    if Com.o0(method(dxgi, 7), dxgi, mut adapter) < 0 || adapter == 0 { return ("", "") }
+    defer release(adapter)
+    let desc = block(304)
+    defer Kernel.free(desc)
+    if Com.i1(method(adapter, 8), adapter, desc) < 0 { return ("", "") }
+    let name = utf8_of(desc)
+    let ids = "vendor 0x${hex(peek32(desc + 256))} device 0x${hex(peek32(desc + 260))}"
+    (name, ids)
+}
+
+fn windows_version_text() -> str needs { Files, Kernel, std.Unsafe } {
+    let info = block(276)
+    defer Kernel.free(info)
+    poke32(info, 276)
+    if Files.system_version(info) != 0 { return "unknown" }
+    let major = peek32(info + 4)
+    let minor = peek32(info + 8)
+    let build = peek32(info + 12)
+    let name = if major == 10 && build >= 22000 { "Windows 11" } else if major == 10 { "Windows 10" } else { "Windows" }
+    "$name $major.$minor build $build"
+}
+
+fn spawn_probe(program: str, args: Vec<str>) -> u64 needs { Files, Kernel, std.Unsafe } {
+    let line = bloodcast.probe_command_line(program, args)
+    let path = wide(program)
+    defer Kernel.free(path)
+    let words = wide(line)
+    defer Kernel.free(words)
+    let startup = block(104)
+    defer Kernel.free(startup)
+    poke32(startup, 104)
+    let info = block(24)
+    defer Kernel.free(info)
+    let no_window: u32 = 0x0800_0000
+    if Files.create_process(path, words, 0, 0, 0, no_window, 0, 0, startup, info) == 0 { return 0 }
+    let _ = Kernel.close(peek64(info + 8))
+    peek64(info)
+}
+
+fn kill_probe_child(program: str, args: Vec<str>, after_ms: u32) -> ChildKill needs { Files, Kernel, std.Unsafe } {
+    let begin = now_ticks()
+    let handle = spawn_probe(program, args)
+    if handle == 0 {
+        return ChildKill { note: "could not start the helper process" }
+    }
+    let wait = Kernel.wait(handle, after_ms)
+    let elapsed = (now_ticks() - begin).to_f64() / 10_000_000.0
+    let wait_failed = wait == 0xFFFF_FFFF
+    if wait == 0 {
+        let code: u32 = 0
+        let _ = Files.exit_code(handle, mut code)
+        let _ = Kernel.close(handle)
+        return ChildKill {
+            early: true, elapsed_s: elapsed,
+            note: if code == 0 { "helper finished before the kill" } else { "helper failed before the kill with exit code $code" }
+        }
+    }
+    let _ = Files.terminate(handle, 1)
+    let stopped = Kernel.wait(handle, 5000) == 0
+    let _ = Kernel.close(handle)
+    let note = if !stopped { "termination was not confirmed in 5 s" }
+        else if wait_failed { "waiting for the helper failed" }
+        else { "" }
+    ChildKill { killed: true, confirmed: stopped, elapsed_s: elapsed, note }
+}
+
+fn run_probe_child(program: str, args: Vec<str>, timeout_ms: u32) -> ChildEnd needs { Files, Kernel, std.Unsafe } {
+    let handle = spawn_probe(program, args)
+    if handle == 0 { return ChildEnd { note: "could not start the helper process" } }
+    let wait = Kernel.wait(handle, timeout_ms)
+    if wait == 0 {
+        let code: u32 = 0
+        let _ = Files.exit_code(handle, mut code)
+        let _ = Kernel.close(handle)
+        return ChildEnd { signalled: true, code }
+    }
+    let _ = Files.terminate(handle, 1)
+    let stopped = Kernel.wait(handle, 5000) == 0
+    let _ = Kernel.close(handle)
+    let note = if wait == 0xFFFF_FFFF { "waiting for the helper failed" }
+        else if stopped { "helper timed out after ${timeout_ms} ms and was terminated" }
+        else { "helper timed out and termination was not confirmed in 5 s" }
+    ChildEnd { timed_out: true, note }
+}
+
+fn ms_left(deadline_ns: i64) -> i64 needs { Kernel } {
+    (deadline_ns - now_ns()) / 1_000_000
+}
+
+fn probe_timeout(deadline_ns: i64, reserve_ms: i64, cap_ms: u64) -> u32 needs { Kernel } {
+    let room = ms_left(deadline_ns) - reserve_ms
+    if room <= 0 { return 0 }
+    std.num.min<u64>(cap_ms, room.to_u64()).to_u32()
+}
+
+fn remove_probe_file(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
+fn cleanup_probe_files(folder: str) needs { std.sys.Fs } {
+    for kind in [bloodcast.PROBE_CURRENT, bloodcast.PROBE_FMP4] {
+        for tail in ["-partial.mp4", ".mp4", "-partial.json", "-partial.read.json", ".json", ".read.json"] {
+            remove_probe_file("$folder/probe-$kind$tail")
+        }
+    }
+}
+
+fn write_probe_result<T: std.Json>(path: str, value: T) needs { std.sys.Fs } {
+    let text = std.json.encode(value)
+    let _ = std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => () }
+}
+
+fn read_encode_result(path: str) -> bloodcast.ProbeEncodeResult needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return bloodcast.ProbeEncodeResult { failed: "encode helper gave no result" } }
+    std.json.decode<bloodcast.ProbeEncodeResult>(text) catch { std.json.Bad { .. } => bloodcast.ProbeEncodeResult { failed: "encode result could not be read" } }
+}
+
+fn read_read_result(path: str) -> bloodcast.ProbeReadResult needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return bloodcast.ProbeReadResult { why: "analysis helper gave no result" } }
+    std.json.decode<bloodcast.ProbeReadResult>(text) catch { std.json.Bad { .. } => bloodcast.ProbeReadResult { why: "analysis result could not be read" } }
+}
+
+fn make_tone() -> u64 needs { Kernel, std.Unsafe } {
+    let frames: u64 = 800
+    let at = Kernel.calloc(frames * 2, 4)
+    let out = std.ffi.MutPtr.from_raw<f32>(at)
+    for i in 0..frames {
+        let seconds = i.to_f64() / 48000.0
+        let v = (0.25 * std.f64.sin(2.0 * 3.141592653589793 * 480.0 * seconds)).to_f32()
+        out.write_at(i * 2, v)
+        out.write_at(i * 2 + 1, v)
+    }
+    at
+}
+
+fn paint_probe(gpu: Gpu, luma_pipe: u64, chroma_pipe: u64, buffer: u64, luma: u64, chroma: u64, phase: f32) needs { Com, Kernel, std.Unsafe } {
+    let at = block(16)
+    defer Kernel.free(at)
+    std.ffi.MutPtr.from_raw<ProbeFrame>(at).write(ProbeFrame {
+        phase, width: bloodcast.PROBE_WIDTH.to_f32(), height: bloodcast.PROBE_HEIGHT.to_f32(), spare: 0.0
+    })
+    update(gpu, buffer, at, 0)
+    bind(gpu.context, 71, 0, [buffer, 0, 0, 0], 1)
+    bind(gpu.context, 68, 0, [luma, 0, 0, 0], 1)
+    dispatch(gpu.context, luma_pipe, bloodcast.PROBE_WIDTH, bloodcast.PROBE_HEIGHT)
+    bind(gpu.context, 68, 1, [chroma, 0, 0, 0], 1)
+    dispatch(gpu.context, chroma_pipe, bloodcast.PROBE_WIDTH / 2, bloodcast.PROBE_HEIGHT / 2)
+    bind(gpu.context, 68, 0, [0; 4], 4)
+    bind(gpu.context, 71, 0, [0; 4], 1)
+}
+
+fn wait_until(timer: u64, target: i64) needs { Kernel, std.Unsafe } {
+    loop {
+        let now = now_ticks()
+        if now >= target { return }
+        let due: i64 = 0 - (target - now)
+        let _ = Kernel.set_timer(timer, mut due, 0, 0, 0, 0)
+        let _ = Kernel.wait(timer, 100)
+    }
+}
+
+fn encode_probe(kind: str, path: str, requested: u64) -> bloodcast.ProbeEncodeResult needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (adapter, ids) = adapter_info(gpu)
+    let f = Format {
+        w: bloodcast.PROBE_WIDTH,
+        h: bloodcast.PROBE_HEIGHT,
+        fps: bloodcast.PROBE_FPS,
+        codec: .H264,
+        bits: std.num.max<u64>(bloodcast.PROBE_WIDTH * bloodcast.PROBE_HEIGHT * 12, 12_000_000),
+        keyframes: 30,
+        sound: true,
+    }
+    let movie = if kind == bloodcast.PROBE_FMP4 {
+        Movie.open_fragmented(gpu, path, f)?
+    } else {
+        Movie.open(gpu, path, f)?
+    }
+    defer movie.close()
+    let luma_pipe = shader(gpu, PROBE_SHADER, c"probe_luma")?
+    defer release(luma_pipe)
+    let chroma_pipe = shader(gpu, PROBE_SHADER, c"probe_chroma")?
+    defer release(chroma_pipe)
+    let buffer = constants(gpu, 16)?
+    defer release(buffer)
+    let tone = make_tone()
+    defer Kernel.free(tone)
+    let timer = Kernel.create_timer(0, 0, 2, 0x1F0003)
+    defer Kernel.close(timer)
+    let start = now_ticks()
+    let written: u64 = 0
+    let dropped: u64 = 0
+    for i in 0..requested {
+        let target = (i.to_f64() * 10_000_000.0 / bloodcast.PROBE_FPS.to_f64()).to_i64()
+        wait_until(timer, start + target)
+        let phase = (i.to_f64() / bloodcast.PROBE_FPS.to_f64()).to_f32()
+        match movie.frame()? {
+            .Some(blank) => {
+                paint_probe(gpu, luma_pipe, chroma_pipe, buffer, blank.luma, blank.chroma, phase)
+                movie.submit(blank, frame_ticks(i, bloodcast.PROBE_FPS))?
+                written += 1
+            }
+            .None => { dropped += 1 }
+        }
+        movie.hear(tone, 800, i * 800)?
+    }
+    movie.finish(frame_ticks(requested, bloodcast.PROBE_FPS))?
+    let elapsed = (now_ticks() - start).to_f64() / 10_000_000.0
+    let encoder = movie.encoder()
+    bloodcast.ProbeEncodeResult {
+        kind: kind.clone(), requested, frames: written, dropped, elapsed_s: elapsed, encoder, gpu: adapter, gpu_ids: ids
+    }
+}
+
+/// Hidden child: encode one synthetic movie to a file and write its timing result.
+pub fn probe_encode_child(args: Vec<str>) needs { Services, std.sys.Fs, std.Unsafe } {
+    if args.len() < 4 { return }
+    let kind = args[0].clone()
+    let path = args[1].clone()
+    let requested = std.num.parse_u64(args[2]) ?? bloodcast.PROBE_FRAMES
+    let result_path = args[3].clone()
+    let result = encode_probe(kind.clone(), path.clone(), requested) catch {
+        bloodcast.Fault { why } => bloodcast.ProbeEncodeResult {
+            failed: bloodcast.probe_sanitize(why.clone(), path), kind, requested
+        }
+    }
+    write_probe_result(result_path, result)
+}
+
+fn analyze_video(gpu: Gpu, path: str, mut result: bloodcast.ProbeReadResult) -> f64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let reader = Reader.open_file(gpu, path, bloodcast.PROBE_WIDTH, bloodcast.PROBE_HEIGHT, 0.0)?
+    defer reader.close()
+    let frames: u64 = 0
+    let first: f64 = 0.0
+    let last: f64 = 0.0
+    let seen: bool = false
+    while reader.ahead is .Some(shot) {
+        if !seen { first = shot.t; seen = true }
+        last = shot.t
+        frames += 1
+        let sample = shot.sample
+        reader.ahead = .None
+        release(sample)
+        let next = reader.pull() catch { bloodcast.Fault { why } => { result.video_why = bloodcast.probe_sanitize(why.clone(), path); break } }
+        reader.ahead = next
+    }
+    result.video = frames > 0
+    result.video_frames = frames
+    result.video_seconds = if frames > 0 { last - first + 1.0 / bloodcast.PROBE_FPS.to_f64() } else { 0.0 }
+    result.video_first_s = first
+    result.video_last_s = last
+    if frames == 0 { result.video_why = "no video frames could be read" }
+    result.video_seconds
+}
+
+fn analyze_sound(path: str, mut result: bloodcast.ProbeReadResult, video_seconds: f64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let clip = Clip.open(path)?
+    defer clip.close()
+    let frames_total: u64 = 0
+    let first_at: i64 = 0
+    let last_at: i64 = 0
+    let rms_sum: f64 = 0.0
+    let rms_count: u64 = 0
+    let crossings: u64 = 0
+    let sample_count: u64 = 0
+    let previous: f64 = 0.0
+    let have_previous: bool = false
+    loop {
+        let next = clip.next() catch { bloodcast.Fault { why } => { result.audio_why = bloodcast.probe_sanitize(why.clone(), path); break } }
+        let .Some(piece) = next else { break }
+        if piece.frames > 0 {
+            if frames_total == 0 { first_at = piece.at }
+            last_at = piece.at + piece.frames.to_i64()
+            frames_total += piece.frames
+            let samples = std.ffi.MutPtr.from_raw<f32>(piece.data)
+            for i in 0..piece.frames {
+                let v = samples.read_at(i * clip.channels).to_f64()
+                rms_sum += v * v
+                rms_count += 1
+                if sample_count < 48000 {
+                    if have_previous && ((previous < 0.0 && v >= 0.0) || (previous > 0.0 && v <= 0.0)) { crossings += 1 }
+                    previous = v
+                    have_previous = true
+                    sample_count += 1
+                }
+            }
+        }
+        clip.done(piece)
+    }
+    result.audio = frames_total > 0
+    result.audio_frames = frames_total
+    result.audio_seconds = frames_total.to_f64() / 48000.0
+    result.audio_first_s = first_at.to_f64() / 48000.0
+    result.audio_last_s = last_at.to_f64() / 48000.0
+    result.audio_rms = if rms_count > 0 { std.f64.sqrt(rms_sum / rms_count.to_f64()) } else { 0.0 }
+    result.audio_hz = if sample_count > 0 { crossings.to_f64() * 0.5 * 48000.0 / sample_count.to_f64() } else { 0.0 }
+    result.audio_aligned = result.audio && result.audio_rms > 0.005 &&
+        bloodcast.probe_audio_aligned(frames_total, result.audio_first_s, result.audio_last_s, video_seconds)
+}
+
+fn seek_check(mut reader: Reader, target: f64) -> bloodcast.ProbeCheck needs { Com, Kernel, std.Unsafe } {
+    reader.jump(target) catch { bloodcast.Fault { why } => return bloodcast.ProbeCheck { ok: false, detail: why.clone() } }
+    let (reached, _) = reader.reach(target, now_ticks() + 4_000_000) catch {
+        bloodcast.Fault { why } => return bloodcast.ProbeCheck { ok: false, detail: why.clone() }
+    }
+    if !reached { return bloodcast.ProbeCheck { ok: false, detail: "decoder did not reach the target" } }
+    if !reader.shown { return bloodcast.ProbeCheck { ok: false, detail: "no frame on screen" } }
+    let upto = reader.read_up_to()
+    if std.f64.abs(upto - target) > 0.25 {
+        return bloodcast.ProbeCheck { ok: false, detail: "stopped at $upto s, not $target s" }
+    }
+    bloodcast.ProbeCheck { ok: true, detail: "reached ${target} s" }
+}
+
+fn analyze_seek(gpu: Gpu, path: str, video_seconds: f64, mut result: bloodcast.ProbeReadResult) needs { Services, std.Unsafe } {
+    if video_seconds <= 0.0 {
+        let no = bloodcast.ProbeCheck { ok: false, detail: "no readable video" }
+        result.seek_start = no.clone()
+        result.seek_end = no.clone()
+        result.seek_middle = no.clone()
+        return
+    }
+    let reader = Reader.open_file(gpu, path, bloodcast.PROBE_WIDTH, bloodcast.PROBE_HEIGHT, 0.0) catch {
+        bloodcast.Fault { why } => {
+            let failed = bloodcast.ProbeCheck { ok: false, detail: bloodcast.probe_sanitize(why.clone(), path) }
+            result.seek_start = failed.clone()
+            result.seek_middle = failed.clone()
+            result.seek_end = failed.clone()
+            return
+        }
+    }
+    let middle = video_seconds / 2.0
+    let end = std.num.max<f64>(0.0, video_seconds - 0.1)
+    result.seek_middle = seek_check(mut reader, middle)
+    result.seek_end = seek_check(mut reader, end)
+    result.seek_start = seek_check(mut reader, 0.0)
+    if result.seek_start.ok && result.seek_middle.ok && result.seek_end.ok { reader.close() }
+}
+
+fn analyze_probe(path: str, seek: bool) -> bloodcast.ProbeReadResult needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let result = bloodcast.ProbeReadResult { bytes: probe_file_size(path) }
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (adapter, ids) = adapter_info(gpu)
+    result.gpu = adapter
+    result.gpu_ids = ids
+    let video_seconds: f64 = 0.0
+    try {
+        video_seconds = analyze_video(gpu, path, mut result)?
+    } catch {
+        bloodcast.Fault { why } => {
+            result.video = false
+            result.video_why = bloodcast.probe_sanitize(why.clone(), path)
+            video_seconds = 0.0
+        }
+    }
+    try {
+        analyze_sound(path, mut result, video_seconds)?
+    } catch {
+        bloodcast.Fault { why } => {
+            result.audio = false
+            result.audio_aligned = false
+            result.audio_why = bloodcast.probe_sanitize(why.clone(), path)
+        }
+    }
+    if seek {
+        analyze_seek(gpu, path, if result.video { video_seconds } else { 0.0 }, mut result)
+    } else {
+        let skipped = bloodcast.ProbeCheck { ok: false, detail: "not checked on leftover" }
+        result.seek_start = skipped.clone()
+        result.seek_middle = skipped.clone()
+        result.seek_end = skipped.clone()
+    }
+    result
+}
+
+/// Hidden child: read one file with the app's own movie and sound readers and write what it found.
+pub fn probe_read_child(args: Vec<str>) needs { Services, std.sys.Fs, std.Unsafe } {
+    if args.len() < 2 { return }
+    let path = args[0].clone()
+    let result_path = args[1].clone()
+    let seek = args.len() > 2 && args[2] == "seek"
+    let result = analyze_probe(path.clone(), seek) catch {
+        bloodcast.Fault { why } => bloodcast.ProbeReadResult { why: bloodcast.probe_sanitize(why.clone(), path) }
+    }
+    write_probe_result(result_path, result)
+}
+
+fn run_analysis(program: str, file: str, result_path: str, timeout_ms: u32, seek: bool) -> bloodcast.ProbeReadResult needs { Files, Kernel, std.sys.Fs, std.Unsafe } {
+    if timeout_ms < 1000 { return bloodcast.ProbeReadResult { why: "probe time limit reached" } }
+    let mode = if seek { "seek" } else { "leftover" }
+    let args: Vec<str> = ["recovery-probe-read", file.clone(), result_path.clone(), mode.clone()]
+    let done = run_probe_child(program, args, timeout_ms)
+    let result = read_read_result(result_path)
+    if !done.signalled && result.why.is_empty() {
+        let reason = if done.note.is_empty() { "analysis helper failed" } else { done.note.clone() }
+        return bloodcast.ProbeReadResult {
+            why: reason, bytes: result.bytes, video: result.video, video_frames: result.video_frames,
+            video_seconds: result.video_seconds, video_first_s: result.video_first_s, video_last_s: result.video_last_s,
+            audio: result.audio, audio_frames: result.audio_frames, audio_seconds: result.audio_seconds,
+            audio_first_s: result.audio_first_s, audio_last_s: result.audio_last_s, audio_rms: result.audio_rms,
+            audio_hz: result.audio_hz, audio_aligned: result.audio_aligned, seek_start: result.seek_start,
+            seek_middle: result.seek_middle, seek_end: result.seek_end, gpu: result.gpu, gpu_ids: result.gpu_ids
+        }
+    }
+    result
+}
+
+fn run_candidate(kind: str, folder: str, program: str, deadline_ns: i64) -> bloodcast.ProbeBranch needs { Files, Kernel, std.sys.Fs, std.Unsafe } {
+    let branch = bloodcast.ProbeBranch {
+        candidate: kind.clone(),
+        label: candidate_label(kind),
+        expected: candidate_expected(kind),
+    }
+    let frames = "${bloodcast.PROBE_FRAMES}"
+    let partial = "$folder/probe-$kind-partial.mp4"
+    let partial_result = "$folder/probe-$kind-partial.json"
+    let partial_read = "$folder/probe-$kind-partial.read.json"
+    if ms_left(deadline_ns) >= 25_000 {
+        say_error("recovery-probe: $kind killed run\n")
+        let kill = kill_probe_child(program.clone(), [
+            "recovery-probe-encode", kind.clone(), partial.clone(), frames.clone(), partial_result.clone()
+        ], 8_000)
+        branch.killed_at_s = kill.elapsed_s
+        branch.killed = kill.killed
+        branch.killed_early = kill.early
+        branch.kill_confirmed = kill.confirmed
+        branch.kill_note = if !kill.started { kill.note.clone() } else if kill.killed && !kill.confirmed { kill.note.clone() } else { "" }
+        if !kill.started {
+            branch.leftover = bloodcast.ProbeReadResult { why: "not run: kill helper did not start" }
+        } else {
+            let timeout = probe_timeout(deadline_ns, 2_000, 15_000)
+            if timeout < 1_000 {
+                branch.leftover = bloodcast.ProbeReadResult { why: "probe time limit reached" }
+            } else {
+                branch.leftover = run_analysis(program.clone(), partial.clone(), partial_read.clone(), timeout, false)
+            }
+        }
+        remove_probe_file(partial)
+        remove_probe_file(partial_result)
+        remove_probe_file(partial_read)
+    } else {
+        branch.kill_note = "not run: probe time limit reached"
+        branch.leftover = bloodcast.ProbeReadResult { why: "not run: probe time limit reached" }
+    }
+
+    let full = "$folder/probe-$kind.mp4"
+    let encoded = "$folder/probe-$kind.json"
+    let read = "$folder/probe-$kind.read.json"
+    let complete_timeout = probe_timeout(deadline_ns, 8_000, 30_000)
+    if complete_timeout < 15_000 {
+        branch.complete = bloodcast.ProbeEncodeResult { failed: "not run: probe time limit reached", kind: kind.clone(), requested: bloodcast.PROBE_FRAMES }
+    } else {
+        say_error("recovery-probe: $kind complete run\n")
+        let done = run_probe_child(program.clone(), [
+            "recovery-probe-encode", kind.clone(), full.clone(), frames.clone(), encoded.clone()
+        ], complete_timeout)
+        let result = read_encode_result(encoded)
+        let timed_out = done.timed_out
+        let note = done.note.clone()
+        let signalled = done.signalled
+        let code = done.code
+        if !signalled {
+            let reason = if timed_out && !note.is_empty() { note.clone() }
+                else if !note.is_empty() { note.clone() }
+                else { "encode helper failed with exit code $code" }
+            branch.complete = result
+            branch.complete.failed = if branch.complete.failed.is_empty() { reason } else { "$reason (${branch.complete.failed})" }
+        } else {
+            branch.complete = result
+            if branch.complete.failed.is_empty() && code != 0 {
+                branch.complete.failed = "encode helper exited with code $code"
+            }
+        }
+        if branch.complete.failed.is_empty() {
+            let timeout = probe_timeout(deadline_ns, 2_000, 15_000)
+            if timeout < 1_000 {
+                branch.finished = bloodcast.ProbeReadResult { why: "probe time limit reached" }
+            } else {
+                branch.finished = run_analysis(program.clone(), full.clone(), read.clone(), timeout, true)
+            }
+        } else {
+            branch.finished = bloodcast.ProbeReadResult { why: "complete encode failed" }
+        }
+        remove_probe_file(full)
+        remove_probe_file(encoded)
+        remove_probe_file(read)
+    }
+    branch
+}
+
+/// Parent command: run the probe in `folder`, write `recovery-probe.txt` there, remove probe media, and return the report path.
+pub fn probe_run(folder: str) -> str needs { Files, Kernel, std.sys.Fs, std.Unsafe } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    defer cleanup_probe_files(folder.clone())
+    cleanup_probe_files(folder)
+    let program = probe_exe()
+    let start = now_ns()
+    let deadline = start + 140_000_000_000
+    let branches: Vec<bloodcast.ProbeBranch> = []
+    for kind in [bloodcast.PROBE_CURRENT, bloodcast.PROBE_FMP4] {
+        branches.push(run_candidate(kind, folder, program.clone(), deadline))
+    }
+    let gpu = ""
+    let gpu_ids = ""
+    let encoder = ""
+    for i in 0..branches.len() {
+        if gpu.is_empty() && !branches[i].finished.gpu.is_empty() { gpu = branches[i].finished.gpu.clone() }
+        if gpu.is_empty() && !branches[i].leftover.gpu.is_empty() { gpu = branches[i].leftover.gpu.clone() }
+        if gpu.is_empty() && !branches[i].complete.gpu.is_empty() { gpu = branches[i].complete.gpu.clone() }
+        if gpu_ids.is_empty() && !branches[i].complete.gpu_ids.is_empty() { gpu_ids = branches[i].complete.gpu_ids.clone() }
+        if gpu_ids.is_empty() && !branches[i].finished.gpu_ids.is_empty() { gpu_ids = branches[i].finished.gpu_ids.clone() }
+        if gpu_ids.is_empty() && !branches[i].leftover.gpu_ids.is_empty() { gpu_ids = branches[i].leftover.gpu_ids.clone() }
+        if encoder.is_empty() && !branches[i].complete.encoder.is_empty() { encoder = branches[i].complete.encoder.clone() }
+    }
+    let shown_gpu = if gpu.is_empty() { "" } else if gpu_ids.is_empty() { gpu.clone() } else { "$gpu ($gpu_ids)" }
+    let meta = bloodcast.ProbeMeta {
+        windows: windows_version_text(),
+        gpu: shown_gpu,
+        encoder,
+        total_s: (now_ns() - start).to_f64() / 1_000_000_000.0,
+    }
+    let report = bloodcast.probe_report(meta, branches)
+    let path = "$folder/${bloodcast.PROBE_REPORT}"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(report))?
+    cleanup_probe_files(folder)
+    path
+}

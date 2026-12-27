@@ -1,0 +1,111 @@
+namespace bloodcast
+
+test "the probe quotes Windows arguments and keeps accents intact" {
+    assert probe_quote_arg("plain.mp4") == "plain.mp4"
+    assert probe_quote_arg("") == "\"\""
+    assert probe_quote_arg("C:\\Users\\Ana Pérez\\probe folder") == "\"C:\\Users\\Ana Pérez\\probe folder\""
+    assert probe_quote_arg("C:\\a folder\\") == "\"C:\\a folder\\\\\""
+    assert probe_quote_arg("a \"quoted\" name") == "\"a \\\"quoted\\\" name\""
+    assert probe_command_line("C:\\Program Files\\Bloodcast\\bloodcast-cli.exe", [
+        "recovery-probe-encode", "fmp4", "C:\\Temp\\João\\probe fmp4.mp4", "720", "C:\\Temp\\res.json"
+    ]) == "\"C:\\Program Files\\Bloodcast\\bloodcast-cli.exe\" recovery-probe-encode fmp4 \"C:\\Temp\\João\\probe fmp4.mp4\" 720 C:\\Temp\\res.json"
+}
+
+test "a report keeps user paths out and states every candidate and comparison" {
+    let meta = ProbeMeta {
+        windows: "Windows 11 10.0 build 26100",
+        gpu: "Test GPU (vendor 0x1234 device 0x5678)",
+        encoder: "Test Encoder",
+        total_s: 42.25,
+    }
+    let current = ProbeBranch {
+        candidate: PROBE_CURRENT,
+        label: "IMFSinkWriter with MPEG4 container, today's writer",
+        expected: "complete run reads and seeks; a killed file likely has no final moov and cannot be opened",
+        killed_at_s: 8.0,
+        killed: true,
+        kill_confirmed: true,
+        leftover: ProbeReadResult {
+            bytes: 512,
+            video: false,
+            video_why: "could not open <file>",
+            audio: false,
+            audio_why: "could not open <file>",
+            seek_start: ProbeCheck { ok: false, detail: "not checked on leftover" },
+            seek_middle: ProbeCheck { ok: false, detail: "not checked on leftover" },
+            seek_end: ProbeCheck { ok: false, detail: "not checked on leftover" },
+        },
+        complete: ProbeEncodeResult {
+            kind: PROBE_CURRENT, requested: 720, frames: 720, dropped: 2, elapsed_s: 12.0, encoder: "Test Encoder"
+        },
+        finished: ProbeReadResult {
+            bytes: 1048576,
+            video: true, video_frames: 720, video_seconds: 12.0, video_first_s: 0.0, video_last_s: 11.983,
+            audio: true, audio_frames: 576000, audio_seconds: 12.0, audio_first_s: 0.0, audio_last_s: 12.0,
+            audio_rms: 0.177, audio_hz: 480.0, audio_aligned: true,
+            seek_start: ProbeCheck { ok: true, detail: "reached 0.0 s" },
+            seek_middle: ProbeCheck { ok: true, detail: "reached 6.0 s" },
+            seek_end: ProbeCheck { ok: true, detail: "reached 11.9 s" },
+        },
+    }
+    let fmp4 = ProbeBranch {
+        candidate: PROBE_FMP4,
+        label: "IMFSinkWriter with MF_TRANSCODE_CONTAINERTYPE = MFTranscodeContainerType_FMPEG4",
+        expected: "an initialization segment and fragments are written as encoding goes",
+        killed_at_s: 8.0,
+        killed: true,
+        kill_confirmed: true,
+        leftover: ProbeReadResult {
+            bytes: 600000,
+            video: true, video_frames: 450, video_seconds: 7.5, video_first_s: 0.0, video_last_s: 7.483,
+            video_why: "decode failed near the end",
+            audio: true, audio_frames: 360000, audio_seconds: 7.5, audio_first_s: 0.0, audio_last_s: 7.5,
+            audio_rms: 0.177, audio_hz: 480.0, audio_aligned: true,
+            seek_start: ProbeCheck { ok: false, detail: "not checked on leftover" },
+            seek_middle: ProbeCheck { ok: false, detail: "not checked on leftover" },
+            seek_end: ProbeCheck { ok: false, detail: "not checked on leftover" },
+        },
+        complete: ProbeEncodeResult {
+            kind: PROBE_FMP4, requested: 720, frames: 720, dropped: 5, elapsed_s: 15.0, encoder: "Test Encoder"
+        },
+        finished: ProbeReadResult {
+            bytes: 1100000,
+            video: true, video_frames: 720, video_seconds: 12.0, video_first_s: 0.0, video_last_s: 11.983,
+            audio: true, audio_frames: 576000, audio_seconds: 12.0, audio_first_s: 0.0, audio_last_s: 12.0,
+            audio_rms: 0.177, audio_hz: 480.0, audio_aligned: true,
+            seek_start: ProbeCheck { ok: true, detail: "reached 0.0 s" },
+            seek_middle: ProbeCheck { ok: true, detail: "reached 6.0 s" },
+            seek_end: ProbeCheck { ok: true, detail: "reached 11.9 s" },
+        },
+    }
+    let text = probe_report(meta, [current, fmp4])
+    assert text.contains("Windows: Windows 11 10.0 build 26100")
+    assert text.contains("Graphics card: Test GPU (vendor 0x1234 device 0x5678)")
+    assert text.contains("Encoder: Test Encoder")
+    assert text.contains("current (today's writer: IMFSinkWriter with MPEG4 container)")
+    assert text.contains("fmp4 (IMFSinkWriter with MF_TRANSCODE_CONTAINERTYPE = MFTranscodeContainerType_FMPEG4)")
+    assert text.contains("journal (encoded samples logged with timestamps and muxed on recovery)")
+    assert text.contains("Not run by this probe.")
+    assert text.contains("leftover sound: no (could not open <file>)")
+    assert text.contains("leftover video: yes, 450 frames, 7.50 s, first 0.000 s, last 7.483 s (decode failed near the end)")
+    assert text.contains("seek middle: not checked")
+    assert text.contains("baseline for today's writer: 16.67 ms/frame, 2 dropped")
+    assert text.contains("vs current: 4.17 ms/frame (25.0%), dropped +3")
+    assert !text.contains("/Users/") && !text.contains("\\Users\\")
+}
+
+test "audio alignment needs a start at zero and an end near the picture" {
+    assert probe_audio_aligned(576000, 0.0, 12.0, 12.0)
+    assert probe_audio_aligned(1000, 0.02, 7.4, 7.5)
+    assert !probe_audio_aligned(0, 0.0, 0.0, 12.0)
+    assert !probe_audio_aligned(576000, 0.5, 12.0, 12.0)
+    assert !probe_audio_aligned(576000, 0.0, 10.0, 12.0)
+    assert probe_millis_per_frame(12.0, 720) == 16.666666666666668
+    assert probe_millis_per_frame(1.0, 0) == 0.0
+}
+
+test "the report sanitizes a path from an error message" {
+    let clean = probe_sanitize("could not open C:\\Users\\Ana Pérez\\probe.mp4", "C:\\Users\\Ana Pérez\\probe.mp4")
+    assert clean == "could not open <file>"
+    assert probe_sanitize("could not open C:/Temp/a b.mp4", "C:/Temp/a b.mp4") == "could not open <file>"
+}
