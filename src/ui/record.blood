@@ -75,14 +75,26 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         let (take, stop, tracks) = r.stop()?
         let absent = unrecorded(s.asked.missing(tracks))
         let p = s.recorded(move take, move tracks)
-        p.save(s.taking)?
+        p.settle(s.taking)?
         if !s.settings.has_recorded { s.settings.has_recorded = true; s.keep() }
         s.list_casts()
         s.edit(move p, s.taking.clone())
         s.remark = if absent.len() > 0 { absent } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") { "saved to ${library_words()}: the save folder cannot be used." } else { stutter(stop) }
     } catch {
-        Fault { why } => { s.notice = why.clone() }
+        Fault { why } => {
+            s.notice = why.clone()
+            if std.sys.Fs.exists("${s.taking}/$JOURNAL") ?? false { s.cut_short = [Cast { name: cast_name(s.taking), dir: s.taking.clone() }] }
+        }
         std.sys.IoError { path, .. } => { s.notice = "could not write to $path" }
+    }
+}
+
+/// Keeps the journal of the recording being made.
+fn State.jot(mut s: State) needs { Native, std.sys.Fs } {
+    let taken = s.take_recorder()
+    if move taken is .Some(r) {
+        r.jot(s.taking)
+        s.recorder = .Some(move r)
     }
 }
 

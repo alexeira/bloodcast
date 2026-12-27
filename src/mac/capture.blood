@@ -62,6 +62,9 @@ struct Picture { image: u64, w: f64, h: f64, hot_x: f64, hot_y: f64 }
 @derive(Copy) @repr(C)
 struct Swap { t: i64, shape: u64 }
 
+@derive(Copy)
+struct Trodden { points: u64 = 0, clicks: u64 = 0, looks: u64 = 0, shapes: u64 = 0 }
+
 pub struct Recorder {
     priv stream: Obj
     priv output: Obj
@@ -72,6 +75,9 @@ pub struct Recorder {
     priv trail: std.ffi.MutPtr<Trail>
     priv booth: Booth
     priv lens: Option<Lens> = .None
+    /// How much of the trail is in the journal, and how much there was when it was last looked at.
+    priv told: Trodden = Trodden {}
+    priv seen: Trodden = Trodden {}
     pub dir: str
     pub name: str
     pub w: u64
@@ -469,6 +475,7 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     let err: u64 = 0
     let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), file_url("$dir/${bloodcast.MOVIE}"), constant(c"AVFileTypeMPEG4"), mut err) ?? NONE
     if writer == NONE { fail fault("could not create the movie", .Some(Obj { raw: err })) }
+    safe_as_it_goes(writer)
     let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeVideo"), .Some(film_settings(w, h)))
     Mac.input_live(input, true)
     Mac.writer_add(writer, input)
@@ -516,13 +523,35 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     }
 }
 
-fn marks(at: u64, count: u64, zero: i64, duration: f64) -> Vec<bloodcast.Sample> needs { std.Unsafe } {
+/// The marks from the `first` to the `count`th, up to `duration` after `zero`.
+fn marks(at: u64, first: u64, count: u64, zero: i64, duration: f64) -> Vec<bloodcast.Sample> needs { std.Unsafe } {
     let from = std.ffi.MutPtr.from_raw<Mark>(at)
-    let out: Vec<bloodcast.Sample> = Vec.with_capacity(count)
-    for i in 0..count {
+    let out: Vec<bloodcast.Sample> = Vec.with_capacity(count - first)
+    for i in first..count {
         let m = from.read_at(i)
         let t = (m.t - zero).to_f64() / 1_000_000_000.0
         if t <= duration { out.push(bloodcast.Sample { t, x: m.x, y: m.y }) }
+    }
+    out
+}
+
+/// Writes pointer image `i` into `dir`.
+fn save_cursor(s: Picture, dir: str, i: u64) -> bloodcast.Cursor needs { Mac, std.Unsafe } {
+    if Mac.png_new(file_url("$dir/cursor-$i.png"), text("public.png"), 1, .None) is .Some(d) {
+        Mac.png_add(d, Obj { raw: s.image }, .None)
+        let _ = Mac.png_finish(d)
+        Mac.release(d)
+    }
+    bloodcast.Cursor { w: s.w, h: s.h, hot_x: s.hot_x, hot_y: s.hot_y }
+}
+
+/// Which pointer images showed when, from the `first` change to the `count`th.
+fn changes(at: u64, first: u64, count: u64, zero: i64) -> Vec<bloodcast.CursorChange> needs { std.Unsafe } {
+    let looks = std.ffi.MutPtr.from_raw<Swap>(at)
+    let out: Vec<bloodcast.CursorChange> = []
+    for i in first..count {
+        let l = looks.read_at(i)
+        out.push(bloodcast.CursorChange { t: (l.t - zero).to_f64() / 1_000_000_000.0, cursor: l.shape })
     }
     out
 }
@@ -533,22 +562,31 @@ fn save_cursors(trail: Trail, dir: str, zero: i64) -> (Vec<bloodcast.Cursor>, Ve
     let cursors: Vec<bloodcast.Cursor> = []
     for i in 0..trail.shape_count {
         let s = shapes.read_at(i)
-        let image = Obj { raw: s.image }
-        if Mac.png_new(file_url("$dir/cursor-$i.png"), text("public.png"), 1, .None) is .Some(d) {
-            Mac.png_add(d, image, .None)
-            let _ = Mac.png_finish(d)
-            Mac.release(d)
-        }
-        Mac.release(image)
-        cursors.push(bloodcast.Cursor { w: s.w, h: s.h, hot_x: s.hot_x, hot_y: s.hot_y })
+        cursors.push(save_cursor(s, dir, i))
+        Mac.release(Obj { raw: s.image })
     }
-    let looks = std.ffi.MutPtr.from_raw<Swap>(trail.looks)
-    let changes: Vec<bloodcast.CursorChange> = []
-    for i in 0..trail.look_count {
-        let l = looks.read_at(i)
-        changes.push(bloodcast.CursorChange { t: (l.t - zero).to_f64() / 1_000_000_000.0, cursor: l.shape })
+    (cursors, changes(trail.looks, 0, trail.look_count, zero))
+}
+
+/// What the recording has that the last call did not tell. The pointer's queue goes on meanwhile, so only what was
+/// already there a call ago is told: by now it is written for sure, and it never changes.
+pub fn Recorder.news(mut r: Recorder) -> bloodcast.Jotted needs { Mac, std.Unsafe } {
+    let zero = r.film.read().first_ns
+    if zero == 0 { return bloodcast.Jotted {} }
+    let trail = r.trail.read()
+    let (from, to) = (r.told, r.seen)
+    r.told = to
+    r.seen = Trodden { points: trail.count, clicks: trail.click_count, looks: trail.look_count, shapes: trail.shape_count }
+    let shapes = std.ffi.MutPtr.from_raw<Picture>(trail.shapes)
+    let cursors: Vec<bloodcast.Cursor> = []
+    pooled() { for i in from.shapes..to.shapes { cursors.push(save_cursor(shapes.read_at(i), r.dir, i)) } }
+    let tracks = r.booth.so_far(zero)
+    if r.lens is .Some(l) && l.so_far(zero) is .Some(track) { tracks.push(track) }
+    bloodcast.Jotted {
+        samples: marks(trail.points, from.points, to.points, zero, std.f64.MAX)
+        clicks: marks(trail.clicks, from.clicks, to.clicks, zero, std.f64.MAX)
+        cursors, looks: changes(trail.looks, from.looks, to.looks, zero), tracks
     }
-    (cursors, changes)
 }
 
 /// Seconds recorded so far: held time does not count.
@@ -605,8 +643,8 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
     (bloodcast.Take {
         name: r.name.clone(), w: r.w, h: r.h, scale: r.scale, duration
         frames: film.frames, dropped: film.dropped
-        samples: marks(trail.points, trail.count, film.first_ns, duration)
-        clicks: marks(trail.clicks, trail.click_count, film.first_ns, duration)
+        samples: marks(trail.points, 0, trail.count, film.first_ns, duration)
+        clicks: marks(trail.clicks, 0, trail.click_count, film.first_ns, duration)
         cursors, looks
     }, stop, tracks)
 }

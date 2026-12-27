@@ -252,6 +252,7 @@ fn Tape.open(mut tape: Tape, rate: u64, channels: u64) needs { Mac, Audio, std.U
     let err: u64 = 0
     let writer = Mac.writer_init(Mac.alloc(Mac.AVAssetWriter()), Obj { raw: tape.url }, constant(c"AVFileTypeAppleM4A"), mut err) ?? NONE
     if writer == NONE { tape.failed = 1; return }
+    safe_as_it_goes(writer)
     let settings = aac_settings(std.num.min<u64>(rate, bloodcast.MIX_RATE), channels)
     let input = Mac.input_new(Mac.AVAssetWriterInput(), constant(c"AVMediaTypeAudio"), .Some(settings))
     Mac.input_live(input, true)
@@ -487,6 +488,21 @@ fn Tape.close(mut tape: Tape) -> bool needs { Mac, std.Unsafe, objc.BlockSys, ob
     (try finish(writer)).is_ok()
 }
 
+/// The track of a tape, given which it is.
+fn Tape.track(tape: Tape, which: u64, zero: i64) -> bloodcast.Track {
+    bloodcast.Track {
+        kind: if which == 0 { .SystemAudio } else { .Microphone }
+        file: if which == 0 { bloodcast.SOUND_FILE } else { bloodcast.MIC_FILE }
+        offset: (tape.start_ns - zero).to_f64() / 1_000_000_000.0
+    }
+}
+
+/// The tracks being written that hold something.
+pub fn Booth.so_far(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { std.Unsafe } {
+    let desk = b.desk.read()
+    [desk.tapes[i].track(i, zero) for i in 0..2u64 if desk.tapes[i].written > 0 && desk.tapes[i].failed == 0]
+}
+
 /// Stops listening and finishes the files. `zero` is when the picture's first frame was, on the recording's clock.
 pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } {
     if b.stream != NONE {
@@ -500,11 +516,7 @@ pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Mac, std
     for i in 0..2u64 {
         let tape = desk.tapes[i]
         if !tape.close() { continue }
-        tracks.push(bloodcast.Track {
-            kind: if i == 0 { .SystemAudio } else { .Microphone }
-            file: if i == 0 { bloodcast.SOUND_FILE } else { bloodcast.MIC_FILE }
-            offset: (tape.start_ns - zero).to_f64() / 1_000_000_000.0
-        })
+        tracks.push(tape.track(i, zero))
     }
     Mac.free(b.desk.raw())
     Mac.free(b.gate.raw())
