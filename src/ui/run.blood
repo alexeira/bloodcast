@@ -314,19 +314,21 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
     }
     if s.screen is .Home {
+        if s.stands(.Bar) {
         sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: s.bar_width(), h: tall }
             origin: .Some(origin_of(s.bar_window(), main.h))
             focus: .Activating, visible: s.bar_shows() && s.panel_ready(s.bar_up)
         } })
         sh.on_close(.Quit)
+        }
         if s.bar_shows() && s.strip_shows() {
             sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
                 size: ui.app.Size { w: s.strip_width(), h: STRIP_H }
                 origin: .Some(origin_of(s.strip_window(), main.h))
             } })
         }
-        if s.bar_shows() && !(s.menu is .Shut) { menu_windows(s, mut sh, main.h) }
+        if s.wants(.Menu) && s.stands(.Menu) { menu_windows(s, mut sh, main.h) }
     }
     if s.pick is .Some(_) && s.screen is .Home {
         for i in 0..s.screens.len() {
@@ -347,7 +349,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             ignores_mouse: true
         } })
     }
-    if s.sheet is .Some(_) {
+    if s.sheet is .Some(_) && s.stands(.Sheet) {
         let (sw, shh) = s.sheet_box()
         sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: sw, h: shh }
@@ -356,15 +358,15 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
         sh.on_close(.SheetClose)
     }
-    if busy {
+    if busy && s.stands(.Hud) {
         sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
-            size: ui.app.Size { w: hud_width(), h: HUD_H }
+            size: ui.app.Size { w: s.hud_width(), h: HUD_H }
             origin: .Some(origin_of(s.bar_window(), main.h))
             visible: s.panel_ready(s.hud_up)
         } })
         sh.on_close(.Shut)
     }
-    if s.bubble_shows() && s.bubble.placed && s.bubble_seated() {
+    if s.wants(.Bubble) && s.stands(.Bubble) {
         let side = BUBBLE.to_f32()
         let spec = if places_panels() || s.touring { ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: side, h: side }
@@ -377,36 +379,19 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } } }
         sh.window_with(.Bubble, "Bloodcast camera", spec)
     }
-    s.place_new_panel()
+    if s.wants(.Lift) && s.stands(.Lift) {
+        sh.window_with(.Lift, "Bloodcast bar", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: main.w.to_f32(), h: main.h.to_f32() }
+            ignores_mouse: true
+        } })
+    }
+    for (win, p) in s.perches { if !s.standing.contains(win) { place_panel(p) } }
     // A panel still to be dressed is not left waiting for the next breath.
     if s.panel_waits() { sh.every("dress", std.time.millis(16), .Tick) }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
     let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() || s.asking is .Some(_) { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
-}
-
-/// Says where the panel that is about to open goes. They open one at a time.
-fn State.place_new_panel(s: State) needs { Native } {
-    let next: Win = if s.sheet is .Some(_) { .Sheet } else if s.screen is .Counting | .Recording { .Hud } else if !(s.menu is .Shut) { .Menu } else { .Bar }
-    if s.touring { return }
-    if s.standing.contains(next) {
-        if next is .Menu && !s.standing.contains(.Devices) && s.open_line() is .Some(_) {
-            place_panel(.Some(BAR_FOOT + s.bar_height() + 2.0 + s.sub_rise()))
-            return
-        }
-        // The camera comes after the bar, so the two never open at once.
-        if !s.standing.contains(.Bubble) {
-            let (right, foot) = s.bubble_seat()
-            place_in_corner(right, foot, BUBBLE_EDGE.to_f32())
-        }
-        return
-    }
-    match next {
-        .Sheet => place_panel(.None)
-        .Menu => place_panel(.Some(BAR_FOOT + s.bar_height() + 2.0))
-        _ => place_panel(.Some(BAR_FOOT))
-    }
 }
 
 /// Whether a floating panel may be shown. Windows gives a new one a backdrop that is a black square until it
@@ -498,6 +483,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     if !touring && first_launch() && !calm { s.welcome = .Some(DESKTOP_SETTLES) }
     let painted = -1.0
     let marked: Option<Win> = .None
+    let lifted = false
     while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { win, s, mut v => draw(win, s, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) {
         let turn = Turn.begin()
         defer turn.end()
@@ -538,7 +524,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         s.hear_answer()
         if s.ended_elsewhere() { s.end() }
         s.count_down()
+        let deaf = s.deaf
         s.listen()
+        if s.deaf != deaf { r.invalidate(.Bar) }
+        if panels_stay() && !touring { let _ = r.with_window(.Main) { w => note_display(w) } }
         s.turn_bar()
         if s.look_for_cameras() { r.invalidate(.Bar) }
         s.turn_bubble()
@@ -559,6 +548,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
         }
         s.standing = [r.slot_id(i) for i in 0..r.open_count()]
+        s.choose_perch()
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
         let at: Win = match s.screen {
@@ -566,12 +556,23 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             .Edit => if s.sheet is .Some(_) { .Sheet } else { .Main }
             .Home => if s.sheet is .Some(_) { .Sheet } else if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
         }
+        // Where the bar is moved by opening it anew, it is a window that has just come up.
+        if panels_stay() && !s.standing.contains(at) {
+            marked = .None
+            if at is .Bar { s.thumbs = 0 }
+        }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
             let there = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(at)
             marked = if there { .Some(at) } else { .None }
         } else { marked = .Some(at) }
+        if s.lifted() != lifted {
+            lifted = !lifted
+            let _ = r.with_window(.Lift) { mut w => s.painter.show_mark(mut w, S_MARK) }
+            r.invalidate(if s.screen is .Home { .Bar } else { .Hud })
+        }
+        if lifted { r.invalidate(.Lift) }
         let what = at
         // Several windows make the loop turn at the screen's rate, so what only breathes is held to its own.
         let due = s.lively() || s.breathing() && s.time - painted >= 0.036
@@ -581,7 +582,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             try {
                 match what {
                     .Sheet => if s.sheet is .Some(.News) { s.paint_news(mut w)? }
-                    .Hud | .Strip | .Menu | .Devices | .Bubble => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Lift => {}
                     .Main => s.paint(mut w, calm)?
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}

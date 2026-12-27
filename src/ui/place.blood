@@ -167,7 +167,7 @@ fn State.bar_point(s: State) -> (Spot, f64, f64, f64) {
 
 /// The size of the bar that shows, in its own points.
 fn State.bar_size(s: State) -> (f32, f32) {
-    if s.screen is .Home { (s.bar_width(), s.bar_height()) } else { (hud_width(), HUD_H) }
+    if s.screen is .Home { (s.bar_width(), s.bar_height()) } else { (s.hud_width(), HUD_H) }
 }
 
 /// The window of the bar or of the recording bar, in the main display's points.
@@ -299,3 +299,77 @@ fn State.turn_bar(mut s: State) needs { Native, std.sys.Fs } {
     if !s.touring && s.carry.hand is .None && s.time - s.carry.read_at >= DISPLAY_PATIENCE { s.read_displays() }
     if s.carry.hand is .Some(_) && s.pointer_on_desktop() is .Some((px, py)) { s.carry_bar(px, py) }
 }
+
+/// How far a panel is from the edges of the display it holds on to, in points. On an axis without any it is in the middle.
+@derive(Copy, Eq, Show)
+pub struct Perch { pub top: Option<i32> = .None, pub right: Option<i32> = .None, pub foot: Option<i32> = .None, pub left: Option<i32> = .None }
+
+fn points(x: f64) -> Option<i32> { .Some(std.f64.round(x).to_i32()) }
+
+/// The edges for a panel at `at` of display `d`. It grows away from the edge that it holds on to, its top or its foot.
+pub fn perch_at(d: Spot, at: Spot, by_top: bool) -> Perch {
+    let centred = std.f64.abs(at.x + at.w / 2.0 - d.x - d.w / 2.0) < 1.0
+    Perch {
+        top: if by_top { points(at.y - d.y) } else { .None }, foot: if by_top { .None } else { points(d.y + d.h - at.y - at.h) }
+        left: if centred { .None } else { points(at.x - d.x) }
+    }
+}
+
+/// Where `win` belongs now.
+fn State.perch_of(s: State, win: Win) -> Perch {
+    let (d, _, _, _) = s.bar_point()
+    let down = s.bar_grows_down()
+    match win {
+        .Bar | .Hud => perch_at(d, s.bar_window(), down)
+        .Menu => perch_at(d, s.menu_window(), down)
+        .Devices => perch_at(d, s.devices_window(), true)
+        .Bubble => {
+            let (right, foot) = s.bubble_seat()
+            let edge = points(BUBBLE_EDGE)
+            Perch { top: if foot { .None } else { points(MENU_ROOM) }, right: if right { edge } else { .None }, foot: if foot { edge } else { .None }, left: if right { .None } else { edge } }
+        }
+        _ => Perch {}
+    }
+}
+
+/// Whether the interface has a use for the panel `win` now.
+fn State.wants(s: State, win: Win) -> bool {
+    let carried = panels_stay() && s.carry.hand is .Some(_)
+    match win {
+        .Sheet => s.sheet is .Some(_)
+        .Bar => s.screen is .Home
+        .Hud => s.screen is .Counting | .Recording
+        // They would trail behind a bar that is carried.
+        .Menu => s.screen is .Home && s.bar_shows() && !(s.menu is .Shut) && !carried
+        .Devices => s.wants(.Menu) && s.open_line() is .Some(_)
+        .Bubble => s.bubble_shows() && s.bubble.placed
+        .Lift => carried && s.carry.moved
+        _ => false
+    }
+}
+
+/// Whether `win` can be open now. Where a panel stays where it opens, one that belongs elsewhere is closed first and
+/// opened anew. A bar in the hand stays, as the hand holds on to its window.
+fn State.stands(s: State, win: Win) -> bool {
+    if !panels_stay() || s.touring { return true }
+    let in_hand = s.carry.hand is .Some(_) && win is .Bar | .Hud
+    for (w, p) in s.perches { if w == win { return in_hand || p == s.perch_of(win) } }
+    false
+}
+
+/// Chooses the next panel to open, one a turn: the toolkit is told where a panel goes just before it opens.
+fn State.choose_perch(mut s: State) {
+    if !panels_stay() || s.touring { return }
+    s.perches = [(w, p) for (w, p) in s.perches if s.standing.contains(w)]
+    let order: [Win; 7] = [.Sheet, .Hud, .Bar, .Lift, .Menu, .Devices, .Bubble]
+    for win in order {
+        let there = false
+        for (w, _) in s.perches { there = there || w == win }
+        if there || !s.wants(win) { continue }
+        s.perches.push((win, s.perch_of(win)))
+        return
+    }
+}
+
+/// Whether the bar is seen in the hand and no longer in its own window.
+fn State.lifted(s: State) -> bool { s.standing.contains(.Lift) && s.wants(.Lift) }

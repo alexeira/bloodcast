@@ -7,10 +7,12 @@ namespace bloodcast.linux
 
 /// A level older than this is from an input that has gone quiet or away, in nanoseconds.
 const LEVEL_LASTS: i64 = 300_000_000
+/// How long nothing but zeros is taken for a microphone that is muted. One that is waking up sends some too.
+const MUTED_AFTER: i64 = 1_500_000_000
 
-/// How loud the system and the microphone were, and when.
+/// How loud the system and the microphone were, when that was, and when they last sent anything but zeros.
 @derive(Copy) @repr(C)
-struct Meter { level: [f64; 2], heard_ns: [i64; 2] }
+struct Meter { level: [f64; 2], heard_ns: [i64; 2], alive_ns: [i64; 2] }
 
 pub fn new_meter() -> u64 needs { Posix } { block(std.mem.size_of<Meter>()) }
 
@@ -24,16 +26,18 @@ pub fn meter_levels(meter: u64) -> (f64, f64) needs { Posix, std.Unsafe } {
     (read[0], read[1])
 }
 
-fn heard(meter: u64, which: u64, level: f64) needs { Posix, std.Unsafe } {
+fn heard(meter: u64, which: u64, power: f64) needs { Posix, std.Unsafe } {
     let cell = std.ffi.MutPtr.from_raw<Meter>(meter)
     let m = cell.read()
-    m.level[which] = level
-    m.heard_ns[which] = now_ns()
+    let now = now_ns()
+    m.level[which] = bloodcast.loudness(10.0 * std.f64.log10(power + 0.000000000001))
+    if power > 0.0 || m.heard_ns[which] == 0 { m.alive_ns[which] = now }
+    m.heard_ns[which] = now
     cell.write(m)
 }
 
-/// How loud `samples` floats at `data` look on a meter.
-fn level_of(data: u64, samples: u64) -> f64 needs { std.Unsafe } {
+/// The mean power of `samples` floats at `data`.
+fn power_of(data: u64, samples: u64) -> f64 needs { std.Unsafe } {
     if samples == 0 { return 0.0 }
     let from = std.ffi.MutPtr.from_raw<f32>(data)
     let power = 0.0
@@ -41,7 +45,7 @@ fn level_of(data: u64, samples: u64) -> f64 needs { std.Unsafe } {
         let v = from.read_at(i).to_f64()
         power += v * v
     }
-    bloodcast.loudness(10.0 * std.f64.log10(power / samples.to_f64() + 0.000000000001))
+    power / samples.to_f64()
 }
 
 /// An input being listened to.
@@ -139,7 +143,7 @@ fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_n
 fn Deck.turn(mut d: Deck, holds: bloodcast.Holds, meter: u64, end: i64) needs { Services, std.Unsafe } {
     let intake = d.intake
     intake.drain { data, frames, from =>
-        heard(meter, if d.mic { 1 } else { 0 }, level_of(data, frames * 2))
+        heard(meter, if d.mic { 1 } else { 0 }, power_of(data, frames * 2))
         let left = if end == 0 { frames } else { std.num.min<u64>(frames, bloodcast.frames_between(from, end)) }
         if left > 0 { d.take(holds, data, left, from) }
     }
@@ -173,8 +177,14 @@ pub fn Ear.open(mic: str) -> Ear needs { Services, std.Unsafe } fails { bloodcas
 /// `0..1`.
 pub fn Ear.level(e: Ear) -> f64 needs { Services, std.Unsafe } {
     let meter = e.meter
-    e.intake.drain { data, frames, _ => heard(meter, 1, level_of(data, frames * 2)) }
+    e.intake.drain { data, frames, _ => heard(meter, 1, power_of(data, frames * 2)) }
     meter_levels(meter).1
+}
+
+/// Whether it sends nothing but zeros, which no open microphone does.
+pub fn Ear.muted(e: Ear) -> bool needs { Posix, std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<Meter>(e.meter).read()
+    m.heard_ns[1] - m.alive_ns[1] > MUTED_AFTER
 }
 
 /// Stops listening, which lets go of the microphone.

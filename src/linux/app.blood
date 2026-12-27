@@ -170,6 +170,22 @@ pub fn sources() -> Vec<bloodcast.Source> {
     ]
 }
 
-/// Stands for the display the bar is on, which Wayland does not describe to a program without a window. Only sizes are
-/// worked out from it: the panels are placed by `place_panel`.
-pub fn a_display() -> bloodcast.Screenful { bloodcast.Screenful { id: 0, spot: bloodcast.Spot { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 } } }
+/// The display our windows are on. Wayland tells a program of it only through a window: until `note_display` has asked
+/// one, this is a common size.
+pub fn a_display() -> bloodcast.Screenful needs { Services } {
+    Gst.init(0, 0)
+    let size = Plugged.noted(Plugged.registry(), c"bloodcast-display")
+    let (w, h) = if size == 0 { (1920u64, 1080u64) } else { (size >> 32, size & 0xFFFF_FFFF) }
+    bloodcast.Screenful { id: 0, spot: bloodcast.Spot { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() } }
+}
+
+pub fn note_display(host: u64) needs { Services, std.Unsafe } {
+    let about = block(256)
+    defer Posix.free(about)
+    if host == 0 || Layers.display(host, about, 1) == 0 { return }
+    let frame = std.ffi.MutPtr.from_raw<f32>(about)
+    let (w, h) = (frame.read_at(2), frame.read_at(3))
+    if w < 1.0 || h < 1.0 { return }
+    Gst.init(0, 0)
+    Plugged.note(Plugged.registry(), c"bloodcast-display", (w.to_u64() << 32) | h.to_u64())
+}
