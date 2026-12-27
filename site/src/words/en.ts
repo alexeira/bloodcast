@@ -5,6 +5,12 @@ export const en = {
   picture: { file: "/og.png", alt: "Bloodcast, the screen recorder that moves the camera for you" },
   skip: "Skip to content",
   copy: { word: "Copy", done: "Copied", failed: "Select it" },
+  changelog: {
+    title: "Bloodcast changelog: what is new in each version",
+    description: (version: string) => `Every version of Bloodcast, the free screen recorder for Mac and Windows, and what changed in it. The latest is ${version}.`,
+    heading: "Changelog",
+    lead: (version: string) => `The latest version is ${version}. The app says when there is a newer one.`,
+  },
   header: { home: "Bloodcast, home", main: "Main", tryIt: "Try it", agents: "Agents", changelog: "Changelog", questions: "Questions", get: "Get it" },
   hero: {
     lines: ["The screen", "recorder that", "moves the camera", "for you"],

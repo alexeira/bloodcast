@@ -106,7 +106,8 @@ bun run rollback    # go back to the one before, or to the ID you give
 ```
 
 The version, the changelog and the guide for agents come from `CHANGELOG.md` and `docs/agents.md`, so a new version of the app needs
-a release of the site too.
+a release of the site too. The site has the changelog in Spanish as well, in `site/src/words/changelog.es.md`: add the version there, or
+`bun run check` fails.
 
 ## Sending it
 
