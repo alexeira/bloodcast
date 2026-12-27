@@ -13,12 +13,15 @@ class Feed(http.server.BaseHTTPRequestHandler):
             log.write(mode + ' ' + self.path + '\n')
         path = self.path.split('?')[0]
         when = 'bad' if mode == 'badsig' else 'badhash' if mode == 'badhash' else ''
-        if path in ('/update.json', '/update.json.sig'):
+        if path in ('/update.json', '/update.json.sig', '/update-windows.json', '/update-windows.json.sig'):
             p = os.path.join(root, 'feed', when, path.lstrip('/'))
             if not when:
                 p = os.path.join(root, 'feed', path.lstrip('/'))
-        elif path == '/Bloodcast.zip':
-            p = os.path.join(root, 'feed', 'Bloodcast.zip')
+        elif path in ('/Bloodcast.zip', '/Bloodcast-windows.zip'):
+            name = path.lstrip('/')
+            p = os.path.join(root, 'feed', name)
+            if not os.path.exists(p) and name == 'Bloodcast-windows.zip':
+                p = os.path.join(root, 'feed', 'Bloodcast.zip')
         else:
             self.send_error(404); return
         if not os.path.exists(p):
@@ -27,9 +30,9 @@ class Feed(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        if path == '/Bloodcast.zip' and mode == 'cut':
+        if path in ('/Bloodcast.zip', '/Bloodcast-windows.zip') and mode == 'cut':
             self.wfile.write(data[:len(data)//3]); self.wfile.flush(); return
-        if path == '/Bloodcast.zip' and mode == 'slow':
+        if path in ('/Bloodcast.zip', '/Bloodcast-windows.zip') and mode == 'slow':
             step = max(1, len(data)//40)
             for i in range(0, len(data), step):
                 self.wfile.write(data[i:i+step]); self.wfile.flush(); time.sleep(0.06)

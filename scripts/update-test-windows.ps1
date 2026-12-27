@@ -1,5 +1,5 @@
 # Builds a test copy of Bloodcast that trusts a throwaway key and a loopback feed, then drives the real
-# updater through the same scenarios as the Mac lab. Nothing here touches the release key or the network.
+# updater through isolated copies. Nothing here touches the release key or the network.
 # Needs: blood, openssl, python, tar.exe (Windows 10+), and scripts/windows-app.ps1's build prerequisites.
 param([string]$Lab = "$env:TEMP\bloodcast-update-lab", [int]$Port = 18999)
 $ErrorActionPreference = "Stop"
@@ -12,28 +12,36 @@ $feedUrl = "http://127.0.0.1:$Port"
 $exe = "Bloodcast.exe"
 
 function Say-Stage($what) { Write-Host "update lab: $what" }
-function Set-Mode($mode) { [IO.File]::WriteAllText("$Lab\mode", $mode) }
-function Invoke-Tour($copy, $mode, $script) {
+function Set-Mode($mode) { [IO.File]::WriteAllText("$Lab\mode", $mode); Remove-Item "$Lab\requests.log" -ErrorAction SilentlyContinue }
+function Invoke-Tour($copy, $mode, $script, [string]$extraEnv = "") {
     Set-Mode $mode
-    $log = "$Lab\$copy.log"
-    & "$Lab\copies\$copy\Bloodcast\$exe" tour $script *> $log
-    $line = (Select-String -Path $log -Pattern '^sheet=' | Select-Object -First 1).Line
-    $build = (Get-Content "$Lab\copies\$copy\Bloodcast\RELEASE.json" -Raw | ConvertFrom-Json).build
-    Write-Host "$copy [$mode] build=$build $line"
+    $dir = "$Lab\copies\$copy\Bloodcast"
+    $settings = "$Lab/settings/$copy.json".Replace('\', '/')
+    Remove-Item $settings -ErrorAction SilentlyContinue
+    $env:BLOODCAST_TOUR_SETTINGS = $settings
+    if ($extraEnv) { Set-Item "Env:$extraEnv" '1' }
+    $stdout = "$Lab\$copy.out"; $stderr = "$Lab\$copy.err"
+    $p = Start-Process -FilePath "$dir\$exe" -ArgumentList ('tour "' + $script + '"') -WorkingDirectory $Lab -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if ($extraEnv) { Remove-Item "Env:$extraEnv" -ErrorAction SilentlyContinue }
+    $line = (Select-String -Path $stdout -Pattern '^sheet=' | Select-Object -Last 1).Line
+    $build = (Get-Content "$dir\RELEASE.json" -Raw | ConvertFrom-Json).build
+    Write-Host ("$copy [$mode] exit=$($p.ExitCode) build=$build $line")
 }
 
 if (Test-Path $Lab) { Remove-Item -Recurse -Force $Lab }
-New-Item -ItemType Directory -Force "$Lab\feed\bad", "$Lab\feed\badhash", "$Lab\src" | Out-Null
+New-Item -ItemType Directory -Force "$Lab\feed\bad", "$Lab\feed\badhash", "$Lab\src", "$Lab\settings", "$Lab\appdata\Bloodcast" | Out-Null
+$env:APPDATA = "$Lab\appdata"
 Set-Mode good
 
 Say-Stage "generating a throwaway P-256 key"
 & openssl ecparam -name prime256v1 -genkey -noout -out "$Lab\key.pem"
+if ($LASTEXITCODE -ne 0) { throw "openssl could not make the test key" }
 & openssl ec -in "$Lab\key.pem" -pubout -outform DER -out "$Lab\key.der" 2>$null
 $der = [IO.File]::ReadAllBytes("$Lab\key.der")
 $point = $der[($der.Length - 65)..($der.Length - 1)]
 $pub = ($point | ForEach-Object { $_.ToString("x2") }) -join ""
 
-Say-Stage "copying the source and putting the test key in its update.blood"
+Say-Stage "copying the source and putting the test key in src/update.blood"
 robocopy $repo "$Lab\src" /E /XD .git .omp dist Bloodcast.app /XF Bloodcast.exe | Out-Null
 (Get-Content "$Lab\src\src\update.blood") -replace '^const UPDATE_KEY: str = "[0-9a-f]+"$', "const UPDATE_KEY: str = `"$pub`"" |
     Set-Content "$Lab\src\src\update.blood"
@@ -41,7 +49,7 @@ robocopy $repo "$Lab\src" /E /XD .git .omp dist Bloodcast.app /XF Bloodcast.exe 
 Say-Stage "building the old copy with a loopback feed"
 & "$Lab\src\scripts\windows-app.ps1" -Out "$Lab\build" -Feed $feedUrl -Build $oldBuild -Commit updatelab
 $old = "$Lab\build\Bloodcast"
-foreach ($name in "press", "auto", "off", "badsig", "badhash", "cut", "readonly") {
+foreach ($name in "off", "press", "auto", "badsig", "badhash", "cut", "cancel", "readonly") {
     New-Item -ItemType Directory -Force "$Lab\copies\$name" | Out-Null
     Copy-Item -Recurse $old "$Lab\copies\$name\Bloodcast"
 }
@@ -54,16 +62,17 @@ $release.build = $newBuild
 $release.feed = $feedUrl
 [IO.File]::WriteAllText("$Lab\feed\Bloodcast\RELEASE.json", ($release | ConvertTo-Json -Compress))
 & "$env:SystemRoot\System32\tar.exe" -a -c -f "$Lab\feed\Bloodcast.zip" -C "$Lab\feed" Bloodcast
+if ($LASTEXITCODE -ne 0) { throw "tar could not make the test release zip" }
 $sha = (Get-FileHash "$Lab\feed\Bloodcast.zip" -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item "$Lab\feed\Bloodcast.zip").Length
 $json = "{`"system`":`"windows`",`"version`":`"$newVersion`",`"build`":$newBuild,`"sha256`":`"$sha`",`"size`":$size,`"windows`":22000}"
-[IO.File]::WriteAllText("$Lab\feed\update.json", $json)
-& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\update.json.sig" "$Lab\feed\update.json"
+[IO.File]::WriteAllText("$Lab\feed\update-windows.json", $json)
+& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\update-windows.json.sig" "$Lab\feed\update-windows.json"
 $badSha = "0" * 64
-[IO.File]::WriteAllText("$Lab\feed\badhash\update.json", ($json -replace $sha, $badSha))
-& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\badhash\update.json.sig" "$Lab\feed\badhash\update.json"
-[IO.File]::WriteAllText("$Lab\feed\bad\update.json", ($json -replace [string]$newBuild, [string]($newBuild + 1)))
-Copy-Item "$Lab\feed\update.json.sig" "$Lab\feed\bad\update.json.sig"
+[IO.File]::WriteAllText("$Lab\feed\badhash\update-windows.json", ($json -replace $sha, $badSha))
+& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\badhash\update-windows.json.sig" "$Lab\feed\badhash\update-windows.json"
+[IO.File]::WriteAllText("$Lab\feed\bad\update-windows.json", ($json -replace [string]$newBuild, [string]($newBuild + 1)))
+Copy-Item "$Lab\feed\update-windows.json.sig" "$Lab\feed\bad\update-windows.json.sig"
 
 Say-Stage "starting the loopback feed on port $Port"
 $feed = Start-Process python -ArgumentList "`"$PSScriptRoot\update-test-feed.py`" `"$Lab`" $Port" -PassThru -WindowStyle Hidden
@@ -74,10 +83,24 @@ try {
     Invoke-Tour "press" "good" "wait 4.2; bar; click 466 30; wait 2.5; say; click 50 30; wait 0.6"
     Invoke-Tour "auto" "good" "wait 0.5; bar; click 444 30; wait 0.25; menu; click 135 140; wait 0.35; settings; click 980 231; wait 0.2; click 1012 168; wait 4.5; bar; say; click 50 30; wait 0.6"
     Invoke-Tour "badsig" "badsig" "wait 4.2; bar; click 444 30; wait 0.25; menu; click 135 140; wait 0.35; settings; click 500 618; wait 0.8; say"
-    Invoke-Tour "badhash" "badhash" "wait 4.2; bar; click 466 30; wait 1.2; say"
+    Invoke-Tour "badhash" "badhash" "wait 4.2; bar; click 466 30; wait 1.5; say"
     Invoke-Tour "cut" "cut" "wait 4.2; bar; click 466 30; wait 1.5; say"
-    Say-Stage "read-only copy: make $Lab\copies\readonly read-only with icacls, run the press flow, then restore it"
-    # icacls "$Lab\copies\readonly" /deny "$($env:USERNAME):(W)" ; run ; icacls ... /remove:d ...
+    Invoke-Tour "cancel" "slow" "wait 4.2; bar; click 539 30; wait 0.25; menu; click 135 140; wait 0.35; settings; click 500 359; wait 0.7; click 458 359; wait 1.0; say"
+    Say-Stage "read-only copy: deny writes, press the update pill, then restore the permissions"
+    Set-Mode "good"
+    $ro = "$Lab\copies\readonly\Bloodcast"
+    & icacls $ro /deny "$($env:USERNAME):(OI)(CI)(WD,AD,WA)" | Out-Null
+    try {
+        $env:BLOODCAST_TOUR_SETTINGS = "$Lab/settings/readonly.json"
+        Remove-Item $env:BLOODCAST_TOUR_SETTINGS -ErrorAction SilentlyContinue
+        $stdout = "$Lab\readonly.out"
+        Start-Process -FilePath "$ro\$exe" -ArgumentList 'tour "wait 4.2; bar; click 466 30; wait 1.0; say"' -WorkingDirectory $Lab -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError "$Lab\readonly.err" | Out-Null
+        $line = (Select-String -Path $stdout -Pattern '^sheet=' | Select-Object -Last 1).Line
+        $build = (Get-Content "$ro\RELEASE.json" -Raw | ConvertFrom-Json).build
+        Write-Host ("readonly [good] build=$build $line")
+    } finally {
+        & icacls $ro /remove:d "$($env:USERNAME)" | Out-Null
+    }
 } finally {
     if ($feed -and !$feed.HasExited) { Stop-Process -Id $feed.Id -Force }
 }
