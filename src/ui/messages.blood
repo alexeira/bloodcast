@@ -8,7 +8,12 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if s.framing.held && msg.turns_away() { s.release_picture() }
     if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
     if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
-    if s.desk.typing && msg.leaves_field() { s.end_entry(); s.note_edit() }
+    if s.desk.typing && msg.leaves_field() {
+        let style_name = s.desk.entry.field is .StyleName
+        s.end_entry()
+        if style_name { let _ = s.style_name_commit() }
+        s.note_edit()
+    }
     match msg {
         .Split => if !s.cropping { s.split() }
         .Tool => if !s.cropping { s.toggle_tool() }
@@ -253,6 +258,19 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .OriginalColours => { s.original_colours(); s.save() }
         .SplashOff => { s.splash_off(); s.save() }
         .SplashKind(kind) => { s.set_splash_kind(kind); s.save() }
+        .StyleApply(name) => s.style_apply(name)
+        .StyleSave => {
+            s.style_start_save()
+            if s.style_desk.naming is .Some(_) { cmds.focus(style_field_id()) }
+        }
+        .StyleUpdate => s.style_update()
+        .StyleRename => if s.style_start_rename() { cmds.focus(style_field_id()) }
+        .StyleDelete => s.style_ask_delete()
+        .StyleDeleteYes => s.style_delete_yes()
+        .StyleDefault => s.style_toggle_default()
+        .StyleNameCommit => if s.style_name_commit() { s.end_entry(); cmds.focus(ui.Id.none()) }
+        .StyleCancel => s.style_cancel()
+        .StylePage(forward) => s.style_turn_page(forward)
     }
     if s.section != was_section || s.text_page != was_page || s.screen != was_screen {
         if s.picker is .Some(_) { let _ = s.close_colour() }
@@ -272,6 +290,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     }
     s.turn_silences()
     s.turn_wave_cache()
+    if editing && s.screen is .Edit && !(msg is .Tick | .Size(_) | .RenderClose) { s.style_refresh_match() }
 }
 
 /// Whether this is something done elsewhere than on the artery, which lets go of the selected piece.
@@ -282,6 +301,7 @@ fn Msg.leaves_piece(m: Msg) -> bool {
         .Deselect | .Screened | .Section(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .Motion { .. } | .AddZoom | .CutZoom | .CropOpen | .CropReset => true
         .BackdropImage | .GroundColour(_) | .InkColour(_) | .OriginalColours | .SplashOff | .SplashKind(_) => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
+        .StyleApply(_) | .StyleSave | .StyleUpdate | .StyleRename | .StyleDelete | .StyleDeleteYes | .StyleDefault | .StyleNameCommit | .StyleCancel | .StylePage(_) => true
         .AddText | .PickText(_) | .Captions(_) | .AddCover | .AddMark(_) | .PickCover(_) | .CoverKind(_) | .CoverWhole | .MarkWhole | .MarkColour(_) | .CoverPage(_) | .DeleteCover => true
         .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .Copy | .News | .Home => true
         _ => false

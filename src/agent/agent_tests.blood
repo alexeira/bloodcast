@@ -484,3 +484,55 @@ test "a spotlight's colour is refused for agents, while its strength is its dark
     assert as_box.marks[0].kind is .Box && as_box.marks[0].color == 0x00ff00
     assert why_not(as_box, r##"[{"op":"change_cover","index":0,"kind":"Spotlight","color":"#00FF00"}]"##).contains("spotlight")
 }
+test "agents list and save styles, apply one by name as an edit, and cannot delete one" {
+    let tools = agent_tools(true)
+    let listed = tool_named(tools, "list_styles") ?? fail Fault { why: "no list_styles" }
+    let saver = tool_named(tools, "save_style") ?? fail Fault { why: "no save_style" }
+    assert tools[listed].reads && tools[listed].takes.contains("additionalProperties")
+    assert !tools[saver].reads && tools[saver].takes.contains("\"recording\"") && tools[saver].takes.contains("\"name\"")
+    assert tool_named(tools, "delete_style") is .None && tool_named(tools, "remove_style") is .None
+    let editor = tool_named(tools, "edit_recording") ?? 0
+    assert tools[editor].takes.contains("\"apply_style\"") && tools[editor].about.contains("apply_style")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.Fs.make_dir_all("/h")?
+        let p = talk()
+        p.look.background = 7
+        p.look.image = 1
+        p.look.shape = .Tall
+        p.zoom_amount = 2.6
+        p.save("/a.cast")?
+        std.sys.Fs.write("/a.cast/backdrop-1", [1, 2, 3])?
+        let saved = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "House")
+        assert saved.why.is_empty() && saved.styles.items.len() == 1
+        assert saved.styles.items[0].look == p.look && saved.styles.items[0].zoom_amount == 2.6
+        assert saved.styles.items[0].captions == p.caption_style_now() && saved.styles.items[0].image == "style-image-1"
+        assert std.sys.Fs.read("/h/style-image-1")? == [1, 2, 3]
+        let view = styles_view(Styles.load("/h/styles.json"))
+        assert view.styles.len() == 1 && view.styles[0].name == "House" && view.styles[0].image && view.note.is_empty()
+        // Another style with the same name is refused, and so is one over the limit.
+        let clash = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "house")
+        assert clash.why.contains("already") && clash.styles.items.len() == 1
+        // Applying it by name is an edit; its picture is copied in like a backdrop_image edit.
+        let applied = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"HOUSE"}]"#)?), [], "/h/styles.json")?
+        assert applied.note.is_empty() && applied.project.look.shape == .Tall && applied.project.look.background == 7
+        assert applied.project.look.image == 2 && applied.project.zoom_amount == 2.6
+        assert applied.project.caption_look == .Some(saved.styles.items[0].captions.clone())
+        assert std.sys.Fs.read("/a.cast/backdrop-2")? == [1, 2, 3]
+        // Cuts, texts and zooms stay as they were.
+        assert applied.project.cuts == talk().cuts && applied.project.texts == talk().texts && applied.project.zooms == talk().zooms
+        // If the style's copy is missing, the rest applies, the cast is still saved, and the answer says so.
+        std.sys.Fs.remove("/h/style-image-1")?
+        let before = open_cast("/a.cast")?
+        let missed = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"House"}]"#)?), [], "/h/styles.json")?
+        assert missed.note.contains("missing") && missed.project.look.shape == .Tall
+        assert missed.project.look.image == before.project.look.image && open_cast("/a.cast")?.revision == missed.revision
+        // A later refused edit leaves no copied image behind.
+        let made = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "Again")
+        assert made.why.is_empty()
+        let files_before: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/a.cast") ?? [] if e.name.starts_with("backdrop-")]
+        assert (try change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"Again"},{"op":"remove_zoom","index":9}]"#)?), [], "/h/styles.json")) is .Err(_)
+        let files_after: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/a.cast") ?? [] if e.name.starts_with("backdrop-")]
+        assert files_after == files_before && open_cast("/a.cast")?.project.look.image == 2
+    }
+}

@@ -78,22 +78,23 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     try {
         let (take, stop, tracks) = r.stop()?
         let absent = unrecorded(s.asked.missing(tracks))
-        let p = s.recorded(move take, move tracks)
+        let (p, style_say) = s.recorded_saying(move take, move tracks)
         p.settle(s.taking)?
         if !s.settings.has_recorded { s.settings.has_recorded = true; s.keep() }
         s.list_casts()
         s.edit(move p, s.taking.clone())
-        let blocked = if s.shortcut_blocked { SHORTCUTS_BLOCKED } else { "" }
-        let lost = s.folder_lost && s.taking.starts_with("${library_dir()}/")
-        if absent.len() > 0 {
-            s.remark = if blocked.len() > 0 { "$blocked $absent" } else { absent }
-        } else if lost {
-            s.remark = if blocked.len() > 0 { "$blocked saved to ${library_words()}: the save folder cannot be used." } else { "saved to ${library_words()}: the save folder cannot be used." }
-        } else if blocked.len() > 0 {
-            s.remark = blocked
+        let said: Vec<str> = []
+        if s.shortcut_blocked { said.push(SHORTCUTS_BLOCKED.clone()) }
+        if !style_say.is_empty() { said.push(style_say) }
+        if !absent.is_empty() {
+            said.push(absent)
+        } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") {
+            said.push("saved to ${library_words()}: the save folder cannot be used.")
         } else {
-            s.remark = stutter(stop)
+            let late = stutter(stop)
+            if !late.is_empty() { said.push(late) }
         }
+        s.remark = std.text.join(said, " ")
         s.shortcut_blocked = false
     } catch {
         Fault { why } => {
@@ -113,12 +114,19 @@ fn State.jot(mut s: State) needs { Native, std.sys.Fs } {
     }
 }
 
-/// The project of a recording just made, with the camera looking as the user keeps it.
-fn State.recorded(s: State, move take: Take, move tracks: Vec<Track>) -> Project {
-    let p = Project.new(move take)
-    p.tracks = tracks
-    p.look.camera = s.settings.camera_look
-    p
+/// The project of a recording just made, with the default style when there is one, else the kept camera look.
+fn State.recorded_saying(s: State, move take: Take, move tracks: Vec<Track>) -> (Project, str) needs { std.sys.Fs } {
+    let book = s.styles.clone()
+    let file = s.style_file()
+    if !file.is_empty() && !s.styles.locked {
+        let loaded = Styles.load(file)
+        if !loaded.locked && (!loaded.items.is_empty() || !loaded.default.is_empty()) { book = loaded }
+    }
+    new_recording_project(move take, move tracks, book, s.taking.clone(), s.style_file(), s.settings.camera_look)
+}
+
+fn State.recorded(s: State, move take: Take, move tracks: Vec<Track>) -> Project needs { std.sys.Fs } {
+    s.recorded_saying(move take, move tracks).0
 }
 
 fn State.hold_or_go_on(mut s: State) needs { Native } {

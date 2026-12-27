@@ -1,0 +1,434 @@
+/// Saved looks: a look, the general zoom amount and how captions look, with the style's backdrop image kept beside
+/// the settings. A style never holds anything tied to one recording's time or content.
+namespace bloodcast
+
+pub const STYLES_FILE: str = "styles.json"
+pub const STYLES_VERSION: u64 = 1
+pub const STYLE_LIMIT: u64 = 20
+pub const STYLE_NAME_LIMIT: u64 = 32
+const STYLE_IMAGE_PREFIX: str = "style-image-"
+
+@derive(Eq, Show, std.Json)
+pub struct Style {
+    pub name: str
+    pub look: Look = Look {}
+    pub zoom_amount: f64 = 2.0
+    pub captions: CaptionStyle = CaptionStyle {}
+    /// The name of this style's copy of its backdrop image beside the styles file; empty when it has none.
+    pub image: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StylesDoc {
+    pub version: u64 = STYLES_VERSION
+    pub styles: Vec<Style> = []
+    /// The name of the style used for new recordings; empty when none.
+    pub default: str = ""
+}
+
+pub struct Styles {
+    pub items: Vec<Style> = []
+    pub default: str = ""
+    /// The file could not be read or was saved by a newer version: leave it alone.
+    pub locked: bool = false
+    /// What to say once about a locked file.
+    pub problem: str = ""
+}
+
+/// A style ready to apply: its backdrop image has a number in the recording, or `note` says it could not be used.
+@derive(Eq, Show)
+pub struct StyleUse {
+    pub style: Style
+    pub image: u64 = 0
+    pub note: str = ""
+}
+
+pub struct StyleDone {
+    pub styles: Styles = Styles {}
+    pub why: str = ""
+    pub note: str = ""
+}
+
+pub enum StyleOp {
+    Add { name: str, look: Look, zoom_amount: f64, captions: CaptionStyle, image: Vec<u8>, image_on: bool }
+    Update { name: str, look: Look, zoom_amount: f64, captions: CaptionStyle, image: Vec<u8>, image_on: bool }
+    Rename { from: str, to: str }
+    Remove { name: str }
+    Default { name: str, on: bool }
+    Camera { name: str, camera: Camera }
+}
+
+/// Where the styles file sits: beside the settings file.
+pub fn styles_path(settings_path: str) -> str {
+    if settings_path.is_empty() { return "" }
+    std.path.join(std.path.parent(settings_path) ?? ".", STYLES_FILE)
+}
+
+/// Where one of a style's copies of a backdrop image sits: beside the styles file.
+pub fn styles_image_path(styles_file: str, image: str) -> str {
+    if styles_file.is_empty() || image.is_empty() { return "" }
+    std.path.join(std.path.parent(styles_file) ?? ".", image)
+}
+
+pub fn Styles.find(s: Styles, name: str) -> Option<u64> {
+    s.items.find_index { it => std.text.eq_fold(it.name, name) }
+}
+
+/// The style new recordings use, when there is one.
+pub fn Styles.default_item(s: Styles) -> Option<Style> {
+    let i = s.find(s.default) ?? return .None
+    .Some(s.items[i].clone())
+}
+
+/// The canonical name of the default style, or empty.
+pub fn Styles.default_name(s: Styles) -> str {
+    let i = s.find(s.default) ?? return ""
+    s.items[i].name.clone()
+}
+
+/// The styles kept at `path`. A missing file is none; a damaged or newer one is left alone and says why once.
+pub fn Styles.load(path: str) -> Styles needs { std.sys.Fs } {
+    if path.is_empty() { return Styles {} }
+    if !(std.sys.Fs.exists(path) ?? false) { return Styles {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Styles {
+            locked: true, problem: "the styles file could not be read. it was left alone, with no styles."
+        }
+    }
+    let doc = std.json.decode<StylesDoc>(text) catch {
+        std.json.Bad { .. } => return Styles {
+            locked: true, problem: "the styles file is damaged. it was left alone, with no styles."
+        }
+    }
+    if doc.version > STYLES_VERSION {
+        return Styles {
+            locked: true, problem: "a newer Bloodcast saved the styles. they were left alone, with no styles."
+        }
+    }
+    let items: Vec<Style> = []
+    for st in doc.styles { items.push(st.clone()) }
+    let default = ""
+    if !doc.default.is_empty() {
+        let i = items.find_index { it => std.text.eq_fold(it.name, doc.default) }
+        if i is .Some(k) { default = items[k].name.clone() }
+    }
+    Styles { items, default }
+}
+
+/// A name without spaces around it and without line breaks.
+pub fn style_name_clean(raw: str) -> str {
+    raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+}
+
+pub fn style_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// `s` at most `n` characters long.
+pub fn style_first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= n { break }
+        out.push_scalar(c)
+        i += 1
+    }
+    out
+}
+
+/// Why `raw` cannot be a style name among `s`, or empty when it can. `except` is the style being renamed.
+pub fn Styles.name_problem(s: Styles, raw: str, except: Option<u64>) -> str {
+    let name = style_name_clean(raw)
+    if name.is_empty() { return "a style needs a name" }
+    if style_chars(name) > STYLE_NAME_LIMIT { return "a style name is up to $STYLE_NAME_LIMIT letters" }
+    for i in 0..s.items.len() {
+        if except is .Some(k) && k == i { continue }
+        if std.text.eq_fold(s.items[i].name, name) { return "there is a style called \"$name\" already" }
+    }
+    ""
+}
+
+/// The look captions have or will have when they are written.
+pub fn Project.caption_style_now(p: Project) -> CaptionStyle {
+    if p.captions is .Some(c) { c.style.clone() } else { p.caption_look ?? CaptionStyle {} }
+}
+
+/// The style a recording's look would make under `name`, before its backdrop image is copied.
+pub fn Style.of_project(name: str, p: Project) -> Style {
+    Style { name: style_name_clean(name), look: p.look, zoom_amount: p.zoom_scale(), captions: p.caption_style_now() }
+}
+
+pub fn Styles.matches_at(s: Styles, i: u64, p: Project, dir: str, styles_file: str) -> bool needs { std.sys.Fs } {
+    if i >= s.items.len() { return false }
+    let st = s.items[i]
+    if !(std.f64.abs(clamp(st.zoom_amount, SMALLEST_ZOOM, LARGEST_ZOOM) - p.zoom_scale()) < 0.0000001) { return false }
+    if st.captions != p.caption_style_now() { return false }
+    let has_image = !st.image.is_empty()
+    let recording_image = p.look.image > 0
+    if has_image != recording_image { return false }
+    let a = st.look
+    let b = p.look
+    a.image = 0
+    b.image = 0
+    if !(a == b) { return false }
+    if !has_image { return true }
+    let one = std.sys.Fs.read(styles_image_path(styles_file, st.image)) catch { std.sys.IoError { .. } => return false }
+    let two = std.sys.Fs.read(backdrop_path(dir, p.look.image)) catch { std.sys.IoError { .. } => return false }
+    one == two
+}
+
+/// Which style the recording matches now, by its values rather than by any remembered name.
+pub fn Styles.matching(s: Styles, p: Project, dir: str, styles_file: str) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..s.items.len() {
+        if s.matches_at(i, p, dir, styles_file) { return .Some(i) }
+    }
+    .None
+}
+
+fn next_style_image(folder: str) -> u64 needs { std.sys.Fs } {
+    let high: u64 = 0
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with(STYLE_IMAGE_PREFIX) { continue }
+        let n = std.num.parse_u64(e.name[STYLE_IMAGE_PREFIX.len()..]) ?? 0
+        if n > high && n <= 1_000_000 { high = n }
+    }
+    high + 1
+}
+
+/// The name of a copy of `bytes` beside the styles file: one another style already keeps, else a new file.
+fn save_style_image(s: Styles, bytes: Vec<u8>, folder: str, styles_file: str) -> (str, str) needs { std.sys.Fs } {
+    if styles_file.is_empty() { return ("", "a style's image needs a settings file") }
+    for it in s.items {
+        if it.image.is_empty() { continue }
+        let known = std.sys.Fs.read(styles_image_path(styles_file, it.image)) catch { std.sys.IoError { .. } => continue }
+        if known == bytes { return (it.image.clone(), "") }
+    }
+    let name = "$STYLE_IMAGE_PREFIX${next_style_image(folder)}"
+    std.sys.Fs.write_atomic(std.path.join(folder, name), bytes) catch {
+        std.sys.IoError { .. } => return ("", "could not save the style's image")
+    }
+    (name, "")
+}
+
+fn sweep_style_images(folder: str, s: Styles) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with(STYLE_IMAGE_PREFIX) { continue }
+        let used = (s.items.find_index { it => it.image == e.name }) is .Some(_)
+        if !used { let _ = try std.sys.Fs.remove(std.path.join(folder, e.name)) }
+    }
+}
+
+fn write_styles_doc(s: Styles, styles_file: str) -> str needs { std.sys.Fs } {
+    if styles_file.is_empty() { return "" }
+    let doc = StylesDoc { styles: s.items.clone(), default: s.default.clone() }
+    std.sys.Fs.write_atomic(styles_file, std.bytes.of_str(std.json.encode(doc))) catch {
+        std.sys.IoError { .. } => return "could not write the styles file"
+    }
+    ""
+}
+
+fn rewrite_styles_locked(mut base: Styles, op: StyleOp, folder: str, styles_file: str) -> StyleDone needs { std.sys.Fs } {
+    match op {
+        .Add { name, look, zoom_amount, captions, image, image_on } => {
+            let clean = style_name_clean(name)
+            let problem = base.name_problem(clean, .None)
+            if !problem.is_empty() { return StyleDone { styles: base.clone(), why: problem } }
+            if base.items.len() >= STYLE_LIMIT { return StyleDone { styles: base.clone(), why: "there are already $STYLE_LIMIT styles: delete one first" } }
+            let image_name = ""
+            if image_on {
+                let (saved, why) = save_style_image(base, image, folder, styles_file)
+                if !why.is_empty() { return StyleDone { styles: base.clone(), why } }
+                image_name = saved
+            }
+            let before = base.items.clone()
+            base.items.push(Style { name: clean.clone(), look, zoom_amount, captions: captions.clone(), image: image_name })
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.items = before
+                sweep_style_images(folder, base)
+                return StyleDone { styles: base.clone(), why }
+            }
+            sweep_style_images(folder, base)
+            StyleDone { styles: base.clone(), note: "saved \"$clean\"" }
+        }
+        .Update { name, look, zoom_amount, captions, image, image_on } => {
+            let i = base.find(name) ?? return StyleDone { styles: base.clone(), why: "there is no style called \"$name\"" }
+            let kept_name = base.items[i].name.clone()
+            let image_name = ""
+            if image_on {
+                let (saved, why) = save_style_image(base, image, folder, styles_file)
+                if !why.is_empty() { return StyleDone { styles: base.clone(), why } }
+                image_name = saved
+            }
+            let before = base.items.clone()
+            base.items[i] = Style { name: kept_name, look, zoom_amount, captions: captions.clone(), image: image_name }
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.items = before
+                sweep_style_images(folder, base)
+                return StyleDone { styles: base.clone(), why }
+            }
+            sweep_style_images(folder, base)
+            StyleDone { styles: base.clone(), note: "updated" }
+        }
+        .Rename { from, to } => {
+            let i = base.find(from) ?? return StyleDone { styles: base.clone(), why: "there is no style called \"$from\"" }
+            let clean = style_name_clean(to)
+            let problem = base.name_problem(clean, .Some(i))
+            if !problem.is_empty() { return StyleDone { styles: base.clone(), why: problem } }
+            let old = base.items[i].name.clone()
+            let was_default = std.text.eq_fold(base.default, old)
+            let before = base.items.clone()
+            let old_default = base.default.clone()
+            base.items[i].name = clean.clone()
+            if was_default { base.default = clean.clone() }
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.items = before
+                base.default = old_default
+                return StyleDone { styles: base.clone(), why }
+            }
+            StyleDone { styles: base.clone(), note: "renamed" }
+        }
+        .Remove { name } => {
+            let i = base.find(name) ?? return StyleDone { styles: base.clone(), why: "there is no style called \"$name\"" }
+            let old_style = base.items[i].clone()
+            let old_default = base.default.clone()
+            let _ = try base.items.remove(i)
+            if std.text.eq_fold(base.default, old_style.name) { base.default = "" }
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.default = old_default
+                let _ = try base.items.insert(i, old_style)
+                return StyleDone { styles: base.clone(), why }
+            }
+            sweep_style_images(folder, base)
+            StyleDone { styles: base.clone(), note: "deleted" }
+        }
+        .Camera { name, camera } => {
+            let i = base.find(name) ?? return StyleDone { styles: base.clone(), why: "there is no style called \"$name\"" }
+            let before = base.items.clone()
+            base.items[i].look.camera = camera
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.items = before
+                return StyleDone { styles: base.clone(), why }
+            }
+            StyleDone { styles: base.clone(), note: "camera kept" }
+        }
+        .Default { name, on } => {
+            let i = base.find(name) ?? return StyleDone { styles: base.clone(), why: "there is no style called \"$name\"" }
+            let old = base.default.clone()
+            base.default = if on { base.items[i].name.clone() } else if std.text.eq_fold(base.default, base.items[i].name) { "" } else { base.default.clone() }
+            let why = write_styles_doc(base, styles_file)
+            if !why.is_empty() {
+                base.default = old
+                return StyleDone { styles: base.clone(), why }
+            }
+            StyleDone { styles: base.clone(), note: if on { "used for new recordings" } else { "not used for new recordings" } }
+        }
+    }
+}
+
+/// Rewrites the styles file under its lock, re-reading it first so that another Bloodcast's styles are kept.
+pub fn Styles.rewrite(s: Styles, styles_file: str, op: StyleOp) -> StyleDone needs { std.sys.Fs } {
+    if styles_file.is_empty() {
+        let base = s.clone()
+        return rewrite_styles_locked(mut base, op, "", "")
+    }
+    let seen = Styles.load(styles_file)
+    if seen.locked { return StyleDone { styles: seen.clone(), why: seen.problem.clone() } }
+    let folder = std.path.parent(styles_file) ?? "."
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { .. } => return StyleDone { styles: s.clone(), why: "could not write the styles file" }
+    }
+    let done = try {
+        std.sys.Fs.with_lock("$styles_file.lock", .Exclusive) {
+            let latest = Styles.load(styles_file)
+            if latest.locked { StyleDone { styles: latest.clone(), why: latest.problem.clone() } }
+            else {
+                let base = latest.clone()
+                rewrite_styles_locked(mut base, op, folder, styles_file)
+            }
+        }?
+    } catch {
+        std.sys.IoError { .. } => StyleDone { styles: s.clone(), why: "could not write the styles file" }
+    }
+    done
+}
+
+/// Copies a style's stored backdrop image into the recording `dir`, as a new backdrop, or says why not.
+pub fn Style.copy_into(s: Style, dir: str, styles_file: str, current: u64) -> StyleUse needs { std.sys.Fs } {
+    if s.image.is_empty() { return StyleUse { style: s.clone() } }
+    let src = styles_image_path(styles_file, s.image)
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => return StyleUse { style: s.clone(), note: "the image of style \"${s.name}\" is missing: the rest was applied" }
+    }
+    let n = next_backdrop(dir, current)
+    std.sys.Fs.write_atomic(backdrop_path(dir, n), bytes) catch {
+        std.sys.IoError { .. } => return StyleUse { style: s.clone(), note: "the image of style \"${s.name}\" could not be copied: the rest was applied" }
+    }
+    StyleUse { style: s.clone(), image: n }
+}
+
+/// Gives the recording a style's look, zoom amount and caption look. Nothing else changes. Says what could not be used.
+pub fn Project.use_style(mut p: Project, use: StyleUse) -> str {
+    let look = use.style.look
+    if !use.note.is_empty() {
+        look.background = p.look.background
+        look.image = p.look.image
+    } else if use.image > 0 {
+        look.image = use.image
+    }
+    p.look = look
+    p.zoom_amount = clamp(use.style.zoom_amount, SMALLEST_ZOOM, LARGEST_ZOOM)
+    let style = use.style.captions.clone()
+    p.caption_look = .Some(style.clone())
+    if p.captions is .Some(was) {
+        let c = was.clone()
+        c.style = style
+        p.captions = .Some(c)
+    }
+    use.note.clone()
+}
+
+/// A new recording's look: the default style when there is one, else the kept camera look.
+/// The default style owns the camera too; `KeepCamera` keeps both in step.
+pub fn Project.style_for_new(mut p: Project, styles: Styles, dir: str, styles_file: str, camera: Camera) -> (Project, str) needs { std.sys.Fs } {
+    let .Some(st) = styles.default_item() else {
+        p.look.camera = camera
+        return (p.clone(), "")
+    }
+    let use = st.copy_into(dir, styles_file, p.look.image)
+    let note = p.use_style(use)
+    // Nobody has touched the zooms of a new recording yet.
+    for i in 0..p.zooms.len() { p.zooms[i].scale = p.zoom_scale() }
+    (p.clone(), note)
+}
+
+/// A recording just made, with its tracks and the default style when there is one, else the kept camera look.
+pub fn new_recording_project(move take: Take, move tracks: Vec<Track>, styles: Styles, dir: str, styles_file: str, camera: Camera) -> (Project, str) needs { std.sys.Fs } {
+    let p = Project.new(move take)
+    p.tracks = move tracks
+    let (p, note) = p.style_for_new(styles, dir, styles_file, camera)
+    (p, note)
+}
+
+/// Saves the look of the recording in `dir` as a style, copying its backdrop image.
+pub fn style_save_from_project(styles_file: str, current: Styles, dir: str, p: Project, raw_name: str) -> StyleDone needs { std.sys.Fs } {
+    let name = style_name_clean(raw_name)
+    let image: Vec<u8> = []
+    let image_on = p.look.image > 0
+    if image_on {
+        image = std.sys.Fs.read(backdrop_path(dir, p.look.image)) catch {
+            std.sys.IoError { .. } => return StyleDone { styles: current.clone(), why: "the backdrop image of this recording could not be read" }
+        }
+    }
+    let st = Style.of_project(name.clone(), p)
+    current.rewrite(styles_file, .Add {
+        name, look: st.look, zoom_amount: st.zoom_amount, captions: st.captions, image, image_on
+    })
+}
