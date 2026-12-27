@@ -203,14 +203,19 @@ fn fetch_with(url: str, limit: u64, desk: Option<std.ffi.MutPtr<VisitDesk>>) -> 
 /// What `url` holds, when it answers 200 and holds no more than `limit` bytes.
 pub fn fetch(url: str, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel, std.Unsafe } { fetch_with(url, limit, .None) }
 
-/// The newest release at `feed` and whether a genuine answer came back. Nothing is read before its signature holds.
+/// The newest release at `feed`, whether a genuine answer came back, and why not when it did not.
+pub fn look_seen(feed: str, key: str) -> (bool, Option<bloodcast.WindowsRelease>, str) needs { Web, Crypt, Kernel, std.Unsafe } {
+    let .Some(message) = fetch("$feed/update-windows.json", DESCRIPTION_LIMIT) else { return (false, .None, "offline") }
+    let .Some(signature) = fetch("$feed/update-windows.json.sig", DESCRIPTION_LIMIT) else { return (false, .None, "offline") }
+    if !signed(key, message.view_of(), signature.view_of()) { return (false, .None, "unsigned") }
+    let words = try { std.text.from_utf8_slice(message.view_of())? } catch { std.Malformed { .. } => return (false, .None, "unsigned") }
+    let .Some(r) = bloodcast.windows_release(words) else { return (false, .None, "unsigned") }
+    (true, .Some(r), "")
+}
+
 pub fn look_up_with(feed: str, key: str) -> (bool, Option<bloodcast.WindowsRelease>) needs { Web, Crypt, Kernel, std.Unsafe } {
-    let .Some(message) = fetch("$feed/update-windows.json", DESCRIPTION_LIMIT) else { return (false, .None) }
-    let .Some(signature) = fetch("$feed/update-windows.json.sig", DESCRIPTION_LIMIT) else { return (false, .None) }
-    if !signed(key, message.view_of(), signature.view_of()) { return (false, .None) }
-    let words = try { std.text.from_utf8_slice(message.view_of())? } catch { std.Malformed { .. } => return (false, .None) }
-    let .Some(r) = bloodcast.windows_release(words) else { return (false, .None) }
-    (true, .Some(r))
+    let (reachable, found, _) = look_seen(feed, key)
+    (reachable, found)
 }
 
 pub fn look_up(feed: str, key: str) -> Option<bloodcast.WindowsRelease> needs { Web, Crypt, Kernel, std.Unsafe } {
@@ -565,6 +570,7 @@ fn trouble_of(code: str, why: str) -> bloodcast.UpdateTrouble {
         "no-room" => .NoRoom
         "damaged" => .Damaged
         "not-whole" => .NotWhole
+        "unsigned" => .Unsigned
         "not-replaced" => .NotReplaced
         _ => .Other(why.clone())
     }
@@ -595,8 +601,8 @@ fn visit_thread(at: u64) -> u32 {
                 match order.release {
                     .Some(r) => stage_release(order.feed, r, order.dir, desk)
                     .None => {
-                        let (reachable, found) = look_up_with(order.feed, bloodcast.UPDATE_KEY)
-                        VisitReport { found, reachable }
+                        let (reachable, found, trouble) = look_seen(order.feed, bloodcast.UPDATE_KEY)
+                        VisitReport { found, reachable, trouble }
                     }
                 }
             } catch {
@@ -706,8 +712,8 @@ pub fn Updates.turn(mut u: Updates, time: f64, auto: bool = false) needs { Servi
             } else {
                 u.phase = .Failed(.Other("the update could not be read"))
             }
-        } else if a.why.len() > 0 || !a.reachable && !a.found.is_some() {
-            if u.asking { u.phase = .Failed(.Offline); u.looked = .NoAnswer } else { if u.phase is .Looking { u.phase = .Quiet } }
+        } else if a.why.len() > 0 || a.trouble.len() > 0 || !a.reachable && !a.found.is_some() {
+            if u.asking { u.phase = .Failed(trouble_of(a.trouble.clone(), a.why.clone())); u.looked = .NoAnswer } else { if u.phase is .Looking { u.phase = .Quiet } }
             u.asking = false
         } else {
             u.checked_at = time
