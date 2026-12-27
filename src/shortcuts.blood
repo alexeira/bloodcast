@@ -1,0 +1,328 @@
+/// Keyboard shortcuts pressed while recording: what counts as one, how it is named, and when it shows over
+/// the video. Nothing here talks to the system: the system's callback describes the key and this decides.
+namespace bloodcast
+
+/// How long a shortcut stays on screen, in seconds of the finished video, and how quickly it comes and goes.
+pub const SHORTCUT_LAST: f64 = 1.2
+pub const SHORTCUT_FADE_IN: f64 = 0.08
+pub const SHORTCUT_FADE_OUT: f64 = 0.2
+/// The range of a shortcut's letter size, and what a recording starts with.
+pub const SHORTCUT_SMALLEST: f64 = 0.025
+pub const SHORTCUT_LARGEST: f64 = 0.09
+pub const SHORTCUT_SIZE: f64 = 0.045
+/// The dark ground behind a shortcut, quiet so that it stays behind the picture.
+const SHORTCUT_PLATE: u32 = 0x0A0A0A
+const SHORTCUT_PLATE_OPACITY: f64 = 0.62
+const SHORTCUT_PAD: f64 = 0.32
+
+/// What is said once when shortcuts could not be kept because the system did not allow listening.
+pub const SHORTCUTS_BLOCKED: str = "shortcuts were not kept: allow Bloodcast in System Settings, Privacy & Security, Input Monitoring, then open it again."
+
+/// What kind of key it is. Anything that can type is `Typing`; the rest never produce a character.
+@derive(Copy, Eq, Show)
+pub enum KeyKind { Typing, Modifier, Left, Right, Up, Down, Function, Tab, Enter, Delete, Escape, Home, End, PageUp, PageDown }
+
+/// One key going down, as the system saw it before any decision was made.
+@derive(Eq, Show)
+pub struct KeyEvent {
+    /// The system the recording is made on.
+    pub mac: bool
+    pub kind: KeyKind
+    /// The name of the key in the layout in use, for example `Ñ` on a Spanish keyboard.
+    pub name: str
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub cmd: bool = false
+    pub win: bool = false
+    /// Windows reports AltGr separately from the Ctrl+Alt it arrives as.
+    pub altgr: bool = false
+    /// Whether pressing this key with these modifiers produces text, or starts a dead key, on this layout.
+    pub typed: bool = false
+    /// A key of the numeric keypad, including the arrows and Home/End it sends with NumLock off.
+    pub keypad: bool = false
+    /// The physical key that the app's global stop shortcut is registered on.
+    pub stop_key: bool = false
+    pub repeat: bool = false
+    pub secure: bool = false
+    pub own: bool = false
+    pub paused: bool = false
+}
+
+/// One shortcut pressed during a recording, timed on the recording's own clock.
+@derive(Eq, Show, std.Json)
+pub struct Shortcut { pub t: f64 = 0.0, pub keys: str = "" }
+
+/// Whether `kind` is one of the keys that never type, which alone may carry Option on a Mac.
+fn shortcut_never_types(kind: KeyKind) -> bool {
+    match kind {
+        .Typing | .Modifier => false
+        .Left | .Right | .Up | .Down | .Function | .Tab | .Enter | .Delete | .Escape | .Home | .End | .PageUp | .PageDown => true
+    }
+}
+
+/// The cheap gate, from modifiers and key kind alone: when it says no, no callback translates or looks at
+/// anything else. Every key `shortcut_of` accepts passes it.
+pub fn may_be_shortcut(e: KeyEvent) -> bool {
+    if e.kind is .Modifier { return false }
+    if e.mac {
+        if e.cmd || e.ctrl {
+            if e.stop_key && e.cmd && e.shift && !e.ctrl && !e.alt { return false }
+            return true
+        }
+        return e.alt && shortcut_never_types(e.kind)
+    }
+    if e.altgr { return false }
+    if !(e.ctrl || e.alt || e.win) { return false }
+    if e.ctrl && e.alt && e.kind is .Typing { return false }
+    if e.alt && !e.ctrl && !e.win && e.keypad { return false }
+    if e.stop_key && e.ctrl && e.shift && !e.alt && !e.win { return false }
+    true
+}
+
+/// One character in upper case, for letter keys; anything else stays as the layout named it.
+fn shortcut_key_name(name: str) -> str {
+    if name.len() == 0 { return "" }
+    let d = std.text.decode_char(name, 0)
+    if d.len != name.len() { return name.clone() }
+    let c: u32 = d.c
+    let upper: Option<u32> = if c >= 0x61 && c <= 0x7A { .Some(c - 32) } else if c >= 0xE0 && c <= 0xF6 { .Some(c - 32) } else if c >= 0xF8 && c <= 0xFE { .Some(c - 32) } else if c == 0xFF { .Some(0x178) } else { .None }
+    let .Some(u) = upper else { return name.clone() }
+    let out = ""
+    out.push_scalar(u)
+    out
+}
+
+fn shortcut_token_join(mods: Vec<str>, key: str) -> str {
+    let out = ""
+    for i in 0..mods.len() {
+        if i > 0 { out.push(" ") }
+        out.push(mods[i].clone())
+    }
+    if mods.len() > 0 { out.push(" ") }
+    out.push(key)
+    out
+}
+
+/// The decision, and the only one: whether this key press is a shortcut to keep, and if so its keys in a fixed
+/// order independent of the system. It is called before anything is stored or written.
+pub fn shortcut_of(e: KeyEvent) -> Option<str> {
+    if !may_be_shortcut(e) { return .None }
+    if e.secure || e.own || e.paused || e.repeat { return .None }
+    let key = shortcut_key_name(e.name)
+    if key.is_empty() { return .None }
+    let mods: Vec<str> = []
+    if e.mac {
+        if e.ctrl { mods.push("ctrl") }
+        if e.alt { mods.push("alt") }
+        if e.shift { mods.push("shift") }
+        if e.cmd { mods.push("cmd") }
+        return .Some(shortcut_token_join(mods, key))
+    }
+    if e.ctrl && e.alt && e.typed { return .None }
+    if e.ctrl { mods.push("ctrl") }
+    if e.alt { mods.push("alt") }
+    if e.shift { mods.push("shift") }
+    if e.win { mods.push("win") }
+    .Some(shortcut_token_join(mods, key))
+}
+
+fn shortcut_word(token: str, mac: bool) -> str {
+    match token {
+        "cmd" => "Cmd".clone()
+        "ctrl" => "Ctrl".clone()
+        "alt" => if mac { "Option".clone() } else { "Alt".clone() }
+        "shift" => "Shift".clone()
+        "win" => "Win".clone()
+        _ => token.clone()
+    }
+}
+
+fn shortcut_glyph(token: str) -> str {
+    match token {
+        "cmd" => "⌘".clone()
+        "ctrl" => "⌃".clone()
+        "alt" => "⌥".clone()
+        "shift" => "⇧".clone()
+        _ => token.clone()
+    }
+}
+
+/// `keys` as it reads over the video: `⌃ ⌥ ⇧ ⌘ 4` for a Mac recording when the font has the symbols, and
+/// words such as `Ctrl + Shift + S` otherwise.
+pub fn shortcut_drawn(keys: str, mac_recording: bool, glyphs: bool) -> str {
+    let parts: Vec<str> = [p.clone() for p in keys.split(" ") if p.len() > 0]
+    if parts.len() == 0 { return "" }
+    let key = parts[parts.len() - 1]
+    let mods: Vec<str> = [parts[i].clone() for i in 0..parts.len() - 1]
+    let out = ""
+    if mac_recording && glyphs {
+        for i in 0..mods.len() {
+            if i > 0 { out.push(" ") }
+            out.push(shortcut_glyph(mods[i]))
+        }
+        if mods.len() > 0 { out.push(" ") }
+        out.push(key)
+        return out
+    }
+    for i in 0..mods.len() {
+        if i > 0 { out.push(" + ") }
+        out.push(shortcut_word(mods[i], mac_recording))
+    }
+    if mods.len() > 0 { out.push(" + ") }
+    out.push(key)
+    out
+}
+
+/// A stretch of shortcuts with the same keys, from its first press to `end` in the video's seconds.
+@derive(Eq)
+struct ShortcutRun { start: f64, end: f64, keys: str, label: str, presses: Vec<f64> }
+
+/// The shortcuts of a project laid out once in the video's own time, kept with the map from recording time.
+@derive(Eq)
+pub struct ShortcutPlan {
+    priv runs: Vec<ShortcutRun> = []
+    priv kept: Kept = Kept { pieces: [], to: 0.0 }
+    priv length: f64 = 0.0
+    priv live: bool = false
+}
+
+/// What tells one plan from another: everything the runs or the map depend on, without the shortcuts' text.
+@derive(std.Json)
+priv struct ShortcutPlanKey {
+    from: f64, to: f64, cuts: Vec<Cut>, paces: Vec<Pace>, hidden: Vec<u64>, on: bool, mac: bool, count: u64, first: f64, last: f64
+}
+
+/// The inputs of `shortcut_plan` as a small string, to keep the plan while they stay the same.
+pub fn shortcut_plan_key(p: Project) -> str {
+    let first = if p.take.shortcuts.len() > 0 { p.take.shortcuts[0].t } else { 0.0 }
+    let last = if p.take.shortcuts.len() > 0 { p.take.shortcuts[p.take.shortcuts.len() - 1].t } else { 0.0 }
+    std.json.encode(ShortcutPlanKey {
+        from: p.from, to: p.to, cuts: p.cuts.clone(), paces: p.paces.clone(), hidden: p.hidden_shortcuts.clone()
+        on: p.shortcuts_on, mac: p.take.mac, count: p.take.shortcuts.len(), first, last
+    })
+}
+
+/// Lays the recording's shortcuts out as runs in the video's time: hidden ones left out, presses a cut removed
+/// left out, each stays 1.2 s of the finished video, a repeat extends it, and the next one or the end cuts it.
+pub fn Project.shortcut_plan(p: Project) -> ShortcutPlan {
+    if !p.shortcuts_on || p.take.shortcuts.is_empty() { return ShortcutPlan {} }
+    let kept = p.kept()
+    let length = kept.length()
+    let runs: Vec<ShortcutRun> = []
+    for i in 0..p.take.shortcuts.len() {
+        if p.hidden_shortcuts.contains(i) { continue }
+        let s = p.take.shortcuts[i]
+        let (start, gone) = kept.edited(s.t)
+        if gone { continue }
+        let end = std.num.min<f64>(start + SHORTCUT_LAST, length)
+        if end <= start { continue }
+        if runs.len() > 0 {
+            let li = runs.len() - 1
+            if runs[li].keys == s.keys && start < runs[li].end {
+                runs[li].presses.push(start)
+                runs[li].end = std.num.max<f64>(runs[li].end, end)
+                continue
+            }
+            if start < runs[li].end { runs[li].end = start }
+        }
+        let label = shortcut_drawn(s.keys, p.take.mac, shortcut_glyphs())
+        runs.push(ShortcutRun { start, end, keys: s.keys.clone(), label, presses: [start] })
+    }
+    ShortcutPlan { runs, kept, length, live: true }
+}
+
+/// How far down the picture the plate's middle goes, keeping it inside the recording and above a caption.
+fn shortcut_height(size: f64, page_h: f64) -> f64 {
+    (1.25 + 2.0 * SHORTCUT_PAD) * size * PAGE.to_f64() / std.num.max<f64>(page_h, 1.0)
+}
+
+fn shortcut_place_y(size: f64, page_h: f64, rest: TextCard, caption: Option<CaptionShown>) -> f64 {
+    let half = shortcut_height(size, page_h) / 2.0
+    let low = rest.y + rest.h - half - 0.008
+    let high = rest.y + half + 0.008
+    let floor = std.num.max<f64>(std.num.min<f64>(rest.y + rest.h - 0.04 * rest.h - half, low), high)
+    let y = match caption {
+        .None => floor
+        .Some(c) => {
+            let content = if c.style.font is .Anton { 1.3 } else { 1.25 }
+            let tall = content * c.style.size * PAGE.to_f64() / std.num.max<f64>(page_h, 1.0)
+            let above = c.style.y - tall - half - 0.012
+            let below = c.style.y + tall + half + 0.012
+            if above >= high {
+                std.num.min<f64>(floor, above)
+            } else if below <= low {
+                below
+            } else {
+                clamp(floor, high, low)
+            }
+        }
+    }
+    clamp(y, high, low)
+}
+
+/// The shortcut plate on screen at the recording's `t`, using the plan made for the edit.
+pub fn ShortcutPlan.at(plan: ShortcutPlan, size: f64, t: f64, page_h: f64, rest: TextCard, caption: Option<CaptionShown>) -> Option<ShownText> {
+    if !plan.live || plan.runs.is_empty() { return .None }
+    let (video, gone) = plan.kept.edited(t)
+    if gone { return .None }
+    let lo: u64 = 0
+    let hi = plan.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if plan.runs[mid].start <= video + 0.000001 { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let idx = lo - 1
+    let start = plan.runs[idx].start
+    let end = plan.runs[idx].end
+    if video >= end { return .None }
+    let a: u64 = 0
+    let b = plan.runs[idx].presses.len()
+    while a < b {
+        let mid = (a + b) / 2
+        if plan.runs[idx].presses[mid] <= video + 0.000001 { a = mid + 1 } else { b = mid }
+    }
+    let count = std.num.max<u64>(a, 1)
+    let size = clamp(size, SHORTCUT_SMALLEST, SHORTCUT_LARGEST)
+    let label = plan.runs[idx].label.clone()
+    let words = if count > 1 { "$label ×$count" } else { label }
+    let came = if SHORTCUT_FADE_IN > 0.0 { clamp((video - start) / SHORTCUT_FADE_IN, 0.0, 1.0) } else { 1.0 }
+    let going = if SHORTCUT_FADE_OUT > 0.0 { clamp((end - video) / SHORTCUT_FADE_OUT, 0.0, 1.0) } else { 1.0 }
+    let opacity = eased(came) * eased(going)
+    let text = Text {
+        words: words.clone()
+        x: rest.x + rest.w / 2.0
+        y: shortcut_place_y(size, page_h, rest, caption)
+        size: size
+        font: .System
+        color: 0xFF_FF_FF
+        align: .Centre
+        wrap: 4.0
+        backing: .Some(TextBacking { color: SHORTCUT_PLATE, opacity: SHORTCUT_PLATE_OPACITY, round: 1.0, padding: SHORTCUT_PAD })
+        shadow: 0.0
+        animation: .Cut
+        attached: false
+    }
+    .Some(ShownText { index: 0, text, motion: TextMotion { opacity }, peak: 1.0 })
+}
+
+/// The shortcut plate on screen at the recording's `t`, in the video as this project has it.
+pub fn Project.shortcut_at(p: Project, t: f64, page_h: f64, rest: TextCard, caption: Option<CaptionShown>) -> Option<ShownText> {
+    if !p.shortcuts_on || p.take.shortcuts.is_empty() { return .None }
+    let plan = p.shortcut_plan()
+    plan.at(p.shortcut_size, t, page_h, rest, caption)
+}
+
+/// Whether index `i` of the recording's shortcuts is hidden in the video.
+pub fn Project.shortcut_hidden(p: Project, i: u64) -> bool { p.hidden_shortcuts.contains(i) }
+
+/// Sets whether shortcut `i` shows in the video, keeping the rest and never removing what was recorded.
+pub fn Project.show_shortcut(mut p: Project, i: u64, visible: bool) {
+    if visible {
+        p.hidden_shortcuts = [h for h in p.hidden_shortcuts if h != i]
+    } else if !p.hidden_shortcuts.contains(i) {
+        p.hidden_shortcuts.push(i)
+        p.hidden_shortcuts.sort()
+    }
+}

@@ -164,6 +164,7 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
+- shortcuts {on?, size? 0.025-0.09}: whether the recording's shortcuts show over the video, and their size; shortcut_visible {index, visible}: shows or hides one of them without removing it
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `edits` (array, needed)
