@@ -211,6 +211,9 @@ welcome, and anything that touches security or privacy goes [in private](SECURIT
 Bloodcast is free and MIT. If it saves you time, you can help pay for the tokens.
 
 [![Sponsor on GitHub](assets/sponsor-github.svg)](https://github.com/sponsors/alexeira)
+![Wallbit: $alexander-pincheira](assets/sponsor-wallbit.svg)
+
+With Wallbit, send it to the tag `$alexander-pincheira`. There is no fee between accounts.
 
 ## Licence
 
