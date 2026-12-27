@@ -88,7 +88,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 
 - What an agent or a script can ask for is listed in `src/agent/tools.blood`, and the terminal, MCP, HTTP and the guide all
   follow from it. After changing it or the guide, `scripts/agent-guide.sh` writes `docs/agents.md` again.
-- A new version changes `package.blood`, `VERSION` in `src/update.blood` and `CHANGELOG.md`. Then `scripts/news.py` writes what
+- A new version changes `package.blood`, `VERSION` in `src/update.blood` and `CHANGELOG.md`. Then `scripts/news.sh` writes what
   the app tells of it.
 - Comments say what the code cannot: a reason, a limit of the system, a workaround.
 

@@ -181,7 +181,8 @@ layer Helm.Echo: Helm {
 }
 
 test "an agent is answered over MCP, however its lines arrive" {
-    provide { Helm.Echo, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Helm.Echo, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let waits: Vec<Waiting> = []
         let session = mcp_session(false)?
         let framer = mcp.LineFramer.new(LONGEST_MESSAGE)?
         let lines = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
@@ -194,7 +195,7 @@ test "an agent is answered over MCP, however its lines arrive" {
         let at: u64 = 0
         while at < lines.len() {
             let end = std.num.min<u64>(at + 37, lines.len())
-            assert mcp_take(mut session, mut framer, std.bytes.of_str(lines[at..end]).view_of())
+            assert mcp_take(mut session, mut framer, mut waits, std.bytes.of_str(lines[at..end]).view_of())
             at = end
         }
         let said = std.sys.Stdio.Capture.stdout_text()?.lines()
@@ -302,5 +303,78 @@ test "an image comes into the recording with its edit, and does not stay when an
         assert (try change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"backdrop_image","file":"/x.png"},{"op":"remove_zoom","index":9}]"#)?), [picture])) is .Err(_)
         assert !std.sys.Fs.exists(backdrop_path("/a.cast", 2))?
         assert open_cast("/a.cast")?.project.look.image == 1
+    }
+}
+
+/// A render that goes on until something is asked for its cancelling.
+layer Helm.Busy: Helm {
+    let ended: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn call(name: str, arguments: str) -> Told fails { Fault } {
+        if name == "cancel_job" { std.sync.Shared.with_mutex(ended, { mut e => e = true }) }
+        let over = std.sync.Shared.with_mutex(ended, { mut e => e })
+        Told { json: std.json.encode(ChoreView { job: "render-1", kind: "render", state: if over { .Cancelled } else { .Running }, progress: .Some(0.5), seconds: 1.0, result: .None }) }
+    }
+    fn turn() {}
+    fn close() {}
+}
+
+fn said_by(lines: str, looks: u64) -> Vec<str> needs { Helm, std.sys.Clock } fails { mcp.Error, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let session = mcp_session(false)?
+        let framer = mcp.LineFramer.new(LONGEST_MESSAGE)?
+        let waits: Vec<Waiting> = []
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        assert mcp_take(mut session, mut framer, mut waits, std.bytes.of_str("$hello$lines").view_of())
+        for _ in 0..looks { mcp_look_at_waits(mut session, mut waits) }
+        assert mcp_say(mut session)
+        let out: Vec<str> = []
+        for l in std.sys.Stdio.Capture.stdout_text()?.lines() { out.push(l.clone()) }
+        let _ = out.remove(0) ?? ""
+        out
+    }
+}
+
+const WAITS: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_job","arguments":{"job":"render-1","wait":30},"_meta":{"progressToken":"p"}}}
+"#
+
+test "waiting for a job stops nothing else, and ends with the job" {
+    provide { Helm.Busy, std.sys.Clock.Fixed } {
+        let said = said_by("$WAITS{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n", 2)?
+        assert said.len() == 2 && said[0].contains("\"id\":3") && said[1].contains("notifications/progress")
+        let ended = said_by("$WAITS{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"cancel_job\",\"arguments\":{\"job\":\"render-1\"}}}\n", 1)?
+        assert ended.len() == 2 && ended[0].contains("\"id\":4") && ended[1].contains("\"id\":2") && ended[1].contains("cancelled")
+    }
+}
+
+test "a wait that is cancelled is never answered" {
+    provide { Helm.Busy, std.sys.Clock.Fixed } {
+        let said = said_by("$WAITS{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}\n", 3)?
+        assert said.is_empty()
+    }
+}
+
+test "captions changed by hand while a voice was being written down stay, unless they may go" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        let p = talk().edited_by(edits_of(r#"[{"op":"caption_words","index":0,"words":"by hand"}]"#)?)?
+        p.save("/a.cast")?
+        let words: Vec<Word> = [Word { start: 1.0, end: 2.0, text: "heard" }]
+        assert (try change_cast("/a.cast", "", .Words { words: words.clone(), replace: false })) is .Err(_)
+        assert change_cast("/a.cast", "", .Words { words, replace: true })?.project.phrases()?[0].text() == "heard"
+    }
+}
+
+test "a recording that a newer version saved is left as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        let p = talk()
+        p.version = PROJECT_VERSION + 1
+        p.save("/a.cast")?
+        let was = std.sys.Fs.read_text("/a.cast/$PROJECT")?
+        assert (try change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"auto_zooms"}]"#)?))) is .Err(_)
+        let opened: Option<Project> = try Project.load("/a.cast")
+        assert opened is .None
+        assert std.sys.Fs.read_text("/a.cast/$PROJECT")? == was
     }
 }

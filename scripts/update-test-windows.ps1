@@ -1,6 +1,6 @@
 # Builds a test copy of Bloodcast that trusts a throwaway key and a loopback feed, then drives the real
 # updater through isolated copies. Nothing here touches the release key or the network.
-# Needs: blood, python, tar.exe (Windows 10+), and scripts/windows-app.ps1's build prerequisites.
+# Needs: blood, tar.exe (Windows 10+), and scripts/windows-app.ps1's build prerequisites.
 param([string]$Lab = "$env:TEMP\bloodcast-update-lab", [int]$Port = 18999)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -99,9 +99,10 @@ Write-Signed "$Lab\feed\badhash\update-windows.json" ($json -replace $sha, $badS
 Copy-Item "$Lab\feed\update-windows.json.sig" "$Lab\feed\bad\update-windows.json.sig"
 
 Say-Stage "starting the loopback feed on port $Port"
-$feed = Start-Process python -ArgumentList "`"$PSScriptRoot\update-test-feed.py`" `"$Lab`" $Port" -PassThru -WindowStyle Hidden
+$feed = Start-Process blood -ArgumentList "run `"$PSScriptRoot\update-test-feed.blood`" -- `"$($Lab.Replace('\', '/'))`" $Port" -PassThru -WindowStyle Hidden
 try {
-    Start-Sleep -Seconds 1
+    Set-Mode "good"
+    foreach ($i in 1..120) { try { Invoke-WebRequest "$feedUrl/update-windows.json" -UseBasicParsing | Out-Null; break } catch { Start-Sleep -Milliseconds 500 } }
     # The menu has five rows on a tour (no cameras): Version is row 4, then Settings. The update pill sits at 466,30.
     Invoke-Tour "off" "good" "wait 4.2; bar; say; wait 2; say"
     Invoke-Tour "press" "good" "wait 4.2; bar; click 466 30; wait 2.5; say; click 50 30; wait 0.6"
@@ -126,5 +127,8 @@ try {
         & icacls $ro /remove:d "$($env:USERNAME)" | Out-Null
     }
 } finally {
-    if ($feed -and !$feed.HasExited) { Stop-Process -Id $feed.Id -Force }
+    # Its program is a child of `blood run`, which stopping that one would leave behind.
+    Set-Mode "stop"
+    try { Invoke-WebRequest "$feedUrl/update-windows.json" -UseBasicParsing | Out-Null } catch {}
+    if ($feed -and !$feed.WaitForExit(5000)) { Stop-Process -Id $feed.Id -Force }
 }

@@ -4,6 +4,12 @@ namespace bloodcast
 /// How many recordings the tray shows.
 const TRAY: u64 = 6
 
+/// When the recording in `dir` was filmed, by its movie, which no edit touches.
+fn filmed_ns(dir: str) -> i64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat("$dir/$MOVIE") catch { std.sys.IoError { .. } => return 0 }
+    s.modified.ns
+}
+
 /// The recordings on disk, newest first: those of the chosen folder and those of the default one.
 fn casts(folder: str) -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
     let roots: Vec<str> = [library_dir()]
@@ -12,15 +18,17 @@ fn casts(folder: str) -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn casts_in(roots: Vec<str>) -> Vec<Cast> needs { std.sys.Fs } {
-    let out: Vec<Cast> = []
+    let dated: Vec<(i64, Cast)> = []
     for root in roots {
         let list = std.sys.Fs.list(root) ?? []
         for e in list {
-            if e.name.ends_with(".cast") { out.push(Cast { name: "${e.name[0..e.name.len() - 5]}", dir: std.path.join(root, e.name) }) }
+            if !e.name.ends_with(".cast") { continue }
+            let dir = std.path.join(root, e.name)
+            dated.push((filmed_ns(dir), Cast { name: "${e.name[0..e.name.len() - 5]}", dir: dir.clone() }))
         }
     }
-    out.sort_by { a, b => b.name.cmp(a.name) }
-    out
+    dated.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.name.cmp(a.1.name) } }
+    [c.clone() for (_, c) in dated]
 }
 
 fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {

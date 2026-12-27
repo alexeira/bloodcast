@@ -56,6 +56,8 @@ pub struct Chore {
     pub inputs: Inputs = Inputs {}
     pub most: Option<f64> = .None
     priv started_ns: i64
+    /// Whether captions changed by hand may go.
+    priv replace: bool = false
     priv recorder: Vec<Recorder> = []
     priv job: Vec<Job> = []
     priv hearing: Vec<Hearing> = []
@@ -99,7 +101,7 @@ struct TakesHearing { recording: str, model: Option<str> = .None, language: str 
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesRender { recording: str, size: u64 = 1080, fps: u64 = 60, codec: Codec = .Hevc, output: Option<str> = .None }
 @derive(std.Json) @std.Json(deny_unknown_fields)
-struct TakesSubtitles { recording: str, output: Option<str> = .None }
+struct TakesSubtitles { recording: str, output: Option<str> = .None, replace: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesModel { model: str }
 @derive(std.Json) @std.Json(deny_unknown_fields)
@@ -137,9 +139,10 @@ struct DeviceView { id: str, name: str }
 @derive(std.Json)
 struct SourcesView { displays: Vec<ScreenView>, windows: Vec<ScreenView>, microphones: Vec<DeviceView>, cameras: Vec<DeviceView> }
 
+const HAND_CHANGED: str = "its captions were changed by hand: say replace to lose that"
 const NOT_ALLOWED: str = "the system does not let this program record the screen. on a Mac, allow the app that runs it, such as the terminal or the agent, in System Settings, Privacy & Security, Screen & System Audio Recording, and open that app again"
-/// The longest a tool waits for a job, in seconds.
-const LONGEST_WAIT: f64 = 30.0
+/// The longest a call waits for a job, in seconds. The engine never waits: whoever serves it does, and hears the rest.
+pub const LONGEST_WAIT: f64 = 30.0
 
 fn tell<T: std.Json>(x: T) -> Told { Told { json: std.json.encode(x) } }
 
@@ -152,7 +155,17 @@ fn misread(bad: std.json.Bad, text: str) -> str {
     if bad.found is .Missing { return "$name is needed and is missing$near" }
     if bad.expected == "a known field" { return "nothing here is called $name$near" }
     if name == "op" { return "there is no edit called that$near" }
-    "$name is ${match bad.expected { "f64" => "a number", "u64" | "u32" => "a whole number", "str" => "a text", "bool" => "true or false", _ => "not one of its choices, whose capitals count" }}$near"
+    let kind = match bad.expected {
+        "f64" => "a number"
+        "u64" | "u32" => "a whole number"
+        "str" => "a text"
+        "bool" => "true or false"
+        "a list" => "a list"
+        "Edit" => "a list of objects, each with its op"
+        "TextStyle" | "TakesArea" => "an object"
+        _ => "not one of its choices, whose capitals count"
+    }
+    "$name is $kind$near"
 }
 
 fn taken<T: std.Json>(arguments: str) -> T fails { Fault } {
@@ -193,16 +206,28 @@ fn cast_folder(named: str) -> str needs { Native, std.sys.Env, std.sys.Fs } fail
 }
 
 fn open_cast(dir: str) -> OpenCast needs { std.sys.Fs } fails { Fault } {
+    if !(std.sys.Fs.exists("$dir/$PROJECT") ?? false) { refuse("$dir is no finished recording: it may still be being recorded")? }
     try {
         let text = std.sys.Fs.read_text("$dir/$PROJECT")?
-        OpenCast { dir: dir.clone(), project: std.json.decode<Project>(text)?, revision: revision_of(text) }
+        let project = std.json.decode<Project>(text)?
+        if project.version > PROJECT_VERSION { refuse("a newer Bloodcast saved $dir, and this one would lose part of it: update this one")? }
+        OpenCast { dir: dir.clone(), project, revision: revision_of(text) }
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail Fault { why: "the recording in $dir cannot be read" }
+        std.sys.IoError { .. } => fail Fault { why: "$dir/$PROJECT cannot be read" }
+        std.Malformed { .. } | std.json.Bad { .. } => fail Fault { why: "$dir/$PROJECT is damaged" }
+        Fault { why } => fail Fault { why: why.clone() }
     }
 }
 
 /// What is done to a recording on the disk.
-enum CastChange { Edits(Vec<Edit>), Words(Vec<Word>) }
+enum CastChange {
+    Edits(Vec<Edit>)
+    /// `replace` lets them take the place of captions that a hand has changed.
+    Words { words: Vec<Word>, replace: bool }
+}
+
+/// The largest file taken as an image, in bytes.
+const LARGEST_IMAGE: u64 = 64 * 1_048_576
 
 /// The images that `edits` put behind a recording, in their order.
 fn pictures_of(edits: Vec<Edit>) -> Vec<Vec<u8>> needs { Native, std.sys.Fs } fails { Fault } {
@@ -212,8 +237,14 @@ fn pictures_of(edits: Vec<Edit>) -> Vec<Vec<u8>> needs { Native, std.sys.Fs } fa
             .BackdropImage { file } => file.clone()
             _ => continue
         }
-        let picture = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Fault { why: "nothing was changed. there is no image to read at $file" } }
+        let unread = "nothing was changed. there is no image to read at $file"
+        let real = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => fail Fault { why: unread } }
+        let what = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => fail Fault { why: unread } }
+        // A pipe or a device would never end.
+        if !(what.kind is .File) { fail Fault { why: unread } }
+        if what.len > LARGEST_IMAGE { refuse("nothing was changed. $file is larger than ${LARGEST_IMAGE / 1_048_576} MB")? }
         if !image_ok(file) { refuse("nothing was changed. $file is not an image")? }
+        let picture = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Fault { why: unread } }
         out.push(picture)
     }
     out
@@ -237,7 +268,8 @@ fn drop_images(dir: str, images: Vec<u64>) needs { std.sys.Fs } {
 fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>) -> Project fails { Fault } {
     match change {
         .Edits(edits) => p.edited_by(edits, images)?
-        .Words(words) => {
+        .Words { words, replace } => {
+            if !replace && p.captions is .Some(c) && c.edited { refuse(HAND_CHANGED)? }
             let next = p.clone()
             if !next.take_words(words) { refuse(NOTHING_SAID)? }
             next
@@ -296,11 +328,12 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         }
         "list_recordings" => {
             let limit = taken<TakesLimit>(arguments)?.limit
-            let all = casts(Settings.load(settings_file()).folder)
+            if limit < 1 || limit > 200 { refuse("limit goes from 1 to 200")? }
+            // A folder without its `cast.json` is still being recorded, or never ended well.
+            let all = [c.clone() for c in casts(Settings.load(settings_file()).folder) if std.sys.Fs.exists("${c.dir}/$PROJECT") ?? false]
             let out: Vec<CastLine> = []
             for c in all {
                 if out.len() >= limit { break }
-                // A folder that is not a whole recording is no recording.
                 let cast = open_cast(c.dir) catch { Fault { .. } => continue }
                 out.push(cast.project.line(c.dir))
             }
@@ -319,6 +352,7 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         "edit_recording" => {
             let asked = taken<TakesEdits>(arguments)?
             if asked.edits.is_empty() { refuse("there is no edit in the list")? }
+            if asked.revision is .Some(r) && r.is_empty() { refuse("revision is the one get_recording gave. leave it out to edit whatever there is")? }
             let pictures = pictures_of(asked.edits)?
             let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits), pictures)?
             tell(cast.project.view(cast.dir, cast.revision))
@@ -330,7 +364,9 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
             let cast = open_cast(cast_folder(asked.recording)?)?
             let words = cast.project.srt()
             if words.is_empty() { refuse(NO_CAPTIONS)? }
-            let out = if asked.output is .Some(path) { new_file(path, ".srt")? } else { beside_cast(cast.dir, "1080p.srt") }
+            let beside = beside_cast(cast.dir, "1080p.srt")
+            if asked.output is .None && !asked.replace && (std.sys.Fs.exists(beside) ?? false) { refuse("$beside is there already: say replace to write over it, or give another output")? }
+            let out = if asked.output is .Some(path) { new_file(path, ".srt")? } else { beside }
             std.sys.Fs.write_atomic(out, std.bytes.of_str(words)) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
             tell(FileView { file: out })
         }
@@ -372,11 +408,7 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         "get_job" => {
             let asked = taken<TakesJob>(arguments)?
             let i = p.chore(asked.job)?
-            let until = now_ns() + (clamp(asked.wait, 0.0, LONGEST_WAIT) * 1_000_000_000.0).to_i64()
-            while !p.chores[i].over() && now_ns() < until {
-                nap(50)
-                p.move_on()
-            }
+            if !(asked.wait >= 0.0 && asked.wait <= LONGEST_WAIT) { refuse("wait goes from 0 to $LONGEST_WAIT")? }
             tell(p.chores[i].view())
         }
         "cancel_job" => {
@@ -423,7 +455,7 @@ fn Pilot.transcribe(mut p: Pilot, asked: TakesHearing) -> Told needs { Native, s
     if p.busy("transcription") { refuse("another transcription is under way")? }
     if cast.project.spoken() is .None { refuse(NO_VOICE)? }
     if !plain_language(asked.language) { refuse("language is a code such as es, or auto")? }
-    if !asked.replace && cast.project.captions is .Some(c) && c.edited { refuse("its captions were changed by hand: say replace to lose that")? }
+    if !asked.replace && cast.project.captions is .Some(c) && c.edited { refuse(HAND_CHANGED)? }
     p.need_models()
     let m = p.models[0]
     let id = if asked.model is .Some(id) { id.clone() } else {
@@ -435,7 +467,7 @@ fn Pilot.transcribe(mut p: Pilot, asked: TakesHearing) -> Told needs { Native, s
     let .Some(path) = m.path(id) else { fail Fault { why: "the model $id is not on this computer: download_model gets it" } }
     let language = if takes_language(m.catalog[i]) { asked.language.clone() } else { "auto" }
     let hearing = Hearing.start(cast.project, cast.dir, path, language)
-    p.follow(Chore { id: "", kind: .Transcription, about: cast.dir.clone(), started_ns: now_ns(), hearing: [hearing] })
+    p.follow(Chore { id: "", kind: .Transcription, about: cast.dir.clone(), started_ns: now_ns(), replace: asked.replace, hearing: [hearing] })
 }
 
 fn Pilot.render(mut p: Pilot, asked: TakesRender) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
@@ -572,7 +604,7 @@ fn Chore.move_on(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
                 c.hearing = []
                 c.share = 1.0
                 try {
-                    let cast = change_cast(c.about, "", .Words(words))?
+                    let cast = change_cast(c.about, "", .Words { words, replace: c.replace })?
                     c.result = ChoreResult { recording: cast_name(c.about), revision: cast.revision.clone() }
                     c.state = .Done
                 } catch { Fault { why } => c.fail_with(why) }
