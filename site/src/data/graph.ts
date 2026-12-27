@@ -1,3 +1,4 @@
+import film from "../assets/editor.mp4";
 import { homeOf, wordsOf, type Lang } from "../words/index.ts";
 import { DMG, REPO, SITE, VERSION, WINDOWS_ZIP } from "./app.ts";
 
@@ -34,6 +35,17 @@ export function homeGraph(lang: Lang) {
       sameAs: [REPO],
       author: { "@id": AUTHOR },
       featureList: t.graph.features,
+    },
+    {
+      "@type": "VideoObject",
+      "@id": `${SITE}/#film`,
+      name: t.editor.title,
+      description: t.editor.alt,
+      thumbnailUrl: `${SITE}/editor.png`,
+      contentUrl: SITE + film,
+      uploadDate: "2026-12-27T00:00:00Z",
+      duration: "PT24S",
+      about: { "@id": APP },
     },
     {
       "@type": "FAQPage",

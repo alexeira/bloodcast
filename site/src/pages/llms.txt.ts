@@ -7,7 +7,7 @@ const text = `# Bloodcast
 
 - Version: ${VERSION}, an early alpha
 - Price: free, MIT licence, no account and no telemetry
-- Systems: ${en.graph.systems}. Not for Intel Macs or Linux
+- Systems: ${en.graph.systems}. Not for Intel Macs. Linux is on the way
 
 ## What it does
 

@@ -5,7 +5,7 @@ export const en = {
   picture: { file: "/og.png", alt: "Bloodcast, the screen recorder that moves the camera for you" },
   skip: "Skip to content",
   copy: { word: "Copy", done: "Copied", failed: "Select it" },
-  header: { home: "Bloodcast, home", main: "Main", tryIt: "Try it", agents: "Agents", questions: "Questions", get: "Get it" },
+  header: { home: "Bloodcast, home", main: "Main", tryIt: "Try it", agents: "Agents", changelog: "Changelog", questions: "Questions", get: "Get it" },
   hero: {
     lines: ["The screen", "recorder that", "moves the camera", "for you"],
     lead: "Record as you always do. Every burst of clicks becomes a zoom that follows your pointer, and the edit is done before you sit down to do it.",
@@ -65,7 +65,8 @@ export const en = {
   },
   editor: {
     title: "And this is the real one",
-    alt: "The Bloodcast editor on a Mac: the video on a red liquid backdrop, the panel to change it, and the red timeline with two zooms, a cut and a title",
+    alt: "The Bloodcast editor on a Mac: the playhead is dragged through a zoom, the backdrop changes, a part is cut out, a title is written and the video is rendered at 5 times real time",
+    made: "The app itself, on a Mac. This video was edited and rendered with Bloodcast.",
     also: ["Camera, microphone and sound in files of their own", "Titles over the video", "Crop", "Wide, square or vertical", "An image of yours behind it", "Motion blur", "Undo for everything"],
   },
   agents: {
@@ -104,12 +105,14 @@ export const en = {
       wrong: "Something wrong on yours? ",
       report: "Say which graphics card it has",
     },
+    linux: { title: "Linux, soon", text: "There is no version for Linux yet, and it is on the way. It will be announced in the ", follow: "releases on GitHub" },
   },
   questions: {
     title: "Questions",
+    other: ["Is something wrong, or is yours not here? ", "Tell me on GitHub"],
     list: [
       { q: "Is Bloodcast free?", a: "Yes. Bloodcast is open source under the MIT licence, there is nothing to buy and you do not need an account." },
-      { q: "What does it run on?", a: "Macs with Apple Silicon and macOS 15 or later, and PCs with 64-bit Windows 11. The Windows version is the newer one and has been tried the least. There is no version for Intel Macs or Linux." },
+      { q: "What does it run on?", a: "Macs with Apple Silicon and macOS 15 or later, and PCs with 64-bit Windows 11. The Windows version is the newer one and has been tried the least. Linux is on the way, and there is no version for Intel Macs." },
       { q: "How does the automatic zoom work?", a: "Bloodcast keeps where your pointer was and when you clicked. After you stop, it opens a zoom just before each burst of clicks, follows the pointer while you work and closes it once the pointer is quiet. You can move, stretch, aim by hand or remove every zoom, because the recording itself is never changed." },
       { q: "Do my recordings leave my computer?", a: "No. Recording, captions and rendering all happen on your computer, and there is no telemetry. Bloodcast connects to look for a newer version once a day, which you can turn off, and to download a speech model when you ask for one. If you let an AI agent edit, what it reads or sees of a recording goes to whoever runs its model." },
       { q: "Can it write captions?", a: "Yes, from your voice, with the word being said in colour. The speech model runs on your computer. You can correct the words, change how they look and save them as an .srt file." },

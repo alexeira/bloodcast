@@ -7,7 +7,7 @@ export const es: typeof en = {
   picture: { file: "/og-es.png", alt: "Bloodcast, el grabador de pantalla que mueve la cámara por ti" },
   skip: "Saltar al contenido",
   copy: { word: "Copiar", done: "Copiado", failed: "Selecciónalo" },
-  header: { home: "Bloodcast, inicio", main: "Principal", tryIt: "Probar", agents: "Agentes", questions: "Preguntas", get: "Descargar" },
+  header: { home: "Bloodcast, inicio", main: "Principal", tryIt: "Probar", agents: "Agentes", changelog: "Cambios", questions: "Preguntas", get: "Descargar" },
   hero: {
     lines: ["El grabador", "de pantalla que", "mueve la cámara", "por ti"],
     lead: "Graba como siempre. Cada ráfaga de clics se convierte en un zoom que sigue tu puntero, y la edición está hecha antes de que te sientes a hacerla.",
@@ -67,7 +67,8 @@ export const es: typeof en = {
   },
   editor: {
     title: "Y este es el de verdad",
-    alt: "El editor de Bloodcast en un Mac: el video sobre un fondo rojo líquido, el panel para cambiarlo y la línea de tiempo roja con dos zooms, un corte y un título",
+    alt: "El editor de Bloodcast en un Mac: el cabezal recorre un zoom, cambia el fondo, se corta una parte, se escribe un título y el video se exporta a 5 veces la velocidad normal",
+    made: "La app de verdad, en un Mac. Este video se editó y se exportó con Bloodcast.",
     also: ["Cámara, micrófono y sonido en archivos separados", "Títulos sobre el video", "Recorte", "Ancho, cuadrado o vertical", "Una imagen tuya de fondo", "Desenfoque de movimiento", "Deshacer para todo"],
   },
   agents: {
@@ -106,12 +107,14 @@ export const es: typeof en = {
       wrong: "¿Algo va mal en el tuyo? ",
       report: "Cuéntame qué tarjeta gráfica tiene",
     },
+    linux: { title: "Linux, pronto", text: "Todavía no hay versión para Linux, pero está en camino. Se anunciará en las ", follow: "versiones de GitHub" },
   },
   questions: {
     title: "Preguntas",
+    other: ["¿Algo falla o falta tu pregunta? ", "Cuéntamelo en GitHub"],
     list: [
       { q: "¿Bloodcast es gratis?", a: "Sí. Bloodcast es de código abierto con licencia MIT, no hay nada que comprar y no necesitas una cuenta." },
-      { q: "¿En qué equipos funciona?", a: "En Macs con Apple Silicon y macOS 15 o posterior, y en PC con Windows 11 de 64 bits. La versión de Windows es la más nueva y la menos probada. No hay versión para Macs con Intel ni para Linux." },
+      { q: "¿En qué equipos funciona?", a: "En Macs con Apple Silicon y macOS 15 o posterior, y en PC con Windows 11 de 64 bits. La versión de Windows es la más nueva y la menos probada. La de Linux está en camino, y no hay versión para Macs con Intel." },
       { q: "¿Cómo funciona el zoom automático?", a: "Bloodcast guarda dónde estaba tu puntero y cuándo hiciste clic. Al parar, abre un zoom justo antes de cada ráfaga de clics, sigue el puntero mientras trabajas y lo cierra cuando el puntero se calma. Puedes mover, alargar, apuntar a mano o quitar cada zoom, porque la grabación original no cambia nunca." },
       { q: "¿Mis grabaciones salen de mi equipo?", a: "No. La grabación, los subtítulos y la exportación se hacen en tu equipo, y no hay telemetría. Bloodcast se conecta para buscar una versión nueva una vez al día, cosa que puedes desactivar, y para descargar un modelo de voz cuando lo pides. Si dejas que edite un agente de IA, lo que lea o vea de una grabación llega a quien ejecute su modelo." },
       { q: "¿Puede escribir subtítulos?", a: "Sí, a partir de tu voz y con la palabra que se dice en color. El modelo de voz funciona en tu equipo. Puedes corregir las palabras, cambiar su aspecto y guardarlas como archivo .srt." },
