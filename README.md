@@ -32,6 +32,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   lock width and height together, and reset whenever. The pointer and its click splashes outside hide; zooms stay and
   aim at the nearest visible edge; and the recording's own shape follows the crop while the other shapes stay put.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
+- **Settings in one sheet.** The gear opens General, Recording, Updates and About. Automatic updates install when you
+  quit, and What's new opens once after an update, with a look at the new bits and the changelog.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
   from Hugging Face only when you ask for it.
@@ -70,8 +72,10 @@ If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/is
 
 ### Updates
 
-When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
-the app before anything is replaced. To stop looking for them on the Mac:
+When there is a newer version, the bar shows UPDATE; one click downloads it, and RESTART or quitting installs it. The
+settings sheet (gear, or Version) shows the update's state, checks again, and can install updates automatically when
+you quit. After an update, What's new opens once with the changelog; About opens it again. Every update is checked
+against a key inside the app before anything is replaced. To stop looking for them on the Mac:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
@@ -108,6 +112,7 @@ On Windows, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
+| Change settings | the gear on the bar or in the editor: General, Recording, Updates, About and the licences |
 | Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
 | Record | press the drop, or Return |
 | Stop | Shift Cmd 2 anywhere, or STOP |
