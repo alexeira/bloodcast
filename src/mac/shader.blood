@@ -176,14 +176,6 @@ static float3 to_rgb(float y, float2 c) {
     return float3(l + 1.5748 * u.y, l - 0.1873 * u.x - 0.4681 * u.y, l + 1.8556 * u.x);
 }
 
-// The recorded picture's own coordinates, before crop, zoom and margin.
-static float2 picture_uv(float2 uv, constant Frame &f) {
-    if (f.crop_w < 0.999999 || f.crop_h < 0.999999 || f.crop_x > 0.000001 || f.crop_y > 0.000001) {
-        return float2(f.crop_x, f.crop_y) + uv * float2(f.crop_w, f.crop_h);
-    }
-    return uv;
-}
-
 constant uint CELLS_W = 1024u;
 constant uint CELLS_H = 64u;
 
@@ -312,18 +304,17 @@ static float3 recording(texture2d<float> luma, texture2d<float> chroma, texture2
     }
     float scale = f.card_w / max(f.src_w * f.crop_w, 1.0);
     float pad = max(4.0, 2.0 / max(scale, 0.0001));
-    float2 whole = picture_uv(uv, f);
-    int hit = cover_at(f, whole, pad);
-    if (hit >= 0) { return cover_colour(cells, f, whole, hit); }
+    // `uv` and `at` are already places of the whole recording, with the crop applied, as the covers are.
+    int hit = cover_at(f, uv, pad);
+    if (hit >= 0) { return cover_colour(cells, f, uv, hit); }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + f.seed) - 0.5;
         float3 sum = 0.0;
         for (int i = 0; i < n; i++) {
             float2 at = mix(uv, old, (float(i) + 0.5 + jitter) / float(n));
-            float2 w = picture_uv(at, f);
-            int covered = cover_at(f, w, pad);
-            if (covered >= 0) { sum += cover_colour(cells, f, w, covered); }
+            int covered = cover_at(f, at, pad);
+            if (covered >= 0) { sum += cover_colour(cells, f, at, covered); }
             else { sum += to_rgb(luma.sample(smooth, at).r, chroma.sample(smooth, at).rg); }
         }
         return sum / float(n);

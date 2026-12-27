@@ -237,6 +237,46 @@ test "a cover stays unreadable in the middle of a zoom, and still leaves outside
     }
 }
 
+test "a cover hides the same part of the recording under a crop, still, zoomed and moving" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cover-crop")?.keep()
+        let crops = [
+            bloodcast.Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }
+            bloodcast.Crop { x: 0.0, y: 0.0, w: 0.6, h: 0.6 }
+            bloodcast.Crop { x: 0.4, y: 0.4, w: 0.6, h: 0.6 }
+        ]
+        for crop in crops {
+            for zoom in [false, true] {
+                // 0.65 s is in the middle of the zoom's way in, where the picture is blurred by its movement.
+                for t in [0.65f64, 1.0] {
+                    let bare = cover_recording(at)?
+                    bare.crop = .Some(crop)
+                    if zoom {
+                        bare.zooms = [bloodcast.Zoom { start: 0.5, end: 2.0, scale: 1.6, manual: true, x: 0.5, y: 0.5 }]
+                        bare.take.samples = [bloodcast.Sample { t: 0.0, x: 0.5, y: 0.5 }, bloodcast.Sample { t: 2.0, x: 0.5, y: 0.5 }]
+                    }
+                    let base = cover_luma(bare, at, t, "crop-base")?
+                    let p = bare.clone()
+                    p.marks = [bloodcast.Mark { kind: .Solid, x: 0.42, y: 0.42, w: 0.14, h: 0.14, start: 0.0, end: 2.0, strength: 0.0 }]
+                    let shown = cover_luma(p, at, t, "crop")?
+                    let (l, top, r, b) = cover_rect_px(p, t, 6.0)
+                    assert r - l > 20 && b - top > 20
+                    assert cover_rough(shown, l, top, r, b) < 0.5
+                    if t < 0.9 { continue }
+                    let (edge_l, edge_t, edge_r, edge_b) = cover_rect_px(p, t, -20.0)
+                    for y in 0..COVER_SIDE {
+                        for x in 0..COVER_SIDE {
+                            if x >= edge_l && x < edge_r && y >= edge_t && y < edge_b { continue }
+                            let k = y * COVER_SIDE + x
+                            assert shown[k] == base[k]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The luma plane of a decoded recording frame.
 fn cover_shot_luma(b: Obj) -> Vec<f64> needs { Mac, Gpu, CoverPlanes, std.Unsafe } {
     let _ = Gpu.lock(b, 1)
