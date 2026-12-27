@@ -1,0 +1,155 @@
+/// Reads the loudest peak of each 20 ms stretch of a sound file, for the timeline and for finding silences.
+namespace bloodcast.mac
+
+const PEAK_LINEAR_PCM: u64 = 0x6c70636d
+
+/// The peaks of the sound file at `path`, or `.None` when it cannot be read.
+pub fn peaks_of(path: str) -> Option<bloodcast.Peaks> needs { Mac, Cinema, Audio, std.Unsafe } {
+    reading(path, std.ffi.MutPtr.null<u64>())
+}
+
+fn reading(path: str, cancel: std.ffi.MutPtr<u64>) -> Option<bloodcast.Peaks> needs { Mac, Cinema, Audio, std.Unsafe } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let asset = Cinema.asset(Cinema.AVURLAsset(), file_url(path), .None)
+    let source = Mac.first(Cinema.tracks(asset, constant(c"AVMediaTypeAudio"))) ?? return .None
+    let err: u64 = 0
+    let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), asset, mut err) ?? return .None
+    defer {
+        Cinema.reader_cancel(reader)
+        Mac.release(reader)
+    }
+    let settings = Mac.dict_new(Mac.NSMutableDictionary())
+    Mac.dict_set(settings, int(PEAK_LINEAR_PCM), constant(c"AVFormatIDKey"))
+    Mac.dict_set(settings, int(bloodcast.MIX_RATE), constant(c"AVSampleRateKey"))
+    Mac.dict_set(settings, int(2), constant(c"AVNumberOfChannelsKey"))
+    Mac.dict_set(settings, int(32), constant(c"AVLinearPCMBitDepthKey"))
+    Mac.dict_set(settings, yes(true), constant(c"AVLinearPCMIsFloatKey"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+    Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+    let output = Cinema.output_init(Mac.alloc(Cinema.AVAssetReaderTrackOutput()), source, settings)
+    defer Mac.release(output)
+    Cinema.output_copies(output, false)
+    Cinema.reader_add(reader, output)
+    if !Cinema.reader_start(reader) { return .None }
+    let levels: Vec<f32> = []
+    while Cinema.next(output) is .Some(sample) {
+        defer Mac.release(sample)
+        if cancel.raw() != 0 && cancel.read() != 0 { break }
+        let count = Audio.frames(sample).to_u64()
+        if count == 0 { continue }
+        let block = Audio.data_of(sample) ?? continue
+        let into = Mac.calloc(count * 2, 4)
+        if Audio.copy_out(block, 0, count * 8, into) != 0 { Mac.free(into); continue }
+        let at = std.f64.round(Mac.sample_pts(sample).to_ns().to_f64() * bloodcast.MIX_RATE.to_f64() / 1_000_000_000.0).to_i64()
+        let data = std.ffi.MutPtr.from_raw<f32>(into)
+        for i in 0..count {
+            let s = at + i.to_i64()
+            if s < 0 { continue }
+            let left = std.f64.abs(data.read_at(i * 2).to_f64())
+            let right = std.f64.abs(data.read_at(i * 2 + 1).to_f64())
+            let level = std.num.max<f64>(left, right).to_f32()
+            let bucket = (s.to_u64() * bloodcast.PEAKS_A_SECOND.to_u64()) / bloodcast.MIX_RATE
+            bloodcast.peak_note(mut levels, bucket, level)
+        }
+        Mac.free(into)
+    }
+    .Some(bloodcast.Peaks { rate: bloodcast.PEAKS_A_SECOND, levels: move levels })
+}
+
+@derive(Copy) @repr(C)
+struct PeaksCell {
+    path: u64
+    path_len: u64
+    levels: u64
+    levels_len: u64
+    rate: f64
+    finished: u64
+    cancel: u64
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_peaks")
+pub fn on_peaks(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, Mac, Cinema, Audio } {
+        let cell = std.ffi.MutPtr.from_raw<PeaksCell>(ctx.raw())
+        let c = cell.read()
+        let path = kept(c.path, c.path_len)
+        let cancel = std.ffi.MutPtr.from_raw<u64>(c.cancel)
+        let found: Option<bloodcast.Peaks> = if c.cancel == 0 { .None } else { reading(path, cancel) }
+        Mac.free(c.path)
+        if found is .Some(p) {
+            let n = p.levels.len()
+            if n > 0 {
+                let at = Mac.calloc(n, 4)
+                let to = std.ffi.MutPtr.from_raw<f32>(at)
+                for i in 0..n { to.write_at(i, p.levels[i]) }
+                c.levels = at
+                c.levels_len = n
+            }
+            c.rate = p.rate
+        }
+        let done = cell.read()
+        done.levels = c.levels
+        done.levels_len = c.levels_len
+        done.rate = c.rate
+        done.path = 0
+        cell.write(done)
+        let _ = Mac.sema_signal(Obj { raw: done.finished })
+    }
+}
+
+pub struct PeaksJob {
+    priv cell: std.ffi.MutPtr<PeaksCell>
+    priv finished: Obj
+    priv cancel: std.ffi.MutPtr<u64>
+    priv taken: bool = false
+}
+
+pub fn PeaksJob.start(path: str) -> PeaksJob needs { Mac, Work, std.Unsafe } {
+    let at = Mac.calloc(path.len() + 1, 1)
+    let bytes = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..path.len() { bytes.write_at(i, path.byte(i)) }
+    let cell = std.ffi.MutPtr.from_raw<PeaksCell>(Mac.calloc(1, std.mem.size_of<PeaksCell>()))
+    let finished = Mac.sema_new(0)
+    let cancel = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
+    cancel.write(0)
+    cell.write(PeaksCell { path: at, path_len: path.len(), levels: 0, levels_len: 0, rate: 0.0, finished: finished.raw, cancel: cancel.raw() })
+    Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Work.on_peaks_ptr())
+    PeaksJob { cell, finished, cancel }
+}
+
+pub fn PeaksJob.ready(j: PeaksJob) -> bool needs { Mac } {
+    if Mac.sema_wait(j.finished, 0) != 0 { return false }
+    let _ = Mac.sema_signal(j.finished)
+    true
+}
+
+pub fn PeaksJob.take(mut j: PeaksJob) -> Option<bloodcast.Peaks> needs { Mac, std.Unsafe } {
+    if j.taken || !j.ready() { return .None }
+    j.taken = true
+    let c = j.cell.read()
+    let n = c.levels_len
+    let levels: Vec<f32> = Vec.with_capacity(n)
+    if c.levels != 0 && n > 0 {
+        let from = std.ffi.MutPtr.from_raw<f32>(c.levels)
+        for i in 0..n { levels.push(from.read_at(i)) }
+    }
+    if c.levels != 0 { Mac.free(c.levels) }
+    let c0 = j.cell.read()
+    c0.levels = 0
+    c0.levels_len = 0
+    j.cell.write(c0)
+    if n == 0 { return .None }
+    .Some(bloodcast.Peaks { rate: if c.rate > 0.0 { c.rate } else { bloodcast.PEAKS_A_SECOND }, levels: move levels })
+}
+
+/// Waits for the job and frees what it held.
+pub fn PeaksJob.close(mut j: PeaksJob) needs { Mac, std.Unsafe } {
+    if !j.taken { j.cancel.write(1) }
+    let _ = Mac.sema_wait(j.finished, std.u64.MAX)
+    let c = j.cell.read()
+    if c.levels != 0 { Mac.free(c.levels) }
+    Mac.free(j.cancel.raw())
+    Mac.free(j.cell.raw())
+}

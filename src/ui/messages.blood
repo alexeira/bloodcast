@@ -12,7 +12,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     match msg {
         .Split => if !s.cropping { s.split() }
         .Tool => if !s.cropping { s.toggle_tool() }
-        .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.dirty = true }
+        .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.audio_changed(); s.dirty = true }
         .Speed(rate) => { s.set_speed(rate); s.save() }
         .SpeedDial(share) => {
             s.set_speed(dial_rate(share.to_f64()))
@@ -20,14 +20,20 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.touched = s.time
         }
         .PieceSound(on) => { s.set_piece_sound(on); s.save() }
+        .AudioOn { kind, on } => { s.set_audio_on(kind, on); s.save() }
+        .AudioGain { kind, share } => s.set_audio_gain(kind, share.to_f64())
+        .AudioFull(kind) => { s.set_audio_full(kind); s.save() }
+        .PauseMin(share) => { s.pause_min = pause_from_share(share.to_f64()); s.audio_changed(); s.dirty = true }
+        .PauseAir(share) => { s.pause_air = air_from_share(share.to_f64()); s.audio_changed(); s.dirty = true }
+        .RemoveSilences => s.remove_silences()
         .Remove => if !s.cropping { if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() } }
         .Deselect => s.let_go_text()
         .Screened => if !s.cropping { if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() } }
         .Undo => { let _ = s.close_colour(); s.forgive(); s.undo() }
         .Redo => { let _ = s.close_colour(); s.forgive(); s.redo() }
-        .LetGo => s.save()
+        .LetGo => { s.player.flush_sounds(); s.save() }
         .Tick | .Nothing => {}
-        .Size(info) => { s.win = info; s.dirty = true }
+        .Size(info) => { s.win = info; s.audio_changed(); s.dirty = true }
         .Choose(kind) => {
             s.menu = .Shut
             s.strip_first = 0
@@ -186,7 +192,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
         .AddText | .PickText(_) | .DeleteText | .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => s.on_text(msg, mut cmds)
         .Font(_) | .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
-        .Captions(m) => s.on_captions(m)
+        .Captions(m) => { s.on_captions(m); s.audio_changed() }
         .BackdropImage => if s.job is .None && s.screen is .Edit { s.asking_image = true }
         .GroundColour(c) => { s.set_ground_colour(c); s.remember_colour(c); s.save() }
         .InkColour(c) => { s.set_ink_colour(c); s.remember_colour(c); s.save() }
@@ -201,7 +207,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if editing && s.screen is .Edit { s.glide_lane(lane, had_texts) }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
-        .Turn { .. } | .SpeedDial(_) => s.turning = true
+        .Turn { .. } | .SpeedDial(_) | .AudioGain { .. } | .PauseMin(_) | .PauseAir(_) => s.turning = true
         .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) | .RenderClose | .ColourClose => {}
         _ => s.turning = false
     }
@@ -210,6 +216,8 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         s.settle_head()
         s.measure_texts()
     }
+    s.turn_silences()
+    s.turn_wave_cache()
 }
 
 /// Whether this is something done elsewhere than on the artery, which lets go of the selected piece.

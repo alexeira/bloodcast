@@ -52,14 +52,15 @@ const ONE_OF_EACH: str = r##"[
     {"op":"zoom_amount","scale":3},
     {"op":"look","ground":"#112233","splash_kind":"Splatter","splash_color":"#ffaa00"},
     {"op":"crop","x":0.25,"y":0,"width":0.5,"height":1},
-    {"op":"backdrop_image","file":"/a.png"}
+    {"op":"backdrop_image","file":"/a.png"},
+    {"op":"remove_silences","min":0.8,"air":0.15}
 ]"##
 
 test "each kind of edit does what it says, and leaves what was filmed alone" {
     let was = talk()
     let p = was.edited_by(edits_of(ONE_OF_EACH)?, [4])?
     assert p.from == 0.5 && p.to == 19.0
-    assert p.cuts == [Cut { start: 8.0, end: 9.0 }]
+    assert p.cuts == [Cut { start: 0.5, end: 0.85 }, Cut { start: 2.15, end: 19.0 }]
     assert p.paces == [Pace { start: 15.0, end: 17.0, rate: 4.0, sound: false }]
     assert p.zooms.len() == 2 && p.zooms[0].scale == 3.0 && !p.zooms[0].manual
     assert p.zooms[1] == Zoom { start: 10.0, end: 12.0, scale: 3.0, manual: true, x: 0.75, y: 0.25 }
@@ -101,6 +102,31 @@ test "a list with one bad edit changes nothing and says which and why" {
     assert why_not(p, r#"[{"op":"cut","start":1,"end":2,"ends":3}]"#) == "not an edit"
     p.captions = .None
     assert why_not(p, r#"[{"op":"caption_style","hidden":true}]"#).contains(NO_CAPTIONS)
+}
+
+test "remove_silences uses the peaks passed in, with the same limits as the editor" {
+    let p = talk()
+    p.captions = .None
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    let levels: Vec<f32> = []
+    for _ in 0..200u64 { levels.push(0.0) }
+    for _ in 0..100u64 { levels.push(0.4) }
+    for _ in 0..200u64 { levels.push(0.0) }
+    let peaks: Vec<TrackPeaks> = [TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }]
+    let q = p.edited_by(edits_of(r#"[{"op":"remove_silences","min":0.8,"air":0.15}]"#)?, [], peaks.clone())?
+    assert q.cuts.len() == 2 && std.f64.abs(q.cuts[0].end - 3.85) < 0.02 && std.f64.abs(q.cuts[1].start - 6.15) < 0.02
+    assert why_not(p, r#"[{"op":"remove_silences","min":0.1}]"#).contains("min goes from 0.2 to 3")
+    assert why_not(p, r#"[{"op":"remove_silences","air":0.9}]"#).contains("air goes from 0.0 to 0.5")
+    let unread: Vec<str> = [MIC_FILE]
+    let one = edits_of(r#"[{"op":"remove_silences"}]"#)?
+    let failed = try {
+        let made = p.edited_by(one, [], [], unread)?
+        let _ = made
+        ""
+    } catch { Fault { why } => why.clone() }
+    assert failed.contains(SOUND_UNREAD)
+    p.captions = .Some(Captions { phrases: [Caption { words: [Word { start: 0.0, end: 20.0, text: "all" }] }] })
+    assert why_not(p, r#"[{"op":"remove_silences"}]"#).contains("no pauses long enough")
 }
 
 test "a zoom that is changed can grow over where it was, but not over another" {

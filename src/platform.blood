@@ -32,6 +32,7 @@ pub fn main() -> u8 {
                     bloodcast.mac.on_lens(std.ffi.Ptr.null())
                     bloodcast.mac.on_fetch(std.ffi.Ptr.null())
                     bloodcast.mac.on_hear(std.ffi.Ptr.null())
+                    bloodcast.mac.on_peaks(std.ffi.Ptr.null())
                 }
                 command_line()
             }
@@ -244,6 +245,89 @@ pub fn media_seconds(path: str) -> f64 needs { Native } {
     if std.os.target() is .Windows { 0.0 } else { bloodcast.mac.media_seconds(path) }
 }
 
+/// The peaks of the sound file `file` in the recording `dir`, read now. `.None` when it cannot be read.
+pub fn read_peaks(dir: str, file: str) -> Option<Peaks> needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.peaks_of("$dir/$file") } else { bloodcast.mac.peaks_of("$dir/$file") }
+}
+
+/// A sound file whose peaks were asked for, and where they belong in the recording.
+struct WaveWanted { pub path: str, pub file: str, pub offset: f64 }
+
+/// Reads the peaks of a recording's sound tracks once, away from the interface thread, and keeps them in memory.
+pub struct Waveforms {
+    priv mac: Vec<bloodcast.mac.PeaksJob> = []
+    priv win: Vec<bloodcast.win.PeaksJob> = []
+    priv paths: Vec<str> = []
+    priv wanted: Vec<WaveWanted> = []
+}
+
+pub fn Waveforms.new() -> Waveforms { Waveforms {} }
+
+/// Lets go of every file this was reading, for another recording.
+pub fn Waveforms.reset(mut w: Waveforms) needs { Native } {
+    if std.os.target() is .Windows {
+        while !w.win.is_empty() {
+            let job = w.win.pop() catch { std.NotFound { .. } => break }
+            job.close()
+        }
+    } else {
+        while !w.mac.is_empty() {
+            let job = w.mac.pop() catch { std.NotFound { .. } => break }
+            job.close()
+        }
+    }
+    w.paths.clear()
+    w.wanted.clear()
+}
+
+/// Starts what `tracks` need, collecting the peaks that arrived and the files that could not be read.
+pub fn Waveforms.turn(mut w: Waveforms, dir: str, tracks: Vec<Track>) -> (Vec<TrackPeaks>, Vec<str>) needs { Native } {
+    let arrived: Vec<TrackPeaks> = []
+    let failed: Vec<str> = []
+    for t in tracks {
+        if t.kind is .Camera || t.file.is_empty() { continue }
+        let path = "$dir/${t.file}"
+        if (w.wanted.find_index { k => k.path == path }) is .Some(_) { continue }
+        w.wanted.push(WaveWanted { path: path.clone(), file: t.file.clone(), offset: t.offset })
+        if std.os.target() is .Windows { w.win.push(bloodcast.win.PeaksJob.start(path)) } else { w.mac.push(bloodcast.mac.PeaksJob.start(path)) }
+        w.paths.push(path)
+    }
+    if std.os.target() is .Windows {
+        let j = w.win.len()
+        while j > 0 {
+            j -= 1
+            if !w.win[j].ready() { continue }
+            let job = w.win.remove(j) catch { std.NotFound { .. } => { j += 1; continue } }
+            let path = w.paths.remove(j) catch { std.NotFound { .. } => "" }
+            let found = job.take()
+            job.close()
+            let k = w.wanted.find_index { x => x.path == path }
+            if k is .None { continue }
+            let index = k ?? 0
+            if found is .Some(peaks) {
+                arrived.push(TrackPeaks { file: w.wanted[index].file.clone(), offset: w.wanted[index].offset, peaks: move peaks })
+            } else { failed.push(w.wanted[index].file.clone()) }
+        }
+    } else {
+        let i = w.mac.len()
+        while i > 0 {
+            i -= 1
+            if !w.mac[i].ready() { continue }
+            let job = w.mac.remove(i) catch { std.NotFound { .. } => { i += 1; continue } }
+            let path = w.paths.remove(i) catch { std.NotFound { .. } => "" }
+            let found = job.take()
+            job.close()
+            let k = w.wanted.find_index { x => x.path == path }
+            if k is .None { continue }
+            let index = k ?? 0
+            if found is .Some(peaks) {
+                arrived.push(TrackPeaks { file: w.wanted[index].file.clone(), offset: w.wanted[index].offset, peaks: move peaks })
+            } else { failed.push(w.wanted[index].file.clone()) }
+        }
+    }
+    (arrived, failed)
+}
+
 /// Plays a recording for the preview and keeps the frame to show.
 pub struct Player { priv mac: bloodcast.mac.Player = bloodcast.mac.Player.none(), priv win: Vec<bloodcast.win.Player> = [] }
 
@@ -273,6 +357,19 @@ pub fn Player.close(p: Player) needs { Native } {
     if std.os.target() is .Windows { for w in p.win { w.close() } } else { p.mac.close() }
 }
 pub fn Player.playing(p: Player) -> bool { if std.os.target() is .Windows { p.win.len() > 0 && p.win[0].playing } else { p.mac.playing } }
+pub fn Player.sounds(mut player: Player, tracks: Vec<Track>) needs { Native } {
+    if std.os.target() is .Windows {
+        if player.win.len() > 0 { player.win[0].sounds(tracks) }
+    } else {
+        player.mac.sounds(tracks)
+    }
+}
+/// Applies any sound change that was held back, as when a volume drag is let go.
+pub fn Player.flush_sounds(mut player: Player) needs { Native } {
+    if std.os.target() is .Windows {
+        if player.win.len() > 0 { player.win[0].flush_sounds() }
+    }
+}
 pub fn Player.set_playing(mut p: Player, on: bool) needs { Native } {
     if std.os.target() is .Windows { if p.win.len() > 0 { p.win[0].set_playing(on) } } else { p.mac.set_playing(on) }
 }

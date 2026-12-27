@@ -63,6 +63,8 @@ pub enum Edit {
         mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
     }
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// Takes out every pause of `min` seconds or more, leaving `air` seconds on each side.
+    RemoveSilences { min: f64 = SILENCE_PAUSE, air: f64 = SILENCE_AIR }
     /// The part of the picture that shows, 0 to 1 of the recording. Nothing said shows all of it.
     Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
     /// An image of this computer, copied into the recording and put behind it.
@@ -72,7 +74,7 @@ pub enum Edit {
 /// How many grounds there are to choose from by number. The one after them is an image.
 const BACKGROUNDS: u64 = 7
 const IMAGE_BACKGROUND: u64 = 7
-const LOUDEST_GAIN: f64 = 4.0
+pub const LOUDEST_GAIN: f64 = 4.0
 const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
 
 fn refuse(why: str) fails { Fault } { fail Fault { why: why.clone() } }
@@ -211,7 +213,7 @@ fn Look.own_colours(mut l: Look) {
 }
 
 /// `images` are the numbers the pictures of the backdrop edits have in the recording, in their order.
-fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault } {
+fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, peaks: Vec<TrackPeaks>, unread: Vec<str>) fails { Fault } {
     let long = p.take.duration
     match edit {
         .Trim { from, to } => {
@@ -338,6 +340,13 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault
             p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
+        .RemoveSilences { min, air } => {
+            let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?
+            let airing = asked_within("air", .Some(air), SILENCE_AIR, LEAST_AIR, MOST_AIR)?
+            let plan = silence_plan(p, peaks, pause, airing, unread)
+            if plan.count == 0 { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
         .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?
         .BackdropImage { .. } => {
             p.look.image = images.remove(0) catch { std.NotFound { .. } => fail Fault { why: "the image was not copied" } }
@@ -347,13 +356,13 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault
 }
 
 /// `p` with all of `edits`, in order, or why one of them cannot be. `images` as `apply` takes them.
-pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = []) -> Project fails { Fault } {
+pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = [], peaks: Vec<TrackPeaks> = [], unread: Vec<str> = []) -> Project fails { Fault } {
     let out = p.clone()
     out.cuts = cuts_in_force(out.from, out.to, out.cuts)
     out.paces = tidy_paces(out.paces)
     let left = images.clone()
     for i in 0..edits.len() {
-        try { out.apply(edits[i], mut left)? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
+        try { out.apply(edits[i], mut left, peaks.clone(), unread.clone())? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
     }
     out
 }

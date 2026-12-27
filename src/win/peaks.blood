@@ -1,0 +1,134 @@
+/// Reads the loudest peak of each 20 ms stretch of a sound file, for the timeline and for finding silences.
+namespace bloodcast.win
+
+/// The peaks of the sound file at `path`, or `.None` when it cannot be read.
+pub fn peaks_of(path: str) -> Option<bloodcast.Peaks> needs { Mf, Com, Dx, Kernel, std.Unsafe } {
+    reading(path, 0)
+}
+
+fn reading(path: str, cancel: u64) -> Option<bloodcast.Peaks> needs { Mf, Com, Dx, Kernel, std.Unsafe } {
+    if cancel != 0 && std.ffi.MutPtr.from_raw<u64>(cancel).read() != 0 { return .None }
+    let _ = Dx.initialize_runtime(1)
+    if Mf.startup(0x0002_0070, 0) < 0 { return .None }
+    let clip = Clip.open(path) catch { bloodcast.Fault { .. } => return .None }
+    defer clip.close()
+    let levels: Vec<f32> = []
+    let broken = false
+    loop {
+        if cancel != 0 && std.ffi.MutPtr.from_raw<u64>(cancel).read() != 0 { return .None }
+        let next = clip.next() catch { bloodcast.Fault { .. } => { broken = true; .None } }
+        let .Some(p) = next else { break }
+        defer clip.done(p)
+        let data = std.ffi.MutPtr.from_raw<f32>(p.data)
+        let channels = clip.channels
+        let right = std.num.min<u64>(1, channels - 1)
+        for i in 0..p.frames {
+            let s = p.at + i.to_i64()
+            if s < 0 { continue }
+            let left = std.f64.abs(data.read_at(i * channels).to_f64())
+            let other = std.f64.abs(data.read_at(i * channels + right).to_f64())
+            let level = std.num.max<f64>(left, other).to_f32()
+            let bucket = (s.to_u64() * bloodcast.PEAKS_A_SECOND.to_u64()) / bloodcast.MIX_RATE
+            bloodcast.peak_note(mut levels, bucket, level)
+        }
+    }
+    if broken && levels.is_empty() { return .None }
+    .Some(bloodcast.Peaks { rate: bloodcast.PEAKS_A_SECOND, levels: move levels })
+}
+
+@derive(std.Json)
+struct PeaksOrder { path: str }
+
+@derive(Copy) @repr(C)
+struct PeaksCell {
+    order: u64
+    order_len: u64
+    levels: u64
+    levels_len: u64
+    rate: f64
+    cancel: u64
+}
+
+@target(os: "windows")
+@c_fn("bloodcast_win_peaks")
+fn peaks_thread(at: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let cell = std.ffi.MutPtr.from_raw<PeaksCell>(at)
+            let first = cell.read()
+            let text = kept(first.order, first.order_len)
+            let found = try { std.json.decode<PeaksOrder>(text)? } catch { std.json.Bad { .. } => PeaksOrder { path: "" } }
+            Kernel.free(first.order)
+            if !found.path.is_empty() {
+                if reading(found.path, first.cancel) is .Some(p) {
+                    let n = p.levels.len()
+                    let data = if n == 0 { 0 } else {
+                        let room = Kernel.calloc(n, 4)
+                        let to = std.ffi.MutPtr.from_raw<f32>(room)
+                        for i in 0..n { to.write_at(i, p.levels[i]) }
+                        room
+                    }
+                    let done = cell.read()
+                    done.order = 0
+                    done.levels = data
+                    done.levels_len = n
+                    done.rate = p.rate
+                    cell.write(done)
+                }
+            }
+        }
+    }
+    0
+}
+
+pub struct PeaksJob {
+    priv cell: std.ffi.MutPtr<PeaksCell>
+    priv cancel: std.ffi.MutPtr<u64>
+    priv thread: u64
+    priv taken: bool = false
+}
+
+pub fn PeaksJob.start(path: str) -> PeaksJob needs { Services, std.Unsafe } {
+    let (order, order_len) = keep(std.json.encode(PeaksOrder { path: path.clone() }))
+    let cell = std.ffi.MutPtr.from_raw<PeaksCell>(Kernel.calloc(1, std.mem.size_of<PeaksCell>()))
+    let cancel = std.ffi.MutPtr.from_raw<u64>(Kernel.calloc(1, 8))
+    cancel.write(0)
+    cell.write(PeaksCell { order, order_len, levels: 0, levels_len: 0, rate: 0.0, cancel: cancel.raw() })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.peaks(), cell.raw(), 0, mut id)
+    PeaksJob { cell, cancel, thread }
+}
+
+pub fn PeaksJob.ready(j: PeaksJob) -> bool needs { Kernel } { j.thread == 0 || Kernel.wait(j.thread, 0) == 0 }
+
+pub fn PeaksJob.take(mut j: PeaksJob) -> Option<bloodcast.Peaks> needs { Kernel, std.Unsafe } {
+    if j.taken || !j.ready() { return .None }
+    j.taken = true
+    let c = j.cell.read()
+    let n = c.levels_len
+    let levels: Vec<f32> = Vec.with_capacity(n)
+    if c.levels != 0 && n > 0 {
+        let from = std.ffi.MutPtr.from_raw<f32>(c.levels)
+        for i in 0..n { levels.push(from.read_at(i)) }
+    }
+    if c.levels != 0 { Kernel.free(c.levels) }
+    let c0 = j.cell.read()
+    c0.levels = 0
+    c0.levels_len = 0
+    j.cell.write(c0)
+    if n == 0 { return .None }
+    .Some(bloodcast.Peaks { rate: if c.rate > 0.0 { c.rate } else { bloodcast.PEAKS_A_SECOND }, levels: move levels })
+}
+
+pub fn PeaksJob.close(mut j: PeaksJob) needs { Kernel, std.Unsafe } {
+    if !j.taken { j.cancel.write(1) }
+    if j.thread != 0 {
+        let _ = Kernel.wait(j.thread, 0xFFFF_FFFF)
+        let _ = Kernel.close(j.thread)
+    }
+    let c = j.cell.read()
+    if c.levels != 0 { Kernel.free(c.levels) }
+    if c.order != 0 { Kernel.free(c.order) }
+    Kernel.free(j.cancel.raw())
+    Kernel.free(j.cell.raw())
+}
