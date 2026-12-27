@@ -6,6 +6,8 @@ A native screen recorder for macOS and Windows that moves the camera for you, wr
 Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
+**[bloodcast.alexeira.com](https://bloodcast.alexeira.com)**: see it, and record a take right on the page. [En español](https://bloodcast.alexeira.com/es/).
+
 ![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
 
 > [!WARNING]
