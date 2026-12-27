@@ -122,7 +122,7 @@ export const en = {
     label: "Footer",
     links: { guide: "Guide for agents", changelog: "Changelog", source: "Source", problem: "Report a problem", licence: "Licence" },
     made: [", made by ", ". The look is a tribute to ", ". This project is not part of Blood."],
-    sponsor: { why: "Bloodcast is free. The tokens to make it are not.", give: "Become a sponsor", where: " on GitHub Sponsors" },
+    sponsor: { why: "Bloodcast is free. The tokens to make it are not.", github: "Sponsor on GitHub", copy: "Copy the tag" },
   },
   graph: {
     category: "Screen recorder",
