@@ -57,6 +57,8 @@ pub struct Bubble {
     pub dressed: Option<(i64, u64)> = .None
     /// Whether its window is up. `dressed` does not tell: Windows is asked for the level again and again.
     pub up: bool = false
+    /// The corner its window was opened in, right and foot, where a window stays where it opens.
+    pub corner: Option<(bool, bool)> = .None
 }
 
 /// The part of a display the picture rests in the corners of: clear of the taskbar, or, where the system
@@ -76,7 +78,15 @@ pub fn bubble_corner(room: Spot, right: bool, foot: bool) -> (f64, f64) {
 pub fn State.bubble_shows(s: State) -> bool {
     s.settings.camera_on && s.cameras.len() > 0 && s.screens.len() > 0
         && (s.bar_shows() || s.screen is .Counting || s.screen is .Recording)
+        // It would be in the video twice.
+        && !(panels_are_filmed() && s.asking_for is .Display && s.screen is .Counting | .Recording)
 }
+
+fn State.bubble_seat(s: State) -> (bool, bool) { (s.settings.camera_look.x >= 0.5, s.settings.camera_look.y >= 0.5) }
+
+/// Whether its window can be up now. Where a panel cannot be moved, one that goes to another corner is closed first and
+/// opened anew.
+fn State.bubble_seated(s: State) -> bool { moves_bar() || s.touring || s.bubble.corner == .Some(s.bubble_seat()) }
 
 fn State.bubble_display(s: State) -> Screenful { s.screens[std.num.min<u64>(s.bubble.screen, s.screens.len() - 1)] }
 
@@ -84,7 +94,8 @@ fn State.bubble_screen(s: State) -> Spot { s.bubble_display().spot }
 
 /// The corner of its display that is nearest to where new recordings have the camera.
 pub fn State.bubble_home(s: State) -> (f64, f64) {
-    bubble_corner(s.bubble_display().room(), s.settings.camera_look.x >= 0.5, s.settings.camera_look.y >= 0.5)
+    let (right, foot) = s.bubble_seat()
+    bubble_corner(s.bubble_display().room(), right, foot)
 }
 
 /// Takes hold of the picture with the pointer at `px`, `py` on the desktop, in flight or at rest.
@@ -320,6 +331,7 @@ fn State.turn_bubble(mut s: State) needs { Native } {
         s.bubble.over = false
         s.bubble.dressed = .None
         s.bubble.up = false
+        s.bubble.corner = .None
         return
     }
     if !s.bubble.placed {
@@ -332,6 +344,7 @@ fn State.turn_bubble(mut s: State) needs { Native } {
         s.bubble.placed = true
         s.await_picture()
     }
+    if !s.bubble_seated() && !s.standing.contains(.Bubble) { s.bubble.corner = .Some(s.bubble_seat()) }
     if s.bubble.hand is .Some(_) && !s.touring && pointer_now() is .Some((px, py)) { s.drag_bubble(px, py) }
     s.fly_bubble()
     // Opening a camera takes a moment, so the window is up and says so first.

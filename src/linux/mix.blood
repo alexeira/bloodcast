@@ -1,0 +1,210 @@
+/// The sound tracks of a recording put together again, for an export and for the preview.
+namespace bloodcast.linux
+
+/// Frames mixed at a time, as on the Mac. The limiter sees one block ahead.
+pub const BLOCK: u64 = 1_024
+/// What a decoder is given to settle before the first frame that is wanted.
+const PREROLL: i64 = 4_096
+
+/// One track being decoded. Places are in frames of the video's mix.
+struct Voice {
+    priv clip: Clip
+    priv gain: f64
+    priv track: bloodcast.Track
+    /// Where each kept piece of the video takes this track from and puts it.
+    priv slots: Vec<bloodcast.SoundSlot>
+    priv piece: u64 = 0
+    priv slot: bloodcast.SoundSlot = bloodcast.SoundSlot {}
+    priv shift: i64 = 0
+    priv held: Option<Piece> = .None
+    priv ended: bool = false
+    /// For a slot at another rate: what makes its sound, from a source counted from the slot's start.
+    priv stretch: Vec<bloodcast.Stretch> = []
+}
+
+fn Voice.open(dir: str, track: bloodcast.Track, kept: bloodcast.Kept) -> Voice needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let v = Voice { clip: Clip.open("$dir/${track.file}")?, gain: std.num.max<f64>(0.0, track.gain), track: track.clone(), slots: [kept.slot(i) for i in 0..kept.pieces.len()] }
+    v.aim(0)
+    v
+}
+
+fn Voice.aim(mut v: Voice, piece: u64) {
+    v.piece = piece
+    v.slot = v.slots[piece]
+    // What is added to a frame of the track to place it: in the mix, or at another rate from the slot's start.
+    v.shift = if v.slot.rate == 1.0 { v.slot.first + v.track.shift(v.slot.from) } else { v.track.shift(v.slot.from) }
+}
+
+fn Voice.release(mut v: Voice) needs { Services, std.Unsafe } {
+    if v.held is .Some(p) { v.clip.done(p) }
+    v.held = .None
+}
+
+/// Puts the file where the piece aimed at needs it from the mix's frame `at` on.
+fn Voice.wind(mut v: Voice, at: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    v.release()
+    v.ended = false
+    v.stretch.clear()
+    if !v.slot.sound { return }
+    let need = std.num.max<i64>(at, v.slot.first)
+    if v.slot.rate != 1.0 {
+        v.stretch.push(bloodcast.Stretch.new(v.slot.rate, need - v.slot.first, std.f64.round((v.slot.last - v.slot.first).to_f64() * v.slot.rate).to_i64()))
+        need = v.stretch[0].needs_from()
+    }
+    v.clip.seek(std.num.max<i64>(0, need - v.shift - PREROLL).cast_unsigned())?
+}
+
+/// Makes the mix's frame `at` the next one.
+fn Voice.seek(mut v: Voice, at: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let piece: u64 = 0
+    while piece + 1 < v.slots.len() && v.slots[piece].last <= at { piece += 1 }
+    v.aim(piece)
+    v.wind(at)?
+}
+
+/// Adds what this track has between `from` and `BLOCK` frames later to the stereo block at `out`.
+/// Time only moves forward; `seek` moves it back.
+fn Voice.add(mut v: Voice, out: u64, from: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let until = from + BLOCK.to_i64()
+    loop {
+        v.add_piece(out, from)?
+        if v.slot.last > until || v.piece + 1 == v.slots.len() { return }
+        v.aim(v.piece + 1)
+        v.wind(v.slot.first)?
+    }
+}
+
+/// `add` for the frames of the piece aimed at.
+fn Voice.add_piece(mut v: Voice, out: u64, from: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if !v.slot.sound { return }
+    if !v.stretch.is_empty() { return v.add_stretched(out, from)? }
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    let until = from + BLOCK.to_i64()
+    loop {
+        if v.held is .None {
+            if v.ended { return }
+            v.held = v.clip.next()?
+            if v.held is .None {
+                v.ended = true
+                return
+            }
+        }
+        let .Some(p) = v.held else { return }
+        let at = p.at + v.shift
+        if at >= until || at >= v.slot.last { return }
+        let end = at + p.frames.to_i64()
+        let lo = std.num.max<i64>(std.num.max<i64>(from, at), v.slot.first)
+        let hi = std.num.min<i64>(std.num.min<i64>(until, end), v.slot.last)
+        if hi > lo {
+            let data = std.ffi.MutPtr.from_raw<f32>(p.data)
+            let into = (lo - from).cast_unsigned()
+            let read = (lo - at).cast_unsigned()
+            for i in 0..(hi - lo).cast_unsigned() {
+                let gain = v.gain * v.slot.gain(lo + i.cast_signed())
+                for c in 0..2u64 {
+                    let sample = data.read_at((read + i) * 2 + c)
+                    let slot = (into + i) * 2 + c
+                    to.write_at(slot, to.read_at(slot) + (sample.to_f64() * gain).to_f32())
+                }
+            }
+        }
+        if end > until { return }
+        v.release()
+    }
+}
+
+/// `add_piece` for a slot at another rate: the track is heard by the stretcher, which gives the slot's frames.
+fn Voice.add_stretched(mut v: Voice, out: u64, from: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let to = std.ffi.MutPtr.from_raw<f32>(out)
+    let lo = std.num.max<i64>(from, v.slot.first)
+    let hi = std.num.min<i64>(from + BLOCK.to_i64(), v.slot.last)
+    for at in lo..hi {
+        let wants = v.stretch[0].wants(at - v.slot.first)
+        while v.stretch[0].heard() < wants && !v.ended {
+            let .Some(p) = v.clip.next()? else {
+                v.ended = true
+                break
+            }
+            let data = std.ffi.MutPtr.from_raw<f32>(p.data)
+            for i in 0..p.frames { v.stretch[0].hear(p.at + v.shift + i.to_i64(), data.read_at(i * 2), data.read_at(i * 2 + 1)) }
+            v.clip.done(p)
+        }
+        let (left, right) = v.stretch[0].frame(at - v.slot.first)
+        let gain = v.gain * v.slot.gain(at)
+        let into = (at - from).to_u64() * 2
+        to.write_at(into, to.read_at(into) + (left.to_f64() * gain).to_f32())
+        to.write_at(into + 1, to.read_at(into + 1) + (right.to_f64() * gain).to_f32())
+    }
+}
+
+fn Voice.close(mut v: Voice) needs { Services, std.Unsafe } {
+    v.release()
+    v.clip.close()
+}
+
+/// The mix of some tracks, block by block, held under the ceiling.
+pub struct Mixer {
+    priv voices: Vec<Voice> = []
+    /// Two blocks: the one to give next and the one after it.
+    priv blocks: [u64; 2] = [0u64; 2]
+    priv peaks: [f64; 2] = [0.0f64; 2]
+    priv turn: u64 = 0
+    /// Where the block to give next starts.
+    priv at: i64 = 0
+    /// The block given last has to be filled again before the next one is given.
+    priv spent: bool = false
+    priv limiter: bloodcast.Limiter = bloodcast.Limiter {}
+}
+
+/// Opens `tracks` of the recording in `dir` for the mix of the video that `kept` describes.
+pub fn Mixer.open(dir: str, tracks: Vec<bloodcast.Track>, kept: bloodcast.Kept) -> Mixer needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let m = Mixer {}
+    for t in tracks { m.voices.push(Voice.open(dir, t, kept)?) }
+    for i in 0..2u64 { m.blocks[i] = block(BLOCK * FRAME_BYTES) }
+    m.seek(0)?
+    m
+}
+
+/// Fills block `which` with the mix from frame `from`, and measures it.
+fn Mixer.blend(mut m: Mixer, which: u64, from: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let out = std.ffi.MutPtr.from_raw<f32>(m.blocks[which])
+    for i in 0..BLOCK * 2 { out.write_at(i, 0.0) }
+    for v in mut m.voices { v.add(m.blocks[which], from)? }
+    let peak = 0.0
+    for i in 0..BLOCK * 2 { peak = std.num.max<f64>(peak, std.f64.abs(out.read_at(i).to_f64())) }
+    m.peaks[which] = peak
+}
+
+/// Makes frame `at` the first of the next block.
+pub fn Mixer.seek(mut m: Mixer, at: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    for v in mut m.voices { v.seek(at)? }
+    m.at = at
+    m.turn = 0
+    m.spent = false
+    m.limiter = bloodcast.Limiter {}
+    m.blend(0, at)?
+    m.blend(1, at + BLOCK.to_i64())?
+}
+
+/// The next `BLOCK` stereo frames, which are good until the call after this one.
+pub fn Mixer.next(mut m: Mixer) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let block = BLOCK.to_i64()
+    if m.spent { m.blend(1 - m.turn, m.at + block)? }
+    let now = m.turn
+    let (from, to) = m.limiter.block(m.peaks[now], m.peaks[1 - now])
+    let out = std.ffi.MutPtr.from_raw<f32>(m.blocks[now])
+    for i in 0..BLOCK {
+        let gain = from + (to - from) * i.to_f64() / BLOCK.to_f64()
+        out.write_at(i * 2, (out.read_at(i * 2).to_f64() * gain).to_f32())
+        out.write_at(i * 2 + 1, (out.read_at(i * 2 + 1).to_f64() * gain).to_f32())
+    }
+    m.at += block
+    m.turn = 1 - now
+    m.spent = true
+    m.blocks[now]
+}
+
+pub fn Mixer.close(mut m: Mixer) needs { Services, std.Unsafe } {
+    for v in mut m.voices { v.close() }
+    for b in m.blocks { Posix.free(b) }
+}

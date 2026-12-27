@@ -1,0 +1,135 @@
+/// The microphones and cameras there are, as GStreamer finds them, and the few things the whole app has one of.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Plugged {
+    fn new_watch() -> u64 = "gst_device_monitor_new";
+    fn watch_for(watch: u64, kind: std.ffi.CStr, caps: u64) -> u32 = "gst_device_monitor_add_filter";
+    fn start(watch: u64) -> i32 = "gst_device_monitor_start";
+    fn devices(watch: u64) -> u64 = "gst_device_monitor_get_devices";
+    fn drop_list(list: u64) = "g_list_free";
+    fn is(device: u64, kind: std.ffi.CStr) -> i32 = "gst_device_has_classes";
+    fn title(device: u64) -> u64 = "gst_device_get_display_name";
+    fn said(device: u64) -> u64 = "gst_device_get_properties";
+    fn drop_said(structure: u64) = "gst_structure_free";
+    fn caps(device: u64) -> u64 = "gst_device_get_caps";
+    fn source(device: u64, name: u64) -> u64 = "gst_device_create_element";
+    fn drop_text(at: u64) = "g_free";
+    fn registry() -> u64 = "gst_registry_get";
+    fn note(object: u64, key: std.ffi.CStr, value: u64) = "g_object_set_data";
+    fn noted(object: u64, key: std.ffi.CStr) -> u64 = "g_object_get_data";
+}
+
+pub const SOUND_SOURCE: std.ffi.CStr = c"Audio/Source"
+pub const PICTURE_SOURCE: std.ffi.CStr = c"Video/Source"
+
+/// A device that is plugged in, to be let go of with `drop_found`.
+struct Found { device: u64, id: str, name: str, full_name: str, first: bool }
+
+/// GStreamer's watch over the devices, which is kept once started: to look for them anew takes a tenth of a second, and
+/// the bar asks every two.
+fn watch() -> u64 needs { Services, std.Unsafe } {
+    Gst.init(0, 0)
+    let kept = Plugged.noted(Plugged.registry(), c"bloodcast-devices")
+    if kept != 0 { return kept }
+    let fresh = Plugged.new_watch()
+    let _ = Plugged.watch_for(fresh, SOUND_SOURCE, 0)
+    let _ = Plugged.watch_for(fresh, PICTURE_SOURCE, 0)
+    let _ = Plugged.start(fresh)
+    Plugged.note(Plugged.registry(), c"bloodcast-devices", fresh)
+    fresh
+}
+
+/// The devices of `kind`, the system's own first.
+fn found(kind: std.ffi.CStr) -> Vec<Found> needs { Services, std.Unsafe } {
+    let out: Vec<Found> = []
+    let list = Plugged.devices(watch())
+    let at = list
+    while at != 0 {
+        let device = peek64(at)
+        at = peek64(at + 8)
+        let said = Plugged.said(device)
+        let words = Plugged.title(device)
+        let full_name = text_at(words)
+        Plugged.drop_text(words)
+        let (id, name, first, heard) = if said == 0 { ("", "", false, false) } else {
+            let own: i32 = 0
+            let _ = Gst.flag_in(said, c"is-default", mut own)
+            (text_at(Gst.text_in(said, c"node.name")), text_at(Gst.text_in(said, c"node.nick")), own != 0, text_at(Gst.text_in(said, c"device.class")) == "monitor")
+        }
+        if said != 0 { Plugged.drop_said(said) }
+        let of_sound = Plugged.is(device, SOUND_SOURCE) != 0
+        // What is played can be recorded too, and is listed as if it were a microphone. One that the sound server has no
+        // name for is a card seen past it, which it cannot open for us.
+        if Plugged.is(device, kind) == 0 || heard || of_sound && id.is_empty() {
+            Gio.drop_object(device)
+            continue
+        }
+        let known = false
+        for o in out { known = known || !id.is_empty() && o.id == id }
+        // GStreamer may see one through two of the servers it speaks to.
+        if known {
+            Gio.drop_object(device)
+            continue
+        }
+        let f = Found { device, id: if id.is_empty() { full_name.clone() } else { id }, name: if name.is_empty() { full_name.clone() } else { name }, full_name, first }
+        if first { let _ = try out.insert(0, move f) } else { out.push(move f) }
+    }
+    Plugged.drop_list(list)
+    out
+}
+
+fn drop_found(list: Vec<Found>) needs { Gio } { for f in list { Gio.drop_object(f.device) } }
+
+/// What to call each: its short name, unless another one has the same.
+pub fn told_apart(names: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let same: u64 = 0
+        for j in 0..names.len() { if names[j].0 == names[i].0 { same += 1 } }
+        out.push(if same > 1 { names[i].1.clone() } else { names[i].0.clone() })
+    }
+    out
+}
+
+fn listed(kind: std.ffi.CStr) -> Vec<bloodcast.Device> needs { Services, std.Unsafe } {
+    let list = found(kind)
+    let names = told_apart([(f.name.clone(), f.full_name.clone()) for f in list])
+    let out: Vec<bloodcast.Device> = []
+    for i in 0..list.len() { out.push(bloodcast.Device { id: list[i].id.clone(), name: names[i].clone() }) }
+    drop_found(list)
+    out
+}
+
+/// The microphones plugged in, the system's own first.
+pub fn microphones() -> Vec<bloodcast.Device> needs { Services, std.Unsafe } { listed(SOUND_SOURCE) }
+
+/// The cameras there are, the system's own first. Listing them opens none.
+pub fn cameras() -> Vec<bloodcast.Device> needs { Services, std.Unsafe } { listed(PICTURE_SOURCE) }
+
+/// When the sample that `pipeline` gave was taken, on the clock of `now_ns`. One that says nothing, or something absurd, is of now.
+pub fn taken_at(pipeline: u64, sample: u64) -> i64 needs { Services, std.Unsafe } {
+    let shown_at: u64 = 72
+    let now = now_ns()
+    let into = peek64(Gst.buffer_of(sample) + shown_at)
+    if into == std.u64.MAX { return now }
+    let stated = (Gst.base_time(pipeline) + into).cast_signed()
+    if stated > now + 100_000_000 || now - stated > 1_000_000_000 { now } else { stated }
+}
+
+/// Has `pipeline` go by the clock of `now_ns` and not by that of a device.
+pub fn keep_our_time(pipeline: u64) needs { Gst } {
+    let clock = Gst.system_clock()
+    Gst.use_clock(pipeline, clock)
+    Gst.drop_object(clock)
+}
+
+/// What has gone wrong with a pipeline whose messages are in `bus`, if anything has.
+pub fn trouble_in(bus: u64) -> Option<str> needs { Services, std.Unsafe } {
+    let message = Gst.message(bus, 0, WENT_WRONG)
+    if message == 0 { return .None }
+    defer Gst.drop_small(message)
+    let error: u64 = 0
+    Gst.message_error(message, mut error, 0)
+    .Some(error_words(error))
+}

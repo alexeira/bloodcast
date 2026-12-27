@@ -42,8 +42,6 @@ pub fn main() -> u8 {
     }
 }
 
-/// Whether sound and microphones can be recorded and heard here.
-pub fn records_sound() -> bool { !(std.os.target() is .Linux) }
 /// Whether the system picks what is recorded, in a dialog of its own. Wayland tells no program what else is on the desktop.
 pub fn system_picks() -> bool { std.os.target() is .Linux }
 /// Whether the bar can be taken elsewhere. On Wayland a panel stays where it was opened.
@@ -58,8 +56,6 @@ pub fn file_manager() -> str { if std.os.target() is .Windows { "Explorer" } els
 
 /// Where a window of ours goes: at `x`, with its foot `rise` above the foot of the main display,
 /// which is `screen` high. AppKit counts from the foot and Windows from the top.
-const NO_EARS: str = "sound cannot be recorded on Linux yet"
-const NO_CAMERA: str = "cameras cannot be recorded on Linux yet"
 const NO_HEARING: str = "captions cannot be written on Linux yet"
 
 /// The picture kept for `slot` of a window.
@@ -151,7 +147,7 @@ pub fn ask_for_screen() needs { Native } {
 
 /// The microphones plugged in, the system's own first.
 pub fn microphones() -> Vec<Device> needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.endpoints(bloodcast.win.RECORDED) } else if std.os.target() is .Linux { [] } else { bloodcast.mac.microphones() }
+    if std.os.target() is .Windows { bloodcast.win.endpoints(bloodcast.win.RECORDED) } else if std.os.target() is .Linux { bloodcast.linux.microphones() } else { bloodcast.mac.microphones() }
 }
 
 /// Small still pictures of windows, for choosing one. They are taken away from the interface thread.
@@ -173,24 +169,24 @@ pub fn Stills.show(s: Stills, mut w: ui.Window, slot: u32, id: u32) needs { Nati
 
 /// The cameras, an iPhone's among them when the system offers it, the system's own first.
 pub fn cameras() -> Vec<Device> needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.cameras() } else if std.os.target() is .Linux { [] } else { bloodcast.mac.cameras() }
+    if std.os.target() is .Windows { bloodcast.win.cameras() } else if std.os.target() is .Linux { bloodcast.linux.cameras() } else { bloodcast.mac.cameras() }
 }
 
-/// Opens a camera for a moment and prints what comes out of it, never a picture. Only Windows needs it.
+/// Opens a camera for a moment and prints what comes out of it, never a picture. The Mac needs none.
 pub fn check_camera(id: str) needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { bloodcast.win.camera_check(id, 60)? }
+    if std.os.target() is .Windows { bloodcast.win.camera_check(id, 60)? } else if std.os.target() is .Linux { bloodcast.linux.camera_check(id, 60)? }
 }
 
 /// The live picture of a camera, before and during a recording, which shares it.
-pub struct Eye { priv mac: Vec<bloodcast.mac.Eye>, priv win: Vec<bloodcast.win.Eye> }
+pub struct Eye { priv mac: Vec<bloodcast.mac.Eye> = [], priv win: Vec<bloodcast.win.Eye> = [], priv linux: Vec<bloodcast.linux.Eye> = [] }
 
 /// Looks through the camera `id`, or the system's own when it is empty. `Painter.eye` draws what it sees.
 pub fn Eye.open(camera: str) -> Eye needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { Eye { mac: [], win: [bloodcast.win.Eye.open(camera)?] } } else if std.os.target() is .Linux { fail Fault { why: NO_CAMERA } } else { Eye { mac: [bloodcast.mac.Eye.open(camera)?], win: [] } }
+    if std.os.target() is .Windows { Eye { win: [bloodcast.win.Eye.open(camera)?] } } else if std.os.target() is .Linux { Eye { linux: [bloodcast.linux.Eye.open(camera)?] } } else { Eye { mac: [bloodcast.mac.Eye.open(camera)?] } }
 }
 /// Why the camera gives no picture and will not, once that is known. The Mac says it as it opens one.
 pub fn Eye.failure(e: Eye) -> Option<str> needs { Native } {
-    if std.os.target() is .Windows { e.win[0].failure() } else { .None }
+    if std.os.target() is .Windows { e.win[0].failure() } else if std.os.target() is .Linux { e.linux[0].failure() } else { .None }
 }
 /// Whether its pictures change, and whether they have stopped: a program's camera with nothing connected sends
 /// one picture for ever. Only told on Windows.
@@ -198,19 +194,19 @@ pub fn Eye.alive(e: Eye) -> bool needs { Native } { if std.os.target() is .Windo
 pub fn Eye.still(e: Eye) -> bool needs { Native } { if std.os.target() is .Windows { e.win[0].still() } else { false } }
 /// Stops looking, which lets go of the camera unless it is recording.
 pub fn Eye.close(e: Eye) needs { Native } {
-    if std.os.target() is .Windows { e.win[0].close() } else if std.os.target() is .Linux {} else { e.mac[0].close() }
+    if std.os.target() is .Windows { e.win[0].close() } else if std.os.target() is .Linux { e.linux[0].close() } else { e.mac[0].close() }
 }
 
 /// Listens to a microphone to show its level before recording. Nothing is kept.
-pub struct Ear { priv mac: Vec<bloodcast.mac.Ear>, priv win: Vec<bloodcast.win.Ear> }
+pub struct Ear { priv mac: Vec<bloodcast.mac.Ear> = [], priv win: Vec<bloodcast.win.Ear> = [], priv linux: Vec<bloodcast.linux.Ear> = [] }
 
 pub fn Ear.open(mic: str) -> Ear needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { Ear { mac: [], win: [bloodcast.win.Ear.open(mic)?] } } else if std.os.target() is .Linux { fail Fault { why: NO_EARS } } else { Ear { mac: [bloodcast.mac.Ear.open(mic)?], win: [] } }
+    if std.os.target() is .Windows { Ear { win: [bloodcast.win.Ear.open(mic)?] } } else if std.os.target() is .Linux { Ear { linux: [bloodcast.linux.Ear.open(mic)?] } } else { Ear { mac: [bloodcast.mac.Ear.open(mic)?] } }
 }
 /// `0..1`.
-pub fn Ear.level(e: Ear) -> f64 needs { Native } { if std.os.target() is .Windows { e.win[0].level() } else if std.os.target() is .Linux { 0.0 } else { e.mac[0].level() } }
+pub fn Ear.level(e: Ear) -> f64 needs { Native } { if std.os.target() is .Windows { e.win[0].level() } else if std.os.target() is .Linux { e.linux[0].level() } else { e.mac[0].level() } }
 pub fn Ear.close(e: Ear) needs { Native } {
-    if std.os.target() is .Windows { e.win[0].close() } else if std.os.target() is .Linux {} else { e.mac[0].close() }
+    if std.os.target() is .Windows { e.win[0].close() } else if std.os.target() is .Linux { e.linux[0].close() } else { e.mac[0].close() }
 }
 
 /// Holds the recorder of the system it runs on and nothing in the other list.
@@ -222,7 +218,7 @@ pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder need
         let win = bloodcast.win.Recorder.start(source, dir, inputs)?
         Recorder { started_ns: win.started_ns, win: [win], name: source.name.clone() }
     } else if std.os.target() is .Linux {
-        let r = Recorder.ask(source, dir)?
+        let r = Recorder.ask(source, dir, inputs)?
         loop {
             match r.heard() {
                 .Waiting => nap(20)
@@ -237,11 +233,11 @@ pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder need
         Recorder { started_ns: mac.started_ns, mac: [mac], name: source.name.clone() }
     }
 }
-/// Asks the user, in the system's own dialog, what to record into the existing folder `dir`. Only where `system_picks`.
+/// Asks the user, in the system's own dialog, what to record into the existing folder `dir`, with what `inputs` asks for. Only where `system_picks`.
 /// It comes back at once: `heard` says what they answered, and nothing is recorded until `go`.
-pub fn Recorder.ask(source: Source, dir: str) -> Recorder needs { Native } fails { Fault } {
+pub fn Recorder.ask(source: Source, dir: str, inputs: Inputs) -> Recorder needs { Native } fails { Fault } {
     if std.os.target() is .Linux {
-        let linux = bloodcast.linux.Recorder.ask(source, dir)?
+        let linux = bloodcast.linux.Recorder.ask(source, dir, inputs)?
         Recorder { started_ns: linux.started_ns, linux: [linux], name: source.name.clone() }
     } else { fail Fault { why: "this system has no dialog to ask with" } }
 }
@@ -259,7 +255,7 @@ pub fn Recorder.stop(r: Recorder) -> (Take, Stop, Vec<Track>) needs { Native } f
         r.win[0].stop()?
     } else if std.os.target() is .Linux {
         let made = r.linux[0].stop()?
-        (move made.take, made.stop, [])
+        (move made.take, made.stop, move made.tracks)
     } else {
         r.mac[0].stop()?
     }
@@ -270,7 +266,7 @@ pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Native } {
 }
 /// How loud the system and the microphone are now, `0..1` each.
 pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Native } {
-    if std.os.target() is .Windows { r.win[0].levels() } else if std.os.target() is .Linux { (0.0, 0.0) } else { r.mac[0].levels() }
+    if std.os.target() is .Windows { r.win[0].levels() } else if std.os.target() is .Linux { r.linux[0].levels() } else { r.mac[0].levels() }
 }
 /// Seconds recorded since the start.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } {
@@ -280,14 +276,14 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } {
 /// Plays a recording for the preview and keeps the frame to show.
 pub struct Player { priv mac: bloodcast.mac.Player = bloodcast.mac.Player.none(), priv win: Vec<bloodcast.win.Player> = [], priv linux: Vec<bloodcast.linux.Player> = [] }
 
-/// `painter` is the one that will show it: on Windows they share the graphics card's device, and the
+/// `painter` is the one that will show it: on Windows and Linux they share the graphics card's device, and on Windows the
 /// frames are cut to the size of `take`. It plays the recording without `cuts`, which `Project.played_cuts` gives,
 /// at its `paces`.
 pub fn Player.open(dir: str, take: Take, painter: Painter, cuts: Vec<Cut> = [], paces: Vec<Pace> = []) -> Player needs { Native } {
     if std.os.target() is .Windows {
         Player { win: [bloodcast.win.Player.open(painter.win[0].gpu, dir, take.w, take.h, take.duration, cuts, paces)] }
     } else if std.os.target() is .Linux {
-        Player { linux: [bloodcast.linux.Player.open(dir, take.duration, cuts, paces)] }
+        Player { linux: [bloodcast.linux.Player.open(painter.linux[0].gpu, dir, take.duration, cuts, paces)] }
     } else {
         Player { mac: bloodcast.mac.Player.open(dir, take.duration, cuts, paces) }
     }
@@ -391,7 +387,7 @@ pub fn Painter.caption_place(mut p: Painter, project: Project, poses: Vec<Pose>,
 /// The newest picture of `eye` as the video will show it, `side` pixels square. Says whether there was one.
 pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
     needs { Native, ui.WindowHost } fails { Fault } {
-    if std.os.target() is .Windows { p.win[0].eye(mut w, slot, eye.win[0], side, mirror, round)? } else if std.os.target() is .Linux { false } else { p.mac[0].eye(mut w, slot, eye.mac[0], side, mirror, round)? }
+    if std.os.target() is .Windows { p.win[0].eye(mut w, slot, eye.win[0], side, mirror, round)? } else if std.os.target() is .Linux { p.linux[0].eye(mut w, slot, eye.linux[0], side, mirror, round)? } else { p.mac[0].eye(mut w, slot, eye.mac[0], side, mirror, round)? }
 }
 /// The frame at `at` of the recording in `dir`, which ends at `to`. A movie that cannot be read draws nothing.
 pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, dir: str, at: f64, to: f64, u: Uniforms)
@@ -618,6 +614,15 @@ pub fn show_pointer_in(mut w: ui.Window, shape: Shown) needs { ui.WindowHost } {
 pub fn place_panel(foot: Option<f32>) needs { Native } {
     if std.os.target() is .Linux { bloodcast.linux.place_panel(foot) }
 }
+
+/// The same for a corner of the screen, `edge` points from its sides.
+pub fn place_in_corner(right: bool, foot: bool, edge: f32) needs { Native } {
+    if std.os.target() is .Linux { bloodcast.linux.place_in_corner(right, foot, edge) }
+}
+/// Whether a panel opens where it is told. GNOME has them all in the middle of the screen.
+pub fn places_panels() -> bool needs { Native } { if std.os.target() is .Linux { bloodcast.linux.places_panels() } else { true } }
+/// Whether our own panels are in a recording of the screen. Wayland has no way to leave a window out of it.
+pub fn panels_are_filmed() -> bool { std.os.target() is .Linux }
 
 /// The download of a speech model on a thread of its own, which `Models` in `src/models.blood` steers.
 pub struct Fetcher { priv mac: Vec<bloodcast.mac.Fetcher>, priv win: Vec<bloodcast.win.Fetcher> }

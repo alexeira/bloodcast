@@ -8,6 +8,29 @@ namespace bloodcast.linux
 const LONGEST_HOLD: f64 = 0.5
 /// Frames on their way from the card at once.
 const ON_THE_WAY: u64 = 3
+/// How far ahead of the picture the sound of an export is written, in frames of sound.
+const SOUND_LEAD: u64 = 48_000
+
+/// The sound of an export. Without tracks it has no mixer, and feeding it does nothing.
+struct Score {
+    priv mixer: Vec<Mixer> = []
+    priv done: u64 = 0
+    priv total: u64 = 0
+}
+
+/// Writes sound up to frame `until`.
+fn Score.feed(mut s: Score, movie: Movie, until: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    while s.mixer.len() > 0 && s.done < std.num.min<u64>(until, s.total) {
+        let block = s.mixer[0].next()?
+        let count = std.num.min<u64>(BLOCK, s.total - s.done)
+        movie.hear(block, count, s.done)?
+        s.done += count
+    }
+}
+
+fn Score.close(mut s: Score) needs { Services, std.Unsafe } {
+    for m in mut s.mixer { m.close() }
+}
 
 /// Frame `i` of a movie, in nanoseconds.
 pub fn frame_moment(frame: u64, fps: u64) -> i64 { (frame * 1_000_000_000 / fps).to_i64() }
@@ -27,7 +50,6 @@ fn Belt.pass(mut b: Belt, mut movie: Movie) needs { Services, std.Unsafe } fails
 
 fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
     needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    if !p.sounds().is_empty() { fail bloodcast.Fault { why: SOUNDLESS } }
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -41,8 +63,9 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let path = p.filmed_path(poses)
     let roll = Roll.open(dir, p.filmed())?
     defer roll.close()
+    let heard = p.sounds()
     let bits = w * h * how.fps / 10
-    let movie = Movie.open_for_frames(out, w, h, how.codec, how.fps, if how.codec is .H264 { bits * 3 / 2 } else { bits })?
+    let movie = Movie.open_for_frames(out, w, h, how.codec, how.fps, if how.codec is .H264 { bits * 3 / 2 } else { bits }, !heard.is_empty())?
     defer movie.close()
     let belt = Belt {}
     for _ in 0..ON_THE_WAY {
@@ -60,6 +83,12 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
 
     let step = 1.0 / how.fps.to_f64()
     let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
+    let score = Score {}
+    defer score.close()
+    if !heard.is_empty() {
+        score.mixer.push(Mixer.open(dir, heard, kept)?)
+        score.total = count * bloodcast.MIX_RATE / how.fps
+    }
     let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
     let made = bloodcast.Rendered { frames: count }
     let last = bloodcast.Pose {}
@@ -89,6 +118,8 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         last_cursor = cursor
         last_at = i
         let (u, _) = p.frame(poses, t, bloodcast.blur_step(step, moment.rate), w.to_f64(), h.to_f64(), moment.since)
+        // Before the picture: the file is written as far as both go, and a full encoder waits for that.
+        score.feed(movie, i * bloodcast.MIX_RATE / how.fps + SOUND_LEAD)?
         if belt.sent - belt.taken == ON_THE_WAY { belt.pass(mut movie)? }
         let k = belt.sent % ON_THE_WAY
         let lettering = r.letter(texts, u, w, h)?
@@ -103,15 +134,13 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         share.write(i.to_f64() / count.to_f64())
         if Posix.try_wait(cancel) == 0 { fail bloodcast.Fault { why: "cancelled" } }
     }
+    score.feed(movie, score.total)?
     while belt.taken < belt.sent { belt.pass(mut movie)? }
     movie.finish(frame_moment(count, how.fps), frame_moment(last_at, how.fps))?
     made.gpu = clock.total()
     say_error("encoder: ${movie.encoder}\n")
     made
 }
-
-/// Said instead of leaving the sound out of a video without a word.
-const SOUNDLESS: str = "this recording has sound, which cannot be exported on Linux yet"
 
 fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
     let gpu = open_gpu()?
@@ -152,39 +181,6 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     took
 }
 
-/// Adds `full_rate_box` to the movie at `path`, and says whether it did. Only its end is written.
-fn declare_full_rate(path: str) -> bool needs { Services, std.Unsafe } {
-    let to_read_and_write: i32 = 0x80002
-    let file = provide { std.mem.Arena } { Posix.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, to_read_and_write, 0) }
-    if file < 0 { return false }
-    defer { let _ = Posix.close(file) }
-    let from_the_end: i32 = 2
-    let end = Posix.go_to(file, 0, from_the_end)
-    let head = block(8)
-    defer Posix.free(head)
-    let at: i64 = 0
-    loop {
-        if Posix.read_at(file, head, 8, at) != 8 { return false }
-        let size = ((peek8(head).to_u64() << 24) | (peek8(head + 1).to_u64() << 16) | (peek8(head + 2).to_u64() << 8) | peek8(head + 3).to_u64()).to_i64()
-        if kept(head + 4, 4) == "moov" {
-            // Only a movie whose index comes last can grow at its end.
-            if size < 8 || at + size != end { return false }
-            let mark = bloodcast.full_rate_box()
-            let grown = std.bytes.Bytes.new()
-            grown.push_u32_be((size.to_u64() + mark.len()).to_u32())
-            return Posix.write_at(file, mark.view_of(), mark.len(), end) == mark.len().to_i64() && Posix.write_at(file, grown.view_of(), 4, at) == 4
-        }
-        if size == 1 {
-            // A long part keeps its size in the eight bytes after its name.
-            if Posix.read_at(file, head, 8, at + 8) != 8 { return false }
-            size = 0
-            for i in 0..8u64 { size = size * 256 + peek8(head + i).to_i64() }
-        }
-        if size < 8 { return false }
-        at += size
-    }
-}
-
 /// One frame or one movie to render, as the thread is told.
 @derive(std.Json)
 struct Errand { project: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, still: bool = false, t: f64 = 0.0, w: u64 = 0, h: u64 = 0 }
@@ -216,6 +212,7 @@ fn render_thread(at: u64) -> u64 {
                             fail bloodcast.Fault { why: why.clone() }
                         }
                     }
+                    if !e.project.sounds().is_empty() && !declare_lead(e.out, voicing()?.lead) { say_error("bloodcast: the sound may be heard late\n") }
                     if bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
                     Report { frames: made.frames, written: made.written, gpu: made.gpu }
                 }

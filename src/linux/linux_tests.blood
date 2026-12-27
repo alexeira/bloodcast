@@ -127,3 +127,53 @@ test "the decoder reads on to what is near and ahead, and jumps to the rest" {
     // A still screen leaves a long gap with no frames in it: nothing to jump over.
     assert reads_on(9.0, 1.9, .Some(12.0))
 }
+
+test "a device keeps its short name unless another has the same" {
+    let names: Vec<(str, str)> = [("Mic", "Desk Mic"), ("Mic", "Headset Mic"), ("Camera", "Integrated Camera")]
+    assert told_apart(names) == ["Desk Mic", "Headset Mic", "Camera"]
+}
+
+test "a camera in use elsewhere is told as the interface knows it" {
+    assert bloodcast.camera_trouble(camera_words("Device or resource busy")) == .Busy
+    assert bloodcast.camera_trouble(camera_words("Internal data stream error.")) == .Failed
+}
+
+fn boxed(kind: str, inside: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for part in inside { body.push_bytes(part.view_of()) }
+    let out = std.bytes.Bytes.new()
+    bloodcast.win.put_box(mut out, kind, body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn numbers(list: Vec<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in list { out.push_u32_be(n.to_u32()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn named(word: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(word)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn track(kind: str, length: u64, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [boxed("tkhd", [numbers([7])])]
+    for m in more { parts.push(m.clone()) }
+    parts.push(boxed("mdia", [boxed("mdhd", [numbers([0, 0, 0, 48_000, length, 0])]), boxed("hdlr", [numbers([0, 0]), named(kind), numbers([0])])]))
+    boxed("trak", parts)
+}
+
+test "a movie says how much of its sound comes before the sound, and nothing else of it changes" {
+    let about = boxed("mvhd", [numbers([0, 0, 0, 1_000, 2_000, 0])])
+    let picture = track("vide", 96_000, [])
+    let edits = boxed("edts", [boxed("elst", [numbers([0, 1, 2_000, 1_024, 0x10000])])])
+    let moov = boxed("moov", [about.clone(), picture.clone(), track("soun", 97_024, [])])
+    let wanted = boxed("moov", [about.clone(), picture.clone(), track("soun", 97_024, [edits])])
+    let .Some(said) = with_lead(moov.view_of(), 1_024) else { assert false; return }
+    assert said == wanted
+    // Said again it is the same, and not twice.
+    assert with_lead(said.view_of(), 1_024) == .Some(wanted)
+    assert with_lead(boxed("moov", [about, picture]).view_of(), 1_024) is .None
+}

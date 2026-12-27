@@ -364,13 +364,18 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
         sh.on_close(.Shut)
     }
-    if s.bubble_shows() && s.bubble.placed {
+    if s.bubble_shows() && s.bubble.placed && s.bubble_seated() {
         let side = BUBBLE.to_f32()
-        sh.window_with(.Bubble, "Bloodcast camera", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+        let spec = if places_panels() || s.touring { ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: side, h: side }
             origin: .Some(picture_seat(s.bubble.x.x.to_f32(), s.bubble.y.x.to_f32(), side, main.h.to_f32()))
             focus: .NoKey, visible: s.panel_ready(s.bubble.up)
-        } })
+        } } } else { ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            // It opens over the middle of the bar. The picture is at its top, and the rest is empty and lets clicks through.
+            size: ui.app.Size { w: side, h: 2.0 * side + BAR_H + 32.0 }
+            ignores_mouse: true
+        } } }
+        sh.window_with(.Bubble, "Bloodcast camera", spec)
     }
     s.place_new_panel()
     // A panel still to be dressed is not left waiting for the next breath.
@@ -384,7 +389,19 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
 /// Says where the panel that is about to open goes. They open one at a time.
 fn State.place_new_panel(s: State) needs { Native } {
     let next: Win = if s.sheet is .Some(_) { .Sheet } else if s.screen is .Counting | .Recording { .Hud } else if !(s.menu is .Shut) { .Menu } else { .Bar }
-    if s.touring || s.standing.contains(next) { return }
+    if s.touring { return }
+    if s.standing.contains(next) {
+        if next is .Menu && !s.standing.contains(.Devices) && s.open_line() is .Some(_) {
+            place_panel(.Some(BAR_FOOT + s.bar_height() + 2.0 + s.sub_rise()))
+            return
+        }
+        // The camera comes after the bar, so the two never open at once.
+        if !s.standing.contains(.Bubble) {
+            let (right, foot) = s.bubble_seat()
+            place_in_corner(right, foot, BUBBLE_EDGE.to_f32())
+        }
+        return
+    }
     match next {
         .Sheet => place_panel(.None)
         .Menu => place_panel(.Some(BAR_FOOT + s.bar_height() + 2.0))

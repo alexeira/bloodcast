@@ -1,0 +1,171 @@
+/// AAC with GStreamer: the tracks of a recording and the sound of an export are written here, and tracks are read back.
+namespace bloodcast.linux
+
+/// Every sound here is two channels of 48 kHz floats, one after another.
+pub const SOUND_CAPS: str = "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved"
+/// The bytes of a frame of it.
+pub const FRAME_BYTES: u64 = 8
+
+/// An encoder, how it is asked for 96 kbit a channel, as on the Mac, and the frames it puts before the sound.
+pub struct Voicing { pub words: str, pub lead: u64 }
+
+/// The first of the AAC encoders that is installed.
+pub fn voicing() -> Voicing needs { Gst } fails { bloodcast.Fault } {
+    Gst.init(0, 0)
+    for i in 0..2u64 {
+        let (name, lead): (str, u64) = if i == 0 { ("fdkaacenc", 2048) } else { ("avenc_aac", 1024) }
+        let factory = Gst.factory(if i == 0 { c"fdkaacenc" } else { c"avenc_aac" })
+        if factory == 0 { continue }
+        Gst.drop_object(factory)
+        return Voicing { words: "audioconvert ! $name bitrate=192000", lead }
+    }
+    fail bloodcast.Fault { why: "there is no AAC encoder: GStreamer's plugins for one are not installed" }
+}
+
+/// Sends `frames` at `data`, or of silence when it is 0, to `source`, to be heard from frame `at` on.
+pub fn send_sound(source: u64, data: u64, frames: u64, at: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if frames == 0 { return }
+    let length = frames * FRAME_BYTES
+    let buffer = Gst.new_buffer(0, length, 0)
+    let info = block(104)
+    defer Posix.free(info)
+    let to_write: i32 = 2
+    if buffer == 0 || Gst.map(buffer, info, to_write) == 0 { fail bloodcast.Fault { why: "there was no memory for the sound" } }
+    let into = peek64(info + 16)
+    let _ = if data == 0 { Posix.fill(into, 0, length) } else { Posix.copy(into, data, length) }
+    Gst.unmap(buffer, info)
+    let (shown_at, shown_for): (u64, u64) = (72, 88)
+    poke64(buffer + shown_at, frames_ns(at))
+    poke64(buffer + shown_for, frames_ns(at + frames) - frames_ns(at))
+    let _ = Gst.push(source, buffer)
+}
+
+fn frames_ns(frames: u64) -> u64 { frames * 1_000_000_000 / bloodcast.MIX_RATE }
+
+/// A sound file being written.
+@derive(Copy)
+pub struct Aac {
+    priv pipeline: u64
+    priv source: u64
+    priv bus: u64
+    priv lead: u64
+    pub written: u64 = 0
+}
+
+fn launched(words: str, path: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    Gst.init(0, 0)
+    provide { std.mem.Arena } {
+        let error: u64 = 0
+        let pipeline = Gst.launch(std.ffi.CStr.from_str(words) catch { std.Malformed { .. } => c"" }, mut error)
+        if pipeline == 0 { fail bloodcast.Fault { why: error_words(error) } }
+        if error != 0 { let _ = error_words(error) }
+        if !path.is_empty() {
+            let file = Gst.named(pipeline, c"file")
+            Gst.set(file, c"location", std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" })
+            Gst.drop_object(file)
+        }
+        pipeline
+    }
+}
+
+pub fn Aac.open(path: str) -> Aac needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let v = voicing()?
+    let pipeline = launched("appsrc name=in format=time max-bytes=0 caps=$SOUND_CAPS ! queue ! ${v.words} ! mp4mux ! filesink name=file", path)?
+    let _ = Gst.set_state(pipeline, PLAYING)
+    Aac { pipeline, source: Gst.named(pipeline, c"in"), bus: Gst.bus(pipeline), lead: v.lead }
+}
+
+/// Adds `frames` to the end of the file, or of silence when `data` is 0.
+pub fn Aac.write(mut a: Aac, data: u64, frames: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let most: u64 = 4_800
+    let done: u64 = 0
+    while done < frames {
+        let count = std.num.min<u64>(most, frames - done)
+        send_sound(a.source, if data == 0 { 0 } else { data + done * FRAME_BYTES }, count, a.written)?
+        a.written += count
+        done += count
+    }
+    if trouble_in(a.bus) is .Some(why) { fail bloodcast.Fault { why: "the sound could not be written: $why" } }
+}
+
+/// Completes the file at `path`, and says whether it could.
+pub fn Aac.finish(a: Aac, path: str) -> bool needs { Services, std.Unsafe } {
+    let _ = Gst.end(a.source)
+    let half_a_minute: u64 = 30_000_000_000
+    let message = Gst.message(a.bus, half_a_minute, ENDED | WENT_WRONG)
+    let kind_field: u64 = 64
+    let done = message != 0 && peek32(message + kind_field) == ENDED.cast_unsigned()
+    if message != 0 { Gst.drop_small(message) }
+    let _ = Gst.set_state(a.pipeline, STOPPED)
+    for o in [a.source, a.bus, a.pipeline] { Gst.drop_object(o) }
+    if done && !declare_lead(path, a.lead) { say_error("bloodcast: the sound of $path may be heard late\n") }
+    done
+}
+
+/// A sound file being read.
+@derive(Copy)
+pub struct Clip { priv pipeline: u64, priv sink: u64, priv bus: u64 }
+
+/// Some frames of a clip, to be given back with `Clip.done`. `at` counts from the start of the file.
+@derive(Copy)
+pub struct Piece {
+    pub data: u64
+    pub frames: u64
+    pub at: i64
+    priv sample: u64
+    priv info: u64
+}
+
+pub fn Clip.open(path: str) -> Clip needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let pipeline = launched("filesrc name=file ! qtdemux name=movie movie.audio_0 ! queue ! decodebin ! audioconvert ! audioresample ! $SOUND_CAPS ! appsink name=out sync=false max-buffers=8", path) catch {
+        bloodcast.Fault { why } => fail bloodcast.Fault { why: "could not read $path: $why" }
+    }
+    let c = Clip { pipeline, sink: Gst.named(pipeline, c"out"), bus: Gst.bus(pipeline) }
+    let _ = Gst.set_state(pipeline, PLAYING)
+    // A pipeline that is still opening its file refuses to move.
+    let (now, next) = (0i32, 0i32)
+    if Gst.state(pipeline, mut now, mut next, PATIENCE_NS) != 1 {
+        let why = trouble_in(c.bus) ?? "it took too long"
+        c.close()
+        fail bloodcast.Fault { why: "could not read $path: $why" }
+    }
+    c
+}
+
+/// Makes frame `at` the next one.
+pub fn Clip.seek(c: Clip, at: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let flush_to_the_very_place: i32 = 1 | 2
+    if Gst.seek(c.pipeline, TIME, flush_to_the_very_place, frames_ns(at).cast_signed()) == 0 { fail bloodcast.Fault { why: "could not seek in the sound" } }
+}
+
+/// The next frames, or `.None` at the end.
+pub fn Clip.next(c: Clip) -> Option<Piece> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let sample = Gst.pull(c.sink, PATIENCE_NS)
+    if sample == 0 {
+        if Gst.ended(c.sink) != 0 { return .None }
+        fail bloodcast.Fault { why: "could not decode the sound: ${trouble_in(c.bus) ?? "it took too long"}" }
+    }
+    let buffer = Gst.buffer_of(sample)
+    let info = block(104)
+    let to_read: i32 = 1
+    if Gst.map(buffer, info, to_read) == 0 {
+        Posix.free(info)
+        Gst.drop_small(sample)
+        fail bloodcast.Fault { why: "could not decode the sound" }
+    }
+    let shown_at: u64 = 72
+    let moment = Gst.moment(Gst.segment_of(sample), TIME, peek64(buffer + shown_at))
+    let at = if moment == std.u64.MAX { 0 } else { bloodcast.mix_sample(moment.to_f64() / 1_000_000_000.0) }
+    .Some(Piece { data: peek64(info + 16), frames: peek64(info + 24) / FRAME_BYTES, at, sample, info })
+}
+
+pub fn Clip.done(_c: Clip, p: Piece) needs { Services, std.Unsafe } {
+    Gst.unmap(Gst.buffer_of(p.sample), p.info)
+    Posix.free(p.info)
+    Gst.drop_small(p.sample)
+}
+
+pub fn Clip.close(c: Clip) needs { Services, std.Unsafe } {
+    let _ = Gst.set_state(c.pipeline, STOPPED)
+    for o in [c.sink, c.bus, c.pipeline] { Gst.drop_object(o) }
+}

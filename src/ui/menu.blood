@@ -56,7 +56,7 @@ fn Line.label(l: Line) -> str {
 
 pub fn State.menu_lines(s: State) -> Vec<Line> {
     let out: Vec<Line> = [.Folder, .Countdown]
-    if records_sound() { out.push(.Microphone) }
+    out.push(.Microphone)
     if s.cameras.len() > 0 { out.push(.Camera) }
     out.push(.Version)
     out.push(.SettingsMenu)
@@ -162,6 +162,13 @@ fn rows_high(n: u64) -> f32 { 2.0 * MENU_PAD + n.to_f32() * MENU_ROW }
 pub fn State.menu_height(s: State) -> f32 { rows_high(s.menu_lines().len()) }
 
 pub fn State.sub_height(s: State) -> f32 { rows_high(s.choices(s.menu).len()) }
+
+/// Whether the submenu can be up now. Where a panel cannot be moved, one that another row opens is closed first and opened
+/// anew.
+fn State.sub_seated(s: State) -> bool { moves_bar() || s.touring || s.sub_at == s.open_line() }
+
+/// How far above the foot of the menu the submenu opens where it cannot go beside it: right over the row that opens it.
+fn State.sub_rise(s: State) -> f32 { s.menu_height() - MENU_PAD - (s.sub_at ?? 0).to_f32() * MENU_ROW }
 
 /// `s` whole where it fits in `room`, else cut in its middle, so that its end still shows.
 pub fn cut_middle(s: str, room: f32) -> str {
@@ -426,7 +433,7 @@ pub fn menu_windows(s: State, mut sh: ui.app.Shell<Win, Msg>, main: f64) {
         size: ui.app.Size { w: s.menu_wide(), h: s.menu_height() }
         origin: .Some(origin_of(s.menu_window(), main))
     } })
-    if s.open_line() is .Some(_) {
+    if s.open_line() is .Some(_) && s.sub_seated() {
         sh.window_with(.Devices, "Bloodcast devices", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
             size: ui.app.Size { w: s.sub_wide(), h: s.sub_height() }
             origin: .Some(origin_of(s.devices_window(), main))
@@ -450,6 +457,7 @@ fn State.menu_look(s: State) -> str {
 /// One turn of the open menu: it closes when the app stops being in front, its submenu follows the pointer,
 /// and its windows are drawn again when what they show changed. A tour has no keyboard to lose.
 fn State.watch_menu(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Native, ui.WindowHost } {
+    if !s.sub_seated() && !s.standing.contains(.Devices) { s.sub_at = s.open_line() }
     if s.menu is .Shut {
         s.app_in_front = false
         return

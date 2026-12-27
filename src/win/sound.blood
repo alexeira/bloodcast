@@ -7,49 +7,8 @@ namespace bloodcast.win
 
 /// A level older than this is from an input that has gone quiet or away, in nanoseconds.
 const LEVEL_LASTS: i64 = 300_000_000
-/// A playing device sends nothing while nothing plays. Past the first of these without a packet, silence
-/// is written up to the second before now, which leaves room for one that is late.
-const QUIET_AFTER: i64 = 200_000_000
-const QUIET_BEHIND: i64 = 100_000_000
-const NS_A_FRAME: f64 = 1_000_000_000.0 / 48_000.0
 /// How often the system is asked which device plays its sound.
 const LOOK_AGAIN: i64 = 500_000_000
-/// Jitter that is let be before a track is padded or trimmed: 10 ms.
-const SLACK_FRAMES: u64 = 480
-
-/// Where the packets of one input fall on its track.
-@derive(Copy)
-pub struct Strip {
-    /// When the track's first frame was heard, on the recording's clock.
-    pub start_ns: i64 = 0
-    pub written: u64 = 0
-}
-
-/// What a packet adds to a track: `silent` frames, then `count` of its own from `first` on.
-@derive(Copy, Eq, Show)
-pub struct Splicing { pub silent: u64 = 0, pub first: u64 = 0, pub count: u64 = 0 }
-
-/// Places `frames` heard from `from_ns` on the host clock: what was held is cut out, and the rest goes
-/// where its own time says, after silence when something is missing before it.
-pub fn Strip.place(mut s: Strip, holds: bloodcast.Holds, from_ns: i64, frames: u64) -> Splicing {
-    let (lo, hi) = holds.clip(from_ns, from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()) ?? return Splicing {}
-    let first = std.num.min<u64>(std.f64.round((lo - from_ns).to_f64() / NS_A_FRAME).to_u64(), frames)
-    let count = std.num.min<u64>(std.f64.round((hi - lo).to_f64() / NS_A_FRAME).to_u64(), frames - first)
-    let at = holds.place(lo).0
-    if s.written == 0 { s.start_ns = at }
-    let due = std.f64.round((at - s.start_ns).to_f64() / NS_A_FRAME).to_i64()
-    let (silent, skip) = bloodcast.splice(s.written, due, count, SLACK_FRAMES)
-    s.written += silent + count - skip
-    Splicing { silent, first: first + skip, count: count - skip }
-}
-
-/// The frames of silence owed to a playing device that has sent nothing since `covered_ns`.
-pub fn quiet_frames(covered_ns: i64, now: i64) -> u64 {
-    if now - covered_ns <= QUIET_AFTER { return 0 }
-    frames_between(covered_ns, now - QUIET_BEHIND)
-}
-
-fn frames_between(from_ns: i64, to_ns: i64) -> u64 { std.f64.round(std.i64.to_f64(std.num.max<i64>(0, to_ns - from_ns)) / NS_A_FRAME).to_u64() }
 
 /// A record of holds that other threads read, to be freed with `Kernel.free`.
 pub fn new_gate() -> u64 needs { Kernel, std.Unsafe } {
@@ -122,7 +81,7 @@ struct Deck {
     priv mic: bool
     priv path: str
     priv file: Vec<Aac> = []
-    priv strip: Strip = Strip {}
+    priv strip: bloodcast.Strip = bloodcast.Strip {}
     /// The host time up to which the input has been accounted for.
     priv covered_ns: i64
     priv gone: bool = false
@@ -153,7 +112,7 @@ fn Deck.follow(mut d: Deck) needs { Services, std.Unsafe } {
 
 /// Writes what `frames` heard from `from_ns` add to the track. `data` of 0 is silence.
 fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_ns: i64) needs { Mf, Com, Kernel, std.Unsafe } {
-    d.covered_ns = from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()
+    d.covered_ns = from_ns + (frames.to_f64() * bloodcast.NS_A_FRAME).to_i64()
     if d.broken { return }
     let piece = d.strip.place(holds, from_ns, frames)
     if piece.silent + piece.count == 0 { return }
@@ -172,7 +131,7 @@ fn Deck.drain(mut d: Deck, gate: u64, meter: u64) needs { Mf, Com, Kernel, std.U
     if d.gone { return }
     try {
         while d.intake.next()? is .Some(p) {
-            let from = if p.from_ns != 0 { p.from_ns } else { now_ns() - (p.frames.to_f64() * NS_A_FRAME).to_i64() }
+            let from = if p.from_ns != 0 { p.from_ns } else { now_ns() - (p.frames.to_f64() * bloodcast.NS_A_FRAME).to_i64() }
             let data = if p.silent { 0 } else { p.data }
             heard(meter, if d.mic { 1 } else { 0 }, if data == 0 { 0.0 } else { level_of(data, p.frames * d.intake.channels) })
             d.take(bloodcast.holds_at(gate), data, p.frames, from)
@@ -250,7 +209,7 @@ fn listen_until_stopped(o: Listen, station: std.ffi.MutPtr<Station>) -> Heard ne
             decks[i].drain(o.gate, o.meter)
             if !stopped { decks[i].follow() }
             // At the end the silence runs to the very end of the recording.
-            let owed = if stopped { frames_between(decks[i].covered_ns, now) } else { quiet_frames(decks[i].covered_ns, now) }
+            let owed = if stopped { bloodcast.frames_between(decks[i].covered_ns, now) } else { bloodcast.quiet_frames(decks[i].covered_ns, now) }
             decks[i].pad(o.gate, owed)
         }
         if stopped { break }

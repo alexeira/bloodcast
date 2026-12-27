@@ -11,17 +11,36 @@ pub shareable extern service Layers {
 @derive(Copy) @repr(C)
 struct Place { layer: u32, anchors: u32, top: i32, right: i32, bottom: i32, left: i32, zone: i32, keyboard: u32, output: u32 }
 
-/// Has the next panel open `foot` points above the foot of the screen, in the middle of it, or in its very middle without
-/// one. The desktops without such panels, as GNOME is, put it where they like.
-pub fn place_panel(foot: Option<f32>) needs { Services, std.Unsafe } {
-    let (over_everything, foot_edge, on_a_click): (u32, u32, u32) = (3, 2, 2)
-    let size = std.mem.size_of<Place>()
-    let at = block(size)
+const HEAD_EDGE: u32 = 1
+const FOOT_EDGE: u32 = 2
+const LEFT_EDGE: u32 = 4
+const RIGHT_EDGE: u32 = 8
+
+/// Has the next panel hold on to `anchors`, `edge` points from each. The desktops without such panels, as GNOME is, put
+/// it where they like.
+fn stage(anchors: u32, edge: i32, keyboard: u32) needs { Services, std.Unsafe } {
+    let over_everything: u32 = 3
+    let at = block(std.mem.size_of<Place>())
     std.ffi.MutPtr.from_raw<Place>(at).write(Place {
-        layer: over_everything, anchors: if foot is .Some(_) { foot_edge } else { 0 }
-        top: 0, right: 0, bottom: (foot ?? 0.0).to_i32(), left: 0, zone: 0, keyboard: on_a_click, output: std.u32.MAX
+        layer: over_everything, anchors, top: edge, right: edge, bottom: edge, left: edge, zone: 0, keyboard, output: std.u32.MAX
     })
     // The toolkit copies it.
     Layers.stage(at, 1)
     Posix.free(at)
 }
+
+/// Has the next panel open `foot` points above the foot of the screen, in the middle of it, or in its very middle without
+/// one.
+pub fn place_panel(foot: Option<f32>) needs { Services, std.Unsafe } {
+    let on_a_click: u32 = 2
+    stage(if foot is .Some(_) { FOOT_EDGE } else { 0 }, (foot ?? 0.0).to_i32(), on_a_click)
+}
+
+/// Has the next panel open in a corner of the screen, `edge` points from its sides. It takes no keys.
+pub fn place_in_corner(right: bool, foot: bool, edge: f32) needs { Services, std.Unsafe } {
+    let never: u32 = 0
+    stage((if foot { FOOT_EDGE } else { HEAD_EDGE }) | (if right { RIGHT_EDGE } else { LEFT_EDGE }), edge.to_i32(), never)
+}
+
+/// Whether the desktop has panels that hold on to an edge. GNOME alone goes without.
+pub fn places_panels() -> bool needs { Services, std.Unsafe } { !environment(c"XDG_CURRENT_DESKTOP").contains("GNOME") }

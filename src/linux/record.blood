@@ -8,7 +8,7 @@ const MAX_SHAPES: u64 = 24
 const TICKS_A_SECOND: f64 = 10_000_000.0
 
 @derive(std.Json)
-struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str }
+struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str, system: bool, mic: Option<str>, meter: u64, camera: u64 }
 
 @derive(std.Json)
 struct Outcome {
@@ -18,6 +18,7 @@ struct Outcome {
     stop_lasts: f64 = 0.0
     encoder: str = ""
     clicks_read: bool = false
+    tracks: Vec<bloodcast.Track> = []
 }
 
 /// Shared with the recording thread. It writes before it posts `ready` or ends, and is read only after.
@@ -28,6 +29,10 @@ pub struct Recorder {
     priv cell: std.ffi.MutPtr<Cell>
     priv thread: u64
     priv gate: u64
+    priv meter: u64
+    /// The camera being recorded, or 0, and what it was asked for by.
+    priv camera: u64
+    priv camera_id: str
     pub started_ns: i64
 }
 
@@ -114,6 +119,18 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     defer granted.close()
     let capture = Capture.open(granted)?
     defer capture.close()
+    // The sound starts first, so that it covers the first frame.
+    let decks: Vec<Deck> = []
+    if o.system && deck(o.dir, .None) is .Some(d) { decks.push(move d) }
+    if o.mic is .Some(id) && deck(o.dir, .Some(id.clone())) is .Some(d) { decks.push(move d) }
+    let reel = Reel { glass: o.camera, path: "${o.dir}/${bloodcast.CAMERA_FILE}" }
+    let finished = false
+    defer {
+        if !finished {
+            for i in 0..decks.len() { let _ = decks[i].close(0) }
+            let _ = reel.close(0, 0)
+        }
+    }
     let buttons = Buttons.open()
     defer buttons.close()
     // What was pressed in the system's dialog is no click of the recording.
@@ -207,6 +224,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             }
         }
         for at in buttons.presses() { trail.click(holds, at) }
+        for i in 0..decks.len() { decks[i].turn(holds, o.meter, end * 100) }
+        reel.turn(holds, end * 100)
         let stopped = if granted.over() { Option<str>.Some("the system stopped sharing the screen") } else { capture.failure() }
         if stopped is .Some(why) {
             // What was recorded until the user stopped the sharing from the system's own sign is kept.
@@ -227,6 +246,10 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     movies[0].finish(length * 100, last * 100)?
     let duration = length.to_f64() / TICKS_A_SECOND
     let zero = start.to_f64() / TICKS_A_SECOND
+    let tracks: Vec<bloodcast.Track> = []
+    for i in 0..decks.len() { if decks[i].close(start * 100) is .Some(t) { tracks.push(move t) } }
+    if reel.close(start * 100, (start + length) * 100) is .Some(t) { tracks.push(move t) }
+    finished = true
     let cursors = trail.save(o.dir, scale)?
     let take = bloodcast.Take {
         name: o.name.clone(), w, h, scale, duration
@@ -235,7 +258,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         clicks: bloodcast.samples(trail.clicks, start, duration)
         cursors, looks: [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in trail.looks]
     }
-    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / TICKS_A_SECOND, stop_lasts: holes.lasts.to_f64() / TICKS_A_SECOND, encoder: movies[0].encoder.clone(), clicks_read: buttons.any() }
+    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / TICKS_A_SECOND, stop_lasts: holes.lasts.to_f64() / TICKS_A_SECOND, encoder: movies[0].encoder.clone(), clicks_read: buttons.any(), tracks }
 }
 
 @target(os: "linux")
@@ -274,14 +297,22 @@ fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Posix,
 
 /// Asks the user what to share, to record it into the existing folder `dir`. It comes back at once: `heard` says what
 /// they answered, and nothing is kept until `go`.
-pub fn Recorder.ask(source: bloodcast.Source, dir: str) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let gate = block(std.mem.size_of<bloodcast.Gate>())
     std.ffi.MutPtr.from_raw<bloodcast.Gate>(gate).write(bloodcast.Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
     let asked_ns = now_ns()
     // Held from the start, so that the screen as it is when the countdown ends is the first frame.
     bloodcast.hold_at(gate, true, asked_ns)
+    let meter = new_meter()
+    // A camera that will not open only leaves its own track out.
+    let camera_id: str = if inputs.camera is .Some(id) { id.clone() } else { "" }
+    let camera = if inputs.camera is .None { 0 } else { try { glass_take(camera_id)? } catch { bloodcast.Fault { why } => {
+        say_error("bloodcast: $why\n")
+        0
+    } } }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket()
+        system: inputs.sound, mic: inputs.mic.clone(), meter, camera
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(block(std.mem.size_of<Cell>()))
     let ready = block(SEMAPHORE)
@@ -293,18 +324,31 @@ pub fn Recorder.ask(source: bloodcast.Source, dir: str) -> Recorder needs { Serv
     let refused = Posix.start_thread(id, 0, Callbacks.record(), cell.raw()) != 0
     let thread = peek64(id)
     Posix.free(id)
-    if refused { fail bloodcast.Fault { why: "could not start recording" } }
-    Recorder { cell, thread, gate, started_ns: asked_ns }
+    if refused {
+        glass_drop(camera, camera_id)
+        fail bloodcast.Fault { why: "could not start recording" }
+    }
+    Recorder { cell, thread, gate, meter, camera, camera_id, started_ns: asked_ns }
 }
 
 /// What the user answered: nothing yet, that it can go, or why it cannot. After a refusal the recorder is gone.
 pub fn Recorder.heard(r: Recorder) -> bloodcast.Permission needs { Services, std.Unsafe } {
     if Posix.try_wait(r.cell.read().ready) != 0 { return .Waiting }
     if r.cell.read().running != 0 { return .Agreed }
-    Posix.free(r.gate)
+    defer r.let_go()
     let outcome = end_thread(r.cell, r.thread) catch { bloodcast.Fault { why } => return .Refused { why: why.clone() } }
     .Refused { why: if outcome.failed == NOTHING_CHOSEN { "" } else { outcome.failed.clone() } }
 }
+
+/// Lets go of what the recording thread used.
+fn Recorder.let_go(r: Recorder) needs { Services, std.Unsafe } {
+    glass_drop(r.camera, r.camera_id)
+    Posix.free(r.gate)
+    Posix.free(r.meter)
+}
+
+/// How loud the system and the microphone are now, `0..1` each.
+pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Posix, std.Unsafe } { meter_levels(r.meter) }
 
 /// Whether it has ended by itself, as when the user stops the sharing from the system's own sign. `stop` gives what was
 /// kept until then.
@@ -335,19 +379,21 @@ pub fn reads_clicks() -> bool needs { Services, std.Unsafe } {
 pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Posix, std.Unsafe } { bloodcast.hold_at(r.gate, on, now_ns()) }
 
 /// What a recording left, and what the user may want to know of how it went.
-pub struct Finished { pub take: bloodcast.Take, pub stop: bloodcast.Stop, pub encoder: str, pub clicks_read: bool }
+pub struct Finished { pub take: bloodcast.Take, pub stop: bloodcast.Stop, pub tracks: Vec<bloodcast.Track>, pub encoder: str, pub clicks_read: bool }
 
 /// Stops recording and finishes the files.
 pub fn Recorder.stop(r: Recorder) -> Finished needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let _ = Posix.post(r.cell.read().stop)
+    // Once the recording thread is done with them.
+    defer r.let_go()
     let outcome = end_thread(r.cell, r.thread)?
-    Posix.free(r.gate)
     if !outcome.failed.is_empty() { fail bloodcast.Fault { why: outcome.failed.clone() } }
     let encoder = outcome.encoder.clone()
+    let tracks = [t.clone() for t in outcome.tracks]
     let (at, lasts, clicks_read) = (outcome.stop_at, outcome.stop_lasts, outcome.clicks_read)
     let take = match move outcome.take {
         .Some(t) => t
         .None => fail bloodcast.Fault { why: "the recording ended without a result" }
     }
-    Finished { take, stop: bloodcast.Stop { at, lasts }, encoder, clicks_read }
+    Finished { take, stop: bloodcast.Stop { at, lasts }, tracks, encoder, clicks_read }
 }

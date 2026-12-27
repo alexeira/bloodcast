@@ -89,6 +89,10 @@ pub struct Painter {
     priv blob: Pane = Pane {}
     /// Pictures drawn once: backdrops and the frames of recordings.
     priv once: Pane = Pane {}
+    /// The camera's picture alone, and where its frames are put with the camera they are of.
+    priv face: Pane = Pane {}
+    priv lens: Vec<Plates> = []
+    priv lens_of: u64 = 0
     /// The app's icon, for the bar and the editor.
     priv mark: buf<u8> = std.buf.new<u8>()
     priv mark_w: u64 = 0
@@ -172,6 +176,33 @@ pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Play
     p.renderer.draw(player.frame(), .Rgb(p.stage.target), wide, high, u, cursor, overlay(player.eye(), camera), lettering, p.dir)?
     p.stage.send()
     p.stage.show(mut w, slot, p.moving)?
+}
+
+/// The newest picture of `eye`, `side` pixels square. Says whether there was one.
+pub fn Painter.eye(mut p: Painter, mut w: ui.Window, slot: u32, eye: Eye, side: u64, mirror: bool, round: f64) -> bool
+    needs { Services, std.Unsafe, ui.WindowHost } fails { bloodcast.Fault } {
+    if eye.gone() { return false }
+    p.gpu.enter()
+    let sample = eye.newest()
+    if sample != 0 {
+        defer Gst.drop_small(sample)
+        let (wide, high) = (sample_number(sample, c"width"), sample_number(sample, c"height"))
+        if p.lens.len() == 0 || p.lens[0].luma.w != wide || p.lens[0].luma.h != high {
+            for l in p.lens { l.release() }
+            p.lens.clear()
+            p.lens.push(plates(wide, high)?)
+        }
+        pour(sample, p.lens[0])?
+        p.lens_of = eye.glass()
+    }
+    // A picture taken from another camera is not this one's.
+    if p.lens_of != eye.glass() || p.lens.len() == 0 { return false }
+    let (kr, kb) = bloodcast.camera_weights("709", p.lens[0].luma.h)
+    p.face.fit(side, side)?
+    p.renderer.portrait(Eyeful { plates: p.lens[0], kr, kb, full: false }, p.face.target, mirror, round)?
+    p.face.send()
+    p.face.show(mut w, slot, true)?
+    true
 }
 
 /// Shows what was drawn for `slot` and was still on its way when it was last looked for.

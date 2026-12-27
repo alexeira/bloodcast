@@ -1,0 +1,118 @@
+/// Plays the sound tracks of a recording for the preview, on a thread of its own, in step with the clock that the
+/// picture follows. GStreamer keeps the step: each frame of the mix is given the moment it is to be heard at.
+namespace bloodcast.linux
+
+/// How much of the mix is on its way to the device, and how soon after a start or a seek the first of it can be heard,
+/// in frames.
+const ON_ITS_WAY: i64 = 14_400
+const HEAD_START: i64 = 2_400
+/// How late a picture is seen after its moment, in nanoseconds: it is read back from the graphics card, drawn by the toolkit
+/// and shown by the compositor. Measured at 95 ms with the sound on time, on an Iris Xe.
+const PICTURE_BEHIND: i64 = 80_000_000
+
+/// What the thread is told when it starts.
+@derive(std.Json)
+struct Cue {
+    dir: str
+    /// The cuts to play without, which may not be on disk yet.
+    cuts: Vec<bloodcast.Cut>
+    paces: Vec<bloodcast.Pace>
+}
+
+/// Shared with the sound thread.
+@derive(Copy) @repr(C)
+struct Deskside {
+    cue: u64
+    cue_len: u64
+    /// The reading of the clock when the video, without its cuts, started. A seek moves it.
+    since_ns: i64
+    stop: u64
+}
+
+fn play_until_stopped(c: Cue, desk: std.ffi.MutPtr<Deskside>) needs { Services, std.Unsafe } fails { bloodcast.Fault, std.json.Bad } {
+    let project = std.json.decode<bloodcast.Project>(text_of_file("${c.dir}/${bloodcast.PROJECT}") ?? return)?
+    let tracks = project.sounds()
+    if tracks.is_empty() { return }
+    let mixer = Mixer.open(c.dir, tracks, bloodcast.kept_pieces(0.0, project.take.duration, c.cuts, c.paces))?
+    defer mixer.close()
+    let pipeline = launched("appsrc name=in format=time max-bytes=0 caps=$SOUND_CAPS ! audioconvert ! audioresample ! pulsesink provide-clock=false client-name=Bloodcast", "")?
+    let source = Gst.named(pipeline, c"in")
+    let bus = Gst.bus(pipeline)
+    defer {
+        let _ = Gst.set_state(pipeline, STOPPED)
+        for o in [source, bus, pipeline] { Gst.drop_object(o) }
+    }
+    keep_our_time(pipeline)
+    // Its time is that of the video, which we say and it does not work out.
+    Gst.set_start(pipeline, std.u64.MAX)
+    let stop = desk.read().stop
+    let since: i64 = 0
+    let at: i64 = 0
+    loop {
+        let wanted = desk.read().since_ns + PICTURE_BEHIND
+        if wanted != since {
+            since = wanted
+            let ready: i32 = 2
+            let _ = Gst.set_state(pipeline, ready)
+            Gst.set_base(pipeline, since.cast_unsigned())
+            at = std.num.max<i64>(0, bloodcast.frame_due(since, now_ns()) + HEAD_START)
+            mixer.seek(at)?
+            let _ = Gst.set_state(pipeline, PLAYING)
+        }
+        while at < bloodcast.frame_due(since, now_ns()) + ON_ITS_WAY {
+            send_sound(source, mixer.next()?, BLOCK, at.cast_unsigned())?
+            at += BLOCK.to_i64()
+        }
+        if trouble_in(bus) is .Some(why) { fail bloodcast.Fault { why: "the sound cannot be heard: $why" } }
+        if Posix.try_wait(stop) == 0 { return }
+        nap(5)
+    }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_speaker")
+fn speaker_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let desk = std.ffi.MutPtr.from_raw<Deskside>(at)
+            let d = desk.read()
+            try { play_until_stopped(std.json.decode<Cue>(kept(d.cue, d.cue_len))?, desk)? } catch {
+                bloodcast.Fault { why } => say_error("bloodcast: $why\n")
+                std.json.Bad { .. } => say_error("bloodcast: the recording could not be read\n")
+            }
+        }
+    }
+    0
+}
+
+/// The sound of a recording being played.
+@derive(Copy)
+pub struct Speaker { priv desk: u64, priv thread: u64 }
+
+/// Plays the tracks of the recording in `dir`, as `cast.json` there has them now, without `cuts` and at `paces`.
+pub fn Speaker.start(dir: str, since_ns: i64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace>) -> Speaker needs { Services, std.Unsafe } {
+    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), cuts: cuts.clone(), paces: paces.clone() }))
+    let desk = block(std.mem.size_of<Deskside>())
+    let stop = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(stop, 0, 0)
+    std.ffi.MutPtr.from_raw<Deskside>(desk).write(Deskside { cue, cue_len, since_ns, stop })
+    let id = block(8)
+    let thread = if Posix.start_thread(id, 0, Callbacks.speaker(), desk) == 0 { peek64(id) } else { 0 }
+    Posix.free(id)
+    Speaker { desk, thread }
+}
+
+/// The recording now started at `since_ns`: the sound moves to it.
+pub fn Speaker.follow(s: Speaker, since_ns: i64) needs { std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Deskside>(s.desk)
+    let d = cell.read()
+    d.since_ns = since_ns
+    cell.write(d)
+}
+
+pub fn Speaker.stop(s: Speaker) needs { Posix, std.Unsafe } {
+    let d = std.ffi.MutPtr.from_raw<Deskside>(s.desk).read()
+    let _ = Posix.post(d.stop)
+    if s.thread != 0 { let _ = Posix.join_thread(s.thread, 0) }
+    for at in [d.cue, d.stop, s.desk] { Posix.free(at) }
+}

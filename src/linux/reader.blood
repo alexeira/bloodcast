@@ -54,15 +54,15 @@ pub fn Reader.open_file(path: str, from: f64) -> Reader needs { Services, std.Un
     }
     r.ahead = r.pull()?
     let .Some(first) = r.ahead else { fail bloodcast.Fault { why: "$path has no picture" } }
-    let (w, h) = (r.number_of(first, c"width"), r.number_of(first, c"height"))
+    let (w, h) = (sample_number(first.sample, c"width"), sample_number(first.sample, c"height"))
     r.own = plates(w, h)?
     r
 }
 
-fn Reader.number_of(r: Reader, shot: Shot, name: std.ffi.CStr) -> u64 needs { Gst } {
-    let _ = r
+/// The number that the format of `sample` has for `name`.
+pub fn sample_number(sample: u64, name: std.ffi.CStr) -> u64 needs { Gst } {
     let out: i32 = 0
-    let _ = Gst.number_in(Gst.structure(Gst.caps_of(shot.sample), 0), name, mut out)
+    let _ = Gst.number_in(Gst.structure(Gst.caps_of(sample), 0), name, mut out)
     std.num.max<i32>(out, 0).to_u64()
 }
 
@@ -107,15 +107,15 @@ fn Reader.pull(r: Reader) -> Option<Shot> needs { Services, std.Unsafe } fails {
 }
 
 /// Puts the picture of a decoded sample on the card.
-fn Reader.keep(r: Reader, sample: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+fn pour(sample: u64, into: Plates) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let buffer = Gst.buffer_of(sample)
     let info = block(104)
     defer Posix.free(info)
     let to_read: i32 = 1
     if Gst.map(buffer, info, to_read) == 0 { fail bloodcast.Fault { why: "could not read a frame" } }
     let at = peek64(info + 16)
-    let row = (r.own.luma.w + 3) / 4 * 4
-    let (luma, luma_row, chroma, chroma_row) = (0u64, row, row * ((r.own.luma.h + 1) / 2 * 2), row)
+    let row = (into.luma.w + 3) / 4 * 4
+    let (luma, luma_row, chroma, chroma_row) = (0u64, row, row * ((into.luma.h + 1) / 2 * 2), row)
     // A decoder that pads its rows says so beside the picture.
     let layout = Gst.picture_layout(buffer)
     if layout != 0 {
@@ -124,7 +124,7 @@ fn Reader.keep(r: Reader, sample: u64) needs { Services, std.Unsafe } fails { bl
         luma_row = peek32(layout + 80).to_u64()
         chroma_row = peek32(layout + 84).to_u64()
     }
-    r.own.fill(at + luma, luma_row, at + chroma, chroma_row)
+    into.fill(at + luma, luma_row, at + chroma, chroma_row)
     Gst.unmap(buffer, info)
 }
 
@@ -168,7 +168,7 @@ pub fn Reader.reach(mut r: Reader, t: f64, until: i64) -> (bool, bool) needs { S
         if now_ticks() > until { return (false, false) }
     }
     let .Some(newest) = r.held else { return (true, false) }
-    r.keep(newest.sample)?
+    pour(newest.sample, r.own)?
     Gst.drop_small(newest.sample)
     r.held = .None
     r.shown = true

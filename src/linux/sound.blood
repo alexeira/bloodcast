@@ -1,0 +1,184 @@
+/// Sound: the system and a microphone recorded to files of their own, and the level of a microphone.
+///
+/// GStreamer listens and encodes on threads of its own, so the recorder only passes packets on. As on the other systems,
+/// every packet is placed by its own time on the clock of the screen with held time taken out, so a gap never shifts
+/// what follows.
+namespace bloodcast.linux
+
+/// A level older than this is from an input that has gone quiet or away, in nanoseconds.
+const LEVEL_LASTS: i64 = 300_000_000
+
+/// How loud the system and the microphone were, and when.
+@derive(Copy) @repr(C)
+struct Meter { level: [f64; 2], heard_ns: [i64; 2] }
+
+pub fn new_meter() -> u64 needs { Posix } { block(std.mem.size_of<Meter>()) }
+
+pub fn meter_levels(meter: u64) -> (f64, f64) needs { Posix, std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<Meter>(meter).read()
+    let now = now_ns()
+    let read = [0.0f64; 2]
+    for i in 0..2u64 {
+        if now - m.heard_ns[i] < LEVEL_LASTS { read[i] = m.level[i] }
+    }
+    (read[0], read[1])
+}
+
+fn heard(meter: u64, which: u64, level: f64) needs { Posix, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Meter>(meter)
+    let m = cell.read()
+    m.level[which] = level
+    m.heard_ns[which] = now_ns()
+    cell.write(m)
+}
+
+/// How loud `samples` floats at `data` look on a meter.
+fn level_of(data: u64, samples: u64) -> f64 needs { std.Unsafe } {
+    if samples == 0 { return 0.0 }
+    let from = std.ffi.MutPtr.from_raw<f32>(data)
+    let power = 0.0
+    for i in 0..samples {
+        let v = from.read_at(i).to_f64()
+        power += v * v
+    }
+    bloodcast.loudness(10.0 * std.f64.log10(power / samples.to_f64() + 0.000000000001))
+}
+
+/// An input being listened to.
+@derive(Copy)
+struct Intake { pipeline: u64, sink: u64, bus: u64 }
+
+/// Listens to `device` of the sound server, which moves to another by itself when a device it chose changes or goes.
+fn Intake.open(device: str) -> Intake needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let pipeline = launched("pulsesrc name=from provide-clock=false client-name=Bloodcast ! audioconvert ! audioresample ! $SOUND_CAPS ! appsink name=out sync=false max-buffers=200 drop=true", "") catch {
+        bloodcast.Fault { why } => fail bloodcast.Fault { why: "sound cannot be recorded: $why" }
+    }
+    if !device.is_empty() {
+        provide { std.mem.Arena } {
+            let from = Gst.named(pipeline, c"from")
+            Gst.set(from, c"device", std.ffi.CStr.from_str(device) catch { std.Malformed { .. } => c"" })
+            Gst.drop_object(from)
+        }
+    }
+    keep_our_time(pipeline)
+    let i = Intake { pipeline, sink: Gst.named(pipeline, c"out"), bus: Gst.bus(pipeline) }
+    let refused: i32 = 0
+    if Gst.set_state(pipeline, PLAYING) == refused {
+        let why = trouble_in(i.bus) ?? "the sound server did not answer"
+        i.close()
+        fail bloodcast.Fault { why: "sound cannot be recorded: $why" }
+    }
+    i
+}
+
+/// Calls `take` with each packet that is waiting: where its floats are, how many frames, and when the first was heard.
+fn Intake.drain(i: Intake, take: |u64, u64, i64| -> ()) needs { Services, std.Unsafe } {
+    let info = block(104)
+    defer Posix.free(info)
+    loop {
+        let sample = Gst.pull(i.sink, 0)
+        if sample == 0 { return }
+        let buffer = Gst.buffer_of(sample)
+        let to_read: i32 = 1
+        if Gst.map(buffer, info, to_read) != 0 {
+            take(peek64(info + 16), peek64(info + 24) / FRAME_BYTES, taken_at(i.pipeline, sample))
+            Gst.unmap(buffer, info)
+        }
+        Gst.drop_small(sample)
+    }
+}
+
+fn Intake.close(i: Intake) needs { Gst } {
+    let _ = Gst.set_state(i.pipeline, STOPPED)
+    for o in [i.sink, i.bus, i.pipeline] { Gst.drop_object(o) }
+}
+
+/// One input being written. It belongs to the recording thread.
+struct Deck {
+    priv intake: Intake
+    priv mic: bool
+    priv path: str
+    priv file: Vec<Aac> = []
+    priv strip: bloodcast.Strip = bloodcast.Strip {}
+    /// The host time up to which the input has been accounted for.
+    priv covered_ns: i64
+    priv broken: bool = false
+}
+
+/// What the system plays when `mic` is `.None`, or that microphone, where empty is the system's own. An input that will
+/// not start is left out.
+fn deck(dir: str, mic: Option<str>) -> Option<Deck> needs { Services, std.Unsafe } {
+    try {
+        let own = !(mic is .None)
+        let intake = Intake.open(mic ?? "@DEFAULT_MONITOR@")?
+        .Some(Deck { intake, mic: own, path: "$dir/${if own { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }}", covered_ns: now_ns() })
+    } catch { bloodcast.Fault { why } => {
+        say_error("bloodcast: $why\n")
+        .None
+    } }
+}
+
+/// Writes what `frames` heard from `from_ns` add to the track. `data` of 0 is silence.
+fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_ns: i64) needs { Services, std.Unsafe } {
+    d.covered_ns = from_ns + (frames.to_f64() * bloodcast.NS_A_FRAME).to_i64()
+    if d.broken { return }
+    let piece = d.strip.place(holds, from_ns, frames)
+    if piece.silent + piece.count == 0 { return }
+    try {
+        if d.file.len() == 0 { d.file.push(Aac.open(d.path)?) }
+        d.file[0].write(0, piece.silent)?
+        d.file[0].write(if data == 0 { 0 } else { data + piece.first * FRAME_BYTES }, piece.count)?
+    } catch { bloodcast.Fault { why } => {
+        d.broken = true
+        say_error("bloodcast: $why\n")
+    } }
+}
+
+/// Takes every packet that is waiting, and makes up with silence for a device that sends nothing while nothing plays.
+/// `end` is when the recording ended, or 0 while it goes on.
+fn Deck.turn(mut d: Deck, holds: bloodcast.Holds, meter: u64, end: i64) needs { Services, std.Unsafe } {
+    let intake = d.intake
+    intake.drain { data, frames, from =>
+        heard(meter, if d.mic { 1 } else { 0 }, level_of(data, frames * 2))
+        let left = if end == 0 { frames } else { std.num.min<u64>(frames, bloodcast.frames_between(from, end)) }
+        if left > 0 { d.take(holds, data, left, from) }
+    }
+    if d.mic { return }
+    let owed = if end == 0 { bloodcast.quiet_frames(d.covered_ns, now_ns()) } else { 0 }
+    if owed > 0 { d.take(holds, 0, owed, d.covered_ns) }
+}
+
+/// Finishes the file and says what track it is. One that could not be written is deleted.
+fn Deck.close(mut d: Deck, zero: i64) -> Option<bloodcast.Track> needs { Services, std.sys.Fs, std.Unsafe } {
+    d.intake.close()
+    if d.file.len() == 0 { return .None }
+    let written = d.file[0].finish(d.path)
+    if d.broken || !written || d.strip.written == 0 {
+        let _ = try std.sys.Fs.remove(d.path)
+        return .None
+    }
+    .Some(bloodcast.Track {
+        kind: if d.mic { .Microphone } else { .SystemAudio }, file: if d.mic { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }
+        offset: (d.strip.start_ns - zero).to_f64() / 1_000_000_000.0
+    })
+}
+
+/// Listens to a microphone to show its level before recording. Nothing is kept.
+@derive(Copy)
+pub struct Ear { priv intake: Intake, priv meter: u64 }
+
+/// Listens to the microphone `mic`, or to the system's own when it is empty.
+pub fn Ear.open(mic: str) -> Ear needs { Services, std.Unsafe } fails { bloodcast.Fault } { Ear { intake: Intake.open(mic)?, meter: new_meter() } }
+
+/// `0..1`.
+pub fn Ear.level(e: Ear) -> f64 needs { Services, std.Unsafe } {
+    let meter = e.meter
+    e.intake.drain { data, frames, _ => heard(meter, 1, level_of(data, frames * 2)) }
+    meter_levels(meter).1
+}
+
+/// Stops listening, which lets go of the microphone.
+pub fn Ear.close(e: Ear) needs { Services, std.Unsafe } {
+    e.intake.close()
+    Posix.free(e.meter)
+}

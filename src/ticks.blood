@@ -112,3 +112,51 @@ pub fn hold_at(gate: u64, on: bool, now: i64) needs { std.Unsafe } {
     cell.write(g)
 }
 
+
+/// Nanoseconds that a frame of sound lasts.
+pub const NS_A_FRAME: f64 = 1_000_000_000.0 / 48_000.0
+/// A playing device may send nothing while nothing plays. Past the first of these without a packet, silence
+/// is written up to the second before now, which leaves room for one that is late.
+const QUIET_AFTER: i64 = 200_000_000
+const QUIET_BEHIND: i64 = 100_000_000
+/// Jitter that is let be before a track is padded or trimmed: 10 ms.
+const SLACK_FRAMES: u64 = 480
+
+/// Where the packets of one input fall on its track.
+@derive(Copy)
+pub struct Strip {
+    /// When the track's first frame was heard, on the recording's clock.
+    pub start_ns: i64 = 0
+    pub written: u64 = 0
+}
+
+/// What a packet adds to a track: `silent` frames, then `count` of its own from `first` on.
+@derive(Copy, Eq, Show)
+pub struct Splicing { pub silent: u64 = 0, pub first: u64 = 0, pub count: u64 = 0 }
+
+/// Places `frames` heard from `from_ns` on the host clock: what was held is cut out, and the rest goes
+/// where its own time says, after silence when something is missing before it.
+pub fn Strip.place(mut s: Strip, holds: Holds, from_ns: i64, frames: u64) -> Splicing {
+    let (lo, hi) = holds.clip(from_ns, from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()) ?? return Splicing {}
+    let first = std.num.min<u64>(std.f64.round((lo - from_ns).to_f64() / NS_A_FRAME).to_u64(), frames)
+    let count = std.num.min<u64>(std.f64.round((hi - lo).to_f64() / NS_A_FRAME).to_u64(), frames - first)
+    let at = holds.place(lo).0
+    if s.written == 0 { s.start_ns = at }
+    let due = std.f64.round((at - s.start_ns).to_f64() / NS_A_FRAME).to_i64()
+    let (silent, skip) = splice(s.written, due, count, SLACK_FRAMES)
+    s.written += silent + count - skip
+    Splicing { silent, first: first + skip, count: count - skip }
+}
+
+/// The frames of silence owed to a playing device that has sent nothing since `covered_ns`.
+pub fn quiet_frames(covered_ns: i64, now: i64) -> u64 {
+    if now - covered_ns <= QUIET_AFTER { return 0 }
+    frames_between(covered_ns, now - QUIET_BEHIND)
+}
+
+pub fn frames_between(from_ns: i64, to_ns: i64) -> u64 { std.f64.round(std.i64.to_f64(std.num.max<i64>(0, to_ns - from_ns)) / NS_A_FRAME).to_u64() }
+
+/// The frame of the mix that should leave at `when`, for a recording that started at `since`.
+pub fn frame_due(since: i64, when: i64) -> i64 {
+    std.f64.round((when - since).to_f64() * 48_000.0 / 1_000_000_000.0).to_i64()
+}
