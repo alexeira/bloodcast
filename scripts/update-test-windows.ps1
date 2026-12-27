@@ -1,6 +1,6 @@
 # Builds a test copy of Bloodcast that trusts a throwaway key and a loopback feed, then drives the real
 # updater through isolated copies. Nothing here touches the release key or the network.
-# Needs: blood, openssl, python, tar.exe (Windows 10+), and scripts/windows-app.ps1's build prerequisites.
+# Needs: blood, python, tar.exe (Windows 10+), and scripts/windows-app.ps1's build prerequisites.
 param([string]$Lab = "$env:TEMP\bloodcast-update-lab", [int]$Port = 18999)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -34,12 +34,38 @@ $env:APPDATA = "$Lab\appdata"
 Set-Mode good
 
 Say-Stage "generating a throwaway P-256 key"
-& openssl ecparam -name prime256v1 -genkey -noout -out "$Lab\key.pem"
-if ($LASTEXITCODE -ne 0) { throw "openssl could not make the test key" }
-& openssl ec -in "$Lab\key.pem" -pubout -outform DER -out "$Lab\key.der" 2>$null
-$der = [IO.File]::ReadAllBytes("$Lab\key.der")
-$point = $der[($der.Length - 65)..($der.Length - 1)]
-$pub = ($point | ForEach-Object { $_.ToString("x2") }) -join ""
+$ecdsa = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+$public = $ecdsa.ExportParameters($false)
+function Hex-Of([byte[]]$bytes) { ($bytes | ForEach-Object { $_.ToString("x2") }) -join "" }
+$pub = "04" + (Hex-Of $public.Q.X) + (Hex-Of $public.Q.Y)
+
+function Add-DerInt($body, [byte[]]$raw) {
+    $at = 0
+    while ($at -lt 31 -and $raw[$at] -eq 0) { $at++ }
+    $len = 32 - $at
+    $pad = if (($raw[$at] -band 0x80) -ne 0) { 1 } else { 0 }
+    $body.Add([byte]2)
+    $body.Add([byte]($len + $pad))
+    if ($pad) { $body.Add([byte]0) }
+    for ($k = $at; $k -lt 32; $k++) { $body.Add($raw[$k]) }
+}
+function Sign-Der([byte[]]$data) {
+    $raw = $ecdsa.SignData($data, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    if ($raw.Length -ne 64) { return ,$raw }
+    $body = New-Object 'System.Collections.Generic.List[byte]'
+    Add-DerInt $body $raw[0..31]
+    Add-DerInt $body $raw[32..63]
+    $out = New-Object byte[] ($body.Count + 2)
+    $out[0] = 0x30
+    $out[1] = [byte]$body.Count
+    $body.CopyTo($out, 2)
+    return ,$out
+}
+function Write-Signed([string]$path, [string]$json) {
+    [IO.File]::WriteAllText($path, $json)
+    $sig = Sign-Der ([IO.File]::ReadAllBytes($path))
+    [IO.File]::WriteAllBytes("$path.sig", $sig)
+}
 
 Say-Stage "copying the source and putting the test key in src/update.blood"
 robocopy $repo "$Lab\src" /E /XD .git .omp dist Bloodcast.app /XF Bloodcast.exe | Out-Null
@@ -66,11 +92,9 @@ if ($LASTEXITCODE -ne 0) { throw "tar could not make the test release zip" }
 $sha = (Get-FileHash "$Lab\feed\Bloodcast.zip" -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item "$Lab\feed\Bloodcast.zip").Length
 $json = "{`"system`":`"windows`",`"version`":`"$newVersion`",`"build`":$newBuild,`"sha256`":`"$sha`",`"size`":$size,`"windows`":22000}"
-[IO.File]::WriteAllText("$Lab\feed\update-windows.json", $json)
-& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\update-windows.json.sig" "$Lab\feed\update-windows.json"
+Write-Signed "$Lab\feed\update-windows.json" $json
 $badSha = "0" * 64
-[IO.File]::WriteAllText("$Lab\feed\badhash\update-windows.json", ($json -replace $sha, $badSha))
-& openssl dgst -sha256 -sign "$Lab\key.pem" -out "$Lab\feed\badhash\update-windows.json.sig" "$Lab\feed\badhash\update-windows.json"
+Write-Signed "$Lab\feed\badhash\update-windows.json" ($json -replace $sha, $badSha)
 [IO.File]::WriteAllText("$Lab\feed\bad\update-windows.json", ($json -replace [string]$newBuild, [string]($newBuild + 1)))
 Copy-Item "$Lab\feed\update-windows.json.sig" "$Lab\feed\bad\update-windows.json.sig"
 
