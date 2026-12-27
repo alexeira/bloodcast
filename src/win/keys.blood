@@ -1,0 +1,345 @@
+/// Keeps the shortcuts pressed while recording, through a low-level keyboard hook on a thread with its own
+/// message loop. Every event is passed on at once; only what `shortcut_of` accepts is written down.
+namespace bloodcast.win
+
+const MOST_KEYS: u64 = 4096
+const KEY_CHARS: u64 = 64
+const KEY_MARK_BYTES: u64 = 16
+const WH_KEYBOARD_LL: i32 = 13
+const WM_QUIT: u32 = 0x0012
+const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD
+/// `ToUnicodeEx` flag that leaves the system's dead-key state alone.
+const NO_KEYBOARD_STATE_CHANGE: u32 = 4
+
+@derive(Copy) @repr(C)
+struct KeyMark { ticks: i64 = 0, len: u64 = 0, keys: [u8; 64] = [0; 64] }
+
+@derive(Copy) @repr(C)
+struct KeyShare {
+    count: u64 = 0
+    gate: u64 = 0
+    marks: u64 = 0
+    hook: u64 = 0
+    ready: u64 = 0
+    hwnd: u64 = 0
+    held_vk: u64 = 0
+    stopped: u64 = 0
+    thread: u32 = 0
+}
+
+/// A keyboard capture, or none when the hook could not start.
+@derive(Copy)
+pub struct Keys { priv share: u64 = 0, priv thread: u64 = 0, priv ready: u64 = 0 }
+
+pub fn Keys.none() -> Keys { Keys {} }
+
+fn units_to_str(at: u64, n: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let u = peek16(at + i * 2).to_u32()
+        i += 1
+        let c = u
+        if u >= 0xD800 && u <= 0xDBFF && i < n {
+            let lo = peek16(at + i * 2).to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 1
+                c = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+            }
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+fn is_letter(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d = std.text.decode_char(s, 0)
+    if d.len != s.len() { return false }
+    let c: u32 = d.c
+    (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)
+        || (c >= 0x370 && c <= 0x3FF) || (c >= 0x400 && c <= 0x4FF)
+}
+
+/// A 256-byte keyboard state with the wanted modifiers down.
+fn state_block(ctrl: bool, alt: bool, shift: bool) -> u64 needs { Kernel, std.Unsafe } {
+    let at = block(256)
+    if shift {
+        poke8(at + 0x10, 0x80)
+        poke8(at + 0xA0, 0x80)
+        poke8(at + 0xA1, 0x80)
+    }
+    if ctrl {
+        poke8(at + 0x11, 0x80)
+        poke8(at + 0xA2, 0x80)
+        poke8(at + 0xA3, 0x80)
+    }
+    if alt {
+        poke8(at + 0x12, 0x80)
+        poke8(at + 0xA4, 0x80)
+        poke8(at + 0xA5, 0x80)
+    }
+    at
+}
+
+/// What `vk`, with `scan` in `layout`, writes with the wanted modifiers; and whether it is a dead key.
+fn translated(vk: u32, scan: u32, layout: u64, ctrl: bool, alt: bool, shift: bool) -> (str, bool) needs { Services, std.Unsafe } {
+    let state = state_block(ctrl, alt, shift)
+    defer Kernel.free(state)
+    let out = block(32)
+    defer Kernel.free(out)
+    let got = User.to_unicode_ex(vk, scan, state, out, 8, NO_KEYBOARD_STATE_CHANGE, layout)
+    if got == 0 { return ("", false) }
+    if got < 0 { return ("", true) }
+    (units_to_str(out, std.num.min<u64>(got.to_u64(), 8)), false)
+}
+
+fn key_kind(vk: u32) -> bloodcast.KeyKind {
+    match vk {
+        0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0x5D | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 => .Modifier
+        0x25 => .Left
+        0x27 => .Right
+        0x26 => .Up
+        0x28 => .Down
+        0x09 => .Tab
+        0x0D => .Enter
+        0x08 | 0x2E => .Delete
+        0x1B => .Escape
+        0x24 => .Home
+        0x23 => .End
+        0x21 => .PageUp
+        0x22 => .PageDown
+        _ => if vk >= 0x70 && vk <= 0x87 { .Function } else { .Typing }
+    }
+}
+
+fn special_name(vk: u32) -> str {
+    match vk {
+        0x20 => "Space", 0x25 => "Left", 0x27 => "Right", 0x26 => "Up", 0x28 => "Down", 0x09 => "Tab", 0x0D => "Enter"
+        0x08 => "Delete", 0x2E => "Delete", 0x1B => "Escape", 0x24 => "Home", 0x23 => "End", 0x21 => "PageUp", 0x22 => "PageDown"
+        _ => if vk >= 0x70 && vk <= 0x87 { "F${vk - 0x6F}" } else { "" }
+    }
+}
+
+fn layout_name(vk: u32, scan: u32, layout: u64) -> str needs { Services, std.Unsafe } {
+    if layout == 0 { return "" }
+    let (base, _) = translated(vk, scan, layout, false, false, false)
+    if base.is_empty() { return "Key$vk" }
+    if is_letter(base) {
+        let (up, _) = translated(vk, scan, layout, false, false, true)
+        if !up.is_empty() { return up }
+    }
+    base
+}
+
+/// The hook thread: installs the hook, tells the starter it is ready, then pumps its own messages until
+/// asked to stop.
+@target(os: "windows")
+@c_fn("bloodcast_win_keys")
+fn key_thread(at: u64) -> u32 {
+    provide { std.Unsafe } { provide { Services } {
+        let cell = std.ffi.MutPtr.from_raw<KeyShare>(at)
+        let class = wide("STATIC")
+        let title = wide("BloodcastKeys")
+        let hwnd = User.create_window(0, class, title, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0)
+        Kernel.free(class)
+        Kernel.free(title)
+        let cur = cell.read()
+        cur.hwnd = hwnd
+        cur.thread = Kernel.thread_id()
+        cell.write(cur)
+        if hwnd != 0 { let _ = User.set_property(hwnd, c"bc_keys", at) }
+        let hook = User.set_windows_hook(WH_KEYBOARD_LL, Callbacks.key_hook(), Kernel.module_handle(0), 0)
+        let now = cell.read()
+        now.hook = hook
+        cell.write(now)
+        let _ = Kernel.set_event(cur.ready)
+        if hook != 0 {
+            let msg = block(64)
+            while Kernel.get_message(msg, 0, 0, 0) > 0 {}
+            Kernel.free(msg)
+            let _ = User.unhook_windows_hook(hook)
+        }
+        if hwnd != 0 { let _ = User.destroy_window(hwnd) }
+    } }
+    0
+}
+
+/// Starts listening while a recording is made. A hook that fails leaves the recording going on.
+pub fn Keys.start(gate: u64) -> Keys needs { Services, std.Unsafe } {
+    let share = block(std.mem.size_of<KeyShare>())
+    let marks = Kernel.calloc(MOST_KEYS, std.mem.size_of<KeyMark>())
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(share)
+    let manual: i32 = 1
+    let ready = Kernel.create_event(0, manual, 0, 0)
+    cell.write(KeyShare { gate, marks, ready })
+    let id: u32 = 0
+    let thread = Kernel.create_thread(0, 0, Callbacks.keys(), share, 0, mut id)
+    if thread == 0 {
+        let _ = Kernel.close(ready)
+        Kernel.free(marks)
+        Kernel.free(share)
+        return Keys {}
+    }
+    let forever: u32 = 0xFFFF_FFFF
+    let _ = Kernel.wait(ready, forever)
+    let now = cell.read()
+    if now.hook == 0 {
+        let _ = Kernel.wait(thread, forever)
+        let _ = Kernel.close(thread)
+        let _ = Kernel.close(ready)
+        Kernel.free(marks)
+        Kernel.free(share)
+        return Keys {}
+    }
+    Keys { share, thread, ready }
+}
+
+/// Stops the hook thread and unhooks, keeping what was written down for `take`.
+fn Keys.quiet(k: Keys) needs { Kernel, std.Unsafe } {
+    if k.share == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(k.share)
+    let s = cell.read()
+    if k.thread != 0 && s.stopped == 0 {
+        if s.thread != 0 { let _ = Kernel.post_thread_message(s.thread, WM_QUIT, 0, 0) }
+        let _ = Kernel.wait(k.thread, 0xFFFF_FFFF)
+        s.stopped = 1
+        cell.write(s)
+    }
+}
+
+/// The shortcuts accepted, timed from `zero`. Stops listening first so nothing is read while written.
+pub fn Keys.take(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { Kernel, std.Unsafe } {
+    let out: Vec<bloodcast.Shortcut> = []
+    if k.share == 0 { return out }
+    Keys.quiet(k)
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(k.share)
+    let share = cell.read()
+    for i in 0..share.count {
+        let mark = share.marks + i * std.mem.size_of<KeyMark>()
+        let ticks = std.ffi.MutPtr.from_raw<i64>(mark).read()
+        let len = std.ffi.MutPtr.from_raw<u64>(mark + 8).read()
+        let t = (ticks - zero).to_f64() / 10_000_000.0
+        if t < 0.0 { continue }
+        let b = std.bytes.Bytes.with_capacity(KEY_CHARS)
+        for j in 0..std.num.min<u64>(len, KEY_CHARS) { b.push_byte(std.ffi.MutPtr.from_raw<u8>(mark + KEY_MARK_BYTES + j).read()) }
+        let keys = b.to_str() catch { std.Malformed { .. } => "" }
+        if !keys.is_empty() { out.push(bloodcast.Shortcut { t, keys }) }
+    }
+    out
+}
+
+/// Lets go of the hook, its thread and its memory. Safe after `take`.
+pub fn Keys.stop(k: Keys) needs { Kernel, std.Unsafe } {
+    if k.share == 0 { return }
+    Keys.quiet(k)
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(k.share)
+    let s = cell.read()
+    if k.thread != 0 { let _ = Kernel.close(k.thread) }
+    if k.ready != 0 { let _ = Kernel.close(k.ready) }
+    if s.marks != 0 { Kernel.free(s.marks) }
+    Kernel.free(k.share)
+}
+
+/// The state of the hook running on this thread, or zero. A window of another process or another thread is
+/// never trusted, even if it carries the same class and title.
+fn key_share() -> u64 needs { Services, std.Unsafe } {
+    let hwnd = User.find_window_ex(HWND_MESSAGE, 0, c"STATIC", c"BloodcastKeys")
+    if hwnd == 0 { return 0 }
+    let pid: u32 = 0
+    let owner = User.window_process(hwnd, mut pid)
+    if owner != Kernel.thread_id() || pid != Kernel.current_process_id() { return 0 }
+    let at = User.property(hwnd, c"bc_keys")
+    if at == 0 { return 0 }
+    let share = std.ffi.MutPtr.from_raw<KeyShare>(at).read()
+    if share.hwnd != hwnd || share.thread != Kernel.thread_id() { return 0 }
+    at
+}
+
+/// Numeric keypad keys, including the arrows and Home/End they send with NumLock off (not extended).
+fn is_keypad(vk: u32, extended: bool) -> bool {
+    if extended { return false }
+    (vk >= 0x60 && vk <= 0x6F) || vk == 0x0C || (vk >= 0x21 && vk <= 0x2E)
+}
+
+/// The hook's callback: the cheap gate first, then the state of this thread and the layout. An accepted
+/// shortcut is written down; the key is always passed on at once.
+@target(os: "windows")
+@c_fn("bloodcast_win_key")
+fn key_hook(code: i32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe } { provide { Services } {
+        if code >= 0 {
+            let msg = wparam.to_u32()
+            let down = msg == 0x0100 || msg == 0x0104
+            let up = msg == 0x0101 || msg == 0x0105
+            if up || down {
+                let lp = lparam.to_u64()
+                let vk = peek32(lp)
+                if up {
+                    if !(key_kind(vk) is .Modifier) {
+                        let at = key_share()
+                        if at != 0 {
+                            let cell = std.ffi.MutPtr.from_raw<KeyShare>(at)
+                            let share = cell.read()
+                            if share.held_vk == vk.to_u64() {
+                                share.held_vk = 0
+                                cell.write(share)
+                            }
+                        }
+                    }
+                } else {
+                    let scan = peek32(lp + 4)
+                    let flags = peek32(lp + 8)
+                    let shift = User.key_state(0x10) < 0 || User.key_state(0xA0) < 0 || User.key_state(0xA1) < 0
+                    let ctrl = User.key_state(0x11) < 0 || User.key_state(0xA2) < 0 || User.key_state(0xA3) < 0
+                    let alt = User.key_state(0x12) < 0 || User.key_state(0xA4) < 0 || User.key_state(0xA5) < 0
+                    let win = User.key_state(0x5B) < 0 || User.key_state(0x5C) < 0
+                    let altgr = User.key_state(0xA5) < 0 && ctrl
+                    let kind = key_kind(vk)
+                    let keypad = is_keypad(vk, flags & 0x01 != 0)
+                    let stop_key = vk == 0x32
+                    let gate = bloodcast.KeyEvent { mac: false, kind, name: "", ctrl, alt, shift, win, altgr, keypad, stop_key }
+                    if bloodcast.may_be_shortcut(gate) {
+                        let at = key_share()
+                        if at != 0 {
+                            let cell = std.ffi.MutPtr.from_raw<KeyShare>(at)
+                            let share = cell.read()
+                            if share.held_vk != vk.to_u64() {
+                                let fg = User.foreground()
+                                let pid: u32 = 0
+                                let fg_thread = if fg != 0 { User.window_process(fg, mut pid) } else { 0 }
+                                let own = fg != 0 && pid == Kernel.current_process_id()
+                                let layout = User.get_keyboard_layout(fg_thread)
+                                let (ticks, paused) = recorded_ticks(holds_at(share.gate), now_ticks())
+                                let name = special_name(vk)
+                                if name.is_empty() && kind is .Typing { name = layout_name(vk, scan, layout) }
+                                let typed = if kind is .Typing {
+                                    let (made, dead) = translated(vk, scan, layout, ctrl, alt, shift)
+                                    !made.is_empty() || dead
+                                } else { false }
+                                let press = bloodcast.KeyEvent {
+                                    mac: false, kind, name, ctrl, alt, shift, win, altgr, typed
+                                    keypad, stop_key, repeat: false, secure: false, own, paused
+                                }
+                                if bloodcast.shortcut_of(press) is .Some(keys) && share.count < MOST_KEYS {
+                                    let mark = share.marks + share.count * std.mem.size_of<KeyMark>()
+                                    std.ffi.MutPtr.from_raw<i64>(mark).write(ticks)
+                                    let n = std.num.min<u64>(keys.len(), KEY_CHARS)
+                                    std.ffi.MutPtr.from_raw<u64>(mark + 8).write(n)
+                                    for i in 0..n { std.ffi.MutPtr.from_raw<u8>(mark + KEY_MARK_BYTES + i).write(keys.byte(i)) }
+                                    share.count += 1
+                                    share.held_vk = vk.to_u64()
+                                    cell.write(share)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        User.call_next_hook(0, code, wparam, lparam)
+    }}
+}
+
+/// Whether the system lets this program listen to the keyboard. Windows asks no permission.
+pub fn shortcut_access() -> bool { true }

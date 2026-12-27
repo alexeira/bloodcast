@@ -1,0 +1,299 @@
+namespace bloodcast
+
+fn key_event(mac: bool, kind: KeyKind, name: str) -> KeyEvent {
+    KeyEvent { mac, kind, name: name.clone() }
+}
+
+fn was_pressed(t: f64, keys: str) -> Shortcut { Shortcut { t, keys: keys.clone() } }
+
+fn keys_project() -> Project {
+    let p = Project.blank()
+    p.take.name = "Keys"
+    p.take.w = 1920
+    p.take.h = 1080
+    p.take.duration = 10.0
+    p.take.mac = true
+    p.to = 10.0
+    p
+}
+
+test "only real shortcuts count, by the rules of each system, and the gate lets every one through" {
+    let cases: Vec<(str, KeyEvent, Option<str>)> = [
+        ("plain letter", key_event(true, .Typing, "a"), .None)
+        ("Shift and letter", KeyEvent { mac: true, kind: .Typing, name: "A", shift: true }, .None)
+        ("digit alone", key_event(true, .Typing, "4"), .None)
+        ("Option and 2 types a character", KeyEvent { mac: true, kind: .Typing, name: "2", alt: true, typed: true }, .None)
+        ("Option Shift and letter", KeyEvent { mac: true, kind: .Typing, name: "A", alt: true, shift: true, typed: true }, .None)
+        ("Option Shift and 8", KeyEvent { mac: true, kind: .Typing, name: "8", alt: true, shift: true, typed: true }, .None)
+        ("Option e dead key", KeyEvent { mac: true, kind: .Typing, name: "e", alt: true, typed: true }, .None)
+        ("Option and a dead key with a character named dead", KeyEvent { mac: true, kind: .Typing, name: "´", alt: true, typed: true }, .None)
+        ("Option and arrow", KeyEvent { mac: true, kind: .Left, name: "Left", alt: true }, .Some("alt Left"))
+        ("Option Shift and arrow", KeyEvent { mac: true, kind: .Left, name: "Left", alt: true, shift: true }, .Some("alt shift Left"))
+        ("Option and function key", KeyEvent { mac: true, kind: .Function, name: "F5", alt: true }, .Some("alt F5"))
+        ("function key alone", key_event(true, .Function, "F5"), .None)
+        ("Shift and function key", KeyEvent { mac: true, kind: .Function, name: "F5", shift: true }, .None)
+        ("modifier alone", key_event(true, .Modifier, "Cmd"), .None)
+        ("Ctrl and arrow", KeyEvent { mac: true, kind: .Left, name: "Left", ctrl: true }, .Some("ctrl Left"))
+        ("Cmd and letter", KeyEvent { mac: true, kind: .Typing, name: "c", cmd: true }, .Some("cmd C"))
+        ("Cmd Shift and 4", KeyEvent { mac: true, kind: .Typing, name: "4", cmd: true, shift: true }, .Some("shift cmd 4"))
+        ("Ctrl Shift Alt Cmd and 4", KeyEvent { mac: true, kind: .Typing, name: "4", ctrl: true, alt: true, shift: true, cmd: true, typed: true }, .Some("ctrl alt shift cmd 4"))
+        ("Cmd and Ñ from a Spanish layout", KeyEvent { mac: true, kind: .Typing, name: "ñ", cmd: true }, .Some("cmd Ñ"))
+        ("the shortcut that stops a recording", KeyEvent { mac: true, kind: .Typing, name: "2", cmd: true, shift: true, stop_key: true }, .None)
+        ("the stop key on a French layout is still the same physical key", KeyEvent { mac: true, kind: .Typing, name: "é", cmd: true, shift: true, stop_key: true }, .None)
+        ("another key that prints 2 is not the stop key", KeyEvent { mac: true, kind: .Typing, name: "2", cmd: true, shift: true }, .Some("shift cmd 2"))
+        ("secure input on", KeyEvent { mac: true, kind: .Typing, name: "c", cmd: true, secure: true }, .None)
+        ("our own window", KeyEvent { mac: true, kind: .Typing, name: "c", cmd: true, own: true }, .None)
+        ("paused recording", KeyEvent { mac: true, kind: .Typing, name: "c", cmd: true, paused: true }, .None)
+        ("a held key repeats", KeyEvent { mac: true, kind: .Typing, name: "c", cmd: true, repeat: true }, .None)
+        ("Windows Ctrl Shift S", KeyEvent { mac: false, kind: .Typing, name: "s", ctrl: true, shift: true, typed: true }, .Some("ctrl shift S"))
+        ("Windows Win S", KeyEvent { mac: false, kind: .Typing, name: "s", win: true, typed: true }, .Some("win S"))
+        ("Windows Alt S", KeyEvent { mac: false, kind: .Typing, name: "s", alt: true, typed: true }, .Some("alt S"))
+        ("Windows Shift alone", KeyEvent { mac: false, kind: .Typing, name: "S", shift: true }, .None)
+        ("Windows Ctrl Alt E types text", KeyEvent { mac: false, kind: .Typing, name: "e", ctrl: true, alt: true, typed: true }, .None)
+        ("Windows Ctrl Alt on an ordinary key", KeyEvent { mac: false, kind: .Typing, name: "e", ctrl: true, alt: true }, .None)
+        ("Windows AltGr always", KeyEvent { mac: false, kind: .Left, name: "Left", ctrl: true, alt: true, altgr: true }, .None)
+        ("Windows Ctrl Alt Left", KeyEvent { mac: false, kind: .Left, name: "Left", ctrl: true, alt: true }, .Some("ctrl alt Left"))
+        ("Windows Alt and a keypad arrow with NumLock off", KeyEvent { mac: false, kind: .Left, name: "Left", alt: true, keypad: true }, .None)
+        ("Windows Alt and a keypad digit", KeyEvent { mac: false, kind: .Typing, name: "0", alt: true, keypad: true, typed: true }, .None)
+        ("Windows Alt and a keypad Home", KeyEvent { mac: false, kind: .Home, name: "Home", alt: true, keypad: true }, .None)
+        ("Windows Alt and a real arrow is not a keypad", KeyEvent { mac: false, kind: .Left, name: "Left", alt: true }, .Some("alt Left"))
+        ("Windows Ctrl Alt and a keypad arrow", KeyEvent { mac: false, kind: .Left, name: "Left", ctrl: true, alt: true, keypad: true }, .Some("ctrl alt Left"))
+        ("Windows the stop shortcut", KeyEvent { mac: false, kind: .Typing, name: "2", ctrl: true, shift: true, stop_key: true }, .None)
+        ("Windows the stop key on a French layout", KeyEvent { mac: false, kind: .Typing, name: "é", ctrl: true, shift: true, stop_key: true }, .None)
+        ("Windows another key printing 2 is not the stop key", KeyEvent { mac: false, kind: .Typing, name: "2", ctrl: true, shift: true }, .Some("ctrl shift 2"))
+        ("Windows secure input on", KeyEvent { mac: false, kind: .Typing, name: "s", ctrl: true, typed: true, secure: true }, .None)
+    ]
+    for (what, event, expected) in cases {
+        let got = shortcut_of(event)
+        assert got == expected
+        if got is .Some(_) {
+            assert may_be_shortcut(event)
+        }
+    }
+}
+
+test "ordinary keys fail the gate from modifiers and kind alone" {
+    let ordinary: Vec<KeyEvent> = [
+        key_event(true, .Typing, "a")
+        KeyEvent { mac: true, kind: .Typing, name: "A", shift: true }
+        KeyEvent { mac: true, kind: .Typing, name: "2", alt: true, typed: true }
+        KeyEvent { mac: true, kind: .Typing, name: "A", alt: true, shift: true, typed: true }
+        key_event(true, .Typing, "4")
+        key_event(true, .Modifier, "Shift")
+        key_event(false, .Typing, "a")
+        KeyEvent { mac: false, kind: .Typing, name: "A", shift: true }
+        KeyEvent { mac: false, kind: .Typing, name: "e", ctrl: true, alt: true, typed: true }
+        KeyEvent { mac: false, kind: .Typing, name: "0", alt: true, keypad: true }
+    ]
+    for e in ordinary { assert !may_be_shortcut(e) && shortcut_of(e) is .None }
+}
+
+test "shortcut keys are drawn as symbols in Apple's order and as words on Windows, or words when symbols are missing" {
+    assert shortcut_drawn("ctrl alt shift cmd 4", true, true) == "⌃ ⌥ ⇧ ⌘ 4"
+    assert shortcut_drawn("shift cmd 4", true, true) == "⇧ ⌘ 4"
+    assert shortcut_drawn("ctrl alt Left", true, true) == "⌃ ⌥ Left"
+    assert shortcut_drawn("ctrl alt shift cmd 4", true, false) == "Ctrl + Option + Shift + Cmd + 4"
+    assert shortcut_drawn("shift cmd ñ", true, false) == "Shift + Cmd + ñ"
+    assert shortcut_drawn("ctrl alt shift S", false, true) == "Ctrl + Alt + Shift + S"
+    assert shortcut_drawn("ctrl shift S", false, true) == "Ctrl + Shift + S"
+}
+
+test "a stream of ordinary typing changes neither the take nor its journal" {
+    let baseline = keys_project().take
+    let untouched = baseline.clone()
+    let events: Vec<KeyEvent> = [
+        key_event(true, .Typing, "h"), key_event(true, .Typing, "o"), key_event(true, .Typing, "l"), key_event(true, .Typing, "a")
+        KeyEvent { mac: true, kind: .Typing, name: "a", shift: true }
+        KeyEvent { mac: true, kind: .Typing, name: "2", alt: true, typed: true }
+        KeyEvent { mac: true, kind: .Typing, name: "A", alt: true, shift: true, typed: true }
+        KeyEvent { mac: false, kind: .Typing, name: "e", ctrl: true, alt: true, typed: true }
+        key_event(false, .Typing, "e")
+        key_event(true, .Modifier, "Shift")
+        key_event(true, .Function, "F7")
+    ]
+    for e in events {
+        if may_be_shortcut(e) && shortcut_of(e) is .Some(keys) { untouched.shortcuts.push(was_pressed(0.5, keys)) }
+    }
+    assert untouched.shortcuts.is_empty()
+    assert std.json.encode(untouched) == std.json.encode(baseline)
+    let baseline_note = std.json.encode(Jotted { samples: baseline.samples.clone(), clicks: baseline.clicks.clone(), cursors: baseline.cursors.clone(), looks: baseline.looks.clone(), shortcuts: [] })
+    let typed_note = std.json.encode(Jotted { samples: baseline.samples.clone(), clicks: baseline.clicks.clone(), cursors: baseline.cursors.clone(), looks: baseline.looks.clone(), shortcuts: untouched.shortcuts.clone() })
+    assert typed_note == baseline_note
+}
+
+test "a shortcut repeated while it shows counts up instead of flashing, and a new one replaces it" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C"), was_pressed(1.5, "cmd C"), was_pressed(2.0, "cmd V")]
+    let first = p.shortcut_at(1.2, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert first.text.words == "⌘ C"
+    let twice = p.shortcut_at(1.7, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert twice.text.words == "⌘ C ×2"
+    let replaced = p.shortcut_at(2.1, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert replaced.text.words == "⌘ V"
+    assert p.shortcut_at(2.0 + SHORTCUT_LAST + 0.01, 1080.0, TextCard {}, .None) is .None
+}
+
+test "a shortcut comes at the press, stays about a second and a bit, and fades quickly" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    let at = p.shortcut_at(1.0, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert at.motion.opacity == 0.0
+    let coming = p.shortcut_at(1.0 + SHORTCUT_FADE_IN / 2.0, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert coming.motion.opacity > 0.0 && coming.motion.opacity < 1.0
+    let held = p.shortcut_at(1.6, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert held.motion.opacity == 1.0
+    let going = p.shortcut_at(1.0 + SHORTCUT_LAST - SHORTCUT_FADE_OUT / 2.0, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert going.motion.opacity > 0.0 && going.motion.opacity < 1.0
+    assert p.shortcut_at(1.0 + SHORTCUT_LAST, 1080.0, TextCard {}, .None) is .None
+}
+
+test "shortcuts follow cuts: a press taken out does not show, and the video keeps its time across a cut" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(2.0, "cmd C"), was_pressed(2.6, "cmd V")]
+    p.cuts = [Cut { start: 2.5, end: 3.0 }]
+    // The press before the cut shows after it, for 1.2 s of the finished video.
+    let after = p.shortcut_at(3.0, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert after.text.words == "⌘ C"
+    assert p.shortcut_at(3.6, 1080.0, TextCard {}, .None) is .Some(_)
+    assert p.shortcut_at(3.7, 1080.0, TextCard {}, .None) is .None
+    // The press inside the cut never shows.
+    assert p.shortcut_at(2.6, 1080.0, TextCard {}, .None) is .None
+    let kept_after = p.shortcut_at(3.1, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert kept_after.text.words == "⌘ C"
+}
+
+test "a shortcut stays 1.2 s of the finished video whatever the speed, and the video end cuts it short" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    p.paces = [Pace { start: 0.0, end: 4.0, rate: 2.0 }]
+    assert p.shortcut_at(0.99, 1080.0, TextCard {}, .None) is .None
+    assert p.shortcut_at(1.05, 1080.0, TextCard {}, .None) is .Some(_)
+    // Twice as fast, it is still 1.2 s of video: recording 1.0 to 3.4.
+    assert p.shortcut_at(2.25, 1080.0, TextCard {}, .None) is .Some(_)
+    assert p.shortcut_at(3.39, 1080.0, TextCard {}, .None) is .Some(_)
+    assert p.shortcut_at(3.4, 1080.0, TextCard {}, .None) is .None
+    let four = keys_project()
+    four.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    four.paces = [Pace { start: 0.0, end: 10.0, rate: 4.0 }]
+    assert four.shortcut_at(3.0, 1080.0, TextCard {}, .None) is .Some(_)
+    assert four.shortcut_at(5.8, 1080.0, TextCard {}, .None) is .None
+    let ending = keys_project()
+    ending.take.shortcuts = [was_pressed(9.5, "cmd C")]
+    assert ending.shortcut_at(9.95, 1080.0, TextCard {}, .None) is .Some(_)
+    assert ending.shortcut_at(10.0, 1080.0, TextCard {}, .None) is .None
+}
+
+test "a shortcut sits quietly inside the picture, above a caption, and does not move with a zoom" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    let rest = TextCard { x: 0.07, y: 0.07, w: 0.86, h: 0.86 }
+    let plain = p.shortcut_at(1.5, 1080.0, rest, .None) ?? fail Fault { why: "not there" }
+    let height = (1.25 + 2.0 * 0.32) * p.shortcut_size
+    assert plain.text.attached == false && !plain.text.backing.is_none()
+    assert plain.text.x == 0.5
+    assert plain.text.y + height / 2.0 <= rest.y + rest.h + 0.000001
+    assert plain.text.y - height / 2.0 >= rest.y
+    let caption = CaptionShown { index: 0, words: ["uno".clone()], word: 0, style: CaptionStyle {} }
+    let caption_y = caption.style.y
+    let caption_half = 1.3 * caption.style.size / 2.0
+    let both = p.shortcut_at(1.5, 1080.0, rest, .Some(caption.clone())) ?? fail Fault { why: "not there" }
+    assert both.text.y + height / 2.0 < caption_y - caption_half
+    p.zooms = [Zoom { start: 0.0, end: 5.0, scale: 2.0 }]
+    let zoomed = p.texts_at(p.poses(), 1.5).shortcut ?? fail Fault { why: "not there" }
+    assert zoomed.text.x == plain.text.x && zoomed.text.y == plain.text.y
+}
+
+test "a shortcut never pushes out a title, and turning shortcuts off or hiding one leaves the data alone" {
+    let p = keys_project()
+    for i in 0..MOST_TEXTS { p.texts.push(Text.new("title $i", 0.0)) }
+    p.take.shortcuts = [was_pressed(1.0, "cmd C"), was_pressed(2.0, "cmd V")]
+    let scene = p.texts_at([], 1.1)
+    assert scene.shown.len() == MOST_TEXTS && scene.shown[MOST_TEXTS - 1].index == MOST_TEXTS - 1
+    assert scene.shortcut is .Some(_)
+    p.hidden_shortcuts = [0]
+    assert p.shortcut_at(1.1, 1080.0, TextCard {}, .None) is .None
+    assert p.take.shortcuts.len() == 2 && p.shortcut_at(2.1, 1080.0, TextCard {}, .None) is .Some(_)
+    p.show_shortcut(0, true)
+    assert p.hidden_shortcuts.is_empty() && p.shortcut_at(1.1, 1080.0, TextCard {}, .None) is .Some(_)
+    p.shortcuts_on = false
+    assert p.shortcut_at(1.1, 1080.0, TextCard {}, .None) is .None
+    p.shortcuts_on = true
+    p.shortcut_size = 0.075
+    let bigger = p.shortcut_at(1.1, 1080.0, TextCard {}, .None) ?? fail Fault { why: "not there" }
+    assert bigger.text.size == 0.075
+}
+
+test "a thousand shortcuts and two hundred cuts are planned once and looked up by the plan" {
+    let p = keys_project()
+    p.take.duration = 2000.0
+    p.to = 2000.0
+    for i in 0..1000u64 { p.take.shortcuts.push(was_pressed(i.to_f64() * 2.0, "cmd C")) }
+    for i in 0..200u64 { p.cuts.push(Cut { start: i.to_f64() * 9.0 + 1.0, end: i.to_f64() * 9.0 + 1.5 }) }
+    let plan = p.shortcut_plan()
+    assert plan.live
+    assert plan.at(SHORTCUT_SIZE, 20.1, 1080.0, TextCard {}, .None) is .Some(_)
+    assert plan.at(SHORTCUT_SIZE, 1.25, 1080.0, TextCard {}, .None) is .None
+    let again = p.texts_at([], 20.1)
+    assert again.shortcut is .Some(_)
+}
+
+test "shortcuts are written to the journal and recovered, and old journals and casts still load" {
+    let head = JournalHead { name: "Keys", w: 1920, h: 1080, scale: 2.0, mac: true }
+    let note = Jotted { shortcuts: [was_pressed(0.5, "cmd C"), was_pressed(5.0, "cmd V")] }
+    let journal = "${std.json.encode(head)}\n${std.json.encode(note)}\n"
+    let (take, _) = journal_take(journal) ?? fail Fault { why: "nothing" }
+    assert take.mac && take.shortcuts.len() == 2 && take.shortcuts[0] == was_pressed(0.5, "cmd C")
+    take.end_at(3.0)
+    assert take.shortcuts.len() == 1 && take.shortcuts[0].keys == "cmd C"
+    // A journal from before shortcuts had no mac flag and no shortcuts.
+    let old = "${std.json.encode(JournalHead { name: "Old", w: 640, h: 360, scale: 1.0 })}\n{\"samples\":[],\"clicks\":[],\"cursors\":[],\"looks\":[],\"tracks\":[]}\n"
+    let (old_take, _) = journal_take(old) ?? fail Fault { why: "nothing" }
+    assert !old_take.mac && old_take.shortcuts.is_empty()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old.cast")?
+        std.sys.write_text("/old.cast/cast.json", WITHOUT_TRACKS)?
+        let p = Project.load("/old.cast")?
+        assert p.take.shortcuts.is_empty() && !p.take.mac
+        assert p.shortcuts_on && p.shortcut_size == SHORTCUT_SIZE && p.hidden_shortcuts.is_empty()
+        p.take.mac = true
+        p.take.shortcuts = [was_pressed(1.25, "cmd Ñ"), was_pressed(4.0, "cmd V")]
+        p.hidden_shortcuts = [1]
+        p.shortcut_size = 0.06
+        p.shortcuts_on = false
+        p.save("/old.cast")?
+        let q = Project.load("/old.cast")?
+        assert std.json.encode(q) == std.json.encode(p)
+        assert q.take.mac && q.take.shortcuts[0].keys == "cmd Ñ" && q.hidden_shortcuts == [1] && !q.shortcuts_on
+    }
+}
+
+test "agents can turn shortcuts, size them and hide or show one, with the same data kept" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C"), was_pressed(2.0, "cmd V")]
+    let edits: Vec<Edit> = std.json.decode<Vec<Edit>>(r#"[{"op":"shortcuts","on":false,"size":0.07},{"op":"shortcut_visible","index":1,"visible":false}]"#)?
+    let q = p.edited_by(edits)?
+    assert !q.shortcuts_on && q.shortcut_size == 0.07 && q.hidden_shortcuts == [1]
+    assert q.take.shortcuts == p.take.shortcuts
+    let back: Vec<Edit> = std.json.decode<Vec<Edit>>(r#"[{"op":"shortcut_visible","index":1,"visible":true}]"#)?
+    assert q.edited_by(back)?.hidden_shortcuts.is_empty()
+    let refused: Vec<Edit> = std.json.decode<Vec<Edit>>(r#"[{"op":"shortcut_visible","index":9,"visible":false}]"#)?
+    assert (try p.edited_by(refused)) is .Err(_)
+    let bad_size: Vec<Edit> = std.json.decode<Vec<Edit>>(r#"[{"op":"shortcuts","size":0.5}]"#)?
+    assert (try p.edited_by(bad_size)) is .Err(_)
+    let view = p.view("/keys.cast", "rev")
+    assert view.shortcuts.len() == 2 && view.shortcuts[1].index == 1 && view.shortcuts[1].keys == "cmd V" && !view.shortcuts[1].hidden
+    assert view.shortcuts_on && view.shortcut_size == p.shortcut_size
+    let hidden = p.edited_by(std.json.decode<Vec<Edit>>(r#"[{"op":"shortcut_visible","index":0,"visible":false}]"#)?)?
+    assert hidden.view("/keys.cast", "rev").shortcuts[0].hidden
+}
+
+test "the agent tool names the shortcut edits and shows the shortcuts in a recording" {
+    let tools = agent_tools(true)
+    let i = tool_named(tools, "edit-recording") ?? 0
+    assert tools[i].takes.contains("\"shortcuts\"") && tools[i].takes.contains("\"shortcut_visible\"")
+    assert tools[i].about.contains("shortcuts") && tools[i].about.contains("shortcut_visible")
+}
+
+test "a recording asked for without shortcuts never asks for the keyboard" {
+    assert !Inputs {}.shortcuts && !Inputs { sound: true, mic: .Some("") }.shortcuts
+}

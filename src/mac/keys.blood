@@ -1,0 +1,306 @@
+/// Keeps the shortcuts pressed while recording, through a listen-only event tap. The tap never swallows a key:
+/// it sees the event and passes it on. Everything the tap accepts is decided by `shortcut_of` first.
+namespace bloodcast.mac
+
+const MOST_KEYS: u64 = 4096
+const KEY_CHARS: u64 = 64
+const KEY_MARK_BYTES: u64 = 16
+/// The bit of the event mask for key presses alone.
+const KEY_DOWN_MASK: u64 = 1 << 10
+
+@derive(Copy) @repr(C)
+struct KeyMark { t: i64 = 0, len: u64 = 0, keys: [u8; 64] = [0; 64] }
+
+@derive(Copy) @repr(C)
+struct KeyShare {
+    count: u64 = 0
+    told: u64 = 0
+    gate: u64 = 0
+    tap: u64 = 0
+    source: u64 = 0
+    marks: u64 = 0
+}
+
+/// A keyboard capture, or none when the system would not give a tap.
+@derive(Copy)
+pub struct Keys { priv share: u64 = 0 }
+
+pub fn Keys.none() -> Keys { Keys {} }
+pub fn Keys.on(k: Keys) -> bool { k.share != 0 }
+
+/// Whether the system lets this program listen to the keyboard.
+pub fn shortcut_access() -> bool needs { Mac } { Mac.listen_allowed() }
+
+/// Asks the system for permission to listen to the keyboard. Called only when the user turns the setting on.
+pub fn ask_for_shortcuts() needs { Mac } { let _ = Mac.listen_request() }
+
+fn carbon_mods(ctrl: bool, alt: bool, shift: bool, cmd: bool) -> u32 {
+    let m: u32 = 0
+    if shift { m |= 0x0200 }
+    if alt { m |= 0x0800 }
+    if ctrl { m |= 0x1000 }
+    if cmd { m |= 0x0100 }
+    m
+}
+
+fn units_to_str(at: u64, n: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let u = std.ffi.MutPtr.from_raw<u16>(at + i * 2).read().to_u32()
+        i += 1
+        let c = u
+        if u >= 0xD800 && u <= 0xDBFF && i < n {
+            let lo = std.ffi.MutPtr.from_raw<u16>(at + i * 2).read().to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 1
+                c = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+            }
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// The current layout's data pointer, and the source that must be released after it is used.
+fn current_layout() -> (u64, Obj) needs { Mac, std.Unsafe } {
+    let source = Mac.tis_input_source()
+    if source.raw == 0 { return (0, NONE) }
+    let data = Mac.tis_property(source, constant(c"kTISPropertyUnicodeKeyLayoutData"))
+    if data.raw == 0 { Mac.release(source); return (0, NONE) }
+    let ptr = Mac.data_bytes(data)
+    if ptr == 0 { Mac.release(source); return (0, NONE) }
+    (ptr, source)
+}
+
+/// A layout translation: the characters produced, and whether the key is a dead key.
+fn translate_once(layout: u64, code: u16, mods: u32, action: u16, no_dead: bool) -> (str, bool) needs { Mac, std.Unsafe } {
+    let dead = Mac.calloc(1, 4)
+    defer Mac.free(dead)
+    let actual = Mac.calloc(1, 8)
+    defer Mac.free(actual)
+    let out = Mac.calloc(8, 2)
+    defer Mac.free(out)
+    let opts: u32 = if no_dead { 1 } else { 0 }
+    let kbd = Mac.keyboard_type().to_u32()
+    let _ = Mac.uc_key_translate(layout, code, action, mods, kbd, opts, dead, 8, actual, out)
+    let n = std.ffi.MutPtr.from_raw<u64>(actual).read()
+    let d = std.ffi.MutPtr.from_raw<u32>(dead).read()
+    (units_to_str(out, std.num.min<u64>(n, 8)), d != 0)
+}
+
+fn is_letter(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d = std.text.decode_char(s, 0)
+    if d.len != s.len() { return false }
+    let c: u32 = d.c
+    (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)
+        || (c >= 0x370 && c <= 0x3FF) || (c >= 0x400 && c <= 0x4FF)
+}
+
+/// The key's name in the layout: its unshifted character, upper-cased when it is a letter.
+fn layout_name(layout: u64, code: u16) -> str needs { Mac, std.Unsafe } {
+    if layout == 0 { return "" }
+    let (base, _) = translate_once(layout, code, 0, 3, true)
+    if base.is_empty() {
+        let (down, _) = translate_once(layout, code, 0, 0, true)
+        if down.is_empty() { return "" }
+        base = down
+    }
+    if is_letter(base) {
+        let (up, _) = translate_once(layout, code, 0x0200, 3, true)
+        if !up.is_empty() { return up }
+    }
+    base
+}
+
+fn key_kind(code: u16) -> bloodcast.KeyKind {
+    match code {
+        54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 => .Modifier
+        36 | 76 => .Enter
+        48 => .Tab
+        51 | 117 => .Delete
+        53 => .Escape
+        123 => .Left
+        124 => .Right
+        125 => .Down
+        126 => .Up
+        115 => .Home
+        119 => .End
+        116 => .PageUp
+        121 => .PageDown
+        122 | 120 | 99 | 118 | 96 | 97 | 98 | 100 | 101 | 109 | 103 | 111 | 105 | 107 | 113 | 106 | 64 | 79 | 80 | 90 => .Function
+        _ => .Typing
+    }
+}
+
+fn function_name(code: u16) -> str {
+    match code {
+        122 => "F1", 120 => "F2", 99 => "F3", 118 => "F4", 96 => "F5", 97 => "F6", 98 => "F7", 100 => "F8", 101 => "F9", 109 => "F10"
+        103 => "F11", 111 => "F12", 105 => "F13", 107 => "F14", 113 => "F15", 106 => "F16", 64 => "F17", 79 => "F18", 80 => "F19", 90 => "F20"
+        _ => ""
+    }
+}
+
+fn special_name(code: u16) -> str {
+    match code {
+        36 => "Enter", 76 => "Enter", 48 => "Tab", 51 => "Delete", 117 => "ForwardDelete", 53 => "Escape"
+        123 => "Left", 124 => "Right", 125 => "Down", 126 => "Up", 115 => "Home", 119 => "End", 116 => "PageUp", 121 => "PageDown", 49 => "Space"
+        _ => function_name(code)
+    }
+}
+
+/// Starts listening while a recording is made. A system that refuses simply gives none: the recording goes on.
+pub fn Keys.start(gate: u64) -> Keys needs { Mac, std.Unsafe } {
+    if !Mac.listen_allowed() { return Keys {} }
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(Mac.calloc(1, std.mem.size_of<KeyShare>()))
+    let marks = Mac.calloc(MOST_KEYS, std.mem.size_of<KeyMark>())
+    cell.write(KeyShare { count: 0, told: 0, gate, tap: 0, source: 0, marks })
+    let tap = match Mac.event_tap_create(0, 1, KEY_DOWN_MASK, Mac.on_key_ptr(), cell.raw()) {
+        .Some(t) => t
+        .None => {
+            Mac.free(marks)
+            Mac.free(cell.raw())
+            return Keys {}
+        }
+    }
+    let source = Mac.port_source(NONE, tap, 0)
+    if source.raw == 0 {
+        Mac.release(tap)
+        Mac.free(marks)
+        Mac.free(cell.raw())
+        return Keys {}
+    }
+    let share = cell.read()
+    share.tap = tap.raw
+    share.source = source.raw
+    cell.write(share)
+    Mac.run_loop_add(Mac.run_loop_main(), source, constant(c"kCFRunLoopCommonModes"))
+    Mac.event_tap_enable(tap, true)
+    Keys { share: cell.raw() }
+}
+
+/// The shortcuts accepted since the last call, timed against `zero`.
+pub fn Keys.take(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { std.Unsafe } {
+    let out: Vec<bloodcast.Shortcut> = []
+    if k.share == 0 { return out }
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(k.share)
+    let share = cell.read()
+    let from = share.told
+    let to = share.count
+    for i in from..to {
+        let at = share.marks + i * std.mem.size_of<KeyMark>()
+        let t_ns = std.ffi.MutPtr.from_raw<i64>(at).read()
+        let len = std.ffi.MutPtr.from_raw<u64>(at + 8).read()
+        let t = (t_ns - zero).to_f64() / 1_000_000_000.0
+        if t < 0.0 { continue }
+        let b = std.bytes.Bytes.with_capacity(KEY_CHARS)
+        for j in 0..std.num.min<u64>(len, KEY_CHARS) { b.push_byte(std.ffi.MutPtr.from_raw<u8>(at + KEY_MARK_BYTES + j).read()) }
+        let keys = b.to_str() catch { std.Malformed { .. } => "" }
+        if !keys.is_empty() { out.push(bloodcast.Shortcut { t, keys }) }
+    }
+    share.told = to
+    cell.write(share)
+    out
+}
+
+/// Every shortcut accepted, timed against `zero`, without moving the place `take` reads from.
+pub fn Keys.every(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { std.Unsafe } {
+    let out: Vec<bloodcast.Shortcut> = []
+    if k.share == 0 { return out }
+    let share = std.ffi.MutPtr.from_raw<KeyShare>(k.share).read()
+    for i in 0..share.count {
+        let at = share.marks + i * std.mem.size_of<KeyMark>()
+        let t_ns = std.ffi.MutPtr.from_raw<i64>(at).read()
+        let len = std.ffi.MutPtr.from_raw<u64>(at + 8).read()
+        let t = (t_ns - zero).to_f64() / 1_000_000_000.0
+        if t < 0.0 { continue }
+        let b = std.bytes.Bytes.with_capacity(KEY_CHARS)
+        for j in 0..std.num.min<u64>(len, KEY_CHARS) { b.push_byte(std.ffi.MutPtr.from_raw<u8>(at + KEY_MARK_BYTES + j).read()) }
+        let keys = b.to_str() catch { std.Malformed { .. } => "" }
+        if !keys.is_empty() { out.push(bloodcast.Shortcut { t, keys }) }
+    }
+    out
+}
+
+/// Stops listening and lets go of everything the tap kept.
+pub fn Keys.stop(k: Keys) needs { Mac, std.Unsafe } {
+    if k.share == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<KeyShare>(k.share)
+    let share = cell.read()
+    if share.tap != 0 {
+        let tap = Obj { raw: share.tap }
+        Mac.event_tap_enable(tap, false)
+        if share.source != 0 {
+            let source = Obj { raw: share.source }
+            Mac.run_loop_remove(Mac.run_loop_main(), source, constant(c"kCFRunLoopCommonModes"))
+            Mac.release(source)
+        }
+        Mac.mach_port_invalidate(tap)
+        Mac.release(tap)
+    }
+    if share.marks != 0 { Mac.free(share.marks) }
+    Mac.free(k.share)
+}
+
+/// The event tap's callback: it reads the key, asks `shortcut_of`, and keeps only an accepted shortcut.
+@target(os: "macos")
+@c_fn("bloodcast_on_key")
+pub fn on_key(_proxy: Obj, kind: u32, event: Obj, user: u64) -> Obj {
+    provide { std.Unsafe, Mac } {
+        if user == 0 { return event }
+        let cell = std.ffi.MutPtr.from_raw<KeyShare>(user)
+        if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
+            let share = cell.read()
+            if share.tap != 0 { Mac.event_tap_enable(Obj { raw: share.tap }, true) }
+            return event
+        }
+        if kind != 10 { return event }
+        let code = Mac.event_field(event, 9).to_u16()
+        if Mac.event_field(event, 8) != 0 { return event }
+        let flags = Mac.event_flags(event)
+        let shift = flags & 0x02_0000 != 0
+        let ctrl = flags & 0x04_0000 != 0
+        let alt = flags & 0x08_0000 != 0
+        let cmd = flags & 0x10_0000 != 0
+        let key_kind = key_kind(code)
+        let stop_key = code == 19
+        let gate = bloodcast.KeyEvent { mac: true, kind: key_kind, name: "", ctrl, alt, shift, cmd, stop_key }
+        if !bloodcast.may_be_shortcut(gate) { return event }
+        let share = cell.read()
+        let secure = Mac.secure_input()
+        let own = if Mac.front_app(Mac.workspace(Mac.NSWorkspace())) is .Some(app) { Mac.process_id(app) == Mac.getpid() } else { false }
+        let (t, held) = holds_at(share.gate).place(now_ns())
+        let name = special_name(code)
+        let layout: u64 = 0
+        let source = NONE
+        if name.is_empty() && key_kind is .Typing {
+            let (l, s) = current_layout()
+            layout = l
+            source = s
+        }
+        defer { if source.raw != 0 { Mac.release(source) } }
+        if name.is_empty() && key_kind is .Typing {
+            name = if layout != 0 { layout_name(layout, code) } else { "" }
+            if name.is_empty() { name = "Key$code" }
+        }
+        let typed = if key_kind is .Typing && layout != 0 {
+            let (made, dead) = translate_once(layout, code, carbon_mods(ctrl, alt, shift, cmd), 0, false)
+            !made.is_empty() || dead
+        } else { false }
+        let press = bloodcast.KeyEvent {
+            mac: true, kind: key_kind, name, ctrl, alt, shift, cmd, win: false, altgr: false, typed
+            keypad: false, stop_key, repeat: false, secure, own, paused: held
+        }
+        if bloodcast.shortcut_of(press) is .Some(keys) && share.count < MOST_KEYS {
+            let at = share.marks + share.count * std.mem.size_of<KeyMark>()
+            std.ffi.MutPtr.from_raw<i64>(at).write(t)
+            let n = std.num.min<u64>(keys.len(), KEY_CHARS)
+            std.ffi.MutPtr.from_raw<u64>(at + 8).write(n)
+            for i in 0..n { std.ffi.MutPtr.from_raw<u8>(at + KEY_MARK_BYTES + i).write(keys.byte(i)) }
+            share.count += 1
+            cell.write(share)
+        }
+        event
+    }
+}

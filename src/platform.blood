@@ -46,6 +46,12 @@ pub fn records_sound() -> bool { true }
 pub fn can_pause() -> bool { true }
 /// The keys of the shortcut that stops a recording, as they are read out.
 pub fn stop_keys() -> str { if std.os.target() is .Windows { "ctrl shift 2" } else { "shift cmd 2" } }
+/// Whether the system lets this program listen to the keyboard for shortcuts.
+pub fn shortcut_access() -> bool needs { Native } { if std.os.target() is .Windows { true } else { bloodcast.mac.shortcut_access() } }
+/// Asks for permission to listen to the keyboard, when the user turns the setting on.
+pub fn ask_for_shortcuts() needs { Native } { if std.os.target() is .Windows {} else { bloodcast.mac.ask_for_shortcuts() } }
+/// Whether the font drawn for shortcut plates has the symbol glyphs.
+pub fn shortcut_glyphs() -> bool { if std.os.target() is .Windows { false } else { true } }
 /// The default folder for recordings, as it is read out.
 pub fn library_words() -> str { if std.os.target() is .Windows { "Videos/Bloodcast" } else { "Movies/Bloodcast" } }
 pub fn file_manager() -> str { if std.os.target() is .Windows { "Explorer" } else { "Finder" } }
@@ -198,20 +204,23 @@ pub fn Ear.close(e: Ear) needs { Native } {
 }
 
 /// Holds the recorder of the system it runs on and nothing in the other list.
-pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str, pub jotted_ns: i64 = 0 }
+pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str, pub jotted_ns: i64 = 0, pub shortcuts: bool = false }
 
 /// Starts recording `source`, and what `inputs` asks for, into the existing folder `dir`.
 pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         let win = bloodcast.win.Recorder.start(source, dir, inputs)?
-        Recorder { started_ns: win.started_ns, mac: [], win: [win], name: source.name.clone() }
+        Recorder { started_ns: win.started_ns, mac: [], win: [win], name: source.name.clone(), shortcuts: inputs.shortcuts }
     } else {
         let mac = bloodcast.mac.Recorder.start(source, dir, inputs)?
-        Recorder { started_ns: mac.started_ns, mac: [mac], win: [], name: source.name.clone() }
+        let keys_on = bloodcast.mac.Recorder.keys_on(mac)
+        Recorder { started_ns: mac.started_ns, mac: [mac], win: [], name: source.name.clone(), shortcuts: keys_on }
     }
 }
 /// Stops recording and finishes the files. The tracks are the ones that were recorded: `Inputs.missing` says
 /// which of those asked for are not among them.
+/// Whether the system let this recording listen for shortcuts.
+pub fn Recorder.shortcuts_on(r: Recorder) -> bool { r.shortcuts }
 pub fn Recorder.stop(r: Recorder) -> (Take, Stop, Vec<Track>) needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         r.win[0].stop()?
@@ -234,7 +243,7 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } {
 
 /// What a journal of the recording begins with, or nothing where its files cannot be read unless they are finished.
 pub fn Recorder.head(r: Recorder) -> Option<JournalHead> {
-    if std.os.target() is .Windows { .None } else { .Some(JournalHead { name: r.name.clone(), w: r.mac[0].w, h: r.mac[0].h, scale: r.mac[0].scale }) }
+    if std.os.target() is .Windows { .None } else { .Some(JournalHead { name: r.name.clone(), w: r.mac[0].w, h: r.mac[0].h, scale: r.mac[0].scale, mac: true }) }
 }
 /// What is new of the recording since the last time this was asked.
 pub fn Recorder.news(mut r: Recorder) -> Jotted needs { Native } {

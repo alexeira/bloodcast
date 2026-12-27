@@ -16,6 +16,7 @@ fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.close_ear()
     s.held = false
     s.sure = .None
+    s.shortcut_blocked = false
     s.taking = ""
     try {
         let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
@@ -25,7 +26,10 @@ fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         std.sys.Fs.make_dir_all(dir)?
         s.taking = dir.clone()
         let inputs = s.settings.inputs(microphones(), cameras())
-        s.recorder = .Some(Recorder.start(source, dir, inputs)?)
+        let rec = Recorder.start(source, dir, inputs)?
+        s.shortcut_blocked = inputs.shortcuts && !Recorder.shortcuts_on(rec)
+        if inputs.shortcuts { s.shortcuts_allowed = !s.shortcut_blocked }
+        s.recorder = .Some(rec)
         s.asked = inputs
         s.screen = .Recording
         s.elapsed = 0.0
@@ -79,7 +83,18 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         if !s.settings.has_recorded { s.settings.has_recorded = true; s.keep() }
         s.list_casts()
         s.edit(move p, s.taking.clone())
-        s.remark = if absent.len() > 0 { absent } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") { "saved to ${library_words()}: the save folder cannot be used." } else { stutter(stop) }
+        let blocked = if s.shortcut_blocked { SHORTCUTS_BLOCKED } else { "" }
+        let lost = s.folder_lost && s.taking.starts_with("${library_dir()}/")
+        if absent.len() > 0 {
+            s.remark = if blocked.len() > 0 { "$blocked $absent" } else { absent }
+        } else if lost {
+            s.remark = if blocked.len() > 0 { "$blocked saved to ${library_words()}: the save folder cannot be used." } else { "saved to ${library_words()}: the save folder cannot be used." }
+        } else if blocked.len() > 0 {
+            s.remark = blocked
+        } else {
+            s.remark = stutter(stop)
+        }
+        s.shortcut_blocked = false
     } catch {
         Fault { why } => {
             s.notice = why.clone()
