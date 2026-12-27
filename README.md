@@ -6,7 +6,7 @@ A native screen recorder for macOS and Windows that moves the camera for you, wr
 Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
-![A recording made with it: the camera follows each click, and the captions follow the voice](assets/demo.webp)
+![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
 
 > [!WARNING]
 > **Early alpha.** Blood itself is pre-alpha and changes without notice, and so will this. It has only been
@@ -76,20 +76,17 @@ And ask for the video you want:
 
 ```text
 Clean up my last Bloodcast recording: cut the silences, add captions and a short title,
-put dunes.png behind it and give the clicks a yellow splatter.
+put sunset.png behind it and give the clicks a yellow splatter.
 ```
 
-![The editor while Claude works: the captions appear, the silences go, and the backdrop and the title change](assets/agent.webp)
-
-That is what Claude did with that request, in 55 seconds: 21 seconds of recording became 12. It looks at frames of its own
-work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
+It looks at frames of its own work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
 
 The same tools are commands, for a script. On Windows they are those of `bloodcast-cli.exe`:
 
 ```sh
 bloodcast list-recordings --limit 5
-bloodcast write-captions "Export screen"
-bloodcast render-video "Export screen" --size 1080
+bloodcast write-captions "My recording"
+bloodcast render-video "My recording" --size 1080
 ```
 
 And a local HTTP API, for programs of this computer that have its token:
