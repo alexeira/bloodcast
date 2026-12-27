@@ -120,3 +120,36 @@ test "the live cards keep their own state and never change a project or the sett
         }
     } }
 }
+
+test "each colour preset in the picker card can be chosen through the real card and only the pointed one hovers" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
+            s.news_doc = NewsDoc { version: VERSION.clone(), cards: [NewsCard { id: "picker", title: "Pick", desc: "A card" }] }
+            s.calm = true
+            s.sheet = .Some(.News)
+            s.news = NewsUi { opened_at: 0.0, auto: false, full: false, dirty: true }
+            s.time = 10.0
+            let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let presets = ui.Id.root().child("news").child("panel").child("card0").child("c").child("picker").child("all").child("meta").child("m").child("presets")
+            let colors: [u32; 5] = [0xdc1f3a, 0xe8a33d, 0xf2f2f2, 0x555555, 0x101010]
+            let order: [u64; 8] = [4u64, 0, 2, 1, 3, 0, 4, 2]
+            for i in order {
+                let key = "p$i"
+                let id = presets.child(key)
+                let r = w.rect_of(id) ?? fail Fault { why: "colour preset $key is not drawn" }
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert w.hovered() == id
+                for k in 0..5u64 { if k != i { assert w.hovered() != presets.child("p$k") } }
+                w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert s.news.colour().rgb() == colors[i]
+            }
+        }
+    } }
+}
