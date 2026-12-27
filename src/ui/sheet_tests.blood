@@ -56,3 +56,150 @@ test "the update pill shows only when there is something to press, and waits for
         }
     } }
 }
+
+test "each countdown option can be chosen through the real sheet and only the pointed one hovers" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.settings_file = "/h/settings.json"
+            s.sheet = .Some(.General)
+            let w = ui.Scene.open<Msg>(2048u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let counts = ui.Id.root().child("sheet").child("panel").child("body").child("content").child("counts")
+            let options: [(u64, str); 4] = [(0u64, "c0"), (3u64, "c3"), (5u64, "c5"), (10u64, "c10")]
+            let order: [u64; 8] = [10u64, 0, 5, 3, 0, 10, 3, 5]
+            for secs in order {
+                let key = "c$secs"
+                let id = counts.child(key)
+                let r = w.rect_of(id) ?? fail Fault { why: "countdown option $key is not drawn" }
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert w.hovered() == id
+                for (other, okey) in options {
+                    if other != secs { assert w.hovered() != counts.child(okey) }
+                }
+                w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert s.settings.countdown == secs
+                assert Settings.load("/h/settings.json").countdown == secs
+            }
+        }
+    } }
+}
+
+test "a click on any toggle row or its switch flips it once and only the pointed part hovers" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.settings_file = "/h/settings.json"
+            s.cameras = [Device { id: "cam", name: "A camera" }]
+            s.sheet = .Some(.Recording)
+            let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let content = ui.Id.root().child("sheet").child("panel").child("body").child("content")
+            // Sound, microphone and camera: the switch hovers as itself and the row as itself; each click flips once.
+            let rows: [str; 3] = ["sound", "mic", "cam"]
+            for row in rows {
+                let row_id = content.child(row)
+                let sw_id = row_id.child("sw")
+                let r = w.rect_of(row_id) ?? fail Fault { why: "toggle row $row is not drawn" }
+                let q = w.rect_of(sw_id) ?? fail Fault { why: "toggle switch $row is not drawn" }
+                let (sx, sy) = (q.x + q.w / 2.0, q.y + q.h / 2.0)
+                w.input_with(mut s, .Move { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert w.hovered() == sw_id
+                w.input_with(mut s, .Down { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                let after_switch = match row { "sound" => s.settings.sound_on, "mic" => s.settings.mic_on, _ => s.settings.camera_on }
+                assert after_switch
+                let (lx, ly) = (r.x + 40.0, r.y + r.h / 2.0)
+                w.input_with(mut s, .Move { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert w.hovered() == row_id
+                w.input_with(mut s, .Down { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                let after_row = match row { "sound" => s.settings.sound_on, "mic" => s.settings.mic_on, _ => s.settings.camera_on }
+                assert !after_row
+            }
+            // Automatic updates lives on its own tab.
+            s.sheet = .Some(.Updates)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let auto = content.child("auto")
+            let auto_sw = auto.child("sw")
+            let r = w.rect_of(auto) ?? fail Fault { why: "automatic updates row is not drawn" }
+            let q = w.rect_of(auto_sw) ?? fail Fault { why: "automatic updates switch is not drawn" }
+            let (sx, sy) = (q.x + q.w / 2.0, q.y + q.h / 2.0)
+            w.input_with(mut s, .Move { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert w.hovered() == auto_sw
+            w.input_with(mut s, .Down { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            w.input_with(mut s, .Up { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert s.settings.auto_update && Settings.load("/h/settings.json").auto_update
+            let (lx, ly) = (r.x + 40.0, r.y + r.h / 2.0)
+            w.input_with(mut s, .Move { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert w.hovered() == auto
+            w.input_with(mut s, .Down { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            w.input_with(mut s, .Up { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert !s.settings.auto_update && !Settings.load("/h/settings.json").auto_update
+        }
+    } }
+}
+
+test "the microphone and camera steppers step with one device or none" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            for scenario in 0..3u64 {
+                let s = sheet_state()?
+                s.settings_file = "/h/settings.json"
+                s.mics = if scenario == 0 { [] } else if scenario == 1 { [Device { id: "one", name: "Only mic" }] } else { [Device { id: "a", name: "Mic A" }, Device { id: "b", name: "Mic B" }] }
+                s.cameras = if scenario == 0 { [] } else { [Device { id: "cam", name: "Only camera" }] }
+                s.sheet = .Some(.Recording)
+                let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let text = ui.OutlineText {}
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                let content = ui.Id.root().child("sheet").child("panel").child("body").child("content")
+                let mic_prev = content.child("mic-dev").child("prev")
+                let mic_next = content.child("mic-dev").child("next")
+                let mp = w.rect_of(mic_prev) ?? fail Fault { why: "mic prev is not drawn" }
+                let mn = w.rect_of(mic_next) ?? fail Fault { why: "mic next is not drawn" }
+                // next then prev, twice each: cycles through every choice and comes back.
+                let (sx, sy) = (mn.x + mn.w / 2.0, mn.y + mn.h / 2.0)
+                w.input_with(mut s, .Move { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Down { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert s.settings.mic_on && Settings.load("/h/settings.json").mic_on
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                let (px, py) = (mp.x + mp.w / 2.0, mp.y + mp.h / 2.0)
+                w.input_with(mut s, .Move { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Down { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert !s.settings.mic_on && !Settings.load("/h/settings.json").mic_on
+                if scenario != 0 {
+                    let cam_prev = content.child("cam-dev").child("prev")
+                    let cam_next = content.child("cam-dev").child("next")
+                    let cp = w.rect_of(cam_prev) ?? fail Fault { why: "camera prev is not drawn" }
+                    let cn = w.rect_of(cam_next) ?? fail Fault { why: "camera next is not drawn" }
+                    let (cx, cy) = (cn.x + cn.w / 2.0, cn.y + cn.h / 2.0)
+                    w.input_with(mut s, .Move { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Down { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Up { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    assert s.settings.camera_on && s.settings.camera == "cam"
+                    w.invalidate()
+                    let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                    let (dx, dy) = (cp.x + cp.w / 2.0, cp.y + cp.h / 2.0)
+                    w.input_with(mut s, .Move { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Down { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Up { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    assert !s.settings.camera_on
+                }
+            }
+        }
+    } }
+}
