@@ -1,0 +1,31 @@
+/// Moving a recording to the Recycle Bin, where the user can bring it back.
+namespace bloodcast.win
+
+const FO_DELETE: u32 = 3
+/// Keep the undo entry, and ask before anything is deleted for good when no Recycle Bin can take it.
+/// Do not add FOF_NOCONFIRMATION or FOF_NOERRORUI: they silence that warning.
+const FOF_ALLOWUNDO: u32 = 0x40
+const FOF_WANTNUKEWARNING: u32 = 0x4000
+
+/// Moves the folder or file at `path` to the Recycle Bin. A failure says why and leaves it where it was.
+pub fn move_to_trash(path: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let back = path.replace("/", "\\")
+    let room = back.len() + 2
+    let from = Kernel.calloc(room, 2)
+    defer Kernel.free(from)
+    if back.len() > 0 {
+        let _ = Kernel.to_utf16(65001, 0, std.bytes.of_str(back).view_of(), back.len().to_u32().to_i32(), from, room.to_u32().to_i32())
+    }
+    let info = block(56)
+    defer Kernel.free(info)
+    poke32(info + 8, FO_DELETE)
+    poke64(info + 16, from)
+    poke32(info + 32, FOF_ALLOWUNDO | FOF_WANTNUKEWARNING)
+    let code = Shell.file_operation(info)
+    if peek32(info + 36) != 0 {
+        fail bloodcast.Fault { why: "it was left where it was" }
+    }
+    if code != 0 {
+        fail bloodcast.Fault { why: "the system would not move it (error $code)" }
+    }
+}

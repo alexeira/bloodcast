@@ -234,6 +234,8 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
 
 /// What `field` shows.
 pub fn State.field_value(s: State, field: Field) -> str {
+    if field is .TraySearch { return s.lib.query.clone() }
+    if field is .TrayName { return s.lib.rename_text.clone() }
     if field.is_crop() {
         if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
         return s.crop_field_value(field)
@@ -263,6 +265,7 @@ pub fn State.field_value(s: State, field: Field) -> str {
 }
 
 fn State.keep_value(mut s: State, move value: str) {
+    if s.desk.entry.field.is_tray() { s.tray_keep(s.desk.entry.field, move value); return }
     if s.desk.entry.field.is_crop() { return s.keep_crop_value(move value) }
     if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
     if s.desk.entry.field is .Ground | .Ink | .Splash | .MarkColour {
@@ -290,7 +293,9 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if field is .MarkColour { if s.picked_mark() is .None { return } } else if !(field is .Ground | .Ink | .Splash) && s.picked_text() is .None { return }
+    if field.is_tray() {
+        if field is .TrayName && s.lib.rename is .None { return }
+    } else if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if field is .MarkColour { if s.picked_mark() is .None { return } } else if !(field is .Ground | .Ink | .Splash) && s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()
@@ -317,6 +322,10 @@ pub fn State.begin_entry(mut s: State, field: Field) {
 pub fn State.end_entry(mut s: State) {
     if !s.desk.typing { return }
     let field = s.desk.entry.field
+    if field is .TrayName {
+        s.lib.rename = .None
+        s.lib.rename_text = ""
+    }
     if field.is_hex() && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
     if field is .Caption { s.finish_caption_words() }
     s.desk.typing = false
@@ -331,6 +340,7 @@ fn typed_in(field: Field, words: str) -> str {
     match field {
         .Words => words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
         .Caption => words.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        .TraySearch | .TrayName => words.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
         _ => words.trim().replace("\n", "")
     }
 }
@@ -368,7 +378,12 @@ pub fn field_passes(key: ui.KeyIn, mods: ui.Mods) -> bool {
 }
 
 /// A key pressed while `field` has the caret.
-fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if field is .TrayName {
+        if key is .Escape { s.tray_rename_cancel(mut cmds); return }
+        if key is .Enter { s.tray_rename_commit(mut cmds); return }
+    }
+    if field is .TraySearch && key is .Escape { s.search_escape(mut cmds); return }
     if key is .Escape || key is .Tab || key is .Enter && !(field is .Words) {
         s.end_entry()
         cmds.focus(ui.Id.none())
@@ -526,7 +541,7 @@ fn Msg.leaves_field(m: Msg) -> bool {
 }
 
 /// The messages about texts.
-fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
     match msg {
         .AddText => s.add_text(mut cmds)
         .PickText(i) => { s.pick_text(i); s.show_text(i) }
