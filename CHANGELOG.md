@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1-alpha
+
+- **Countdown options work again.** Clicking OFF, 3 S, 5 S or 10 S in Settings › General now selects that option, and only the option under the pointer lights up.
+- **What's new colour presets respond one at a time.** In What's new, clicking or pointing at a colour preset now picks only that colour.
+
 ## 0.6.0-alpha
 
 - **Backdrops of your own.** Pick an image for the backdrop, or choose ground and ink colours for a pattern or a plain solid. Images are copied into the recording and fit every shape without stretching.
