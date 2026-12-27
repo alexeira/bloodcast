@@ -206,6 +206,10 @@ Everything in this repository is Blood, with shaders in the system's own languag
 [CONTRIBUTING.md](CONTRIBUTING.md) says where everything is and how to try a change. Bugs, ideas and pull requests are
 welcome, and anything that touches security or privacy goes [in private](SECURITY.md).
 
+## Sponsor
+
+Bloodcast is free and MIT. If it saves you time, you can [help pay for the tokens](https://github.com/sponsors/alexeira).
+
 ## Licence
 
 [MIT](LICENSE). The fonts are Open Mono and Anton, both under the SIL Open Font License (`assets/fonts`).
