@@ -208,7 +208,9 @@ welcome, and anything that touches security or privacy goes [in private](SECURIT
 
 ## Sponsor
 
-Bloodcast is free and MIT. If it saves you time, you can [help pay for the tokens](https://github.com/sponsors/alexeira).
+Bloodcast is free and MIT. If it saves you time, you can help pay for the tokens.
+
+[![Sponsor on GitHub](assets/sponsor-github.svg)](https://github.com/sponsors/alexeira)
 
 ## Licence
 
