@@ -81,21 +81,25 @@ pub fn State.open_news(mut s: State, auto: bool) needs { std.sys.Fs } {
     s.sheet_up = false
     s.no_feed = false
     let splash_at = if s.calm { -10.0 } else { s.time + 0.18 }
-    s.news = NewsUi { opened_at: s.time, auto, full: s.news_doc.cards.len() == 0, dirty: true, splash_kind: .Ring, splash_at, splash_x: 0.5, splash_y: 0.45 }
-    s.settings.seen_news_version = VERSION.clone()
-    s.settings.last_version = VERSION.clone()
+    let current = s.news_book.current.clone()
+    let full = s.news_book.card_pages().is_empty()
+    s.news = NewsUi { opened_at: s.time, auto, full, page: 0, dirty: true, splash_kind: .Ring, splash_at, splash_x: 0.5, splash_y: 0.45 }
+    s.settings.seen_news_version = current.clone()
+    s.settings.last_version = current.clone()
     s.keep()
 }
 
-/// Called once a turn: shows What's new at the first safe rest after updating, or skips it while the user
-/// has not recorded anything yet. If this moment is busy, nothing is marked and the next rest tries again.
+/// Called once a turn: shows What's new at the first safe rest after updating only when cards are unseen,
+/// or skips it while the user has not recorded anything yet. A version with only fixes never interrupts.
 pub fn State.turn_news(mut s: State) needs { std.sys.Fs } {
     if s.sheet is .Some(.News) { return }
-    if !s.settings.news_pending(VERSION) { return }
+    if s.settings.seen_news_version == s.news_book.current { return }
+    if !s.news_book.unseen_cards() { return }
     if !s.news_at_rest() { return }
     if !s.settings.has_recorded {
-        s.settings.last_version = VERSION.clone()
-        s.settings.seen_news_version = VERSION.clone()
+        let current = s.news_book.current.clone()
+        s.settings.last_version = current.clone()
+        s.settings.seen_news_version = current.clone()
         s.keep()
         return
     }
@@ -434,22 +438,36 @@ fn draw_news_card(s: State, mut v: ui.View<Msg>, i: u64, card: NewsCard) {
 }
 
 fn changelog_view(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let pages = s.news_book.changelog_pages()
+    let since = s.news_book.baseline.clone()
+    let current = s.news_book.current.clone()
     put(mut v, "changelog", x, y, w, h) { v =>
         v.scroll("scroll", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
             v.col("notes", ui.Box { w: .Fixed(w - 12.0), gap: 12.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 12.0, bottom: 12.0 } }) { v =>
-                say_in(mut v, "all", "EVERYTHING IN ${VERSION.clone()}", 12.0, WHITE)
-                if s.news_doc.changelog.len() == 0 {
+                let top = if pages.len() > 1 {
+                    if since.is_empty() { "EVERYTHING NEW".clone() } else { "EVERYTHING SINCE $since" }
+                } else { "EVERYTHING IN $current" }
+                say_in(mut v, "all", top, 12.0, WHITE)
+                if pages.is_empty() {
                     say_in(mut v, "none", "No notes are bundled for this version.", 12.0, SOFT)
                 }
-                for i in 0..s.news_doc.changelog.len() {
-                    let note = s.news_doc.changelog[i]
-                    v.col("note$i", ui.Box { w: .Fixed(w - 24.0), gap: 2.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
-                        v.row("head", ui.Box { align: .Center, gap: 7.0 }) { v =>
-                            let dot = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 2.0 })
-                            v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot })
-                            if note.title.len() > 0 { say_in(mut v, "h", note.title.clone(), 12.0, WHITE) }
+                for p in pages {
+                    let doc = s.news_book.docs[p]
+                    if pages.len() > 1 {
+                        v.col("ver$p", ui.Box { w: .Fixed(w - 24.0), pad: ui.Insets { left: 14.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { v =>
+                            say_in(mut v, "v", doc.version.clone(), 11.0, RED)
                         }
-                        prose(mut v, "b", note.body.clone(), 12.0, SOFT, w - 40.0)
+                    }
+                    for k in 0..doc.changelog.len() {
+                        let note = doc.changelog[k]
+                        v.col("note$p-$k", ui.Box { w: .Fixed(w - 24.0), gap: 2.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+                            v.row("head", ui.Box { align: .Center, gap: 7.0 }) { v =>
+                                let dot = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 2.0 })
+                                v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot })
+                                if note.title.len() > 0 { say_in(mut v, "h", note.title.clone(), 12.0, WHITE) }
+                            }
+                            prose(mut v, "b", note.body.clone(), 12.0, SOFT, w - 40.0)
+                        }
                     }
                 }
             }
@@ -465,6 +483,12 @@ pub fn draw_news(s: State, mut v: ui.View<Msg>) {
     let (sw, sh) = s.sheet_box()
     let scrim_a = (if s.calm { 0.58 * clamp(t / 0.12, 0.0, 1.0) } else { 0.58 * clamp(t / 0.18, 0.0, 1.0) }).to_f32()
     let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, scrim_a)) })
+    let book = s.news_book
+    let pages = book.card_pages()
+    let chosen = if pages.len() > 0 { std.num.min<u64>(s.news.page, pages.len() - 1) } else { 0 }
+    let card_ix: Option<u64> = if pages.len() > 0 { .Some(pages[chosen]) } else { .None }
+    let version = if s.news.full { book.current.clone() } else if card_ix is .Some(ix) { book.docs[ix].version.clone() } else { book.current.clone() }
+    let sub = if s.news.full { "" } else if card_ix is .Some(ix) { book.docs[ix].sub.clone() } else { "" }
     put(mut v, "scrim", 0.0, 0.0, sw, sh) { v =>
         v.col("hit", ui.Box { w: .Fixed(sw), h: .Fixed(sh), style: dim }) { v => v.on_click(.SheetClose) }
     }
@@ -472,17 +496,23 @@ pub fn draw_news(s: State, mut v: ui.View<Msg>) {
     put(mut v, "news", mx, my, mw, mh) { v =>
         v.stack("panel", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: ground }) { v =>
             v.on_click(.Nothing)
-            let version = s.news_doc.version.clone()
             let dash = version.find("-") ?? version.len()
             let base = "${version[0..dash]}"
             let suffix = if dash < version.len() { "${version[dash..version.len()]}" } else { "" }
-            // Header: kicker, version in the poster face, sub line.
+            // Header: kicker, version tabs when several unseen versions have cards, the version face and sub line.
             put(mut v, "head", 0.0, 0.0, mw, NEWS_HEAD) { v =>
-                v.col("h", ui.Box { w: .Fixed(mw), h: .Fixed(NEWS_HEAD), pad: ui.Insets { left: NEWS_PAD, top: 16.0, right: NEWS_PAD, bottom: 0.0 }, gap: 0.0 }) { v =>
+                v.col("h", ui.Box { w: .Fixed(mw), h: .Fixed(NEWS_HEAD), pad: ui.Insets { left: NEWS_PAD, top: 16.0, right: NEWS_PAD + 40.0, bottom: 0.0 }, gap: 0.0 }) { v =>
                     v.row("kick", ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { v =>
                         stamp(mut v, "new", "NEW", 10.0)
                         let st = ink(mut v, COND, 11.0, SOFT)
                         v.text("k", if s.news.full { "FULL CHANGELOG · ${version}" } else { "WHAT'S NEW IN BLOODCAST" }, st)
+                        if !s.news.full && pages.len() > 1 {
+                            v.space()
+                            for i in 0..pages.len() {
+                                let doc = book.docs[pages[i]]
+                                link(mut v, "v$i", doc.version.clone(), 10.0, if i == chosen { RED } else { DIM }, .NewsPage(i))
+                            }
+                        }
                     }
                     v.spacer("s0", .Fill, .Fixed(6.0))
                     v.row("title", ui.Box { h: .Fixed(38.0), align: .Center, gap: 0.0 }) { v =>
@@ -493,9 +523,9 @@ pub fn draw_news(s: State, mut v: ui.View<Msg>) {
                             v.text("suffix", suffix, tail)
                         }
                     }
-                    if !s.news.full {
+                    if !s.news.full && sub.len() > 0 {
                         v.spacer("s1", .Fill, .Fixed(3.0))
-                        say_in(mut v, "sub", s.news_doc.sub.clone(), 12.0, SOFT)
+                        say_in(mut v, "sub", sub, 12.0, SOFT)
                     }
                 }
             }
@@ -503,9 +533,10 @@ pub fn draw_news(s: State, mut v: ui.View<Msg>) {
             let grid_h = mh - NEWS_HEAD - NEWS_FOOT
             if s.news.full {
                 changelog_view(s, mut v, NEWS_PAD, NEWS_HEAD, mw - 2.0 * NEWS_PAD, grid_h)
-            } else {
-                for i in 0..s.news_doc.cards.len() {
-                    if i < 5 { draw_news_card(s, mut v, i, s.news_doc.cards[i].clone()) }
+            } else if card_ix is .Some(ix) {
+                let doc = book.docs[ix]
+                for i in 0..doc.cards.len() {
+                    if i < 5 { draw_news_card(s, mut v, i, doc.cards[i].clone()) }
                 }
             }
             let foot_y = mh - NEWS_FOOT
@@ -513,11 +544,11 @@ pub fn draw_news(s: State, mut v: ui.View<Msg>) {
             put(mut v, "foot-rule", NEWS_PAD, foot_y, mw - 2.0 * NEWS_PAD, 1.0) { v => v.rect("r", ui.Box { w: .Fixed(mw - 2.0 * NEWS_PAD), h: .Fixed(1.0), style: rule }) }
             put(mut v, "foot", 0.0, foot_y, mw, NEWS_FOOT) { v =>
                 v.row("r", ui.Box { w: .Fixed(mw), h: .Fixed(NEWS_FOOT), align: .Center, gap: 18.0, pad: ui.Insets { left: NEWS_PAD, top: 0.0, right: NEWS_PAD, bottom: 0.0 } }) { v =>
-                    if s.news_doc.cards.len() > 0 {
+                    if pages.len() > 0 {
                         link(mut v, "full", if s.news.full { "← BACK TO CARDS" } else { "FULL CHANGELOG →" }, 11.0, RED, .NewsFull(!s.news.full))
                     }
                     link(mut v, "gh", "GITHUB ↗", 11.0, SOFT, .Releases)
-                    if !s.news.full {
+                    if !s.news.full && version == "0.6.0-alpha" {
                         v.spacer("gap", .Fill, .Fixed(1.0))
                         say_in(mut v, "note", "Settings and updates now have their place in one sheet.", 10.0, DIM)
                     }

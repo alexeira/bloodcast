@@ -24,3 +24,81 @@ pub fn NewsDoc.load(assets: str, version: str) -> NewsDoc needs { std.sys.Fs } {
     if doc.version != version { return fallback }
     doc
 }
+
+/// Whether version `a` comes after `b` by the update rule. An empty baseline is older than every version.
+pub fn version_after(a: str, b: str) -> bool {
+    if parse_version(a) is .None { return false }
+    if b.is_empty() || parse_version(b) is .None { return true }
+    newer_release(a, 0, b, 0)
+}
+
+/// Whether version `a` is no later than `b` by the update rule.
+pub fn version_not_after(a: str, b: str) -> bool { a == b || !version_after(a, b) }
+
+/// The bundled news of every version up to `current`, newest first, with the version the user last saw.
+pub struct NewsBook {
+    pub current: str = ""
+    /// The last version whose What's new was seen; empty means the user has seen none.
+    pub baseline: str = ""
+    pub docs: Vec<NewsDoc> = []
+}
+
+pub fn NewsBook.of(current: str, baseline: str, docs: Vec<NewsDoc>) -> NewsBook {
+    let book = NewsBook { current: current.clone(), baseline: baseline.clone(), docs: docs.clone() }
+    book.docs.sort_by { a, b => if version_after(a.version, b.version) { .Less } else if version_after(b.version, a.version) { .Greater } else { .Equal } }
+    book
+}
+
+/// Reads every bundled news page up to `current`. `assets` is the app's asset folder.
+pub fn NewsBook.load(assets: str, current: str, baseline: str) -> NewsBook needs { std.sys.Fs } {
+    let docs: Vec<NewsDoc> = []
+    let list = std.sys.Fs.list("$assets/news") ?? []
+    for e in list {
+        if !e.name.ends_with(".json") || e.name.len() < 5 { continue }
+        let v = "${e.name[0..e.name.len() - 5]}"
+        if !version_not_after(v, current) { continue }
+        let doc = NewsDoc.load(assets, v)
+        if doc.version != v { continue }
+        if doc.cards.len() > 0 || doc.changelog.len() > 0 { docs.push(doc) }
+    }
+    let has_current = false
+    for d in docs { if d.version == current { has_current = true } }
+    if !has_current { docs.push(NewsDoc { version: current.clone() }) }
+    NewsBook.of(current, baseline, docs)
+}
+
+/// Pages of cards with versions newer than the baseline, newest first.
+pub fn NewsBook.unseen_card_pages(b: NewsBook) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.docs.len() {
+        let doc = b.docs[i]
+        if doc.cards.len() > 0 && version_after(doc.version, b.baseline) { out.push(i) }
+    }
+    out
+}
+
+/// Whether there is any card the user has not seen.
+pub fn NewsBook.unseen_cards(b: NewsBook) -> bool { !b.unseen_card_pages().is_empty() }
+
+/// What About opens when there is nothing unseen: the current version's cards when it has them.
+pub fn NewsBook.card_pages(b: NewsBook) -> Vec<u64> {
+    let unseen = b.unseen_card_pages()
+    if !unseen.is_empty() { return unseen }
+    let out: Vec<u64> = []
+    for i in 0..b.docs.len() {
+        let doc = b.docs[i]
+        if doc.version == b.current && doc.cards.len() > 0 { out.push(i) }
+    }
+    out
+}
+
+/// The full changelog: the current version always, plus every bundled version newer than the baseline.
+pub fn NewsBook.changelog_pages(b: NewsBook) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.docs.len() {
+        let doc = b.docs[i]
+        if doc.changelog.len() == 0 { continue }
+        if doc.version == b.current || version_after(doc.version, b.baseline) { out.push(i) }
+    }
+    out
+}

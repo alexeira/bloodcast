@@ -33,7 +33,7 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   aim at the nearest visible edge; and the recording's own shape follows the crop while the other shapes stay put.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Settings in one sheet.** The gear opens General, Recording, Updates and About. Automatic updates install when you
-  quit, and What's new opens once after an update, with a look at the new bits and the changelog.
+  quit, and What's new opens once after an update when there are new cards to see, with a look at the new bits and the changelog.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
   from Hugging Face only when you ask for it.
@@ -74,7 +74,7 @@ If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/is
 
 When there is a newer version, the bar shows UPDATE; one click downloads it, and RESTART or quitting installs it. The
 settings sheet (gear, or Version) shows the update's state, checks again, and can install updates automatically when
-you quit. After an update, What's new opens once with the changelog; About opens it again. Every update is checked
+you quit. After an update, What's new opens once when there are new cards to see, with every unseen version's cards and changelog notes; a fix-only update does not interrupt, and About opens the changelog again. Every update is checked
 against a key inside the app before anything is replaced. To stop looking for them on the Mac:
 
 ```sh
