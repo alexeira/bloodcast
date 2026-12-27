@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0-alpha
+
+- **Backdrops of your own.** Pick an image for the backdrop, or choose ground and ink colours for a pattern or a plain solid. Images are copied into the recording and fit every shape without stretching.
+- **Five click splashes.** Ring, Ripple, Pulse, Streaks and Splatter, each with its own colour. They sit as live tiles in the Pointer panel, with up to four clicks at once.
+- **One zoom amount for all zooms.** New zooms take the amount you set, turning it updates every zoom, and a selected zoom can still have its own amount.
+- **A rail for the editor.** Backdrop, Zoom, Pointer, Camera and Text live on a rail that opens the right panel as you pick. Render settings are one button away and show how the render is going.
+- **A colour picker everywhere.** Click any colour swatch to pick a colour with a square and a hue bar, or type the hex. Escape or a click outside closes it.
+- **Crop the picture.** Drag the crop frame on the picture or type its edges. The pointer and splashes outside it hide, and zooms stay aimed at what is visible.
+- **Old recordings keep their edits.** Zooms, backdrops, pointer settings and splash choice stay as they were; their clicks draw the new splashes.
+- A recording with a backdrop image or colours, a crop, a splash choice or an amount for all zooms that is opened and changed in an earlier version loses them.
+- **Settings and updates in one place.** The gear opens a sheet for General, Recording, Updates and About, with licences. Updates checks for a new version, downloads it with progress you can cancel, and installs it only when you quit or restart. It never restarts on its own.
+- **What's new after an update.** Five small things to try and the full changelog, shown once at a quiet moment on Home and again from About.
+
 ## 0.5.1-alpha
 
 - The editor no longer jumps as the captions arrive: a recording with sound keeps their place in

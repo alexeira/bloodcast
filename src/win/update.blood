@@ -144,7 +144,18 @@ pub fn redirect_policy(session: u64) -> u32 needs { Web } {
     value
 }
 
-fn body_of(request: u64, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
+/// Each side of a running visit writes only its own word: progress and report by the worker, cancel by the
+/// interface. No shared struct is copied back over the other side's word.
+fn read_word(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0 { return 0 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(0)
+}
+
+fn write_word(addr: u64, value: u64) needs { std.Unsafe } {
+    if addr != 0 { std.ffi.MutPtr.from_raw<u64>(addr).write_at(0, value) }
+}
+
+fn body_of(request: u64, limit: u64, desk: Option<std.ffi.MutPtr<VisitDesk>>) -> Option<Vec<u8>> needs { Web, Kernel, std.Unsafe } {
     let out: Vec<u8> = []
     let chunk: Vec<u8> = [0u8 for _ in 0..CHUNK]
     let began = now_ns()
@@ -154,12 +165,16 @@ fn body_of(request: u64, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
         if got == 0 { break }
         if out.len() + got.to_u64() > limit || now_ns() - began > LONGEST_TRANSFER_NS { return .None }
         for i in 0..got.to_u64() { out.push(chunk[i]) }
+        if desk is .Some(d) {
+            let c = d.read()
+            if read_word(c.cancel_addr) != 0 { return .None }
+            write_word(c.got_addr, out.len())
+        }
     }
     .Some(out)
 }
 
-/// What `url` holds, when it answers 200 and holds no more than `limit` bytes.
-pub fn fetch(url: str, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
+fn fetch_with(url: str, limit: u64, desk: Option<std.ffi.MutPtr<VisitDesk>>) -> Option<Vec<u8>> needs { Web, Kernel, std.Unsafe } {
     let at = bloodcast.parse_link(url) ?? return .None
     let session = open_session()
     if session == 0 { return .None }
@@ -182,16 +197,30 @@ pub fn fetch(url: str, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel } {
     let status: u32 = 0
     let length: u32 = 4
     if Web.header(request, STATUS_AS_NUMBER, 0, mut status, mut length, 0) == 0 || status != 200 { return .None }
-    body_of(request, limit)
+    body_of(request, limit, desk)
 }
 
-/// The newest release at `feed`, if it can be reached and is genuine. Nothing is read before its signature holds.
-pub fn look_up(feed: str, key: str) -> Option<bloodcast.WindowsRelease> needs { Web, Crypt, Kernel } {
-    let message = fetch("$feed/update-windows.json", DESCRIPTION_LIMIT) ?? return .None
-    let signature = fetch("$feed/update-windows.json.sig", DESCRIPTION_LIMIT) ?? return .None
-    if !signed(key, message.view_of(), signature.view_of()) { return .None }
-    let words = std.text.from_utf8_slice(message.view_of()) catch { std.Malformed { .. } => return .None }
-    bloodcast.windows_release(words)
+/// What `url` holds, when it answers 200 and holds no more than `limit` bytes.
+pub fn fetch(url: str, limit: u64) -> Option<Vec<u8>> needs { Web, Kernel, std.Unsafe } { fetch_with(url, limit, .None) }
+
+/// The newest release at `feed`, whether a genuine answer came back, and why not when it did not.
+pub fn look_seen(feed: str, key: str) -> (bool, Option<bloodcast.WindowsRelease>, str) needs { Web, Crypt, Kernel, std.Unsafe } {
+    let .Some(message) = fetch("$feed/update-windows.json", DESCRIPTION_LIMIT) else { return (false, .None, "offline") }
+    let .Some(signature) = fetch("$feed/update-windows.json.sig", DESCRIPTION_LIMIT) else { return (false, .None, "offline") }
+    if !signed(key, message.view_of(), signature.view_of()) { return (false, .None, "unsigned") }
+    let words = try { std.text.from_utf8_slice(message.view_of())? } catch { std.Malformed { .. } => return (false, .None, "unsigned") }
+    let .Some(r) = bloodcast.windows_release(words) else { return (false, .None, "unsigned") }
+    (true, .Some(r), "")
+}
+
+pub fn look_up_with(feed: str, key: str) -> (bool, Option<bloodcast.WindowsRelease>) needs { Web, Crypt, Kernel, std.Unsafe } {
+    let (reachable, found, _) = look_seen(feed, key)
+    (reachable, found)
+}
+
+pub fn look_up(feed: str, key: str) -> Option<bloodcast.WindowsRelease> needs { Web, Crypt, Kernel, std.Unsafe } {
+    let (_, found) = look_up_with(feed, key)
+    found
 }
 
 fn attributes_of(path: str) -> u32 needs { Files, Kernel } {
@@ -469,42 +498,53 @@ pub fn staged_files(staging: str, build: u64) -> Vec<str> needs { Files, Kernel,
     files
 }
 
-/// Puts release `r` in the place of the one in `dir`. Nothing there changes until the new version is whole and
-/// checked. `gate` is held while files change places, so that the app does not quit in the middle.
-pub fn install(feed: str, r: bloodcast.WindowsRelease, dir: str, gate: u64) needs { Web, Crypt, Files, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+/// Downloads the release into `.update-build`, checks it and keeps it there for a safe restart or quit.
+fn stage_release(feed: str, r: bloodcast.WindowsRelease, dir: str, desk: std.ffi.MutPtr<VisitDesk>) -> VisitReport needs { Web, Crypt, Files, Kernel, std.Unsafe } {
     let lock = take_lock(dir)
-    if lock == 0 {
-        fail bloodcast.Fault { why: if exists("$dir/$LOCK") { "another bloodcast is updating" } else { CANNOT_WRITE } }
-    }
+    if lock == 0 { return VisitReport { trouble: if exists("$dir/$LOCK") { "another bloodcast is updating" } else { "read-only" } } }
     defer { let _ = Kernel.close(lock) }
-    let torn = repair_in(dir)
-    if local_release_in(dir) is .Some(here) && here.build >= r.build { return }
-    if !torn.is_empty() { fail bloodcast.Fault { why: NOT_REPLACED } }
-    if r.size == 0 || r.size > ZIP_LIMIT { fail bloodcast.Fault { why: "the new version arrived damaged" } }
-    let zip = fetch("$feed/$ZIP", r.size) ?? fail bloodcast.Fault { why: "the new version did not arrive" }
-    if zip.len() != r.size || to_hex(sha256(zip.view_of())) != r.sha256 { fail bloodcast.Fault { why: "the new version arrived damaged" } }
-
-    let old = ".old-${r.build}"
-    let staging = ".update-${r.build}"
-    // The old folder first: beside a new unpacked program it would pass for an exchange left half done.
-    remove_tree("$dir/$old")
-    remove_tree("$dir/$staging")
-    if exists("$dir/$old") || exists("$dir/$staging") || !make_folder("$dir/$old") { fail bloodcast.Fault { why: NOT_REPLACED } }
-    errdefer remove_tree("$dir/$old")
-    let entries = try { unpack(zip.view_of(), "$dir/$staging", r.build)? } catch {
+    if r.size == 0 || r.size > ZIP_LIMIT { return VisitReport { trouble: "damaged" } }
+    let staging = "$dir/.update-${r.build}"
+    remove_tree(staging.clone())
+    if exists(staging.clone()) { return VisitReport { trouble: "no-room" } }
+    let zip = fetch_with("$feed/$ZIP", r.size, .Some(desk)) ?? {
+        remove_tree(staging.clone())
+        let c = desk.read()
+        if read_word(c.cancel_addr) != 0 { return VisitReport { cancelled: true } }
+        return VisitReport { trouble: "offline", why: "the new version did not arrive" }
+    }
+    if zip.len() != r.size || to_hex(sha256(zip.view_of())) != r.sha256 { remove_tree(staging); return VisitReport { trouble: "damaged", why: "the new version arrived damaged" } }
+    let entries = try { unpack(zip.view_of(), staging.clone(), r.build)? } catch {
         bloodcast.Fault { why } => {
-            remove_tree("$dir/$staging")
-            fail bloodcast.Fault { why: why.clone() }
+            remove_tree(staging.clone())
+            return VisitReport { trouble: "not-whole", why: why.clone() }
         }
     }
+    if entries.len() == 0 { remove_tree(staging); return VisitReport { trouble: "not-whole", why: "the new version is not whole" } }
+    VisitReport { staged: true }
+}
+
+/// Puts the staged copy of `build` in the place of the copy in `dir`, file by file with rollback.
+fn exchange_staged(dir: str, build: u64) -> bool needs { Files, Kernel, std.Unsafe } {
+    let lock = take_lock(dir)
+    if lock == 0 { return false }
+    defer { let _ = Kernel.close(lock) }
+    let torn = repair_in(dir)
+    if !torn.is_empty() { remove_tree("$dir/.update-$build"); return false }
+    let entries = try { staged_files("$dir/.update-$build", build)? } catch { bloodcast.Fault { .. } => { remove_tree("$dir/.update-$build"); return false } }
+    let old = ".old-$build"
+    let staging = ".update-$build"
+    remove_tree("$dir/$old")
+    if exists("$dir/$old") || !make_folder("$dir/$old") { remove_tree("$dir/$staging"); return false }
     let shaders: Vec<str> = []
     let _ = files_in(dir, "assets/shaders", mut shaders)
     let dropped = bloodcast.dropped_shaders(shaders, entries)
-    Kernel.lock(gate)
+    let gate = block(8)
     let done = bloodcast.exchange(entries, dropped, old, "$staging/Bloodcast", { step => on_disk(dir, step) })
-    Kernel.unlock(gate)
-    if done == .Undone { remove_tree("$dir/$staging") }
-    if done != .Done { fail bloodcast.Fault { why: NOT_REPLACED } }
+    Kernel.free(gate)
+    if done != .Done { remove_tree("$dir/$old"); remove_tree("$dir/$staging"); return false }
+    remove_tree("$dir/$staging")
+    true
 }
 
 /// Starts the program in `dir` again, on its own.
@@ -522,17 +562,31 @@ pub fn windows_build() -> u64 needs { Files, Kernel, std.Unsafe } {
     if Files.system_version(info) == 0 { peek32(info + 12).to_u64() } else { 0 }
 }
 
-@derive(std.Json)
-struct VisitOrder { feed: str, dir: str, install: Option<bloodcast.WindowsRelease> }
+fn trouble_of(code: str, why: str) -> bloodcast.UpdateTrouble {
+    match code {
+        "offline" => .Offline
+        "read-only" => .ReadOnly
+        "translocation" => .Translocation
+        "no-room" => .NoRoom
+        "damaged" => .Damaged
+        "not-whole" => .NotWhole
+        "unsigned" => .Unsigned
+        "not-replaced" => .NotReplaced
+        _ => .Other(why.clone())
+    }
+}
 
 @derive(std.Json)
-struct VisitReport { found: Option<bloodcast.WindowsRelease> = .None, installed: bool = false, why: str = "" }
+struct VisitOrder { feed: str, dir: str, release: Option<bloodcast.WindowsRelease> = .None }
+
+@derive(std.Json)
+struct VisitReport { found: Option<bloodcast.WindowsRelease> = .None, reachable: bool = false, staged: bool = false, why: str = "", trouble: str = "", cancelled: bool = false }
 
 /// Shared with the thread of a visit. `gate` is a lock, and the report is read only after the thread has ended.
 @derive(Copy) @repr(C)
-struct VisitDesk { order: u64, order_len: u64, report: u64, report_len: u64, gate: u64 }
+struct VisitDesk { order: u64, order_len: u64, report_addr: u64, report_len_addr: u64, gate: u64, got_addr: u64, cancel_addr: u64 }
 
-/// A visit to the feed, away from the interface.
+/// A visit to the feed or a download, away from the interface.
 pub struct Visit { priv desk: std.ffi.MutPtr<VisitDesk>, priv gate: u64, priv thread: u64 }
 
 @target(os: "windows")
@@ -544,22 +598,19 @@ fn visit_thread(at: u64) -> u32 {
             let d = desk.read()
             let report = try {
                 let order = std.json.decode<VisitOrder>(kept(d.order, d.order_len))?
-                match order.install {
-                    .Some(r) => {
-                        install(order.feed, r, order.dir, d.gate)?
-                        VisitReport { installed: true }
+                match order.release {
+                    .Some(r) => stage_release(order.feed, r, order.dir, desk)
+                    .None => {
+                        let (reachable, found, trouble) = look_seen(order.feed, bloodcast.UPDATE_KEY)
+                        VisitReport { found, reachable, trouble }
                     }
-                    .None => VisitReport { found: look_up(order.feed, bloodcast.UPDATE_KEY) }
                 }
             } catch {
-                bloodcast.Fault { why } => VisitReport { why: why.clone() }
                 std.json.Bad { .. } => VisitReport { why: "the update could not be read" }
             }
-            let done = desk.read()
             let (out, length) = keep(std.json.encode(report))
-            done.report = out
-            done.report_len = length
-            desk.write(done)
+            write_word(d.report_addr, out)
+            write_word(d.report_len_addr, length)
         }
     }
     0
@@ -569,19 +620,38 @@ fn Visit.start(q: VisitOrder) -> Visit needs { Services, std.Unsafe } {
     let (order, order_len) = keep(std.json.encode(q))
     let gate = block(8)
     let desk = std.ffi.MutPtr.from_raw<VisitDesk>(block(std.mem.size_of<VisitDesk>()))
-    desk.write(VisitDesk { order, order_len, report: 0, report_len: 0, gate })
+    let report_addr = block(8)
+    let report_len_addr = block(8)
+    let got_addr = block(8)
+    let cancel_addr = block(8)
+    write_word(report_addr, 0)
+    write_word(report_len_addr, 0)
+    write_word(got_addr, 0)
+    write_word(cancel_addr, 0)
+    desk.write(VisitDesk { order, order_len, report_addr, report_len_addr, gate, got_addr, cancel_addr })
     let id: u32 = 0
     Visit { desk, gate, thread: Kernel.create_thread(0, 0, Errands.visit(), desk.raw(), 0, mut id) }
 }
+
+fn Visit.cancel(v: Visit) needs { std.Unsafe } {
+    write_word(v.desk.read().cancel_addr, 1)
+}
+
+fn Visit.got(v: Visit) -> u64 needs { std.Unsafe } { read_word(v.desk.read().got_addr) }
 
 /// The report, once, when it has come. The visit is over after that.
 fn Visit.report(v: Visit) -> Option<VisitReport> needs { Kernel, std.Unsafe } {
     if v.thread != 0 && Kernel.wait(v.thread, 0) != 0 { return .None }
     let d = v.desk.read()
-    let words = if d.report == 0 { "" } else { kept(d.report, d.report_len) }
+    let report = read_word(d.report_addr)
+    let words = if report == 0 { "" } else { kept(report, read_word(d.report_len_addr)) }
     if v.thread != 0 { let _ = Kernel.close(v.thread) }
     Kernel.free(d.order)
-    Kernel.free(d.report)
+    Kernel.free(report)
+    Kernel.free(d.report_addr)
+    Kernel.free(d.report_len_addr)
+    Kernel.free(d.got_addr)
+    Kernel.free(d.cancel_addr)
     Kernel.free(v.gate)
     Kernel.free(v.desk.raw())
     .Some(std.json.decode<VisitReport>(words) catch { _ => VisitReport { why: "the update could not be read" } })
@@ -590,12 +660,20 @@ fn Visit.report(v: Visit) -> Option<VisitReport> needs { Kernel, std.Unsafe } {
 pub struct Updates {
     priv feed: str = ""
     priv dir: str = ""
+    priv version: str = ""
     priv build: u64 = 0
     priv windows: u64 = 0
     priv visit: Option<Visit> = .None
     priv next: f64 = NOT_WHILE_STARTING
+    priv staged_build: u64 = 0
+    priv asking: bool = false
+    priv cancelled: bool = false
+    priv reopen: bool = false
     pub release: Option<bloodcast.WindowsRelease> = .None
     pub phase: bloodcast.UpdatePhase = .Quiet
+    pub looked: bloodcast.Looked = .Unasked
+    /// The app's clock when the last look ended, or -1 before one has.
+    pub checked_at: f64 = -1.0
 }
 
 /// Before anything is known: no feed, so it never looks.
@@ -605,37 +683,145 @@ pub fn Updates.none() -> Updates { Updates {} }
 pub fn Updates.of(dir: str, data: str) -> Updates needs { Files, Kernel, std.Unsafe } {
     let here = local_release_in(dir) ?? return Updates {}
     let feed = if !data.is_empty() && exists("$data/Bloodcast/skip-update-check") { "" } else { here.feed.clone() }
-    Updates { feed, dir: dir.clone(), build: here.build, windows: windows_build() }
+    Updates { feed, dir: dir.clone(), version: here.version.clone(), build: here.build, windows: windows_build() }
 }
 
 /// What this copy of the app knows about itself. Only an official build names a feed.
 pub fn Updates.new() -> Updates needs { Files, Kernel, std.Unsafe } { Updates.of(program_dir(), environment("APPDATA")) }
 
-/// Moves on with whatever is under way. `time` is the app's clock.
-pub fn Updates.turn(mut u: Updates, time: f64) needs { Services, std.Unsafe } {
+/// Whether this copy has somewhere to look. A build from source, or one told to skip, does not.
+pub fn Updates.can_look(u: Updates) -> bool { !u.feed.is_empty() }
+
+pub fn Updates.build(u: Updates) -> u64 { u.build }
+
+/// Moves on with whatever is under way. `time` is the app's clock; `auto` lets a found release download itself.
+pub fn Updates.turn(mut u: Updates, time: f64, auto: bool = false) needs { Services, std.Unsafe } {
     let answer: Option<VisitReport> = if u.visit is .Some(v) { v.report() } else { .None }
     if move answer is .Some(a) {
+        let downloading = u.phase is .Downloading { .. }
         u.visit = .None
-        if a.why.len() > 0 {
-            u.phase = .Failed(a.why.clone())
-        } else if a.installed {
-            u.phase = .Installed
-        } else if a.found is .Some(r) && r.suits(u.build, u.windows) {
-            u.release = .Some(r.clone())
-            u.phase = .Found
+        if downloading {
+            if a.cancelled || u.cancelled {
+                u.cancelled = false
+                if u.release is .Some(_) { u.phase = .Available }
+            } else if a.trouble.len() > 0 || a.why.len() > 0 {
+                u.phase = .Failed(trouble_of(a.trouble.clone(), a.why.clone()))
+            } else if a.staged {
+                if u.release is .Some(r) { u.staged_build = r.build }
+                u.phase = .Ready
+            } else {
+                u.phase = .Failed(.Other("the update could not be read"))
+            }
+        } else if a.why.len() > 0 || a.trouble.len() > 0 || !a.reachable && !a.found.is_some() {
+            if u.asking { u.phase = .Failed(trouble_of(a.trouble.clone(), a.why.clone())); u.looked = .NoAnswer } else { if u.phase is .Looking { u.phase = .Quiet } }
+            u.asking = false
+        } else {
+            u.checked_at = time
+            if a.found is .Some(r) && r.suits(u.version, u.build, u.windows) {
+                u.release = .Some(r.clone())
+                u.phase = .Available
+                u.looked = .Unasked
+            } else {
+                if u.phase is .Looking { u.phase = .Quiet }
+                if u.asking { u.looked = .Latest }
+            }
+            u.asking = false
         }
     }
-    if u.feed.len() == 0 || u.visit is .Some(_) || !(u.phase is .Quiet) || time < u.next { return }
+    if u.phase is .Downloading { let .Some(v) = u.visit else { return }; if u.release is .Some(r) { u.phase = .Downloading { got: std.num.min<u64>(v.got(), r.size), total: r.size } } }
+    if u.feed.is_empty() || u.visit is .Some(_) { return }
+    if auto && u.phase is .Available { u.download(); return }
+    let wants = if u.phase is .Looking { true } else { u.phase is .Quiet && time >= u.next }
+    if !wants { return }
     u.next = time + ONE_DAY
-    u.visit = .Some(Visit.start(VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), install: .None }))
+    u.asking = u.phase is .Looking && u.looked is .Looking
+    if u.phase is .Quiet { u.phase = .Looking }
+    u.visit = .Some(Visit.start(VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), release: .None }))
 }
 
-pub fn Updates.accept(mut u: Updates) needs { Services, std.Unsafe } {
-    if u.visit is .Some(_) || !(u.phase is .Found | .Failed(_)) { return }
-    let .Some(r) = u.release else { return }
-    let q = VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), install: .Some(r.clone()) }
-    u.phase = .Installing
-    u.visit = .Some(Visit.start(q))
+/// Looks for a newer version now, because the user asks. Says whether it can: only an official build has a feed.
+pub fn Updates.look(mut u: Updates) -> bool {
+    if u.feed.is_empty() { return false }
+    if u.visit is .Some(_) || u.phase is .Downloading { .. } | .Ready | .Installing | .Installed { return false }
+    u.phase = .Looking
+    u.looked = .Looking
+    u.asking = true
+    u.next = 0.0
+    true
+}
+
+/// Whether a file can be made beside the program. Checked before a download so a read-only place fails at once.
+fn can_write(dir: str) -> bool needs { Files, Kernel, std.Unsafe } {
+    let probe = "$dir/.update-probe-${Kernel.current_process_id()}"
+    let name = wide(probe.clone())
+    defer Kernel.free(name)
+    let file = Kernel.create_file(name, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    if file == std.u64.MAX { return false }
+    let _ = Kernel.close(file)
+    let again = wide(probe)
+    defer Kernel.free(again)
+    let _ = Kernel.delete_file(again)
+    true
+}
+
+/// Downloads and checks the release found, leaving it staged for a safe restart or quit.
+pub fn Updates.download(mut u: Updates) needs { Services, Files, Kernel, std.Unsafe } {
+    if u.feed.is_empty() || u.visit is .Some(_) || !(u.phase is .Available | .Failed(_)) { return }
+    let .Some(r) = u.release.clone() else { return }
+    if u.dir.is_empty() || !can_write(u.dir.clone()) { u.phase = .Failed(.ReadOnly); return }
+    u.cancelled = false
+    u.phase = .Downloading { got: 0, total: r.size }
+    u.visit = .Some(Visit.start(VisitOrder { feed: u.feed.clone(), dir: u.dir.clone(), release: .Some(r) }))
+}
+
+/// Stops a download under way and forgets what it had made. The copy found stays offered.
+pub fn Updates.cancel_download(mut u: Updates) needs { std.Unsafe } {
+    if u.phase is .Downloading { .. } {
+        u.cancelled = true
+        if u.visit is .Some(v) { v.cancel() }
+        if u.release is .Some(_) { u.phase = .Available }
+    }
+}
+
+/// Swaps the checked copy in on an explicit restart. Returns whether the app should now quit and open again.
+pub fn Updates.restart(mut u: Updates) -> bool needs { Files, Kernel, std.Unsafe } {
+    if !(u.phase is .Ready) || u.staged_build == 0 { return false }
+    if exchange_staged(u.dir.clone(), u.staged_build) {
+        u.staged_build = 0
+        u.phase = .Installed
+        u.reopen = true
+        true
+    } else {
+        u.staged_build = 0
+        u.phase = .Failed(.NotReplaced)
+        false
+    }
+}
+
+/// Swaps a ready copy in as the app quits, without opening again. Returns whether it is installed.
+pub fn Updates.install_at_quit(mut u: Updates) -> bool needs { Files, Kernel, std.Unsafe } {
+    if u.phase is .Downloading { .. } { u.cancel_download(); return false }
+    if !(u.phase is .Ready) || u.staged_build == 0 { return false }
+    if exchange_staged(u.dir.clone(), u.staged_build) {
+        u.staged_build = 0
+        u.phase = .Installed
+        u.reopen = false
+        true
+    } else {
+        u.staged_build = 0
+        u.phase = .Failed(.NotReplaced)
+        false
+    }
+}
+
+/// Drops what was downloaded or was being downloaded without installing it.
+pub fn Updates.give_up(mut u: Updates) needs { Files, Kernel, std.Unsafe } {
+    if u.visit is .Some(v) { v.cancel() }
+    u.visit = .None
+    u.cancelled = false
+    if u.release is .Some(r) { remove_tree("${u.dir}/.update-${r.build}") }
+    u.staged_build = 0
+    if u.phase is .Downloading { .. } | .Ready { u.phase = if u.release is .Some(_) { .Available } else { .Quiet } }
 }
 
 /// Call it as the app quits: waits while files are changing places, and keeps them from starting to.
@@ -645,5 +831,6 @@ pub fn Updates.settle(u: Updates) needs { Kernel } {
 
 /// Call it as the app quits, after an installed update.
 pub fn Updates.leave(u: Updates) needs { Files, Kernel, std.Unsafe } {
-    if u.phase is .Installed { open_again(u.dir) }
+    if u.phase is .Installed && u.reopen { open_again(u.dir) }
 }
+

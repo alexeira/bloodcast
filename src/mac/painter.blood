@@ -8,8 +8,15 @@ pub struct Painter {
     priv vein: Pane = Pane {}
     priv blob: Pane = Pane {}
     priv eye: Pane = Pane {}
+    /// The pointer's selector tiles: six fixed posters and the one that animates.
+    priv tile: Pane = Pane {}
+    priv tile_frames: [Obj; 6] = [NONE; 6]
+    priv tile_w: u64 = 0
+    priv tile_h: u64 = 0
     /// The app's icon, small, for the bar and the editor.
     priv mark: Obj = NONE
+    /// The folder of the recording this painter is showing.
+    priv dir: str = ""
 }
 
 pub fn Painter.new() -> Painter needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -19,6 +26,7 @@ pub fn Painter.new() -> Painter needs { Mac, Gpu, std.Unsafe } fails { bloodcast
 }
 
 pub fn Painter.load_cursors(mut p: Painter, take: bloodcast.Take, dir: str) needs { Mac, Gpu, std.Unsafe } {
+    p.dir = dir.clone()
     p.renderer.load_cursors(take, dir)
 }
 
@@ -50,17 +58,39 @@ pub fn Painter.caption_place(mut p: Painter, scene: bloodcast.TextScene, w: f64,
 pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: bloodcast.Uniforms)
     needs { Mac, Gpu, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
     let b = surface(wide, high)?
-    let _ = p.renderer.draw(NONE, b, u, 99, false)?.done()
+    let _ = p.renderer.draw(NONE, b, u, 99, false, .None, .None, p.dir)?.done()
     bind(mut w, slot, b)
 }
 
 /// The frame the player last handed over, composed.
+/// One selector tile: a flat dark ground with the pointer and one splash on it.
+pub fn Painter.tile(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: bloodcast.Uniforms, cursor: u64, active: bool)
+    needs { Mac, Gpu, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
+    let target = if active {
+        p.tile.take(wide, high)?
+    } else {
+        let i = (slot - bloodcast.S_TILE).to_u64()
+        if i >= 6 { return }
+        if p.tile_w != wide || p.tile_h != high {
+            for j in 0..6u64 {
+                if p.tile_frames[j] != NONE { Mac.release(p.tile_frames[j]) }
+                p.tile_frames[j] = surface(wide, high)?
+            }
+            p.tile_w = wide
+            p.tile_h = high
+        }
+        p.tile_frames[i]
+    }
+    let _ = p.renderer.draw(NONE, target, u, cursor, false, .None, .None, p.dir)?.done()
+    bind(mut w, slot, target)
+}
+
 pub fn Painter.preview(mut p: Painter, mut w: ui.Window, slot: u32, player: Player, wide: u64, high: u64, u: bloodcast.Uniforms, cursor: u64, camera: Option<bloodcast.CameraInset> = .None,
     texts: Option<bloodcast.TextScene> = .None) needs { Mac, Gpu, Glyphs, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost } fails { bloodcast.Fault } {
     let target = p.stage.take(wide, high)?
     let over: Option<Overlay> = if camera is .Some(c) && player.eye != NONE { .Some(Overlay { image: player.eye, inset: c }) } else { .None }
     let lettering: Option<Lettering> = if texts is .Some(s) { p.renderer.letter(s, u, wide, high)? } else { .None }
-    let _ = p.renderer.draw(player.frame, target, u, cursor, false, over, lettering)?.done()
+    let _ = p.renderer.draw(player.frame, target, u, cursor, false, over, lettering, p.dir)?.done()
     bind(mut w, slot, target)
 }
 
@@ -85,7 +115,7 @@ pub fn Painter.still(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, hig
         let movie = Reader.open(dir, at, to)?
         defer movie.close()
         let (image, _) = movie.at(at)
-        let _ = p.renderer.draw(image, b, u, 99, false)?.done()
+        let _ = p.renderer.draw(image, b, u, 99, false, .None, .None, dir)?.done()
         bind(mut w, slot, b)
     } catch {
         _ => {}

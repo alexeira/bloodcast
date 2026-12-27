@@ -20,6 +20,17 @@ test_what_does_not_need_a_mac() {
   fi
 }
 
+the_code_says_the_version_of_the_package() {
+  version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
+  grep -q "^pub const VERSION: str = \"$version\"$" src/update.blood || {
+    echo "check: src/update.blood does not say version $version" >&2
+    return 1
+  }
+}
+
+the_code_says_the_version_of_the_package
+the_news_knows_the_current_version() { python3 scripts/news.py --check >/dev/null || { echo "check: scripts/news.py --check failed" >&2; return 1; }; }
+the_news_knows_the_current_version
 blood pkg fetch
 blood check $(files_of_this_project_without_its_packages)
 if [ "$(uname)" = Linux ]; then

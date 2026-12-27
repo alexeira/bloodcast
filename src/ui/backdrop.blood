@@ -1,0 +1,122 @@
+/// Backdrops: choosing an image for this recording, and the two colours of a pattern.
+namespace bloodcast
+
+/// Images are kept beside the recording as `backdrop-1`, `backdrop-2` and so on, so nothing has to name a format.
+const BACKDROP_PREFIX: str = "backdrop-"
+
+pub fn backdrop_path(dir: str, n: u64) -> str { "$dir/backdrop-$n" }
+
+/// The next image number this recording's folder has not used. Past `current` too, so an undo cannot reuse one.
+pub fn next_backdrop(dir: str, current: u64) -> u64 needs { std.sys.Fs } {
+    let high = std.num.min<u64>(current, 1_000_000)
+    let list = std.sys.Fs.list(dir) ?? []
+    for e in list {
+        if !e.name.starts_with(BACKDROP_PREFIX) { continue }
+        let tail = e.name[BACKDROP_PREFIX.len()..]
+        let n = std.num.parse_u64(tail) ?? 0
+        if n > high && n <= 1_000_000 { high = n }
+    }
+    high + 1
+}
+
+/// Copies the chosen picture into the recording's folder as a new backdrop and selects it. Anything that goes
+/// wrong leaves the backdrop that was there, with the reason in `notice`.
+pub fn State.take_backdrop_image(mut s: State, src: str) needs { Native, std.sys.Fs } {
+    if s.screen != .Edit || s.job is .Some(_) { return }
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => { s.notice = "could not read that image"; return }
+    }
+    if !image_ok(src) { s.notice = "that file is not an image"; return }
+    let next = next_backdrop(s.dir, s.project.look.image)
+    let dest = backdrop_path(s.dir, next)
+    std.sys.Fs.write_atomic(dest, bytes) catch {
+        std.sys.IoError { .. } => { s.notice = "could not copy that image into this recording"; return }
+    }
+    s.notice = ""
+    s.project.look.image = next
+    s.project.look.background = 7
+    s.swatches = false
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+    s.note_edit()
+    s.save()
+}
+
+/// Makes the pattern's own colours explicit before one of them is changed.
+fn State.materialise_colours(mut s: State) {
+    if s.project.look.colours { return }
+    s.project.look.ground = default_ground(s.project.look.background)
+    s.project.look.ink = default_ink(s.project.look.background)
+    s.project.look.colours = true
+}
+
+fn State.colours_changed(mut s: State) {
+    s.swatches = false
+    s.dirty = true
+    s.stale = true
+    s.touched = s.time
+}
+
+pub fn State.paint_ground_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.materialise_colours()
+    s.project.look.ground = color
+    s.swatches = false
+    s.dirty = true
+}
+
+pub fn State.paint_ink_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.materialise_colours()
+    s.project.look.ink = color
+    s.swatches = false
+    s.dirty = true
+}
+
+pub fn State.set_ground_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.paint_ground_colour(color)
+    s.stale = true
+    s.touched = s.time
+    s.sync_colour_picker(.Ground, color)
+}
+
+/// Paints the splash's own colour, apart from the backdrop's ink, without saving or a step of its own.
+pub fn State.paint_splash_colour(mut s: State, color: u32) {
+    if s.project.look.splash_colour == color { return }
+    s.project.look.splash_colour = color
+    s.dirty = true
+}
+
+pub fn State.set_splash_colour(mut s: State, color: u32) {
+    s.paint_splash_colour(color)
+    s.stale = true
+    s.touched = s.time
+    s.sync_colour_picker(.Splash, color)
+}
+
+pub fn State.set_ink_colour(mut s: State, color: u32) {
+    if s.project.look.background == 7 { return }
+    s.paint_ink_colour(color)
+    s.stale = true
+    s.touched = s.time
+    s.sync_colour_picker(.Ink, color)
+}
+
+pub fn State.original_colours(mut s: State) {
+    if s.project.look.background == 7 { return }
+    s.project.look.colours = false
+    s.colours_changed()
+}
+
+pub fn State.set_splash_kind(mut s: State, kind: SplashKind) {
+    s.project.look.splash = true
+    s.project.look.splash_kind = kind
+    s.dirty = true
+}
+
+pub fn State.splash_off(mut s: State) {
+    s.project.look.splash = false
+    s.dirty = true
+}

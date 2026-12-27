@@ -36,6 +36,21 @@ pub fn reveal_file(path: str) needs { Mac } {
 
 pub fn reduce_motion() -> bool needs { Mac } { Mac.calm(Mac.workspace(Mac.NSWorkspace())) }
 
+/// Gives the keyboard back to the app after the sheet closes.
+pub fn focus_own(title: str) needs { Mac } {
+    let app = Mac.app(Mac.NSApplication())
+    let list = Mac.windows(app)
+    for i in 0..Mac.count(list) {
+        let w = Mac.at(list, i)
+        if Mac.title(w) is .Some(t) && string_of(t) == title {
+            Mac.make_key(w, .None)
+            break
+        }
+    }
+    Mac.activate_app(app, true)
+}
+
+
 /// The pointer, in points from the top left of the main display.
 pub fn pointer_now() -> Option<(f64, f64)> needs { Mac } {
     let e = Mac.event_new(.None) ?? return .None
@@ -141,6 +156,8 @@ pub extern service Shelf {
     @objc("setCanCreateDirectories:") fn panel_creates(p: Obj, on: bool)
     @objc("setPrompt:") fn panel_prompt(p: Obj, word: Obj)
     @objc("setDirectoryURL:") fn panel_start(p: Obj, url: Obj)
+    @objc("setAllowedFileTypes:") fn panel_types(p: Obj, types: Obj)
+    @objc("setAllowsOtherFileTypes:") fn panel_other_types(p: Obj, on: bool)
     @objc("runModal") fn panel_run(p: Obj) -> i64
     @objc("URL") fn panel_url(p: Obj) -> Obj
     @objc("path") fn url_path(u: Obj) -> Obj
@@ -158,6 +175,25 @@ pub fn choose_folder(start: str) -> Option<str> needs { Mac, Shelf } {
         Shelf.panel_creates(panel, true)
         Shelf.panel_prompt(panel, text("Choose"))
         Shelf.panel_start(panel, file_url(start))
+        if Shelf.panel_run(panel) != 1 { return .None }
+        .Some(string_of(Shelf.url_path(Shelf.panel_url(panel))))
+    }
+}
+
+/// Waits for a picture picked in the system's own panel, which remembers where it was.
+pub fn choose_image() -> Option<str> needs { Mac, Shelf } {
+    pooled() {
+        let panel = Shelf.open_panel(Shelf.NSOpenPanel())
+        Shelf.panel_folders(panel, false)
+        Shelf.panel_files(panel, true)
+        Shelf.panel_creates(panel, false)
+        let types = Mac.array_new(Mac.NSMutableArray())
+        for ext in ["png", "jpg", "jpeg", "jfif", "heic", "heif", "gif", "bmp", "tif", "tiff", "webp"] {
+            Mac.array_add(types, text(ext))
+        }
+        Shelf.panel_types(panel, types)
+        Shelf.panel_other_types(panel, false)
+        Shelf.panel_prompt(panel, text("Choose"))
         if Shelf.panel_run(panel) != 1 { return .None }
         .Some(string_of(Shelf.url_path(Shelf.panel_url(panel))))
     }

@@ -1,0 +1,490 @@
+/// Cropping the recorded screen: the frame on the picture, its handles, its number fields and its panel.
+namespace bloodcast
+
+/// The shortest side a crop may have, in source pixels. A smaller recording is cropped no smaller than itself.
+pub const CROP_MIN: u64 = 64
+/// How near a handle, in points of the preview, the pointer takes it.
+const CROP_REACH: f64 = 12.0
+/// The length of a corner's arm, in points.
+const CROP_ARM: f32 = 22.0
+
+/// What a hand holds on the crop frame. `across` is -1 for the left side and 1 for the right; `down` is -1 for
+/// the top and 1 for the foot.
+@derive(Copy, Eq, Show)
+pub enum CropGrip { Move, Edge { across: i32, down: i32 }, Corner { across: i32, down: i32 } }
+
+/// A drag on the crop frame: where the hand took it and the crop it began from.
+@derive(Copy)
+pub struct CropHand {
+    pub grip: CropGrip
+    pub from_x: f64
+    pub from_y: f64
+    pub start: Crop
+    pub ratio: f64
+    pub locked: bool
+}
+
+/// The crop in force, or the whole recording when none is chosen.
+pub fn State.crop_now(s: State) -> Crop {
+    match s.project.crop_box() {
+        .Some(c) => c
+        .None => Crop.full()
+    }
+}
+
+/// The crop the preview shows while cropping: none, so the whole recording is there to grow a crop again.
+pub fn State.preview_crop(s: State) -> Option<Crop> {
+    if s.cropping { .None } else { s.project.crop_box() }
+}
+
+/// The crop's left, top, width and height in whole source pixels.
+fn pixels_of_crop(wide: f64, high: f64, c: Crop) -> (f64, f64, f64, f64) {
+    let l = std.f64.round(clamp(c.x * wide, 0.0, wide))
+    let t = std.f64.round(clamp(c.y * high, 0.0, high))
+    let r = std.f64.round(clamp((c.x + c.w) * wide, l, wide))
+    let b = std.f64.round(clamp((c.y + c.h) * high, t, high))
+    (l, t, r - l, b - t)
+}
+
+pub fn State.crop_px(s: State) -> (f64, f64, f64, f64) {
+    pixels_of_crop(s.project.take.w.to_f64(), s.project.take.h.to_f64(), s.crop_now())
+}
+
+/// One of the crop's number fields, for its panel.
+pub fn State.crop_field_value(s: State, field: Field) -> str {
+    if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
+    let (l, t, w, h) = s.crop_px()
+    let n: u64 = match field {
+        .CropX => l.to_u64()
+        .CropY => t.to_u64()
+        .CropW => w.to_u64()
+        _ => h.to_u64()
+    }
+    "$n"
+}
+
+/// The crop's size in source pixels, for the Backdrop panel's row.
+pub fn State.crop_summary(s: State) -> str {
+    let (_, _, w, h) = s.crop_px()
+    "${w.to_u64()}×${h.to_u64()}"
+}
+
+/// The crop a set of source-pixel edges gives; `None` when it is the whole recording.
+fn crop_of_px(wide: f64, high: f64, left: f64, top: f64, right: f64, bottom: f64) -> Option<Crop> {
+    let min_w = std.num.min<f64>(CROP_MIN.to_f64(), wide)
+    let min_h = std.num.min<f64>(CROP_MIN.to_f64(), high)
+    let l = std.f64.round(clamp(left, 0.0, wide))
+    let r = std.f64.round(clamp(right, 0.0, wide))
+    let t = std.f64.round(clamp(top, 0.0, high))
+    let b = std.f64.round(clamp(bottom, 0.0, high))
+    if r < l { let swap = l; l = r; r = swap }
+    if b < t { let swap = t; t = b; b = swap }
+    if r - l < min_w {
+        if l + min_w <= wide { r = l + min_w } else { l = wide - min_w; r = wide }
+    }
+    if b - t < min_h {
+        if t + min_h <= high { b = t + min_h } else { t = high - min_h; b = high }
+    }
+    if l <= 0.0 && t <= 0.0 && r >= wide && b >= high { return .None }
+    .Some(Crop { x: l / wide, y: t / high, w: (r - l) / wide, h: (b - t) / high })
+}
+
+/// The width over height that the crop keeps while it is locked.
+fn hand_ratio(hand: CropHand) -> f64 { if hand.ratio > 0.0 { hand.ratio } else { 1.0 } }
+
+fn clamped_to(want: f64, lo: f64, hi: f64) -> f64 { if hi < lo { hi } else { clamp(want, lo, hi) } }
+
+/// The crop frame on a canvas `w` by `h` points, as fractions of that canvas.
+pub fn State.crop_frame(s: State, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let (rx, ry, rw, rh) = Stage.new(s.project.look, w, h, s.project.take.w.to_f64(), s.project.take.h.to_f64()).rest()
+    let c = s.crop_now()
+    (rx + c.x * rw, ry + c.y * rh, c.w * rw, c.h * rh)
+}
+
+/// What the pointer at `x`, `y` of the picture would take: a corner, an edge or the inside of the crop.
+/// What a pointer at `px`, `py` takes on a crop frame whose sides are `l, t, r, b`.
+pub fn crop_grip_between(l: f64, t: f64, r: f64, b: f64, reach: f64, px: f64, py: f64) -> Option<CropGrip> {
+    let across: i32 = if std.f64.abs(px - l) <= reach { -1 } else if std.f64.abs(px - r) <= reach { 1 } else { 0 }
+    let down: i32 = if std.f64.abs(py - t) <= reach { -1 } else if std.f64.abs(py - b) <= reach { 1 } else { 0 }
+    if across != 0 && down != 0 { return .Some(.Corner { across, down }) }
+    if across != 0 { return .Some(.Edge { across, down: 0 }) }
+    if down != 0 { return .Some(.Edge { across: 0, down }) }
+    if px > l && px < r && py > t && py < b { return .Some(.Move) }
+    .None
+}
+
+pub fn State.crop_grip_at(s: State, x: f64, y: f64) -> Option<CropGrip> {
+    let (sw, sh) = s.stage_size()
+    let (fx, fy, fw, fh) = s.crop_frame(sw.to_f64(), sh.to_f64())
+    let (l, t) = (fx * sw.to_f64(), fy * sh.to_f64())
+    let (r, b) = (l + fw * sw.to_f64(), t + fh * sh.to_f64())
+    crop_grip_between(l, t, r, b, CROP_REACH, x * sw.to_f64(), y * sh.to_f64())
+}
+
+fn locked_corner(wide: f64, high: f64, l: f64, t: f64, r: f64, b: f64, across: i32, down: i32, dx: f64, dy: f64, ratio: f64, min_w: f64, min_h: f64) -> (f64, f64, f64, f64) {
+    let ax = if across < 0 { r } else { l }
+    let ay = if down < 0 { b } else { t }
+    let (w0, h0) = (r - l, b - t)
+    let want_x = if across < 0 { l + dx } else { r + dx }
+    let want_y = if down < 0 { t + dy } else { b + dy }
+    let w_from_x = std.f64.abs(want_x - ax)
+    let w_from_y = std.f64.abs(want_y - ay) * ratio
+    let use_x = std.f64.abs(w_from_x - w0) / std.num.max<f64>(w0, 1.0) >= std.f64.abs(w_from_y - w0) / std.num.max<f64>(w0, 1.0)
+    let want_w = if use_x { w_from_x } else { w_from_y }
+    let avail_w = if across < 0 { ax } else { wide - ax }
+    let avail_h = if down < 0 { ay } else { high - ay }
+    let least = std.num.max<f64>(min_w, ratio * min_h)
+    let most = std.num.min<f64>(avail_w, avail_h * ratio)
+    let nw = clamped_to(want_w, least, most)
+    let nh = nw / ratio
+    let (nl, nr) = if across < 0 { (ax - nw, ax) } else { (ax, ax + nw) }
+    let (nt, nb) = if down < 0 { (ay - nh, ay) } else { (ay, ay + nh) }
+    (nl, nt, nr, nb)
+}
+
+fn locked_edge(wide: f64, high: f64, l: f64, t: f64, r: f64, b: f64, across: i32, down: i32, dx: f64, dy: f64, ratio: f64, min_w: f64, min_h: f64) -> (f64, f64, f64, f64) {
+    if across != 0 {
+        let ax = if across < 0 { r } else { l }
+        let want_x = if across < 0 { l + dx } else { r + dx }
+        let want_w = std.f64.abs(want_x - ax)
+        let centre = (t + b) / 2.0
+        let avail_w = if across < 0 { ax } else { wide - ax }
+        let avail_h = 2.0 * std.num.min<f64>(centre, high - centre)
+        let least = std.num.max<f64>(min_w, ratio * min_h)
+        let most = std.num.min<f64>(avail_w, avail_h * ratio)
+        let nw = clamped_to(want_w, least, most)
+        let nh = nw / ratio
+        let (nl, nr) = if across < 0 { (ax - nw, ax) } else { (ax, ax + nw) }
+        (nl, centre - nh / 2.0, nr, centre + nh / 2.0)
+    } else {
+        let ay = if down < 0 { b } else { t }
+        let want_y = if down < 0 { t + dy } else { b + dy }
+        let want_h = std.f64.abs(want_y - ay)
+        let centre = (l + r) / 2.0
+        let avail_h = if down < 0 { ay } else { high - ay }
+        let avail_w = 2.0 * std.num.min<f64>(centre, wide - centre)
+        let least = std.num.max<f64>(min_h, min_w / ratio)
+        let most = std.num.min<f64>(avail_h, avail_w / ratio)
+        let nh = clamped_to(want_h, least, most)
+        let nw = nh * ratio
+        let (nt, nb) = if down < 0 { (ay - nh, ay) } else { (ay, ay + nh) }
+        (centre - nw / 2.0, nt, centre + nw / 2.0, nb)
+    }
+}
+
+/// Drags a crop `dx`, `dy` source pixels from `start` on a recording `wide` by `high`. Shared with the live card.
+pub fn crop_moved(start: Crop, grip: CropGrip, ratio: f64, locked: bool, dx: f64, dy: f64, wide: f64, high: f64) -> Option<Crop> {
+    let (l, t, w0, h0) = pixels_of_crop(wide, high, start)
+    let (r, b) = (l + w0, t + h0)
+    let min_w = std.num.min<f64>(CROP_MIN.to_f64(), wide)
+    let min_h = std.num.min<f64>(CROP_MIN.to_f64(), high)
+    let (nl, nt, nr, nb) = match grip {
+        .Move => {
+            let nl = clamp(l + dx, 0.0, wide - w0)
+            let nt = clamp(t + dy, 0.0, high - h0)
+            (nl, nt, nl + w0, nt + h0)
+        }
+        .Edge { across, down } => {
+            if locked {
+                locked_edge(wide, high, l, t, r, b, across, down, dx, dy, if ratio > 0.0 { ratio } else { 1.0 }, min_w, min_h)
+            } else {
+                let nl = if across < 0 { clamp(l + dx, 0.0, r - min_w) } else { l }
+                let nr = if across > 0 { clamp(r + dx, l + min_w, wide) } else { r }
+                let nt = if down < 0 { clamp(t + dy, 0.0, b - min_h) } else { t }
+                let nb = if down > 0 { clamp(b + dy, t + min_h, high) } else { b }
+                (nl, nt, nr, nb)
+            }
+        }
+        .Corner { across, down } => {
+            if locked {
+                locked_corner(wide, high, l, t, r, b, across, down, dx, dy, if ratio > 0.0 { ratio } else { 1.0 }, min_w, min_h)
+            } else {
+                let nl = if across < 0 { clamp(l + dx, 0.0, r - min_w) } else { l }
+                let nr = if across > 0 { clamp(r + dx, l + min_w, wide) } else { r }
+                let nt = if down < 0 { clamp(t + dy, 0.0, b - min_h) } else { t }
+                let nb = if down > 0 { clamp(b + dy, t + min_h, high) } else { b }
+                (nl, nt, nr, nb)
+            }
+        }
+    }
+    crop_of_px(wide, high, nl, nt, nr, nb)
+}
+
+fn State.crop_dragged(s: State, hand: CropHand, x: f64, y: f64) -> Option<Crop> {
+    let (wide, high) = (s.project.take.w.to_f64(), s.project.take.h.to_f64())
+    let (sw, sh) = s.stage_size()
+    let (_, _, rw, rh) = Stage.new(s.project.look, sw.to_f64(), sh.to_f64(), wide, high).rest()
+    let dx = (x - hand.from_x) / rw * wide
+    let dy = (y - hand.from_y) / rh * high
+    crop_moved(hand.start, hand.grip, hand_ratio(hand), hand.locked, dx, dy, wide, high)
+}
+
+/// Writes a crop into the project without making an undo step or rebaking yet. The caller finishes it.
+fn State.paint_crop(mut s: State, crop: Option<Crop>) {
+    if s.project.crop == crop { return }
+    s.project.crop = crop
+    s.dirty = true
+}
+
+/// Rebakes the motion after a crop change and saves it.
+fn State.commit_crop(mut s: State) needs { std.sys.Fs } {
+    s.rebake()
+    s.dirty = true
+    s.stale = false
+    s.save()
+}
+
+/// A crop number typed in a field: clamped to the recording and its least side, and held to the ratio if locked.
+fn State.set_crop_field(mut s: State, field: Field, n: u64) {
+    let (wide, high) = (s.project.take.w.to_f64(), s.project.take.h.to_f64())
+    let (l, t, w, h) = s.crop_px()
+    let value = n.to_f64()
+    let min_w = std.num.min<f64>(CROP_MIN.to_f64(), wide)
+    let min_h = std.num.min<f64>(CROP_MIN.to_f64(), high)
+    match field {
+        .CropX => {
+            let nl = clamp(value, 0.0, wide - w)
+            s.paint_crop(crop_of_px(wide, high, nl, t, nl + w, t + h))
+        }
+        .CropY => {
+            let nt = clamp(value, 0.0, high - h)
+            s.paint_crop(crop_of_px(wide, high, l, nt, l + w, nt + h))
+        }
+        .CropW => {
+            let nw = clamp(value, min_w, wide - l)
+            let nh = h
+            if s.crop_lock && h > 0.0 {
+                let ratio = if s.crop_ratio > 0.001 { s.crop_ratio } else { w / h }
+                nh = std.f64.round(nw / ratio)
+                if nh < min_h { nh = min_h; nw = std.f64.round(nh * ratio) }
+                if nh > high - t { nh = high - t; nw = std.f64.round(nh * ratio) }
+                if nw > wide - l { nw = wide - l; nh = std.f64.round(nw / ratio) }
+                if nw < min_w { nw = min_w; nh = std.f64.round(nw / ratio) }
+            }
+            s.paint_crop(crop_of_px(wide, high, l, t, l + nw, t + nh))
+        }
+        .CropH => {
+            let nh = clamp(value, min_h, high - t)
+            let nw = w
+            if s.crop_lock && w > 0.0 {
+                let ratio = if s.crop_ratio > 0.001 { s.crop_ratio } else { w / h }
+                nw = std.f64.round(nh * ratio)
+                if nw < min_w { nw = min_w; nh = std.f64.round(nw / ratio) }
+                if nw > wide - l { nw = wide - l; nh = std.f64.round(nw / ratio) }
+                if nh > high - t { nh = high - t; nw = std.f64.round(nh * ratio) }
+                if nh < min_h { nh = min_h; nw = std.f64.round(nh * ratio) }
+            }
+            s.paint_crop(crop_of_px(wide, high, l, t, l + nw, t + nh))
+        }
+        _ => {}
+    }
+}
+
+/// Keeps a crop number as it is typed; an incomplete or invalid number leaves the crop as it was.
+pub fn State.keep_crop_value(mut s: State, move value: str) {
+    let changed = s.desk.hex != value
+    s.desk.hex = move value
+    s.dirty = true
+    if !changed { return }
+    let text = s.desk.hex.trim()
+    let n = std.num.parse_u64(text) ?? return
+    s.set_crop_field(s.desk.entry.field, n)
+    s.stale = true
+    s.touched = s.time
+}
+
+/// The pointer touched the picture in crop mode at `x`, `y`, as fractions of the canvas.
+pub fn State.touch_crop(mut s: State, touch: Touch, x: f64, y: f64) needs { Native, std.sys.Fs } {
+    if !s.cropping { return }
+    match touch {
+        .Down => {
+            let grip = s.crop_grip_at(x, y)
+            s.crop_over = grip
+            match grip {
+                .Some(g) => {
+                    let (_, _, w, h) = s.crop_px()
+                    let ratio = if h > 0.0 { w / h } else { 1.0 }
+                    s.crop_hand = .Some(CropHand { grip: g, from_x: x, from_y: y, start: s.crop_now(), ratio, locked: s.crop_lock })
+                    s.play(false)
+                }
+                .None => { s.crop_hand = .None }
+            }
+            s.dirty = true
+        }
+        .Move => {
+            if s.crop_hand is .Some(hand) {
+                let next = s.crop_dragged(hand, x, y)
+                s.paint_crop(next)
+            } else {
+                let over = s.crop_grip_at(x, y)
+                if over != s.crop_over { s.crop_over = over; s.dirty = true }
+            }
+        }
+        .Up | .Leave => {
+            if s.crop_hand is .Some(hand) {
+                let next = s.crop_dragged(hand, x, y)
+                s.paint_crop(next)
+                s.crop_hand = .None
+                s.commit_crop()
+            }
+            s.crop_over = if touch is .Up { s.crop_grip_at(x, y) } else { .None }
+            s.dirty = true
+        }
+    }
+}
+
+/// Enters crop mode: the whole recording at rest, with its crop frame on the picture.
+pub fn State.open_crop(mut s: State) needs { Native, std.sys.Fs } {
+    if s.screen != .Edit || s.job is .Some(_) || s.cropping { return }
+    s.play(false)
+    s.end_entry()
+    s.let_go_text()
+    s.release_picture()
+    let _ = s.close_colour()
+    s.render_open = false
+    s.crop_hand = .None
+    s.crop_over = .None
+    s.crop_lock = false
+    s.cropping = true
+    s.section = .Backdrop
+    s.dirty = true
+}
+
+/// Leaves crop mode, keeping the crop and showing the result.
+pub fn State.close_crop(mut s: State) needs { Native, std.sys.Fs } {
+    if !s.cropping { return }
+    s.end_entry()
+    s.cropping = false
+    s.crop_hand = .None
+    s.crop_over = .None
+    s.crop_lock = false
+    s.commit_crop()
+}
+
+/// Shows the whole recording again.
+pub fn State.reset_crop(mut s: State) needs { Native, std.sys.Fs } {
+    if !s.cropping && s.project.crop is .None { return }
+    s.crop_hand = .None
+    s.crop_over = .None
+    if s.project.crop is .None { return }
+    s.paint_crop(.None)
+    s.commit_crop()
+}
+
+/// The frame that a crop is dragged on, over the whole resting recording.
+/// The crop frame and its handles on a `w` by `h` canvas, with the area outside `r` shaded when `shade` is set.
+pub fn draw_crop_rect<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, r: ui.Rect, active: Option<CropGrip>, shade: bool) {
+    if shade { around(mut v, w, h, r, ui.Color.from_rgb(0x000000, 0.58)) }
+    let (l, t, e, b) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    for k in 1..3u64 {
+        let kf = k.to_f32() / 3.0
+        fill(mut v, "guides-v$k", l + r.w * kf - 0.5, t, 1.0, r.h, ui.Color.from_rgb(WHITE, 0.20))
+        fill(mut v, "guides-h$k", l, t + r.h * kf - 0.5, r.w, 1.0, ui.Color.from_rgb(WHITE, 0.20))
+    }
+    v.canvas(key, ui.Size { w, h }) { mut c, _ =>
+        let thin = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(RED) }
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(e, t), thin)
+        c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(e, b), thin)
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(l, b), thin)
+        c.line(ui.canvas.Pt.new(e, t), ui.canvas.Pt.new(e, b), thin)
+        let arm = std.f32.min(CROP_ARM, std.f32.min(r.w, r.h) / 3.0)
+        let bold = ui.canvas.StrokeStyle { width: 3.5, ink: rgb(WHITE) }
+        let hot = ui.canvas.StrokeStyle { width: 4.5, ink: rgb(RED) }
+        let corners: [(f32, f32, f32, f32, CropGrip); 4] = [
+            (l, t, 1.0, 1.0, CropGrip.Corner { across: -1, down: -1 })
+            (e, t, -1.0, 1.0, CropGrip.Corner { across: 1, down: -1 })
+            (l, b, 1.0, -1.0, CropGrip.Corner { across: -1, down: 1 })
+            (e, b, -1.0, -1.0, CropGrip.Corner { across: 1, down: 1 })
+        ]
+        for (x, y, dx, dy, grip) in corners {
+            let st = if active == .Some(grip) { hot } else { bold }
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx * arm, y), st)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dy * arm), st)
+        }
+        let (mx, my) = ((l + e) / 2.0, (t + b) / 2.0)
+        let eh = std.f32.min(9.0, arm * 0.6)
+        let top_st = if active == .Some(CropGrip.Edge { across: 0, down: -1 }) { hot } else { bold }
+        c.line(ui.canvas.Pt.new(mx - eh, t), ui.canvas.Pt.new(mx + eh, t), top_st)
+        let bottom_st = if active == .Some(CropGrip.Edge { across: 0, down: 1 }) { hot } else { bold }
+        c.line(ui.canvas.Pt.new(mx - eh, b), ui.canvas.Pt.new(mx + eh, b), bottom_st)
+        let left_st = if active == .Some(CropGrip.Edge { across: -1, down: 0 }) { hot } else { bold }
+        c.line(ui.canvas.Pt.new(l, my - eh), ui.canvas.Pt.new(l, my + eh), left_st)
+        let right_st = if active == .Some(CropGrip.Edge { across: 1, down: 0 }) { hot } else { bold }
+        c.line(ui.canvas.Pt.new(e, my - eh), ui.canvas.Pt.new(e, my + eh), right_st)
+    }
+}
+
+pub fn draw_crop_overlay(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let (fx, fy, fw, fh) = s.crop_frame(w.to_f64(), h.to_f64())
+    let r = ui.Rect.new(fx.to_f32() * w, fy.to_f32() * h, fw.to_f32() * w, fh.to_f32() * h)
+    let active: Option<CropGrip> = match s.crop_hand {
+        .Some(hand) => .Some(hand.grip),
+        .None => s.crop_over
+    }
+    draw_crop_rect(mut v, "crop", w, h, r, active, true)
+}
+
+/// The crop's panel: its four numbers, its ratio lock, reset and done.
+fn draw_crop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
+    let half = (w - 8.0) / 2.0
+    v.scroll("sheet", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+            say_in(mut v, "hint", "drag the frame on the picture.", 12.0, DIM)
+            v.row("xy", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
+                v.col("x", ui.Box { w: .Fixed(half), gap: 4.0 }) { v =>
+                    say_in(mut v, "l", "left", 11.0, SOFT)
+                    draw_field(s, mut v, "f", .CropX, half)
+                }
+                v.col("y", ui.Box { w: .Fixed(half), gap: 4.0 }) { v =>
+                    say_in(mut v, "l", "top", 11.0, SOFT)
+                    draw_field(s, mut v, "f", .CropY, half)
+                }
+            }
+            v.row("wh", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
+                v.col("w", ui.Box { w: .Fixed(half), gap: 4.0 }) { v =>
+                    say_in(mut v, "l", "width", 11.0, SOFT)
+                    draw_field(s, mut v, "f", .CropW, half)
+                }
+                v.col("h", ui.Box { w: .Fixed(half), gap: 4.0 }) { v =>
+                    say_in(mut v, "l", "height", 11.0, SOFT)
+                    draw_field(s, mut v, "f", .CropH, half)
+                }
+            }
+            v.row("lock", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                say_in(mut v, "l", "ratio", 12.0, SOFT)
+                v.space()
+                v.row("tabs", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { v =>
+                    tab(mut v, "lock", "LOCK", s.crop_lock, .CropLock(true), 0.0, 12.0)
+                    tab(mut v, "free", "FREE", !s.crop_lock, .CropLock(false), 0.0, 12.0)
+                }
+            }
+            v.row("source", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                say_in(mut v, "l", "source pixels", 11.0, DIM)
+                v.space()
+                say_in(mut v, "v", "${s.project.take.w}×${s.project.take.h}", 11.0, DIM)
+            }
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+            v.row("actions", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                let cropped = s.project.crop_box() is .Some(_)
+                link(mut v, "reset", "reset", 13.0, if cropped { RED } else { FAINT }, .CropReset)
+                v.space()
+                stamp_button(mut v, "done", "DONE", 13.0, true, .CropDone)
+            }
+        }
+    }
+}
+
+/// The crop's row in the Backdrop panel, its numbers and locks while cropping.
+pub fn draw_crop_section(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.cropping {
+        draw_crop_panel(s, mut v, w)
+        return
+    }
+    v.row("crop", ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { v =>
+        say_in(mut v, "l", "recording", 12.0, SOFT)
+        if s.project.crop_box() is .Some(_) { v.space(); say_in(mut v, "v", s.crop_summary(), 12.0, DIM) } else { v.space() }
+        if s.project.crop_box() is .Some(_) { link(mut v, "reset", "reset", 12.0, DIM, .CropReset) }
+        link(mut v, "edit", if s.project.crop_box() is .Some(_) { "change" } else { "crop" }, 13.0, RED, .CropOpen)
+    }
+}

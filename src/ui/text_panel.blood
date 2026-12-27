@@ -9,14 +9,16 @@ const FIELD_SIZE: f32 = 13.0
 const FIELD_COLUMN: f32 = 7.8
 const WORD_LINES: u64 = 3
 const HEX_W: f32 = 80.0
+/// The width of one of the crop's number fields.
+const NUMBER_W: f32 = 120.0
 
 /// The columns a line of `field` has room for.
 pub fn field_room(field: Field) -> u64 {
-    let wide: f32 = if field.is_hex() { HEX_W } else { SIDE - 44.0 }
+    let wide: f32 = if field.is_hex() { HEX_W } else if field.is_crop() { NUMBER_W } else { SIDE - 44.0 }
     ((wide - 2.0 * FIELD_PAD) / FIELD_COLUMN).to_u64()
 }
 
-fn field_lines(field: Field) -> u64 { if field.is_hex() { 1 } else { WORD_LINES } }
+fn field_lines(field: Field) -> u64 { if field.is_hex() || field.is_crop() { 1 } else { WORD_LINES } }
 
 /// The first line a field shows, so that the caret is among them.
 fn State.first_line(s: State, field: Field, rows: Vec<Row>) -> u64 {
@@ -101,26 +103,54 @@ fn colour_msg(field: Field, color: u32) -> Msg {
         .CaptionColour => .Captions(.Colour(color))
         .CaptionLit => .Captions(.Highlight(.Some(color)))
         .CaptionBox => .Captions(.BoxColour(color))
+        .Ground => .GroundColour(color)
+        .Ink => .InkColour(color)
         _ => .BoxColour(color)
     }
 }
 
 /// The colours offered and the field that takes any other.
 fn draw_colours(s: State, mut v: ui.View<Msg>, key: str, field: Field, now: u32, w: f32) {
+    let offered = if field.of_captions() { [c for c in CAPTION_SWATCHES] } else { s.swatches_offered() }
+    // Seven presets plus the picker swatch and the hex field still fit, a little narrower.
+    let tight = offered.len() > 6
+    let side: f32 = if tight { 18.0 } else { 20.0 }
+    let gap: f32 = if tight { 2.0 } else { 3.0 }
+    let opened = s.picker_at(field)
     v.row(key, ui.Box { w: .Fixed(w), align: .Center, gap: 3.0 }) { v =>
-        let offered = if field.of_captions() { [c for c in CAPTION_SWATCHES] } else { s.swatches_offered() }
-        for i in 0..offered.len() {
-            let color = offered[i]
-            let hot = v.is_hovered(v.id_at("swatch", i))
-            let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(if color == now { WHITE } else if hot { DIM } else { VOID })) })
-            let ink_of = v.style(ui.Style { bg: .Some(rgb(color)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
-            v.stack_at("swatch", i, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
-                v.on_click(colour_msg(field, color))
-                v.rect("ring", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: ring })
-                v.col("in", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), pad: ui.Insets.xy(3.0, 3.0) }) { v => v.rect("r", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: ink_of }) }
+        v.row("presets", ui.Box { w: .Hug, align: .Center, gap: gap }) { v =>
+            for i in 0..offered.len() {
+                let color = offered[i]
+                let hot = v.is_hovered(v.id_at("swatch", i))
+                let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(if color == now { WHITE } else if hot { DIM } else { VOID })) })
+                let ink_of = v.style(ui.Style { bg: .Some(rgb(color)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+                v.stack_at("swatch", i, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { v =>
+                    v.on_click(colour_msg(field, color))
+                    v.rect("ring", ui.Box { w: .Fixed(side), h: .Fixed(side), style: ring })
+                    v.col("in", ui.Box { w: .Fixed(side), h: .Fixed(side), pad: ui.Insets.xy(3.0, 3.0) }) { v =>
+                        v.rect("r", ui.Box { w: .Fixed(side - 6.0), h: .Fixed(side - 6.0), style: ink_of })
+                    }
+                }
             }
         }
         v.space()
+        let hot = v.is_hovered(v.scope_id().child("pick"))
+        let ring_color: u32 = if opened { if hot { 0xf4475f } else { RED } } else if hot { WHITE } else { VOID }
+        let ring = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(rgb(ring_color)) })
+        let ink_of = v.style(ui.Style { bg: .Some(rgb(now)), radius: 2.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+        v.stack("pick", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
+            v.rect("ring", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: ring })
+            v.col("in", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), pad: ui.Insets.xy(3.0, 3.0) }) { v =>
+                v.rect("r", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: ink_of })
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { button, .. } => if button is .Left { .Take } else { .Pass }
+                    .Up { .. } => .Send(.ColourOpen { field, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h })
+                    _ => .Pass
+                }
+            }
+        }
         draw_field(s, mut v, "hex", field, HEX_W)
     }
 }

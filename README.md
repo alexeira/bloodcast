@@ -15,7 +15,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 ## What it does
 
 - **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
-- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
+- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand
+  instead, and one amount sets every zoom or just the selected one.
 - **Records you too.** Your camera, a microphone and the sound of the computer, each in a file of its own, so all of it can
   still be changed afterwards. The camera steps aside before your pointer reaches it.
 - **Cuts and writes.** Take out any part with two clicks and bring it back with one, put titles over the video, and undo
@@ -23,8 +24,16 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
 - **Captions from your voice**, with the word being said in red. You choose the speech model, and it runs on your
   computer.
 - **Speeds up the slow parts.** Any piece from 0.25× to 16×, and a voice keeps its pitch.
-- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
+- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click: a ring with beads,
+  a ripple, a soft pulse, streaks or a splatter, or none.
+- **Backdrops of your own.** Choose a pattern, a plain solid, ground and ink colours for any pattern, or an image that
+  fills the canvas without stretching. An image is copied into the recording's folder and stays with it.
+- **Crops the picture.** Trim the recording to the part you want: drag the frame on the picture or type its numbers,
+  lock width and height together, and reset whenever. The pointer and its click splashes outside hide; zooms stay and
+  aim at the nearest visible edge; and the recording's own shape follows the crop while the other shapes stay put.
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
+- **Settings in one sheet.** The gear opens General, Recording, Updates and About. Automatic updates install when you
+  quit, and What's new opens once after an update, with a look at the new bits and the changelog.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
   from Hugging Face only when you ask for it.
@@ -63,8 +72,10 @@ If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/is
 
 ### Updates
 
-When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
-the app before anything is replaced. To stop looking for them on the Mac:
+When there is a newer version, the bar shows UPDATE; one click downloads it, and RESTART or quitting installs it. The
+settings sheet (gear, or Version) shows the update's state, checks again, and can install updates automatically when
+you quit. After an update, What's new opens once with the changelog; About opens it again. Every update is checked
+against a key inside the app before anything is replaced. To stop looking for them on the Mac:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
@@ -101,6 +112,7 @@ On Windows, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
+| Change settings | the gear on the bar or in the editor: General, Recording, Updates, About and the licences |
 | Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
 | Record | press the drop, or Return |
 | Stop | Shift Cmd 2 anywhere, or STOP |
@@ -112,14 +124,20 @@ On Windows, Ctrl takes the place of Cmd.
 | Add a zoom | click the empty lane under the artery, or Z at the playhead |
 | Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
 | Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
+| Set the zoom amount | select a zoom for its own amount, or turn "amount (all zooms)" to set every zoom and new ones |
+| Change the backdrop | Backdrop on the rail: choose a pattern, a solid, or an image; ground and ink colour the patterns, and original colours brings them back |
+| Crop the recording | Backdrop on the rail: crop, drag the frame on the picture or type left, top, width and height; LOCK keeps the ratio, reset clears it, DONE keeps it |
+| Choose the click splash | Pointer on the rail: OFF, RING, RIPPLE, PULSE, STREAKS or SPLATTER |
+| Open what a selection belongs to | click a zoom, a text, a caption, the camera picture or the recorded pointer on the picture; the matching section opens on the rail |
+| Change the pointer | Pointer on the rail: cursor size, smoothing, motion blur and the click splash |
 | Trim | drag either end of the artery |
 | Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
 | Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
 | Write on the video | T, then drag the text on the picture |
 | Change the speed | click a piece of the artery, or all of it when nothing is cut, and choose |
-| Write captions | CAPTIONS, get a model, then WRITE CAPTIONS. Click one to correct its words |
+| Write captions | Text on the rail, then CAPTIONS: get a model, then WRITE CAPTIONS. Click one to correct its words |
 | Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
-| Render | Cmd E |
+| Render | Cmd E, or RENDER at the top right. The button shows the progress, and opens the render settings and their result |
 
 Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
 

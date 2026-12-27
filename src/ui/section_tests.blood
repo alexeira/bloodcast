@@ -1,0 +1,185 @@
+namespace bloodcast
+
+/// An editor on twenty seconds, with nothing recorded beside the screen yet.
+fn section_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/sections.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/sections.cast".clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.2, y: 0.2 }]
+    s.project.to = 20.0
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+fn send_section(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+fn caption_phrase(words: Vec<str>, from: f64) -> Caption {
+    let out: Vec<Word> = []
+    for i in 0..words.len() {
+        out.push(Word { start: from + i.to_f64() * 0.3, end: from + i.to_f64() * 0.3 + 0.25, text: words[i].clone() })
+    }
+    Caption { words: out }
+}
+
+test "selecting a zoom, a text or a caption opens its section" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.section = .Backdrop
+        s.add_zoom(5.0)
+        assert s.zoom is .Some(0) && s.section is .Zoom
+        s.section = .Backdrop
+        s.add_zoom(5.5)
+        assert s.zoom == .Some(0) && s.section is .Zoom
+        s.project.texts.push(Text.new("a title", 0.0))
+        s.desk = TextDesk {}
+        s.measure_texts()
+        s.section = .Backdrop
+        s.text_page = .Captions
+        s.pick_text(0)
+        assert s.section is .Text && s.text_page is .Titles && s.picked_text() == .Some(0)
+        s.project.captions = .Some(Captions { phrases: [caption_phrase(["one", "two"], 1.0)] })
+        s.section = .Backdrop
+        s.text_page = .Titles
+        s.pick_phrase(0)
+        assert s.section is .Text && s.text_page is .Captions && s.caps.picked == .Some(0)
+    } } }
+}
+
+test "a click on the camera picture opens Camera, and a drag moves it without opening Camera" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.project.tracks = [Track { kind: .Camera, file: CAMERA_FILE }]
+        s.poses = s.project.poses()
+        s.camera_path = s.project.filmed_path(s.poses)
+        assert s.rail_sections() == [.Backdrop, .Zoom, .Pointer, .Camera, .Text]
+        let (w, h) = s.preview_points()
+        let .Some(i) = s.picture_now(w, h) else { fail Fault { why: "no camera picture" } }
+        let (cx, cy) = picture_middle(i.frame)
+        let (x, y) = (cx / w, cy / h)
+        s.section = .Backdrop
+        send_section(mut s, .Picture { touch: .Down, x, y })
+        send_section(mut s, .Picture { touch: .Up, x, y })
+        assert s.section is .Camera && !s.player.playing() && s.project.look.camera == Camera {}
+        // A drag puts the picture elsewhere and leaves the open section alone.
+        s.section = .Backdrop
+        send_section(mut s, .Picture { touch: .Down, x, y })
+        send_section(mut s, .Picture { touch: .Move, x: x - 30.0 / w, y: y - 20.0 / h })
+        assert s.framing.dragging
+        send_section(mut s, .Picture { touch: .Up, x: x - 30.0 / w, y: y - 20.0 / h })
+        assert s.section is .Backdrop && s.project.look.camera != Camera {}
+    } } }
+}
+
+test "a click on the recorded pointer opens Pointer and does not play or pause" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.project.take.cursors = [Cursor { w: 24.0, h: 24.0, hot_x: 12.0, hot_y: 12.0 }]
+        s.project.take.looks = [CursorChange { t: 0.0, cursor: 0 }]
+        s.project.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+        s.poses = s.project.poses()
+        s.head = 0.0
+        let (w, h) = s.preview_points()
+        let pose = pose_at(s.poses, s.moment().t)
+        let stage = Stage.new(s.project.look, w, h, s.project.take.w.to_f64(), s.project.take.h.to_f64())
+        let (px, py) = stage.spot(pose, pose.x, pose.y)
+        assert s.pointer_at(px + 13.0, py) && !s.pointer_at(px + 15.0, py)
+        let (x, y) = (px / w, py / h)
+        s.section = .Backdrop
+        assert !s.player.playing()
+        send_section(mut s, .Picture { touch: .Down, x, y })
+        send_section(mut s, .Picture { touch: .Up, x, y })
+        assert s.section is .Pointer && !s.player.playing() && s.on_pointer() && s.shown(false, false) == .Point
+    } } }
+}
+
+test "Camera is missing from the rail without a camera, and opening a recording starts on Backdrop" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        assert s.rail_sections() == [.Backdrop, .Zoom, .Pointer, .Text]
+        s.section = .Camera
+        s.text_page = .Captions
+        s.render_open = true
+        std.sys.Fs.make_dir_all("/empty.cast")?
+        s.edit(Project.blank(), "/empty.cast")
+        assert s.section is .Backdrop && s.text_page is .Titles && !s.render_open
+        assert s.rail_sections() == [.Backdrop, .Zoom, .Pointer, .Text]
+    } } }
+}
+
+test "closing the render popover with a click outside does not reach what is under it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.section = .Zoom
+        s.render_open = true
+        s.head = 4.0
+        let w = ui.Scene.open<Msg>(1024u64, 1240.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        // The Backdrop rail item is under the shield; the click closes the popover and changes nothing else.
+        let (x, y) = (1240.0 - (SIDE + RAIL_W) + 29.5, TOP + 10.0 + 29.0)
+        w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        assert !s.render_open && s.section is .Zoom && s.head == 4.0
+        // A popover opened with the window fresh still closes on Escape.
+        let s2 = section_cast()?
+        s2.section = .Zoom
+        s2.render_open = true
+        let w2 = ui.Scene.open<Msg>(1024u64, 1240.0, 800.0)
+        w2.prefer(.Instant)
+        let _ = w2.step_with(s2, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        w2.input_with(mut s2, .Key { key: .Escape }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert !s2.render_open
+        assert s2.section is .Zoom
+    } } }
+}
+
+test "the first text opens Text on Titles with its field typing while its lane opens" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.lane_glides = true
+        s.time = 4.0
+        s.section = .Backdrop
+        s.text_page = .Captions
+        send_section(mut s, .AddText)
+        assert s.section is .Text && s.text_page is .Titles && s.desk.typing && s.desk.picked == .Some(0)
+        let .Some(g) = s.lane_glide else { fail Fault { why: "the first text did not start the lane glide" } }
+        assert g.since == 4.0 && g.from == 0.0 && s.text_lane_h() == 0.0
+        s.time = 4.08
+        let some = s.text_lane_h()
+        assert some > LANE_SHOWS && some < TEXT_LANE && s.text_lane_shows()
+        s.time = 4.1
+        assert s.text_lane_h() > some
+        s.time = 4.5
+        s.settle_lane()
+        assert s.lane_glide is .None && s.text_lane_h() == TEXT_LANE
+    } } }
+}
+
+test "closing the render popover starts no lane glide" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = section_cast()?
+        s.lane_glides = true
+        s.time = 5.0
+        s.render_open = true
+        send_section(mut s, .RenderClose)
+        assert !s.render_open && s.lane_glide is .None && s.text_lane_h() == 0.0
+        s.render_open = true
+        send_section(mut s, .AddText)
+        let .Some(before) = s.lane_glide else { fail Fault { why: "the first text did not start the lane glide" } }
+        s.time = 5.06
+        send_section(mut s, .RenderClose)
+        let .Some(after) = s.lane_glide else { fail Fault { why: "closing the popover ended the lane glide" } }
+        assert !s.render_open && after.since == before.since && after.from == before.from
+        assert s.text_lane_h() > 0.0 && s.text_lane_h() < TEXT_LANE
+    } } }
+}

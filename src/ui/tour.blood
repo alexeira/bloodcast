@@ -8,7 +8,7 @@ enum Step { Down { x: f32, y: f32 }, Move { x: f32, y: f32 }, Up { x: f32, y: f3
 
 /// State a tour invents. `desk` must come after the choice it fills.
 @derive(Eq, Show)
-pub enum Fake { Desk(u64), Record(f64), Denied, Notice(str), Level(f32), Lost, Mics, Cameras, Pictured, Starting, Trouble(CameraTrouble), Speech(SpeechFake) }
+pub enum Fake { Desk(u64), Record(f64), Denied, Reduced, Notice(str), Level(f32), Lost, Mics, Cameras, Pictured, Starting, Trouble(CameraTrouble), Speech(SpeechFake) }
 
 /// What a tour has the speech models and the writing do, and a recording without sound.
 @derive(Eq, Show)
@@ -35,6 +35,8 @@ pub fn Tour.new(script: str) -> Tour fails { Fault } {
         match words[0] {
             "move" => steps.push(.Move { x: num(words, 1)?, y: num(words, 2)? })
             "sheet" => steps.push(.On(.Some(.Veil(0))))
+            "settings" => steps.push(.On(.Some(.Sheet)))
+            "main" => steps.push(.On(.Some(.Main)))
             "strip" => steps.push(.On(.Some(.Strip)))
             "menu" => steps.push(.On(.Some(.Menu)))
             "sub" => steps.push(.On(.Some(.Devices)))
@@ -47,6 +49,7 @@ pub fn Tour.new(script: str) -> Tour fails { Fault } {
             "cameras" => steps.push(.Pretend(.Cameras))
             "pictured" => steps.push(.Pretend(.Pictured))
             "starting" => steps.push(.Pretend(.Starting))
+            "calm" => steps.push(.Pretend(.Reduced))
             "refused" => steps.push(.Pretend(.Trouble(.Denied)))
             "asleep" => steps.push(.Pretend(.Trouble(.Waiting)))
             "busy" => steps.push(.Pretend(.Trouble(.Busy)))
@@ -111,7 +114,7 @@ fn post(w: ui.Window, kind: u32, x: f32, y: f32) needs { ui.WindowHost } {
     let _ = w.post_event(kind, 0, (x * 16.0).to_i32(), (y * 16.0).to_i32())
 }
 
-pub enum Next { More, Done, Hotkey, Welcome, Pretend(Fake), Shoot(str) }
+pub enum Next { More, Done, Hotkey, Welcome, Pretend(Fake), Shoot(str), Resized(f32, f32) }
 
 /// Takes the next step when its time has come.
 pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHost, std.sys.Stdio } {
@@ -122,7 +125,11 @@ pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHos
         .Down { x, y } => post(w, ui.engine.EV_DOWN, x, y)
         .Up { x, y } => post(w, ui.engine.EV_UP, x, y)
         .Key { code, mods } => { let _ = w.post_event(ui.engine.EV_KEY, mods, code, 0) }
-        .Size { w: wide, h: high } => post(w, ui.engine.EV_RESIZE, wide, high)
+        .Size { w: wide, h: high } => {
+            post(w, ui.engine.EV_RESIZE, wide, high)
+            t.at += 1
+            return .Resized(wide, high)
+        }
         .Type { code } => { let _ = w.post_event(ui.engine.EV_TEXT, 0, 0, code.to_i32()) }
         .Wheel { dx, dy } => post(w, ui.engine.EV_SCROLL, dx, dy)
         .On(on) => t.on = on
@@ -156,7 +163,8 @@ pub fn Tour.go(mut t: Tour, s: State, w: ui.Window) -> Next needs { ui.WindowHos
             let piece = if s.selected_piece() is .Some(p) { "${tenth(p.start)}-${tenth(p.end)}" } else { "-" }
             let texts = std.text.join(["${tenth(t.start)}-${tenth(t.end)}@${std.f64.round(t.x * 1000.0).to_u64()},${std.f64.round(t.y * 1000.0).to_u64()},${std.f64.round(t.size * 1080.0).to_u64()}:${t.words.replace("\n", "|")}" for t in s.project.texts], " ; ")
             say("texts=[$texts] text=${s.desk.picked} typing=${s.desk.typing}")
-            say("${s.screen} head=${tenth(s.head)} playing=${s.player.playing()} keep=${tenth(s.project.from)}-${tenth(s.project.to)} zooms=[$zooms] cuts=[$cuts] splits=[$splits] picked=${s.zoom} piece=$piece panel=${s.panel} backdrop=${s.project.look.background} out=${s.job_out} ${s.job_state} pointer=${s.pointer} pick=${s.pick} target=${if s.target is .Some(g) { g.name.clone() } else { "-" }} locked=${s.locked} tray=${s.tray}")
+            say("sheet=${s.sheet} nofeed=${s.no_feed} auto=${s.settings.auto_update} phase=${s.update.phase()} looked=${s.update.looked()} checked=${s.update.checked_at()}")
+            say("${s.screen} head=${tenth(s.head)} playing=${s.player.playing()} keep=${tenth(s.project.from)}-${tenth(s.project.to)} zooms=[$zooms] cuts=[$cuts] splits=[$splits] picked=${s.zoom} piece=$piece section=${s.section} page=${s.text_page} renderOpen=${s.render_open} crop=${s.crop_summary()} cropping=${s.cropping} lock=${s.crop_lock} backdrop=${s.project.look.background} out=${s.job_out} ${s.job_state} pointer=${s.pointer} pick=${s.pick} target=${if s.target is .Some(g) { g.name.clone() } else { "-" }} locked=${s.locked} tray=${s.tray}")
         }
     }
     t.at += 1

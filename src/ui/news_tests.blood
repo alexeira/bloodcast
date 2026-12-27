@@ -1,0 +1,122 @@
+namespace bloodcast
+
+fn news_ready(settings: Settings) -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    State { painter: move painter, settings_file: "/h/settings.json", settings: settings.clone(), touring: true, news_doc: NewsDoc { version: VERSION.clone(), cards: [NewsCard { id: "splashes", title: "Five", desc: "A card" }] } }
+}
+
+test "an old settings file belongs to an existing install and is owed this version's news" {
+    let fresh = Settings {}
+    assert fresh.adopt(VERSION, false) && fresh.last_version == VERSION && fresh.seen_news_version == VERSION && !fresh.has_recorded && !fresh.news_pending(VERSION)
+    let old = Settings { folder: "/films", countdown: 5, sound_on: true }
+    assert old.adopt(VERSION, true) && old.has_recorded && old.last_version == "" && old.seen_news_version == "" && old.news_pending(VERSION)
+    let seen = Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: false }
+    assert !seen.adopt(VERSION, true) && !seen.news_pending(VERSION)
+    let later = Settings { last_version: "0.5.1-alpha", seen_news_version: "0.5.1-alpha", has_recorded: true }
+    assert later.news_pending(VERSION)
+}
+
+test "the bundled notes are read, and a version with none still names itself" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets/news")?
+        std.sys.Fs.write("/assets/news/${VERSION}.json", std.bytes.of_str("{\"version\":\"${VERSION}\",\"sub\":\"try one\",\"cards\":[{\"id\":\"splashes\",\"title\":\"Five\",\"desc\":\"A card\"}],\"changelog\":[{\"title\":\"A change\",\"body\":\"Words.\"}]}"))?
+        let doc = NewsDoc.load("/assets", VERSION)
+        assert doc.version == VERSION && doc.cards.len() == 1 && doc.cards[0].id == "splashes" && doc.changelog[0].title == "A change"
+        let missing = NewsDoc.load("/assets", "9.9.9-nothing")
+        assert missing.version == "9.9.9-nothing" && missing.cards.len() == 0 && missing.changelog.len() == 0
+    }
+}
+
+test "What's new opens by itself once at rest on Home, and waits while the editor is open" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: "", seen_news_version: "", has_recorded: true })?
+            s.screen = .Edit
+            s.turn_news()
+            assert s.sheet is .None && s.settings.seen_news_version == "" && s.settings.news_pending(VERSION)
+            s.screen = .Home
+            s.pick = .Some(.Display)
+            s.turn_news()
+            assert s.sheet is .None
+            s.pick = .None
+            s.welcome = .Some(s.time)
+            s.turn_news()
+            assert s.sheet is .None
+            s.welcome = .None
+            for screen in [Screen.Counting, Screen.Recording, Screen.Edit] {
+                s.screen = screen
+                assert !s.news_at_rest()
+                s.turn_news()
+                assert s.sheet is .None && s.settings.news_pending(VERSION)
+            }
+            s.screen = .Home
+            s.menu = .Rows
+            assert !s.news_at_rest()
+            s.menu = .Shut
+            s.tray = true
+            assert !s.news_at_rest()
+            s.tray = false
+            s.sheet = .Some(.General)
+            assert !s.news_at_rest()
+            s.sheet = .None
+            s.turn_news()
+            assert s.sheet == .Some(.News) && s.news.auto && !s.news.full
+            assert s.settings.seen_news_version == VERSION && s.settings.last_version == VERSION
+            s.shut_sheet()
+            s.turn_news()
+            assert s.sheet is .None
+        }
+    } }
+}
+
+test "a new user is never shown What's new before their first recording" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: "", seen_news_version: "", has_recorded: false })?
+            s.turn_news()
+            assert s.sheet is .None && s.settings.seen_news_version == VERSION && s.settings.last_version == VERSION
+        }
+    } }
+}
+
+test "a version without cards opens straight to its changelog, and About opens it again" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
+            s.news_doc = NewsDoc { version: VERSION.clone(), changelog: [NewsNote { title: "A change", body: "Only notes for this one." }] }
+            send(mut s, .SheetNews)
+            assert s.sheet == .Some(.News) && s.news.full && !s.news.auto
+            s.shut_sheet()
+            s.news_doc = NewsDoc { version: VERSION.clone(), cards: [NewsCard { id: "splashes", title: "Five", desc: "A card" }] }
+            send(mut s, .SheetNews)
+            assert s.sheet == .Some(.News) && !s.news.full
+        }
+    } }
+}
+
+test "the live cards keep their own state and never change a project or the settings" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
+            send(mut s, .SheetNews)
+            let kept_settings = s.settings.clone()
+            let kept_look = s.project.look
+            let kept_crop = s.project.crop.clone()
+            send(mut s, .NewsCrop { touch: .Down, x: 0.82, y: 0.84 })
+            send(mut s, .NewsCrop { touch: .Move, x: 0.70, y: 0.72 })
+            send(mut s, .NewsCrop { touch: .Up, x: 0.70, y: 0.72 })
+            assert s.news.crop.w < 0.63 && s.news.crop.h < 0.67
+            assert s.project.crop == kept_crop && s.project.look == kept_look
+            send(mut s, .NewsKind(.Ripple))
+            assert s.news.splash_kind == .Ripple && s.news.splash_at == s.time
+            send(mut s, .NewsPicker { part: .Square, touch: .Down, x: 0.2, y: 0.2 })
+            send(mut s, .NewsPicker { part: .Square, touch: .Up, x: 0.2, y: 0.2 })
+            assert std.f64.abs(s.news.pick_s - 0.2) < 0.001 && std.f64.abs(s.news.pick_v - 0.8) < 0.001
+            send(mut s, .NewsSwatch(3))
+            send(mut s, .NewsColour(0xe8a33d))
+            send(mut s, .NewsRail(.Pointer))
+            assert s.news.bd_kind == 3 && s.news.bd_ground == 0xe8a33d && s.news.rail is .Pointer
+            assert s.settings == kept_settings && s.project.look == kept_look && s.project.crop == kept_crop
+        }
+    } }
+}

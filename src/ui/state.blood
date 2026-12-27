@@ -23,6 +23,8 @@ pub enum Win {
     Welcome
     /// The floating picture of oneself.
     Bubble
+    /// The settings sheet over the app.
+    Sheet
 }
 
 @derive(Copy, Eq, Show)
@@ -34,6 +36,7 @@ pub enum Knob {
     TextSize, TextShadow, TextOpacity, TextWrap, BoxOpacity, BoxRound, BoxPadding
     CaptionSize, CaptionShadow
     CameraSpeed, Smoothing
+    Amount
 }
 
 @derive(Copy, Eq, Show)
@@ -46,6 +49,14 @@ pub enum Hold { None, Frame { dx: f64, dy: f64 }, Corner { far: f64, scale: f64 
 /// The pointer images the app uses.
 @derive(Copy, Eq, Show)
 pub enum Shown { Arrow, Point, Open, Closed, Sides, Tall, Rising, Falling, Cross }
+
+/// The section open on the editor's right-hand rail.
+@derive(Copy, Eq, Show)
+pub enum Section { Backdrop, Zoom, Pointer, Camera, Text }
+
+/// The two lists the Text section holds.
+@derive(Copy, Eq, Show)
+pub enum TextPage { Titles, Captions }
 
 /// What the pointer holds of the area being drawn on the desktop. A side is `-1` for left or top, `1` for right or foot.
 @derive(Copy, Eq, Show)
@@ -60,6 +71,36 @@ pub enum Msg {
     Settings
     Folder
     Countdown
+    /// The row of the version: opens Updates, or says why this copy cannot look.
+    Version
+    /// Opens the settings sheet on General, or directly on Updates.
+    SettingsOpen
+    SettingsOpenUpdates
+    SheetClose
+    SheetLater
+    SheetTab(SettingsTab)
+    SheetAuto
+    SheetCheck
+    SheetDownload
+    SheetCancel
+    SheetRestart
+    SheetFolder
+    SheetCountdown(u64)
+    SheetLicences
+    SheetNews
+    SheetBackAbout
+    NewsFull(bool)
+    NewsSplash { x: f32, y: f32 }
+    NewsKind(SplashKind)
+    NewsCrop { touch: Touch, x: f32, y: f32 }
+    NewsPicker { part: PickerPart, touch: Touch, x: f32, y: f32 }
+    NewsPickColour(u32)
+    NewsSwatch(u64)
+    NewsColour(u32)
+    NewsRail(Section)
+    Github
+    Website
+    Releases
     Mics
     PickMic(u64)
     Cameras
@@ -105,7 +146,19 @@ pub enum Msg {
     Vein { touch: Touch, x: f32, y: f32 }
     Aim { touch: Touch, x: f64, y: f64 }
     Manual(bool)
-    Panel(u64)
+    Section(Section)
+    TextPage(TextPage)
+    RenderPop
+    RenderClose
+    CropOpen
+    CropDone
+    CropReset
+    CropLock(bool)
+    CropTouch { touch: Touch, x: f64, y: f64 }
+    ColourOpen { field: Field, x: f32, y: f32, w: f32, h: f32 }
+    ColourClose
+    ColourDrag { part: PickerPart, touch: Touch, x: f32, y: f32 }
+    ColourPick(u32)
     Turn { knob: Knob, share: f32 }
     Backdrop(u64)
     Canvas(Shape)
@@ -169,6 +222,13 @@ pub enum Msg {
     Tick
     /// A press on a control with nothing to do for now.
     Nothing
+    /// Chooses a picture for this recording's backdrop, through the system's open dialog.
+    BackdropImage
+    GroundColour(u32)
+    InkColour(u32)
+    OriginalColours
+    SplashOff
+    SplashKind(SplashKind)
 }
 
 pub struct Cast { pub name: str, pub dir: str }
@@ -176,6 +236,31 @@ pub struct Cast { pub name: str, pub dir: str }
 /// What the settings button has open.
 @derive(Copy, Eq, Show)
 pub enum Menu { Shut, Rows, Mics, Cameras }
+
+/// The live demos of What's new. Their state lives here, apart from projects and settings, so touching a
+/// card never changes anything the user keeps.
+pub struct NewsUi {
+    pub opened_at: f64 = 0.0
+    pub auto: bool = false
+    pub full: bool = false
+    pub dirty: bool = false
+    pub splash_kind: SplashKind = .Ring
+    pub splash_at: f64 = -10.0
+    pub splash_x: f32 = 0.5
+    pub splash_y: f32 = 0.5
+    pub crop: Crop = Crop { x: 0.18, y: 0.16, w: 0.64, h: 0.68 }
+    pub crop_hand: Option<CropHand> = .None
+    pub crop_over: Option<CropGrip> = .None
+    pub pick_h: f64 = 0.97
+    pub pick_s: f64 = 0.87
+    pub pick_v: f64 = 0.88
+    pub pick_drag: Option<PickerPart> = .None
+    pub bd_kind: u64 = 0
+    pub bd_colours: bool = false
+    pub bd_ground: u32 = 0xdc1f3a
+    pub bd_ink: u32 = 0x0a0a0a
+    pub rail: Section = .Backdrop
+}
 
 pub struct State {
     pub screen: Screen = .Home
@@ -296,7 +381,18 @@ pub struct State {
     /// The pointer image showing.
     pub pointer: Shown = .Arrow
     pub was_playing: bool = false
-    pub panel: u64 = 0
+    pub section: Section = .Backdrop
+    pub text_page: TextPage = .Titles
+    pub render_open: bool = false
+    pub picker: Option<ColourPicker> = .None
+    /// Cropping the recording: the whole recording shows at rest with the crop frame over it.
+    pub cropping: bool = false
+    pub crop_hand: Option<CropHand> = .None
+    pub crop_over: Option<CropGrip> = .None
+    /// The crop's width and height stay in step while it is resized.
+    pub crop_lock: bool = false
+    /// The ratio a locked numeric crop keeps while its number is typed.
+    pub crop_ratio: f64 = 0.0
     pub render: Render = Render {}
     pub job: Option<Job> = .None
     pub job_state: Option<JobState> = .None
@@ -304,10 +400,28 @@ pub struct State {
     pub job_length: f64 = 0.0
     pub painter: Painter
     pub swatches: bool = false
+    /// The selector tiles' cached key, the tile that is animating, and when it began.
+    pub tile_key: str = ""
+    pub tile_active: u64 = 99
+    pub tile_start: f64 = 0.0
     pub touring: bool = false
     /// The system asks for less motion.
     pub calm: bool = false
     pub update: Updates = Updates {}
+    /// The open settings sheet and its section. None when it is shut.
+    pub sheet: Option<SettingsTab> = .None
+    /// The user pressed a check on a copy with no feed, so Updates explains itself.
+    pub no_feed: bool = false
+    /// The sheet's window has been dressed.
+    pub sheet_up: bool = false
+    /// Closing the sheet asks for the keyboard back.
+    pub refocus: bool = false
+    /// The bundled What's new text and the state of its live cards.
+    pub news_doc: NewsDoc = NewsDoc {}
+    pub news: NewsUi = NewsUi {}
+    /// The main display's points, and the system About names.
+    pub main_screen: Spot = Spot {}
+    pub system: str = ""
     /// When the welcome began, on the app's clock.
     pub welcome: Option<f64> = .None
     /// The paces the player plays.
@@ -322,20 +436,48 @@ pub struct State {
     pub drawn: Drawn = Drawn {}
     /// When the artery was last drawn, on the app's clock.
     pub vein_at: f64 = 0.0
+    /// The system's dialog for a backdrop image is open.
+    pub asking_image: bool = false
 }
 
 /// The source under the pointer, and where it is.
 @derive(Eq)
 pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
 
-pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+/// What `State.new` builds: the saved settings and the bundled notes, seeded for a fresh or existing install.
+fn State.open_at(path: str, existed: bool) -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let painter = Painter.new()?
-    let settings = Settings.load(settings_file())
-    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: settings_file() }
+    let settings = Settings.load(path)
+    let changed = settings.adopt(VERSION, existed)
+    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: path.clone() }
+    s.main_screen = main_display().spot
+    s.system = system_words()
+    s.news_doc = NewsDoc.load(asset_dir(), VERSION)
     s.ready_models()
     s.check_folder()
     s.allowed = screen_allowed()
     s.screens = screens()
     s.read_displays()
+    if !path.is_empty() && changed {
+        try { s.settings.save(path)? } catch { std.sys.IoError { .. } => {} }
+    }
     s
+}
+
+pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let path = settings_file()
+    let existed = if path.is_empty() { false } else { std.sys.Fs.exists(path) ?? false }
+    State.open_at(path, existed)?
+}
+
+/// A tour never reads the user's settings. Without `BLOODCAST_TOUR_SETTINGS` it starts with defaults
+/// and keeps nothing; with it, that temp file is read and written like a real install.
+pub fn State.new_tour() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    match std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") {
+        .Some(path) => {
+            let existed = std.sys.Fs.exists(path) ?? false
+            State.open_at(path, existed)?
+        }
+        .None => State.open_at("", false)?
+    }
 }

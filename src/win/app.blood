@@ -453,6 +453,52 @@ pub fn choose_folder(start: str) -> Option<str> needs { Services, std.Unsafe } {
     } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); .None } }
 }
 
+/// The system's dialog for a picture, offering only images and opening where the system last did.
+pub fn image_dialog() -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let class = guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")
+    let interface = guid("d57c7288-d4ad-4768-be02-9d969532d960")
+    let dialog: u64 = 0
+    let made = Dx.create_instance(class, 0, 1, interface, mut dialog)
+    Kernel.free(class)
+    Kernel.free(interface)
+    check(made, "open the image dialog")?
+    errdefer release(dialog)
+    let options: u64 = 0
+    check(Com.o0(method(dialog, 10), dialog, mut options), "open the image dialog")?
+    let images_of_the_file_system: u64 = 0x1840
+    check(Com.i1(method(dialog, 9), dialog, (options & 0xFFFF_FFFF) | images_of_the_file_system), "open the image dialog")?
+    let label = wide("Images")
+    errdefer Kernel.free(label)
+    let spec = wide("*.png;*.jpg;*.jpeg;*.jfif;*.heic;*.heif;*.gif;*.bmp;*.tif;*.tiff;*.webp")
+    errdefer Kernel.free(spec)
+    let filters = block(16)
+    errdefer Kernel.free(filters)
+    poke64(filters, label)
+    poke64(filters + 8, spec)
+    check(Com.i2(method(dialog, 4), dialog, 1, filters), "open the image dialog")?
+    Kernel.free(label)
+    Kernel.free(spec)
+    Kernel.free(filters)
+    dialog
+}
+
+/// Waits for the answer; nothing means it was cancelled.
+pub fn choose_image() -> Option<str> needs { Services, std.Unsafe } {
+    try {
+        let dialog = image_dialog()?
+        defer release(dialog)
+        if Com.i1(method(dialog, 3), dialog, User.active_window()) < 0 { return .None }
+        let item: u64 = 0
+        check(Com.o0(method(dialog, 20), dialog, mut item), "read the picture")?
+        defer release(item)
+        let file_system_path: u64 = 0x8005_8000
+        let name: u64 = 0
+        check(Com.o1(method(item, 5), item, file_system_path, mut name), "read the picture")?
+        defer Dx.task_free(name)
+        .Some(utf8_of(name).replace("\\", "/"))
+    } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); .None } }
+}
+
 /// Where the fonts and pictures are: beside the program, or in the folder it was started from.
 pub fn asset_dir() -> str needs { Services, std.sys.Fs, std.Unsafe } {
     let beside = "${program_dir()}/assets"
