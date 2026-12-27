@@ -185,13 +185,13 @@ Writes captions from the voice of a recording, on this computer. Needs a speech 
 
 *starts a job*
 
-Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time.
+Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time. Gif writes a new .gif beside the recording, never over an existing file: size 480, 720 or 1080 and fps 10, 15, 20 or 25; it loops for ever and has no sound.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
-- `size` (integer of 720, 1080, 1440, 2160): The short side in pixels, 1080 unless said
-- `fps` (integer of 30, 60, 120): 60 unless said
-- `codec` (string of Hevc, H264): Hevc unless said. H264 plays in more places
-- `output` (string): A new .mp4 file to write instead
+- `size` (integer of 480, 720, 1080, 1440, 2160): The short side in pixels: 720, 1080, 1440 or 2160 for video, 1080 unless said; 480, 720 or 1080 for Gif, 720 unless said
+- `fps` (integer of 10, 15, 20, 25, 30, 60, 120): Frames a second: 30, 60 or 120 for video, 60 unless said; 10, 15, 20 or 25 for Gif, 15 unless said
+- `codec` (string of Hevc, H264, Gif): Hevc unless said. H264 plays in more places. Gif loops for ever and has no sound
+- `output` (string): A new .mp4, or with Gif a .gif, file to write instead
 
 ### save_subtitles
 

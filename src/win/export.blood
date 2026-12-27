@@ -49,7 +49,8 @@ fn free_frame(movie: Movie) -> FreeFrame needs { Com, Kernel, std.Unsafe } fails
 }
 
 fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
-    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    if how.codec is .Gif { return render_gif_now(p, dir, out, how, cancel, share)? }
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -213,7 +214,7 @@ struct Desk {
 @c_fn("bloodcast_win_render")
 fn render_thread(at: u64) -> u32 {
     provide { std.Unsafe } {
-        provide { Services } {
+        provide { std.sys.Host, Services } {
             let desk = std.ffi.MutPtr.from_raw<Desk>(at)
             let d = desk.read()
             let began = now_ns()
@@ -232,10 +233,12 @@ fn render_thread(at: u64) -> u32 {
                         }
                     }
                     // The movie is closed by now, and can be told what Media Foundation leaves out.
-                    if !e.project.sounds().is_empty() {
-                        try { declare_no_lead(e.out)? } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+                    if !(e.how.codec is .Gif) {
+                        if !e.project.sounds().is_empty() {
+                            try { declare_no_lead(e.out)? } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+                        }
+                        if bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
                     }
-                    if bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
                     Report { frames: made.frames, written: made.written, gpu: made.gpu }
                 }
             } catch {
@@ -339,4 +342,90 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
     if p.cover_problem() is .Some(why) { fail bloodcast.Fault { why } }
     let errand = Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how: bloodcast.Render {}, still: true, t, w, h }
     on_thread(errand, { _ => true })?.gpu
+}
+
+/// Renders the kept part of `p` as a GIF from the same composed pictures the movie uses.
+fn render_gif_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
+    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
+    let poses = p.poses()
+    let r = Renderer.new(gpu)?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let kept = p.kept()
+    let reader = Reader.open(gpu, dir, p.take.w, p.take.h, kept.pieces[0].from)?
+    defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(gpu, dir, p.filmed())?
+    defer roll.close()
+    let g = bloodcast.GifWriter.create(out, w, h)?
+    defer g.discard(out)
+    let target = image(gpu, w, h, RGBA8, true)?
+    defer release_image(target)
+    let copy = readable(gpu, w, h, RGBA8)?
+    defer release(copy)
+    let clock = Stopwatch.new(gpu)?
+    defer clock.close()
+
+    let step = 1.0 / how.fps.to_f64()
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = bloodcast.Rendered { frames: count }
+    let last = bloodcast.Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let last_marks: Vec<bloodcast.Mark> = []
+    let piece: u64 = 0
+    for i in 0..count {
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        let joined = moment.piece != piece
+        piece = moment.piece
+        if joined { reader.jump(moment.since)? }
+        let (shot, fresh) = reader.at(t)?
+        let pose = bloodcast.pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
+        let texts = p.texts_at(poses, t)
+        let marks = p.marks_at(t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
+            g.extend(bloodcast.gif_delay(i, how.fps))?
+            share.write(i.to_f64() / count.to_f64())
+            if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }
+            continue
+        }
+        last_marks = marks
+        last_inset = inset
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        let (u, _) = p.frame(poses, t, bloodcast.blur_step(step, moment.rate), w.to_f64(), h.to_f64(), moment.since)
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
+        clock.start()
+        r.draw(shot, .Rgb { write: target.write }, w, h, u, cursor, overlay(eye, inset), lettering, dir)?
+        clock.stop()
+        let _ = Com.i2(method(gpu.context, 47), gpu.context, copy, target.texture)
+        let mapped = block(16)
+        defer Kernel.free(mapped)
+        let for_reading: u64 = 1
+        check(Com.i5(method(gpu.context, 14), gpu.context, copy, 0, for_reading, 0, mapped), "read the frame")?
+        let rows = peek64(mapped)
+        let pitch = peek32(mapped + 8).to_u64()
+        let saved = try g.add_pixels(rows, pitch, false, bloodcast.gif_delay(i, how.fps))
+        let _ = Com.i2(method(gpu.context, 15), gpu.context, copy, 0)
+        saved?
+        made.written += 1
+        share.write(i.to_f64() / count.to_f64())
+        if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }
+    }
+    g.finish()?
+    made.gpu = clock.total()
+    made
 }
