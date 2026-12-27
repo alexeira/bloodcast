@@ -297,3 +297,125 @@ test "the agent tool names the shortcut edits and shows the shortcuts in a recor
 test "a recording asked for without shortcuts never asks for the keyboard" {
     assert !Inputs {}.shortcuts && !Inputs { sound: true, mic: .Some("") }.shortcuts
 }
+
+fn half_width(_font: TextFont, em: f64, words: str) -> f64 {
+    let n: u64 = 0
+    for _ in words.chars() { n += 1 }
+    n.to_f64() * em * 0.5
+}
+
+fn keys_canvas(p: Project) -> (f64, f64, TextCard) {
+    let (w, h) = canvas(p.look, p.take, PAGE, p.crop_box())
+    let (pw, ph) = (w.to_f64(), h.to_f64())
+    let (x, y, cw, ch) = p.stage(pw, ph).rest()
+    (pw, ph, TextCard { x, y, w: cw, h: ch })
+}
+
+fn text_box(text: Text, p: Project) -> TextRect {
+    let (pw, ph, rest) = keys_canvas(p)
+    let layout = lay_out(text, pw) { words => half_width(text.font, text.em(), words) }
+    text_rect(text, layout, text_seat(text, pw, ph, rest, rest))
+}
+
+fn meets(a: TextRect, b: TextRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+fn plate_at(p: Project, t: f64) -> ShownText fails { Fault } {
+    let (_, ph, rest) = keys_canvas(p)
+    p.shortcut_at_with(half_width, t, ph, rest, .None) ?? fail Fault { why: "no plate" }
+}
+
+fn plate_text(p: Project, t: f64) -> TextRect fails { Fault } { text_box(plate_at(p, t)?.text, p) }
+
+fn inside_picture(r: TextRect, p: Project) -> bool {
+    let (_, ph, rest) = keys_canvas(p)
+    r.x >= rest.x * keys_canvas(p).0 + 0.000001 && r.x + r.w <= (rest.x + rest.w) * keys_canvas(p).0 - 0.000001
+        && r.y >= rest.y * ph - 0.000001 && r.y + r.h <= (rest.y + rest.h) * ph + 0.000001
+}
+
+fn caption_box_of(p: Project) -> TextRect fails { Fault } {
+    let .Some(c) = p.captions else { fail Fault { why: "no caption" } }
+    let phrase = c.phrases[0]
+    let words = [w.text.clone() for w in phrase.words]
+    let shown = CaptionShown { index: 0, words, word: 0, style: c.style.clone() }
+    let style = c.style.clone()
+    let (pw, ph, _) = keys_canvas(p)
+    let plate = caption_plate(shown, pw) { said => half_width(style.font, style.size * PAGE.to_f64(), said) }
+    caption_rect(plate, pw, ph)
+}
+
+test "a shortcut plate keeps clear of the default title, of two lines, and of a title to one side" {
+    let plain = keys_project()
+    plain.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    let usual = plate_text(plain, 1.5)?.y
+
+    let default = keys_project()
+    default.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    default.texts = [Text { words: "A title", start: 0.0, end: 10.0 }]
+    let moved = plate_text(default, 1.5)?
+    assert !meets(moved, text_box(default.texts[0], default))
+    assert moved.y < usual && inside_picture(moved, default)
+
+    let twice = keys_project()
+    twice.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    twice.texts = [Text { words: "first line\nsecond line", start: 0.0, end: 10.0 }]
+    let two = plate_text(twice, 1.5)?
+    let box = text_box(twice.texts[0], twice)
+    assert !meets(two, box) && two.y < moved.y && inside_picture(two, twice)
+
+    let side = keys_project()
+    side.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    side.texts = [Text { words: "A title", x: 0.15, start: 0.0, end: 10.0 }]
+    assert plate_text(side, 1.5)?.y == usual
+}
+
+test "a title at the top leaves the plate where it is" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    let plain = keys_project()
+    plain.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    p.texts = [Text { words: "A title", y: 0.15, start: 0.0, end: 10.0 }]
+    assert plate_text(p, 1.5)?.y == plate_text(plain, 1.5)?.y
+}
+
+test "a title halfway through a shortcut and captions move the plate once for the whole run" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    p.texts = [Text { words: "A title", start: 1.6, end: 5.0 }]
+    let title = text_box(p.texts[0], p)
+    let early = plate_at(p, 1.1)?
+    let late = plate_at(p, 1.9)?
+    assert early.text.y == late.text.y
+    assert !meets(plate_text(p, 1.1)?, title) && !meets(plate_text(p, 1.9)?, title)
+
+    let both = keys_project()
+    both.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    both.texts = [Text { words: "A title", start: 0.0, end: 10.0 }]
+    both.captions = .Some(Captions {
+        phrases: [Caption { words: [Word { start: 0.5, end: 1.5, text: "hola" }, Word { start: 1.5, end: 3.0, text: "mundo" }] }]
+        style: CaptionStyle { y: 0.84, size: 0.07 }
+    })
+    let cap = caption_box_of(both)?
+    let box = plate_text(both, 1.5)?
+    assert !meets(box, text_box(both.texts[0], both)) && !meets(box, cap) && inside_picture(box, both)
+}
+
+test "a shortcut plate stays inside a small vertical video and still keeps clear of a title" {
+    let p = keys_project()
+    p.look.shape = .Tall
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    p.texts = [Text { words: "A title", y: 0.60, start: 0.0, end: 10.0 }]
+    let box = plate_text(p, 1.5)?
+    assert inside_picture(box, p) && !meets(box, text_box(p.texts[0], p))
+}
+
+test "with no room the plate stays inside the picture where it does the least harm" {
+    let p = keys_project()
+    p.take.shortcuts = [was_pressed(1.0, "cmd C")]
+    p.texts = [Text { words: "tall", y: 0.5, size: 0.9, start: 0.0, end: 10.0 }]
+    let first = plate_at(p, 1.2)?
+    let second = plate_at(p, 1.8)?
+    assert first.text.y == second.text.y
+    assert inside_picture(plate_text(p, 1.2)?, p)
+}

@@ -174,9 +174,14 @@ pub fn shortcut_drawn(keys: str, mac_recording: bool, glyphs: bool) -> str {
     out
 }
 
-/// A stretch of shortcuts with the same keys, from its first press to `end` in the video's seconds.
+/// A stretch of shortcuts with the same keys, from its first press to `end` in the video's seconds, and where
+/// its plate sits vertically as a fraction of the canvas.
 @derive(Eq)
-struct ShortcutRun { start: f64, end: f64, keys: str, label: str, presses: Vec<f64> }
+struct ShortcutRun { start: f64, end: f64, keys: str, label: str, presses: Vec<f64>, y: f64 = 0.0 }
+
+/// Something the plate must keep clear of: a user's text or a caption, with when it shows in the video.
+@derive(Eq)
+struct ShortcutObstacle { from: f64, to: f64, all: bool, rect: TextRect }
 
 /// The shortcuts of a project laid out once in the video's own time, kept with the map from recording time.
 @derive(Eq)
@@ -187,10 +192,11 @@ pub struct ShortcutPlan {
     priv live: bool = false
 }
 
-/// What tells one plan from another: everything the runs or the map depend on, without the shortcuts' text.
+/// What tells one plan from another: everything the runs, the map or the plate's place depend on.
 @derive(std.Json)
 priv struct ShortcutPlanKey {
-    from: f64, to: f64, cuts: Vec<Cut>, paces: Vec<Pace>, hidden: Vec<u64>, on: bool, mac: bool, count: u64, first: f64, last: f64
+    from: f64, to: f64, cuts: Vec<Cut>, paces: Vec<Pace>, hidden: Vec<u64>, on: bool, mac: bool, count: u64
+    first: f64, last: f64, texts: Vec<Text>, captions: Option<Captions>, shape: Shape, padding: f64, crop: Option<Crop>, size: f64
 }
 
 /// The inputs of `shortcut_plan` as a small string, to keep the plan while they stay the same.
@@ -200,15 +206,190 @@ pub fn shortcut_plan_key(p: Project) -> str {
     std.json.encode(ShortcutPlanKey {
         from: p.from, to: p.to, cuts: p.cuts.clone(), paces: p.paces.clone(), hidden: p.hidden_shortcuts.clone()
         on: p.shortcuts_on, mac: p.take.mac, count: p.take.shortcuts.len(), first, last
+        texts: p.texts.clone(), captions: p.captions.clone(), shape: p.look.shape, padding: p.look.padding, crop: p.crop, size: p.shortcut_size
     })
 }
 
-/// Lays the recording's shortcuts out as runs in the video's time: hidden ones left out, presses a cut removed
-/// left out, each stays 1.2 s of the finished video, a repeat extends it, and the next one or the end cuts it.
-pub fn Project.shortcut_plan(p: Project) -> ShortcutPlan {
+/// A reasonable width for pure callers and tests; the app passes the real font's width wherever it draws.
+fn shortcut_default_width(font: TextFont, em: f64, words: str) -> f64 {
+    let n: u64 = 0
+    for _ in words.chars() { n += 1 }
+    let k = if font is .Anton { 0.55 } else if font is .MonoCondensed { 0.525 } else { 0.6 }
+    n.to_f64() * em * k
+}
+
+fn shortcut_lay(text: Text, page_w: f64, width: (TextFont, f64, str) -> f64) -> TextLayout {
+    lay_out(text, page_w) { words => width(text.font, text.em(), words) }
+}
+
+fn shortcut_plate_text(label: str, size: f64) -> Text {
+    Text {
+        words: label.clone()
+        x: 0.5
+        y: 0.0
+        size: size
+        font: .System
+        color: 0xFF_FF_FF
+        align: .Centre
+        wrap: 4.0
+        backing: .Some(TextBacking { color: SHORTCUT_PLATE, opacity: SHORTCUT_PLATE_OPACITY, round: 1.0, padding: SHORTCUT_PAD })
+        shadow: 0.0
+        animation: .Cut
+        attached: false
+    }
+}
+
+fn shortcut_caption_rect(shown: CaptionShown, page_w: f64, page_h: f64, width: (TextFont, f64, str) -> f64) -> TextRect {
+    let style = shown.style.clone()
+    let plate = caption_plate(shown, page_w) { said => width(style.font, style.size * PAGE.to_f64(), said) }
+    caption_rect(plate, page_w, page_h)
+}
+
+/// Every text and caption that shows at any moment of the finished video while `kept` maps it, in canvas pixels.
+fn shortcut_obstacles(p: Project, kept: Kept, page_w: f64, page_h: f64, rest: TextCard,
+    width: (TextFont, f64, str) -> f64, extra: Option<CaptionShown>) -> Vec<ShortcutObstacle> {
+    let extra_rect: Option<TextRect> = match extra { .Some(e) => .Some(shortcut_caption_rect(e, page_w, page_h, width)), .None => .None }
+    let out: Vec<ShortcutObstacle> = []
+    for text in p.texts {
+        if text.words.is_empty() || text.end <= text.start { continue }
+        let (from, _) = kept.edited(text.start)
+        let (to, _) = kept.edited(text.end)
+        if to <= from { continue }
+        let layout = shortcut_lay(text, page_w, width)
+        let seat = text_seat(text, page_w, page_h, rest, rest)
+        let rect = text_rect(text, layout, seat)
+        let tall = rect
+        if text.animation is .Rise {
+            if text_motion(text, 1, text.start) is .Some(motion) {
+                tall.h += motion.rise * layout.em * seat.scale
+            }
+        }
+        out.push(ShortcutObstacle { from, to, all: false, rect: tall })
+    }
+    if p.captions is .Some(caps) && !caps.hidden {
+        for span in caption_spans(caps.phrases, kept) {
+            if span.to <= span.from || span.index >= caps.phrases.len() { continue }
+            let heard = heard_words(caps.phrases[span.index], kept)
+            let words = [w.text.clone() for w in heard]
+            if words.is_empty() { continue }
+            let style = caps.style.clone()
+            let style2 = caps.style.clone()
+            let pages: Vec<(u64, u64)> = []
+            for w in 0..words.len() {
+                let (from, to) = caption_page(words.clone(), w, style.group, CAPTION_WRAP * page_w, { said => width(style.font, style.size * PAGE.to_f64(), said) })
+                if pages.contains((from, to)) { continue }
+                pages.push((from, to))
+                let page_words = [words[i].clone() for i in from..std.num.min<u64>(to, words.len())]
+                let shown = CaptionShown { index: span.index, words: page_words, word: 0, style: style2.clone() }
+                let rect = shortcut_caption_rect(shown, page_w, page_h, width)
+                out.push(ShortcutObstacle { from: span.from, to: span.to, all: false, rect })
+            }
+        }
+    }
+    if extra_rect is .Some(rect) {
+        out.push(ShortcutObstacle { from: 0.0, to: 0.0, all: true, rect })
+    }
+    out
+}
+
+fn shortcut_meets_x(r: TextRect, x: f64, w: f64) -> bool {
+    r.x < x + w && r.x + r.w > x
+}
+
+fn shortcut_harm(c: f64, plate_x: f64, plate_w: f64, half: f64, obstacles: Vec<TextRect>) -> f64 {
+    let top = c - half
+    let bottom = c + half
+    let cost = 0.0
+    for o in obstacles {
+        let across = std.num.max<f64>(0.0, std.num.min<f64>(plate_x + plate_w, o.x + o.w) - std.num.max<f64>(plate_x, o.x))
+        if across <= 0.0 { continue }
+        let down = std.num.max<f64>(0.0, std.num.min<f64>(bottom, o.y + o.h) - std.num.max<f64>(top, o.y))
+        cost += across * down
+    }
+    cost
+}
+
+/// The vertical middle of the plate: the nearest free place to `usual` inside the picture, above before below
+/// when equally near, and when every place has something on it the place that covers the least of the user's writing.
+fn shortcut_place_y(usual: f64, high: f64, low: f64, plate_x: f64, plate_w: f64, half: f64,
+    obstacles: Vec<TextRect>, page_h: f64) -> f64 {
+    if high > low { return (high + low) / 2.0 }
+    let gap = 0.012 * page_h
+    let forb: Vec<(f64, f64)> = [(o.y - gap - half, o.y + o.h + gap + half) for o in obstacles]
+    forb.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let merged: Vec<(f64, f64)> = []
+    for f in forb {
+        if merged.len() > 0 {
+            let n = merged.len() - 1
+            if f.0 <= merged[n].1 + 0.000001 {
+                merged[n].1 = std.num.max<f64>(merged[n].1, f.1)
+                continue
+            }
+        }
+        merged.push(f)
+    }
+    let spaces: Vec<(f64, f64)> = []
+    let cursor = high
+    for f in merged {
+        if f.1 <= high || f.0 >= low { continue }
+        if f.0 > cursor {
+            let end = std.num.min<f64>(f.0, low)
+            if end > cursor { spaces.push((cursor, end)) }
+        }
+        cursor = std.num.max<f64>(cursor, f.1)
+        if cursor >= low { break }
+    }
+    if cursor < low { spaces.push((cursor, low)) }
+    let has = false
+    let pick = usual
+    let nearest = 0.0
+    for s in spaces {
+        let cand = clamp(usual, s.0, s.1)
+        let d = std.f64.abs(cand - usual)
+        if !has || d < nearest - 0.000001 || (std.f64.abs(d - nearest) <= 0.000001 && cand < pick) {
+            has = true
+            pick = cand
+            nearest = d
+        }
+    }
+    if has { return clamp(pick, high, low) }
+    let candidates: Vec<f64> = [high, low, clamp(usual, high, low), (high + low) / 2.0]
+    for o in obstacles {
+        candidates.push(clamp(o.y - gap - half, high, low))
+        candidates.push(clamp(o.y + o.h + gap + half, high, low))
+        candidates.push(clamp(o.y + o.h / 2.0, high, low))
+        candidates.push(clamp(o.y - half, high, low))
+        candidates.push(clamp(o.y + o.h + half, high, low))
+    }
+    let found = false
+    let place = clamp(usual, high, low)
+    let least = 0.0
+    let distance = 0.0
+    for cand in candidates {
+        let cost = shortcut_harm(cand, plate_x, plate_w, half, obstacles)
+        let d = std.f64.abs(cand - usual)
+        if !found || cost < least - 0.000001 || (std.f64.abs(cost - least) <= 0.000001
+            && (d < distance - 0.000001 || (std.f64.abs(d - distance) <= 0.000001 && cand < place))) {
+            found = true
+            place = cand
+            least = cost
+            distance = d
+        }
+    }
+    clamp(place, high, low)
+}
+
+/// Lays the recording's shortcuts out as runs in the video's time and places each plate against the user's
+/// titles and captions for the whole time the run shows. `width` measures text at its font's size in pixels.
+pub fn Project.shortcut_plan_with(p: Project, width: (TextFont, f64, str) -> f64, extra: Option<CaptionShown>) -> ShortcutPlan {
     if !p.shortcuts_on || p.take.shortcuts.is_empty() { return ShortcutPlan {} }
     let kept = p.kept()
     let length = kept.length()
+    let (w, h) = canvas(p.look, p.take, PAGE, p.crop_box())
+    let (page_w, page_h) = (w.to_f64(), h.to_f64())
+    let (rx, ry, rw, rh) = p.stage(page_w, page_h).rest()
+    let rest = TextCard { x: rx, y: ry, w: rw, h: rh }
+    let obstacles = shortcut_obstacles(p, kept, page_w, page_h, rest, width, extra)
     let runs: Vec<ShortcutRun> = []
     for i in 0..p.take.shortcuts.len() {
         if p.hidden_shortcuts.contains(i) { continue }
@@ -227,38 +408,34 @@ pub fn Project.shortcut_plan(p: Project) -> ShortcutPlan {
             if start < runs[li].end { runs[li].end = start }
         }
         let label = shortcut_drawn(s.keys, p.take.mac, shortcut_glyphs())
-        runs.push(ShortcutRun { start, end, keys: s.keys.clone(), label, presses: [start] })
+        runs.push(ShortcutRun { start, end, keys: s.keys.clone(), label, presses: [start], y: 0.0 })
+    }
+    let size = clamp(p.shortcut_size, SHORTCUT_SMALLEST, SHORTCUT_LARGEST)
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let max_label = if run.presses.len() > 1 { "${run.label} ×${run.presses.len()}" } else { run.label.clone() }
+        let template = shortcut_plate_text(max_label, size)
+        let layout = shortcut_lay(template, page_w, width)
+        let center = (rest.x + rest.w / 2.0) * page_w
+        let seat = TextSeat { x: center, y: 0.0, scale: std.num.min<f64>(page_w, page_h) / PAGE.to_f64() }
+        let box = text_rect(template, layout, seat)
+        let half = box.h / 2.0
+        let high = rest.y * page_h + half + 0.008 * page_h
+        let low = rest.y * page_h + rest.h * page_h - half - 0.008 * page_h
+        let usual = rest.y * page_h + rest.h * page_h - 0.04 * rest.h * page_h - half
+        let near: Vec<TextRect> = []
+        for o in obstacles {
+            if !o.all && !(o.from < run.end && o.to > run.start) { continue }
+            if shortcut_meets_x(o.rect, box.x, box.w) { near.push(o.rect) }
+        }
+        runs[i].y = shortcut_place_y(usual, high, low, box.x, box.w, half, near, page_h) / page_h
     }
     ShortcutPlan { runs, kept, length, live: true }
 }
 
-/// How far down the picture the plate's middle goes, keeping it inside the recording and above a caption.
-fn shortcut_height(size: f64, page_h: f64) -> f64 {
-    (1.25 + 2.0 * SHORTCUT_PAD) * size * PAGE.to_f64() / std.num.max<f64>(page_h, 1.0)
-}
-
-fn shortcut_place_y(size: f64, page_h: f64, rest: TextCard, caption: Option<CaptionShown>) -> f64 {
-    let half = shortcut_height(size, page_h) / 2.0
-    let low = rest.y + rest.h - half - 0.008
-    let high = rest.y + half + 0.008
-    let floor = std.num.max<f64>(std.num.min<f64>(rest.y + rest.h - 0.04 * rest.h - half, low), high)
-    let y = match caption {
-        .None => floor
-        .Some(c) => {
-            let content = if c.style.font is .Anton { 1.3 } else { 1.25 }
-            let tall = content * c.style.size * PAGE.to_f64() / std.num.max<f64>(page_h, 1.0)
-            let above = c.style.y - tall - half - 0.012
-            let below = c.style.y + tall + half + 0.012
-            if above >= high {
-                std.num.min<f64>(floor, above)
-            } else if below <= low {
-                below
-            } else {
-                clamp(floor, high, low)
-            }
-        }
-    }
-    clamp(y, high, low)
+/// The plan using the app's own fonts. Every drawing path calls this with its real measurer.
+pub fn Project.shortcut_plan(p: Project) -> ShortcutPlan {
+    p.shortcut_plan_with(shortcut_default_width, .None)
 }
 
 /// The shortcut plate on screen at the recording's `t`, using the plan made for the edit.
@@ -290,27 +467,24 @@ pub fn ShortcutPlan.at(plan: ShortcutPlan, size: f64, t: f64, page_h: f64, rest:
     let came = if SHORTCUT_FADE_IN > 0.0 { clamp((video - start) / SHORTCUT_FADE_IN, 0.0, 1.0) } else { 1.0 }
     let going = if SHORTCUT_FADE_OUT > 0.0 { clamp((end - video) / SHORTCUT_FADE_OUT, 0.0, 1.0) } else { 1.0 }
     let opacity = eased(came) * eased(going)
-    let text = Text {
-        words: words.clone()
-        x: rest.x + rest.w / 2.0
-        y: shortcut_place_y(size, page_h, rest, caption)
-        size: size
-        font: .System
-        color: 0xFF_FF_FF
-        align: .Centre
-        wrap: 4.0
-        backing: .Some(TextBacking { color: SHORTCUT_PLATE, opacity: SHORTCUT_PLATE_OPACITY, round: 1.0, padding: SHORTCUT_PAD })
-        shadow: 0.0
-        animation: .Cut
-        attached: false
-    }
+    let text = shortcut_plate_text(words, size)
+    text.x = rest.x + rest.w / 2.0
+    text.y = plan.runs[idx].y
     .Some(ShownText { index: 0, text, motion: TextMotion { opacity }, peak: 1.0 })
 }
 
 /// The shortcut plate on screen at the recording's `t`, in the video as this project has it.
 pub fn Project.shortcut_at(p: Project, t: f64, page_h: f64, rest: TextCard, caption: Option<CaptionShown>) -> Option<ShownText> {
     if !p.shortcuts_on || p.take.shortcuts.is_empty() { return .None }
-    let plan = p.shortcut_plan()
+    let plan = p.shortcut_plan_with(shortcut_default_width, caption)
+    plan.at(p.shortcut_size, t, page_h, rest, caption)
+}
+
+/// The shortcut plate at `t` with a given text measurer, for tests and callers that know their font.
+pub fn Project.shortcut_at_with(p: Project, width: (TextFont, f64, str) -> f64, t: f64, page_h: f64, rest: TextCard,
+    caption: Option<CaptionShown>) -> Option<ShownText> {
+    if !p.shortcuts_on || p.take.shortcuts.is_empty() { return .None }
+    let plan = p.shortcut_plan_with(width, caption)
     plan.at(p.shortcut_size, t, page_h, rest, caption)
 }
 
