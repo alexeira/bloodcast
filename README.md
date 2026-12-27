@@ -24,6 +24,8 @@ Point at a window, press the drop, and every burst of clicks becomes a zoom that
   computer.
 - **Speeds up the slow parts.** Any piece from 0.25× to 16×, and a voice keeps its pitch.
 - **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
+- **Works with your agent.** Claude, or anything that speaks MCP, can cut, zoom, title, caption and render for you, and see
+  the result. The same goes for scripts, from the terminal or over a local API. [How](#agents-and-scripts).
 - **Renders fast.** 1080p at 4.7 times real time on an M3.
 - **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
   GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
@@ -123,6 +125,29 @@ On Windows, Ctrl takes the place of Cmd.
 
 Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
 
+## Agents and scripts
+
+Everything the editor decides can be asked for without it, with the same tools in three places:
+
+| For | Start it with |
+|---|---|
+| An agent, over MCP | `bloodcast mcp` |
+| A script or a terminal | `bloodcast edit-recording`, `render-video`... and `bloodcast help` for all of them |
+| Another program of this computer, over HTTP | `bloodcast serve` |
+
+On a Mac `bloodcast` is `/Applications/Bloodcast.app/Contents/MacOS/Bloodcast`. For Claude Code:
+
+```sh
+claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+Then ask for it: "take the silences out of my last recording, zoom in on the button I click, and render it vertical". An
+agent sees the frames it makes. With the recording open in the editor you watch it work, and undo what you do not like.
+
+Agents cannot record your screen unless you add `--allow-recording`. What one reads or sees of a recording goes to
+whoever runs its model. [docs/agents.md](docs/agents.md) is written for them:
+how to connect, recipes and every tool. `bloodcast guide` prints it.
+
 ![The editor, with a text over the video and a part cut out](assets/editor.png)
 
 ## How fast
@@ -158,6 +183,7 @@ and Metal directly, and their counterparts on Windows. Windows and text come fro
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
+| `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
 | `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |

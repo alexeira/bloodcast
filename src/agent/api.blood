@@ -1,0 +1,132 @@
+/// `bloodcast serve`: the tools over HTTP for the programs of this computer. It listens only on 127.0.0.1, and a
+/// web page cannot use it: every request brings a token that is in a file only the user reads, a request with an
+/// `Origin` is refused, and so is one for another host, as a rebound name would send.
+namespace bloodcast
+
+pub const API_PORT: u16 = 4777
+const LONGEST_REQUEST: u64 = 1024 * 1024
+
+@derive(std.Json)
+struct ApiToolView { name: str, title: str, description: str, @std.Json(raw) input_schema: str, read_only: bool, starts_job: bool }
+@derive(std.Json)
+struct ApiToolsView { tools: Vec<ApiToolView> }
+@derive(std.Json)
+struct ApiNote { url: str, token: str, pid: u32 }
+
+/// Where a program of the user's finds the address and the token of the server that is running.
+pub fn api_note_file() -> str needs { std.sys.Env } { std.path.join(std.path.parent(settings_file()) ?? ".", "api.json") }
+
+/// Why a request is not answered, with the status that says so.
+pub fn api_refusal(host: str, origin: Option<str>, bearer: Option<str>, token: str, port: u16) -> Option<(u16, str)> {
+    if host != "127.0.0.1:$port" && host != "localhost:$port" { return .Some((403, "this server answers only as 127.0.0.1:$port")) }
+    if origin is .Some(_) { return .Some((403, "web pages cannot use this server")) }
+    let given = bearer ?? ""
+    if given.len() > 256 || !std.crypto.ct_eq(given, token) { return .Some((401, "send the token of api.json as Authorization: Bearer TOKEN")) }
+    .None
+}
+
+/// The description of the API that tools for HTTP read.
+pub fn openapi(films: bool, port: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Bloodcast\",\"version\":")
+    std.json.push_str(mut out, bloodcast_version())
+    out.push_str("},\"servers\":[{\"url\":\"http://127.0.0.1:$port\"}],\"security\":[{\"token\":[]}],\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"http\",\"scheme\":\"bearer\"}}},\"paths\":{")
+    let first = true
+    for t in agent_tools(films) {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("\"/v1/tools/${t.name}\":{\"post\":{\"operationId\":\"${t.name}\",\"summary\":")
+        std.json.push_str(mut out, t.title)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, t.about)
+        out.push_str(",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":${t.takes}}}},\"responses\":{\"200\":{\"description\":\"The answer\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}},\"400\":{\"description\":\"Why it was refused\"}}}}")
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+fn json_response(status: u16, move json: str) -> http.Response { http.Response.text(status, move json).with_content_type("application/json").with_header("Cache-Control", "no-store") }
+
+pub layer Api(films: bool, token: str, port: u16): http.App needs { Helm } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/openapi.json", 1)?
+        b.add(.Get, "/v1/tools", 2)?
+        b.add(.Post, "/v1/tools/{name}", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if api_refusal(req.header("Host") ?? "", req.header("Origin"), req.bearer(), token, port) is .Some((status, why)) {
+            return http.Response.error_json(status, "refused", why)
+        }
+        if req.match_status == 405 { return http.Response.wrong_method_json(req.allow) }
+        match req.route_id {
+            0 => http.Response.text(200, agent_guide()).with_content_type("text/markdown; charset=utf-8")
+            1 => json_response(200, openapi(films, port))
+            2 => json_response(200, std.json.encode(ApiToolsView { tools: [ApiToolView {
+                name: t.name.clone(), title: t.title.clone(), description: t.about.clone(), input_schema: t.takes.clone(), read_only: t.reads, starts_job: t.starts_job
+            } for t in agent_tools(films)] }))
+            3 => {
+                let tools = agent_tools(films)
+                let .Some(i) = tool_named(tools, req.param(0) ?? "") else { return http.Response.error_json(404, "no_tool", "there is no such tool: GET /v1/tools lists them") }
+                let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.error_json(400, "not_text", "the body is not UTF-8") }
+                try { json_response(200, Helm.call(tools[i].name, body)?.json.clone()) } catch { Fault { why } => http.Response.error_json(400, "refused", why) }
+            }
+            _ => http.Response.error_json(404, "not_found", "there is nothing here: GET / explains what there is")
+        }
+    }
+}
+
+/// A token nobody guesses.
+fn new_token() -> str needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(24) catch { std.os.Errno { .. } => fail Fault { why: "the system gave no random token" } }
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// Leaves the address and the token in a file that only the user can read.
+fn write_api_note(path: str, note: ApiNote) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(std.json.encode(note)) catch {
+        std.sys.IoError { path: where, kind } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.IoError { path: where.clone(), kind }
+        }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// Removes the note when it is still the one of the server with `token`.
+fn remove_api_note(path: str, token: str) needs { std.sys.Fs } {
+    let ours = try { std.json.decode<ApiNote>(std.sys.Fs.read_text(path)?)?.token == token } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => false }
+    if ours { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// Serves until the program is told to stop. `port` 0 takes any that is free.
+pub fn serve_api(films: bool, port: u16) needs { Helm, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random }
+    fails { Fault, std.sys.IoError } {
+    let listener = http.listen(port) catch { std.sys.IoError { .. } => fail Fault { why: "port $port is taken. is another bloodcast serving? --port chooses another" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    let at = std.sys.Net.local_port(listener)?
+    let token = new_token()?
+    let note = api_note_file()
+    let url = "http://127.0.0.1:$at"
+    write_api_note(note, ApiNote { url: url.clone(), token: token.clone(), pid: std.os.current_pid() })?
+    defer remove_api_note(note, token)
+    say("listening on $url")
+    say("the token is in $note")
+    provide { Api(films, token, at) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(100), config: http.Config { max_body: LONGEST_REQUEST } }, { _ =>
+            Helm.turn()
+            .Continue
+        }) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind }
+            _ => fail Fault { why: "the paths of the server collide" }
+        }
+    }
+    Helm.close()
+}

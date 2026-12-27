@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0-alpha
+
+- Agents can edit for you. `bloodcast mcp` gives Claude, or anything that speaks MCP, tools to read a recording, cut it, change
+  its speed, zooms, texts, captions and look, see a frame of the result and render it.
+- The same tools are commands of the terminal, such as `bloodcast render-video`, and a local HTTP API with `bloodcast serve`, which
+  only programs of this computer that have its token can use.
+- What an agent changes in the open recording shows in the editor within a second, and undo takes it back.
+- Nothing records your screen this way unless you start it with `--allow-recording`.
+- `docs/agents.md`, or `bloodcast guide`, explains it all to an agent.
+
 ## 0.5.0-alpha
 
 - Captions from your voice, with the word being said in blood red. You choose the speech model from three, it is

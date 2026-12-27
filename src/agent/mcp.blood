@@ -1,0 +1,136 @@
+/// `bloodcast mcp`: the tools for an agent that starts this program and talks to it through its input and output.
+/// Nothing else may write to the output while it lasts.
+namespace bloodcast
+
+const GUIDE_URI: str = "bloodcast://guide"
+/// The longest message taken.
+const LONGEST_MESSAGE: u64 = 4 * 1024 * 1024
+/// How often the jobs are looked at while nothing is asked.
+const BEAT_NS: u64 = 100_000_000
+
+fn mcp_session(films: bool) -> mcp.Session fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for t in agent_tools(films) {
+        tools.push(mcp.Tool.new(t.name.clone(), t.about.clone(), mcp.Schema.parse(t.takes)?).with_title(t.title.clone()).with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(t.reads), destructive_hint: .Some(t.destroys), open_world_hint: .Some(t.connects)
+        }))
+    }
+    let guide = mcp.Resource { uri: GUIDE_URI, name: "guide", title: .Some("How to work with Bloodcast"), mime_type: .Some("text/markdown") }
+    let config = mcp.Session.Config.new("bloodcast", bloodcast_version())
+    config.instructions = .Some(AGENT_SUMMARY)
+    config.max_message_bytes = LONGEST_MESSAGE
+    mcp.Session.new(move config, mcp.Catalog.new(tools: move tools, resources: .Static([guide]))?)?
+}
+
+/// The bytes of `path` as text for a picture in an answer.
+fn picture_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let out: Vec<u8> = [0u8 for _ in 0..std.enc.base64_encoded_len(bytes.len(), .Standard)]
+    let n = std.enc.base64_encode_into(bytes.view_of(), .Standard, mut out)
+    std.text.from_utf8(out.slice(0, n)) ?? ""
+}
+
+fn mcp_answer(call: mcp.Tool.Call) -> mcp.Tool.Result needs { Helm, std.sys.Fs } {
+    try {
+        let told = Helm.call(call.name, call.arguments_raw)?
+        if told.picture.is_empty() { return mcp.Tool.Result.text(told.json.clone()) }
+        // The picture goes in the answer and its file is gone after it, so the file is not named.
+        defer { let _ = try std.sys.Fs.remove(told.picture) }
+        let words = std.json.encode(FrameView { file: "", ..std.json.decode<FrameView>(told.json)? })
+        mcp.Tool.Result { content: [.Text(words), .Image { data_base64: picture_text(told.picture)?, mime_type: "image/png" }] }
+    } catch {
+        Fault { why } => mcp.Tool.Result.error(why.clone())
+        std.sys.IoError { path, .. } => mcp.Tool.Result.error("could not read $path")
+        std.json.Bad { .. } => mcp.Tool.Result.error("the picture was made and cannot be told")
+    }
+}
+
+/// Answers one message, which is a line without its end.
+fn mcp_hear(mut session: mcp.Session, line: [u8]) needs { Helm, std.sys.Fs } {
+    let heard = session.feed(line)
+    if move heard is .Some(event) {
+        match move event {
+            .CallTool(call) => { let _ = session.reply_tool(call.id, mcp_answer(call)) }
+            .ReadResource(read) => {
+                let _ = if read.uri == GUIDE_URI {
+                    session.reply_resource_contents(read.id, [.Text { uri: GUIDE_URI, mime_type: .Some("text/markdown"), text: agent_guide() }])
+                } else {
+                    session.reply_error(read.id, mcp.resource_not_found(read.uri))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes what the session has to say. False once nobody reads it.
+fn mcp_say(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    for m in session.take_outbound() {
+        let line = std.bytes.Bytes.with_capacity(m.bytes.len() + 1)
+        line.push_bytes(m.bytes.view_of())
+        line.push_byte('\n')
+        std.sys.Stdio.write_out_no_sigpipe(line.view_of()) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+/// Sends what arrives to the thread that answers, which cannot wait for it: it has jobs to follow.
+fn read_input(pieces: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Stdio } {
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut piece, 65_536) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let _ = pieces.send(move piece)
+    }
+    std.sync.Channel.close(pieces)
+}
+
+/// Feeds `piece` to the session, line by line.
+fn mcp_take(mut session: mcp.Session, mut framer: mcp.LineFramer, piece: [u8]) -> bool needs { Helm, std.sys.Fs, std.sys.Stdio } {
+    let at: u64 = 0
+    let line = std.bytes.Bytes.new()
+    while at < piece.len() {
+        match framer.feed(piece[at..piece.len()], mut line) {
+            .Line(n) => {
+                at += n
+                mcp_hear(mut session, line.view_of())
+            }
+            .TooLong(n) => {
+                at += n
+                session.reject_oversized()
+            }
+            .NeedMore => at = piece.len()
+        }
+        if !mcp_say(mut session) { return false }
+    }
+    true
+}
+
+/// Serves until the input ends, nobody reads the output or the system asks the program to leave.
+pub fn serve_mcp(films: bool) needs { Helm, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let session = mcp_session(films) catch { mcp.Error { message, .. } => fail Fault { why: message.clone() } }
+    let framer = mcp.LineFramer.new(LONGEST_MESSAGE) catch { mcp.Error { message, .. } => fail Fault { why: message.clone() } }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    let pieces = std.sync.Channel.new<std.bytes.Bytes>(16)
+    scope {
+        let reader = fork { read_input(pieces) }
+        loop {
+            match pieces.recv_timeout(BEAT_NS) {
+                .Ok(piece) => if !mcp_take(mut session, mut framer, piece.view_of()) { leave_now() }
+                .Err(.Timeout) => Helm.turn()
+                .Err(.Closed) => break
+            }
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { leave_now() }
+        }
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move pieces)
+    Helm.close()
+}
+
+/// Leaves with the input still open, which the thread that reads it would wait for.
+fn leave_now() needs { Helm, std.os.Libc } {
+    Helm.close()
+    std.os.exit(0)
+}

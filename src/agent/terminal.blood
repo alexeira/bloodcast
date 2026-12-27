@@ -1,0 +1,112 @@
+/// The tools as commands of a terminal: `bloodcast preview_frame demo --at 3`. The answer is JSON on the output, and
+/// everything else goes to the errors, so that a script can read the first and a person the second.
+namespace bloodcast
+
+/// What the schema `takes` says `key` is, or nothing when it takes no such thing.
+fn type_taken(takes: std.json.Value, key: str) -> Option<str> {
+    let .Some(all) = takes.get_view("properties") else { return .None }
+    let .Some(one) = all.get_view(key) else { return .None }
+    let .Some(kind) = one.get_view("type") else { return .None }
+    kind.as_str()
+}
+
+/// The first thing that has to be given, which may come without its name.
+fn first_needed(takes: std.json.Value) -> Option<str> {
+    let .Some(all) = takes.get_view("required") else { return .None }
+    let .Some(one) = all.at_view(0) else { return .None }
+    one.as_str()
+}
+
+/// The words after a tool's name as the JSON it takes: `--key value`, a bare value for the first thing it needs,
+/// a switch alone for true, or `--json` with all of it.
+pub fn tool_arguments(tool: AgentTool, words: Vec<str>) -> str fails { Fault } {
+    let takes = std.json.Value.parse(tool.takes) catch { std.json.Bad { .. } => fail Fault { why: "${tool.name} is described wrong" } }
+    let given: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        let named = word.starts_with("--")
+        if word == "--json" {
+            if words.len() != 2 { refuse("--json comes alone, with everything in it")? }
+            return words[1].clone()
+        }
+        let key = if named { word.replace("--", "").replace("-", "_") } else { first_needed(takes) ?? fail Fault { why: "${tool.name} does not take \"$word\"" } }
+        let .Some(kind) = type_taken(takes, key) else { fail Fault { why: "${tool.name} does not take $word: bloodcast ${tool.name} --help says what it does" } }
+        if given.contains(key) { refuse("$key is given twice")? }
+        let value = word.clone()
+        if named {
+            if kind == "boolean" && (i >= words.len() || words[i].starts_with("--")) { value = "true" } else {
+                if i >= words.len() { refuse("$word needs a value")? }
+                value = words[i].clone()
+                i += 1
+            }
+        }
+        if !given.is_empty() { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        if kind == "string" { std.json.push_str(mut out, value) } else {
+            let _ = std.json.Value.parse(value) catch { std.json.Bad { .. } => fail Fault { why: "$key is ${article(kind)}, and \"$value\" is not" } }
+            out.push_str(value)
+        }
+        given.push(key)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+fn article(kind: str) -> str { match kind { "array" => "a JSON array", "object" => "a JSON object", "integer" => "a whole number", "boolean" => "true or false", _ => "a number" } }
+
+fn tool_help(tool: AgentTool) -> str { "bloodcast ${tool.name} [--key value]... | --json '{...}' | --json -\n\n${tool_reference(tool)}" }
+
+/// Follows a job to its end, telling how it goes. The first Ctrl-C ends it: a recording is kept and the rest given up.
+fn follow_job(started: Told) -> ChoreView needs { Native, Helm, std.sys.Stdio, std.sys.Signals } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let now = std.json.decode<ChoreView>(started.json)?
+    let filming = now.kind == "recording"
+    std.sys.Stdio.eprintln(if filming { "recording. Ctrl-C stops it and keeps it" } else { "${now.job} started. Ctrl-C gives it up" })
+    let told = 0.0
+    while now.state is .Running | .Paused {
+        nap(50)
+        let asked = std.sys.Signals.try_recv(signals)?
+        let answer = if asked is .Some(_) { if filming { Helm.call("stop_recording", "{}")? } else { Helm.call("cancel_job", "{\"job\":\"${now.job}\"}")? } } else { Helm.call("get_job", "{\"job\":\"${now.job}\"}")? }
+        now = std.json.decode<ChoreView>(answer.json)?
+        if now.seconds - told >= 1.0 {
+            told = now.seconds
+            std.sys.Stdio.eprintln(if now.progress is .Some(share) { "${std.f64.round(share * 100.0).to_u64()}%" } else { clock(now.seconds) })
+        }
+    }
+    now
+}
+
+/// Runs a tool for a terminal, to the end of what it starts.
+pub fn run_tool(tool: AgentTool, words: Vec<str>) needs { Native, Helm, std.sys.Stdio, std.sys.Signals } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if words.contains("--help") || words.contains("-h") { return say(tool_help(tool)) }
+    let arguments = tool_arguments(tool, words)?
+    if arguments == "-" { arguments = std.sys.Stdio.read_all_bytes(LONGEST_REQUEST)?.to_str()? }
+    let told = Helm.call(tool.name, arguments)?
+    if !tool.starts_job { return say(told.json) }
+    let end = follow_job(told)?
+    say(std.json.encode(end))
+    if end.state is .Failed { refuse(end.error)? }
+}
+
+/// The value after `flag` in what a server was started with, all of which has to be known.
+pub fn server_options(words: Vec<str>, port: Option<u16>) -> (bool, u16) fails { Fault } {
+    let films = false
+    let at = port ?? 0
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == "--allow-recording" { films = true } else if words[i] == "--port" && port is .Some(_) && i + 1 < words.len() {
+            i += 1
+            let n = std.num.parse_u64(words[i]) catch { _ => fail Fault { why: "${words[i]} is not a port" } }
+            if n > 65535 { refuse("$n is not a port")? }
+            at = n.to_u16()
+        } else { refuse("this server does not take ${words[i]}")? }
+        i += 1
+    }
+    (films, at)
+}

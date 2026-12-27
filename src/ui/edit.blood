@@ -30,6 +30,7 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native, 
     s.whole = false
     s.head = s.project.kept().pieces[0].from
     s.dir = move dir
+    s.on_disk = CastStamp.of(s.dir)
     s.zoom = .None
     s.piece = .None
     s.press = .None
@@ -80,8 +81,44 @@ fn State.play(mut s: State, on: bool) needs { Native } {
     s.dirty = true
 }
 
+/// Tells one `cast.json` from another without reading it.
+@derive(Copy, Eq, Show)
+pub struct CastStamp { pub changed_ns: i64 = 0, pub size: u64 = 0 }
+
+fn CastStamp.of(dir: str) -> CastStamp needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat("$dir/$PROJECT") catch { std.sys.IoError { .. } => return CastStamp {} }
+    CastStamp { changed_ns: s.modified.ns, size: s.len }
+}
+
+const CHANGED_OUTSIDE: str = "changed from outside. undo brings back how it was."
+/// Seconds between looks at the disk.
+const DISK_LOOKOUT: f64 = 0.5
+
+/// Takes up what a terminal or an agent changed in the open recording, as a step that can be undone. What is being
+/// changed here goes first: it is saved over the other. Says whether there is something new to show.
+pub fn State.watch_disk(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.screen != .Edit || s.stale || s.job is .Some(_) || s.holding() || s.time - s.looked_at < DISK_LOOKOUT { return false }
+    s.looked_at = s.time
+    let now = CastStamp.of(s.dir)
+    if now == s.on_disk || now.size == 0 { return false }
+    s.on_disk = now
+    let next = Project.load(s.dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return false }
+    next.cuts = cuts_in_force(next.from, next.to, next.cuts)
+    next.paces = tidy_paces(next.paces)
+    next.take = Project.blank().take
+    let step = std.json.encode(next)
+    s.note_edit()
+    if step == s.history.seen { return false }
+    s.history.step_to(step)
+    s.put_back(move step)
+    s.stale = false
+    s.remark = CHANGED_OUTSIDE
+    true
+}
+
 fn State.save(mut s: State) needs { std.sys.Fs } {
     s.stale = false
+    defer s.on_disk = CastStamp.of(s.dir)
     try { s.project.save(s.dir)? } catch { std.sys.IoError { path, .. } => { s.notice = "could not write to $path" } }
 }
 

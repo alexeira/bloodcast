@@ -1,0 +1,146 @@
+/// What is told of a recording to a terminal or an agent: enough to decide the next change without its pointer
+/// track, which is most of `cast.json`.
+namespace bloodcast
+
+/// The most clicks told of a recording.
+const CLICKS_TOLD: u64 = 200
+/// A silence this long between two words is worth telling, as one to cut.
+const PAUSE_TOLD: f64 = 0.7
+
+@derive(std.Json)
+pub struct CastLine { pub recording: str, pub path: str, pub seconds: f64, pub width: u64, pub height: u64, pub tracks: Vec<TrackKind>, pub captions: bool }
+
+@derive(std.Json)
+pub struct TextView { pub index: u64, pub words: str, pub start: f64, pub end: f64, pub style: TextStyle }
+
+@derive(std.Json)
+pub struct ZoomView { pub index: u64, pub start: f64, pub end: f64, pub scale: f64, pub follow: bool, pub x: f64, pub y: f64 }
+
+/// A stretch of the recording as the video has it, from `at` seconds into the video.
+@derive(std.Json)
+pub struct PieceView { pub start: f64, pub end: f64, pub at: f64, pub rate: f64, pub sound: bool }
+
+@derive(std.Json)
+pub struct CaptionsView { pub count: u64, pub hidden: bool, pub edited: bool }
+
+@derive(std.Json)
+pub struct CastView {
+    pub recording: str
+    pub path: str
+    /// Tells one state of the edits from another.
+    pub revision: str
+    pub seconds: f64
+    pub video_seconds: f64
+    pub width: u64
+    pub height: u64
+    pub trim: Cut
+    pub cuts: Vec<Cut>
+    pub video: Vec<PieceView>
+    pub zooms: Vec<ZoomView>
+    pub texts: Vec<TextView>
+    pub captions: Option<CaptionsView>
+    pub tracks: Vec<Track>
+    pub look: Look
+    pub clicks: Vec<Sample>
+    pub clicks_in_all: u64
+}
+
+@derive(std.Json)
+pub struct PhraseView {
+    pub index: u64
+    pub start: f64
+    pub end: f64
+    pub text: str
+    /// Whether the video has any of it.
+    pub in_video: bool
+    @std.Json(omit_empty: true)
+    pub words: Vec<Word> = []
+}
+
+@derive(std.Json)
+pub struct TranscriptView { pub recording: str, pub revision: str, pub phrases: Vec<PhraseView>, pub pauses: Vec<Cut> }
+
+/// The name of a recording: its folder's, without `.cast`.
+pub fn cast_name(dir: str) -> str {
+    let parts = std.path.normalize(dir).split("/")
+    parts[parts.len() - 1].replace(".cast", "")
+}
+
+/// Tells the state of a `cast.json` that holds `text`.
+pub fn revision_of(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(std.hash.xxh64(text, 0), 16, .Lower)
+    out.to_str() ?? ""
+}
+
+fn told_style(t: Text) -> TextStyle {
+    TextStyle {
+        x: .Some(t.x), y: .Some(t.y), size: .Some(t.size), font: .Some(t.font), color: .Some(hex_words(t.color)), align: .Some(t.align)
+        wrap: .Some(t.wrap), opacity: .Some(t.opacity), shadow: .Some(t.shadow), animation: .Some(t.animation), attached: .Some(t.attached)
+        box_color: .Some(if t.backing is .Some(b) { hex_words(b.color) } else { "none" })
+        box_opacity: if t.backing is .Some(b) { .Some(b.opacity) } else { .None }
+    }
+}
+
+fn told_stretch(start: f64, end: f64) -> Cut { Cut { start: to_milliseconds(start), end: to_milliseconds(end) } }
+
+pub fn Project.line(p: Project, dir: str) -> CastLine {
+    CastLine {
+        recording: cast_name(dir), path: dir.clone(), seconds: to_milliseconds(p.take.duration), width: p.take.w, height: p.take.h
+        tracks: [t.kind for t in p.tracks], captions: p.captions is .Some(_)
+    }
+}
+
+pub fn Project.view(p: Project, dir: str, revision: str) -> CastView {
+    let kept = p.kept()
+    let zooms: Vec<ZoomView> = []
+    for i in 0..p.zooms.len() {
+        let z = p.zooms[i]
+        zooms.push(ZoomView { index: i, start: to_milliseconds(z.start), end: to_milliseconds(z.end), scale: z.scale, follow: !z.manual, x: z.x, y: z.y })
+    }
+    let texts: Vec<TextView> = []
+    for i in 0..p.texts.len() {
+        let t = p.texts[i]
+        texts.push(TextView { index: i, words: t.words.clone(), start: to_milliseconds(t.start), end: to_milliseconds(t.end), style: told_style(t) })
+    }
+    CastView {
+        recording: cast_name(dir), path: dir.clone(), revision: revision.clone()
+        seconds: to_milliseconds(p.take.duration), video_seconds: to_milliseconds(kept.length()), width: p.take.w, height: p.take.h
+        trim: told_stretch(p.from, p.to), cuts: [told_stretch(c.start, c.end) for c in p.played_cuts()]
+        video: [PieceView { start: to_milliseconds(k.from), end: to_milliseconds(k.to), at: to_milliseconds(k.at), rate: k.rate, sound: k.sound } for k in kept.pieces]
+        zooms, texts
+        captions: if p.captions is .Some(c) { .Some(CaptionsView { count: c.phrases.len(), hidden: c.hidden, edited: c.edited }) } else { .None }
+        tracks: p.tracks.clone(), look: p.look
+        clicks: [Sample { t: to_milliseconds(p.take.clicks[i].t), x: to_milliseconds(p.take.clicks[i].x), y: to_milliseconds(p.take.clicks[i].y) } for i in 0..std.num.min<u64>(p.take.clicks.len(), CLICKS_TOLD)]
+        clicks_in_all: p.take.clicks.len()
+    }
+}
+
+/// The silences around `words` that last `PAUSE_TOLD` or more, the one before the first and after the last included.
+pub fn pauses(words: Vec<Word>, duration: f64) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    let quiet_from = 0.0
+    for w in words {
+        if w.start - quiet_from >= PAUSE_TOLD { out.push(told_stretch(quiet_from, w.start)) }
+        quiet_from = std.num.max<f64>(quiet_from, w.end)
+    }
+    if duration - quiet_from >= PAUSE_TOLD { out.push(told_stretch(quiet_from, duration)) }
+    out
+}
+
+pub fn Project.transcript(p: Project, dir: str, revision: str, each_word: bool) -> TranscriptView fails { Fault } {
+    let phrases = p.phrases()?
+    let kept = p.kept()
+    let told: Vec<PhraseView> = []
+    let all: Vec<Word> = []
+    for i in 0..phrases.len() {
+        let words = phrases[i].words
+        if words.is_empty() { continue }
+        for w in words { all.push(w.clone()) }
+        told.push(PhraseView {
+            index: i, start: to_milliseconds(words[0].start), end: to_milliseconds(words[words.len() - 1].end), text: phrases[i].text()
+            in_video: !heard_words(phrases[i], kept).is_empty(), words: if each_word { words.clone() } else { [] }
+        })
+    }
+    TranscriptView { recording: cast_name(dir), revision: revision.clone(), phrases: told, pauses: pauses(all, p.take.duration) }
+}

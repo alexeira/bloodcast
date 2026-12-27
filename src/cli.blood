@@ -1,4 +1,5 @@
-/// `bloodcast` opens the app. `bloodcast sources`, `microphones`, `cameras` and `record` drive the same code from a terminal.
+/// `bloodcast` opens the app. `mcp`, `serve`, `guide` and the tools of `src/agent/tools.blood` are for agents and scripts; the
+/// other commands drive the same code by hand, for trying and measuring it.
 namespace bloodcast
 
 fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
@@ -45,7 +46,49 @@ fn transcribe(args: Vec<str>) needs { std.sys.Host, Native } fails { Fault, std.
 
 const TRANSCRIBE_USAGE: str = "usage: bloodcast transcribe DIR --model FILE [--language es]"
 
-fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+const USAGE: str = "bloodcast [RECORDING.cast]              opens the app
+bloodcast guide                         how agents and scripts use all of this
+bloodcast mcp [--allow-recording]       serves the tools to an agent, over MCP
+bloodcast serve [--port N] [--allow-recording]
+                                        serves them over HTTP, to this computer alone
+bloodcast TOOL [--key value]...         uses one tool; TOOL --help says what it takes
+"
+
+fn usage() -> str {
+    let out = USAGE
+    out.push("\ntools:\n")
+    for t in agent_tools(true) { out.push("  ${t.name}: ${t.title}\n") }
+    out.push("\nby hand: sources | microphones | cameras | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] [camera] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] [30fps | 120fps] | tour SCRIPT [DIR] | models [list | fetch ID... | remove ID] | transcribe DIR --model FILE [--language CODE]")
+    out
+}
+
+fn rest_of(args: Vec<str>) -> Vec<str> { [args[i].clone() for i in 1..args.len()] }
+
+/// What a script or an agent asks for. Says whether it was one of those.
+fn agent_command(args: Vec<str>) -> bool needs { std.sys.Host, Native, std.tasks.Tasks, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rest = rest_of(args)
+    match args[0] {
+        "guide" => say(agent_guide())
+        "help" | "--help" | "-h" => say(usage())
+        "mcp" => {
+            let (films, _) = server_options(rest, .None)?
+            provide { Helm.Live(films) } { serve_mcp(films)? }
+        }
+        "serve" => {
+            let (films, port) = server_options(rest, .Some(API_PORT))?
+            provide { Helm.Live(films) } { serve_api(films, port)? }
+        }
+        _ => {
+            let tools = agent_tools(true)
+            let i = tool_named(tools, args[0]) ?? return false
+            provide { Helm.Live(true) } { run_tool(tools[i], rest)? }
+        }
+    }
+    true
+}
+
+fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Tasks, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if agent_command(args)? { return }
     match args[0] {
         "sources" => {
             for s in sources()? { say("${s.kind}\t${s.id}\t${s.name}\t${s.detail}") }
@@ -83,8 +126,8 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
         "cameras" => {
             for d in cameras() { say("${d.id}\t${d.name}") }
         }
-        "models" => models_command([args[i].clone() for i in 1..args.len()])?
-        "transcribe" => transcribe([args[i].clone() for i in 1..args.len()])?
+        "models" => models_command(rest_of(args))?
+        "transcribe" => transcribe(rest_of(args))?
         "bake-shaders" => bake_shaders(args[1])?
         "camera-check" => check_camera(if args.len() > 1 { args[1] } else { "" })?
         "microphones" => {
@@ -118,12 +161,12 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost } fails { Fau
             let open: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
             let _ = run_app(open, .Some(args[1].clone()))?
         }
-        _ => say("usage: bloodcast [sources | microphones | cameras | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] [camera] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] [30fps | 120fps] | tour SCRIPT [DIR] | models [list | fetch ID... | remove ID] | transcribe DIR --model FILE [--language CODE]]")
+        _ => fail Fault { why: "there is no command ${args[0]}\n\n${usage()}" }
     }
 }
 
 /// Runs what the arguments ask for and returns the exit status.
-pub fn command_line() -> u8 needs { std.sys.Host, Native, ui.WindowHost } {
+pub fn command_line() -> u8 needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Tasks, std.os.Libc } {
     let args = std.os.args()
     if args.len() > 0 && !args[0].ends_with(".cast") {
         return try { cli(args)?; 0 } catch {

@@ -1,0 +1,261 @@
+namespace bloodcast
+
+/// Twenty seconds with two bursts of clicks, a voice and two captions.
+fn talk() -> Project {
+    let p = Project.blank()
+    p.take.name = "Talk"
+    p.take.w = 1600
+    p.take.h = 900
+    p.take.duration = 20.0
+    p.take.clicks = [Sample { t: 3.0, x: 0.2, y: 0.3 }, Sample { t: 14.0, x: 0.7, y: 0.6 }]
+    p.to = 20.0
+    p.tracks = [Track { kind: .Microphone, file: "mic.m4a" }]
+    p.captions = .Some(Captions { phrases: [
+        Caption { words: [Word { start: 1.0, end: 1.4, text: "hello" }, Word { start: 1.5, end: 2.0, text: "there" }] },
+        Caption { words: [Word { start: 6.0, end: 6.5, text: "good" }, Word { start: 6.6, end: 7.0, text: "bye" }] },
+    ] })
+    p
+}
+
+fn edits_of(json: str) -> Vec<Edit> fails { std.json.Bad } { std.json.decode<Vec<Edit>>(json)? }
+
+fn why_not(p: Project, json: str) -> str {
+    try {
+        let _ = p.edited_by(edits_of(json)?)?
+        "it was made"
+    } catch {
+        Fault { why } => why.clone()
+        std.json.Bad { .. } => "not an edit"
+    }
+}
+
+/// One edit of each kind that can be made to `talk`.
+const ONE_OF_EACH: str = r##"[
+    {"op":"trim","from":0.5,"to":19.0},
+    {"op":"cut","start":8,"end":10},
+    {"op":"restore","start":9,"end":10},
+    {"op":"speed","start":15,"end":17,"rate":4,"sound":false},
+    {"op":"auto_zooms"},
+    {"op":"add_zoom","start":10,"end":12,"scale":2.5,"x":0.75,"y":0.25},
+    {"op":"change_zoom","index":0,"scale":1.5},
+    {"op":"remove_zoom","index":2},
+    {"op":"add_text","words":"one","start":1,"end":3,"style":{"color":"#ff0000","box_color":"#000000","y":0.2}},
+    {"op":"add_text","words":"two","start":4,"end":6},
+    {"op":"change_text","index":0,"words":"first","style":{"box_color":"none"}},
+    {"op":"remove_text","index":1},
+    {"op":"caption_words","index":0,"words":"hi there"},
+    {"op":"remove_caption","index":1},
+    {"op":"caption_style","size":0.1,"highlight":"none"},
+    {"op":"look","shape":"Tall","background":3},
+    {"op":"camera","size":0.4,"near":"Fade"},
+    {"op":"track","kind":"Microphone","gain":2}
+]"##
+
+test "each kind of edit does what it says, and leaves what was filmed alone" {
+    let was = talk()
+    let p = was.edited_by(edits_of(ONE_OF_EACH)?)?
+    assert p.from == 0.5 && p.to == 19.0
+    assert p.cuts == [Cut { start: 8.0, end: 9.0 }]
+    assert p.paces == [Pace { start: 15.0, end: 17.0, rate: 4.0, sound: false }]
+    assert p.zooms.len() == 2 && p.zooms[0].scale == 1.5 && !p.zooms[0].manual
+    assert p.zooms[1] == Zoom { start: 10.0, end: 12.0, scale: 2.5, manual: true, x: 0.75, y: 0.25 }
+    assert p.texts.len() == 1 && p.texts[0].words == "first" && p.texts[0].color == 0xFF0000 && p.texts[0].backing is .None && p.texts[0].y == 0.2
+    let .Some(c) = p.captions else { assert false; return }
+    assert c.phrases.len() == 1 && c.phrases[0].text() == "hi there" && c.edited && c.style.size == 0.1 && c.style.highlight is .None
+    assert p.look.shape == .Tall && p.look.background == 3 && p.look.camera.size == 0.4 && p.look.camera.near == .Fade
+    assert p.tracks[0].gain == 2.0 && p.tracks[0].enabled
+    assert std.json.encode(p.take) == std.json.encode(was.take)
+}
+
+test "the tool that edits names every kind of edit there is" {
+    let tools = agent_tools(true)
+    let i = tool_named(tools, "edit-recording") ?? 0
+    for e in edits_of(ONE_OF_EACH)? {
+        let op = std.json.Value.parse(std.json.encode(e))?.get("op")?.as_str() ?? ""
+        assert tools[i].takes.contains("\"$op\"")
+        assert tools[i].about.contains(op)
+    }
+}
+
+test "a list with one bad edit changes nothing and says which and why" {
+    let p = talk()
+    assert why_not(p, r#"[{"op":"cut","start":1,"end":2},{"op":"remove_zoom","index":4}]"#) == "nothing was changed. edit 1: there is no zoom 4: there are none"
+    assert why_not(p, r#"[{"op":"cut","start":0,"end":20}]"#).contains(KEEP_SOME)
+    assert why_not(p, r#"[{"op":"cut","start":5,"end":25}]"#).contains("lasts 20.0 s")
+    assert why_not(p, r#"[{"op":"cut","start":5,"end":4}]"#).contains("ends after it starts")
+    assert why_not(p, r#"[{"op":"cut","start":-1,"end":4}]"#).contains("not inside")
+    assert why_not(p, r#"[{"op":"trim","from":12,"to":12.2}]"#).contains(KEEP_SOME)
+    assert why_not(p, r#"[{"op":"speed","start":1,"end":2,"rate":40}]"#).contains("rate goes from 0.25 to 16")
+    assert why_not(p, r#"[{"op":"auto_zooms"},{"op":"add_zoom","start":3,"end":5}]"#).contains("is there already")
+    assert why_not(p, r#"[{"op":"add_zoom","start":3,"end":3.2}]"#).contains("at least 0.6")
+    assert why_not(p, r#"[{"op":"add_text","words":" ","start":3,"end":5}]"#).contains("says something")
+    assert why_not(p, r#"[{"op":"add_text","words":"a","start":3,"end":5,"style":{"color":"red"}}]"#).contains("#DC1F3A")
+    assert why_not(p, r#"[{"op":"caption_words","index":0,"words":""}]"#).contains("remove_caption")
+    assert why_not(p, r#"[{"op":"track","kind":"Camera","enabled":false}]"#).contains("nothing like that was recorded")
+    assert why_not(p, r#"[{"op":"cut","start":1,"end":2,"ends":3}]"#) == "not an edit"
+    p.captions = .None
+    assert why_not(p, r#"[{"op":"caption_style","hidden":true}]"#).contains(NO_CAPTIONS)
+}
+
+test "a zoom that is changed can grow over where it was, but not over another" {
+    let p = talk().edited_by(edits_of(r#"[{"op":"add_zoom","start":8,"end":10},{"op":"add_zoom","start":2,"end":4}]"#)?)?
+    assert p.zooms[0].start == 2.0 && p.zooms[1].start == 8.0
+    let q = p.edited_by(edits_of(r#"[{"op":"change_zoom","index":0,"start":3,"end":8,"x":0.9}]"#)?)?
+    assert q.zooms[0].start == 3.0 && q.zooms[0].end == 8.0 && q.zooms[0].manual
+    assert !q.edited_by(edits_of(r#"[{"op":"change_zoom","index":0,"follow":true}]"#)?)?.zooms[0].manual
+    assert why_not(p, r#"[{"op":"change_zoom","index":0,"end":8.5}]"#).contains("is there already")
+}
+
+test "what is brought back from a cut leaves the rest of it" {
+    let cuts: Vec<Cut> = [Cut { start: 2.0, end: 6.0 }, Cut { start: 8.0, end: 9.0 }]
+    assert restored(cuts, 3.0, 4.0) == [Cut { start: 2.0, end: 3.0 }, Cut { start: 4.0, end: 6.0 }, Cut { start: 8.0, end: 9.0 }]
+    assert restored(cuts, 0.0, 20.0) == []
+    assert restored(cuts, 6.0, 8.0) == cuts
+}
+
+test "pauses are the silences around the words, long enough to matter" {
+    let words: Vec<Word> = [Word { start: 1.0, end: 2.0, text: "a" }, Word { start: 2.3, end: 3.0, text: "b" }, Word { start: 5.0, end: 9.8, text: "c" }]
+    assert pauses(words, 10.0) == [Cut { start: 0.0, end: 1.0 }, Cut { start: 3.0, end: 5.0 }]
+    assert pauses([], 10.0) == [Cut { start: 0.0, end: 10.0 }]
+}
+
+fn typed(name: str, words: Vec<str>) -> str {
+    let tools = agent_tools(true)
+    try { tool_arguments(tools[tool_named(tools, name) ?? 0], words)? } catch { Fault { why } => why.clone() }
+}
+
+test "a command's words become what the tool takes" {
+    assert typed("preview_frame", ["my \"cast\"", "--at", "3.5"]) == r#"{"recording":"my \"cast\"","at":3.5}"#
+    assert typed("preview_frame", ["--at", "3", "--recording", "2026"]) == r#"{"at":3,"recording":"2026"}"#
+    assert typed("get-transcript", ["demo", "--words"]) == r#"{"recording":"demo","words":true}"#
+    assert typed("get-transcript", ["--words", "--recording", "demo"]) == r#"{"words":true,"recording":"demo"}"#
+    assert typed("get-status", []) == "{}"
+    assert typed("edit_recording", ["--json", "{\"a\":1}"]) == "{\"a\":1}"
+    assert typed("preview_frame", ["demo", "--at"]) == "--at needs a value"
+    assert typed("preview_frame", ["demo", "--at", "soon"]) == "at is a number, and \"soon\" is not"
+    assert typed("preview_frame", ["demo", "again"]) == "recording is given twice"
+    assert typed("preview_frame", ["demo", "--when", "3"]).contains("does not take --when")
+    assert typed("get_status", ["demo"]).contains("does not take")
+    assert typed("edit_recording", ["demo", "--json", "{}"]).contains("comes alone")
+}
+
+test "a server films only when it is told it may" {
+    assert server_options([], .Some(4777))? == (false, 4777)
+    assert server_options(["--allow-recording", "--port", "0"], .Some(4777))? == (true, 0)
+    assert (try server_options(["--port", "1"], .None)) is .Err(_)
+    assert (try server_options(["--port", "70000"], .Some(1))) is .Err(_)
+    assert (try server_options(["--allow-recordings"], .None)) is .Err(_)
+    for name in ["list_sources", "start_recording", "pause_recording", "stop_recording"] {
+        assert tool_named(agent_tools(false), name) is .None && tool_named(agent_tools(true), name) is .Some(_)
+    }
+}
+
+fn api_status(host: str, origin: Option<str>, bearer: Option<str>) -> u64 { if api_refusal(host, origin, bearer, "secret", 4777) is .Some((status, _)) { status.to_u64() } else { 0 } }
+
+test "only a program of this computer with the token uses the local API" {
+    assert api_status("127.0.0.1:4777", .None, .Some("secret")) == 0
+    assert api_status("localhost:4777", .None, .Some("secret")) == 0
+    assert api_status("127.0.0.1:4777", .None, .None) == 401
+    assert api_status("127.0.0.1:4777", .None, .Some("")) == 401
+    assert api_status("127.0.0.1:4777", .None, .Some("secret2")) == 401
+    assert api_status("127.0.0.1:4777", .Some("null"), .Some("secret")) == 403
+    assert api_status("evil.example:4777", .None, .Some("secret")) == 403
+    assert api_status("127.0.0.1", .None, .Some("secret")) == 403
+    assert api_status("", .None, .Some("secret")) == 403
+}
+
+/// Answers with what it was asked, and refuses `cancel_job`.
+layer Helm.Echo: Helm {
+    fn call(name: str, arguments: str) -> Told fails { Fault } {
+        if name == "cancel_job" { fail Fault { why: "no" } }
+        Told { json: "{\"tool\":\"$name\",\"arguments\":$arguments}" }
+    }
+    fn turn() {}
+    fn close() {}
+}
+
+test "an agent is answered over MCP, however its lines arrive" {
+    provide { Helm.Echo, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let session = mcp_session(false)?
+        let framer = mcp.LineFramer.new(LONGEST_MESSAGE)?
+        let lines = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_job","arguments":{"job":"render-1"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cancel_job","arguments":{"job":"render-1"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"start_recording","arguments":{}}}
+{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"bloodcast://guide"}}
+"#
+        let at: u64 = 0
+        while at < lines.len() {
+            let end = std.num.min<u64>(at + 37, lines.len())
+            assert mcp_take(mut session, mut framer, std.bytes.of_str(lines[at..end]).view_of())
+            at = end
+        }
+        let said = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert said.len() == 5
+        assert said[1].contains(r#"{\"tool\":\"get_job\",\"arguments\":{\"job\":\"render-1\"}}"#) && !said[1].contains("isError")
+        assert said[2].contains("\"isError\":true")
+        assert said[3].contains("\"error\"")
+        assert said[4].contains("# Bloodcast for agents")
+    }
+}
+
+test "an edit is written only over the state it was decided on" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        talk().save("/a.cast")?
+        let first = open_cast("/a.cast")?
+        let edits = edits_of(r#"[{"op":"cut","start":8,"end":10}]"#)?
+        let second = change_cast("/a.cast", first.revision, .Edits(edits.clone()))?
+        assert second.revision != first.revision && open_cast("/a.cast")?.revision == second.revision
+        assert (try change_cast("/a.cast", first.revision, .Edits(edits))) is .Err(_)
+        assert open_cast("/a.cast")?.revision == second.revision
+    }
+}
+
+test "a file that is asked for by name never replaces one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/there.mp4", "a film")?
+        assert new_file("/out/new.mp4", ".mp4")? == "/out/new.mp4"
+        assert (try new_file("/out/there.mp4", ".mp4")) is .Err(_)
+        assert (try new_file("/out/new.sh", ".mp4")) is .Err(_)
+        assert (try new_file("/nowhere/new.mp4", ".mp4")) is .Err(_)
+    }
+    assert safe_name("../a/b:c\n") == "..-a-b-c-"
+}
+
+test "what others change in the open recording shows in the editor, and can be undone" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/a.cast")?
+            let p = talk()
+            p.save("/a.cast")?
+            let s = State { painter: Painter.new()? }
+            s.edit(p, "/a.cast")
+            s.time = 1.0
+            assert !s.watch_disk()
+            let _ = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"cut","start":8,"end":10}]"#)?))?
+            assert !s.watch_disk()
+            s.time = 2.0
+            assert s.watch_disk() && s.project.cuts == [Cut { start: 8.0, end: 10.0 }] && s.project.take.clicks.len() == 2
+            s.time = 3.0
+            assert !s.watch_disk()
+            s.undo()
+            assert s.project.cuts.is_empty() && open_cast("/a.cast")?.project.cuts.is_empty()
+            // What is being changed in the editor is not lost to what comes from outside.
+            let _ = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"auto_zooms"}]"#)?))?
+            s.stale = true
+            s.time = 4.0
+            assert !s.watch_disk() && s.project.zooms.is_empty()
+        }
+    } }
+}
+
+test "docs/agents.md is the guide, and the version is the package's" {
+    provide { std.sys.Host } {
+        // scripts/agent-guide.sh writes it again.
+        assert std.sys.Fs.read_text("docs/agents.md")?.replace("\r\n", "\n") == "${agent_guide()}\n"
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"${bloodcast_version()}\"")
+    }
+}

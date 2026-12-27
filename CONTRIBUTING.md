@@ -22,7 +22,7 @@ project weighs a change against:
   comes with its time before and after.
 - **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that Blood does not ship.
 - **It stays on your computer.** No account and no telemetry. The look for updates and a speech model the user asks for
-  are the only connections there will be.
+  are the only connections there will be. The local API only listens, on this computer, while someone runs it.
 
 ## Setting up
 
@@ -54,6 +54,8 @@ again after each build; the README explains why.
   ./bloodcast tour "wait 1; click 246 749; wait 1; shot after.png" some.cast
   ```
 
+- What an agent or a script can ask for is listed in `src/agent/tools.blood`, and the terminal, MCP, HTTP and the guide all
+  follow from it. After changing it or the guide, `scripts/agent-guide.sh` writes `docs/agents.md` again.
 - Comments say what the code cannot: a reason, a limit of the system, a workaround.
 
 ## Sending it
