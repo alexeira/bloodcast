@@ -97,6 +97,8 @@ struct TakesFrame { recording: str, at: f64, size: u64 = 720 }
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesEdits { recording: str, edits: Vec<Edit>, revision: Option<str> = .None }
 @derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesStyle { recording: str, name: str }
+@derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesHearing { recording: str, model: Option<str> = .None, language: str = "auto", replace: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesRender { recording: str, size: u64 = 1080, fps: u64 = 60, codec: Codec = .Hevc, output: Option<str> = .None }
@@ -190,7 +192,7 @@ fn Chore.fail_with(mut c: Chore, why: str) {
 }
 
 /// A recording read from the disk, with the text it was read from.
-struct OpenCast { dir: str, project: Project, revision: str }
+struct OpenCast { dir: str, project: Project, revision: str, note: str = "" }
 
 /// The folder `named`: a path, or the name of a recording in the folders where they are kept.
 fn cast_folder(named: str) -> str needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
@@ -265,32 +267,95 @@ fn drop_images(dir: str, images: Vec<u64>) needs { std.sys.Fs } {
     for n in images { let _ = try std.sys.Fs.remove(backdrop_path(dir, n)) }
 }
 
-fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>) -> Project fails { Fault } {
+struct PlannedUse { style: Style, note: str = "", slot: i64 = -1 }
+struct PlannedEdit { pictures: Vec<Vec<u8>> = [], backdrop_slots: Vec<u64> = [], uses: Vec<PlannedUse> = [] }
+
+fn plan_edits(edits: Vec<Edit>, pictures: Vec<Vec<u8>>, styles_file: str) -> PlannedEdit needs { std.sys.Fs } {
+    let styles = Styles.load(styles_file)
+    let plan = PlannedEdit {}
+    let at: u64 = 0
+    for e in edits {
+        match e {
+            .BackdropImage { .. } => {
+                if at < pictures.len() {
+                    let slot = plan.pictures.len()
+                    plan.pictures.push(pictures[at].clone())
+                    plan.backdrop_slots.push(slot)
+                    at += 1
+                }
+            }
+            .ApplyStyle { name } => {
+                let .Some(i) = styles.find(name) else { continue }
+                let st = styles.items[i].clone()
+                if st.image.is_empty() { plan.uses.push(PlannedUse { style: st }); continue }
+                let bytes = std.sys.Fs.read(styles_image_path(styles_file, st.image)) catch {
+                    std.sys.IoError { .. } => {
+                        plan.uses.push(PlannedUse { style: st.clone(), note: "the image of style \"${st.name}\" is missing: the rest was applied" })
+                        continue
+                    }
+                }
+                let slot = plan.pictures.len()
+                plan.pictures.push(bytes)
+                plan.uses.push(PlannedUse { style: st, slot: slot.to_i64() })
+            }
+            _ => {}
+        }
+    }
+    plan
+}
+
+fn bring_plan(dir: str, plan: PlannedEdit, current: u64) -> (Vec<u64>, Vec<StyleUse>, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let brought = bring_images(dir, plan.pictures, current)?
+    let backdrop: Vec<u64> = []
+    for slot in plan.backdrop_slots { backdrop.push(brought[slot]) }
+    let uses: Vec<StyleUse> = []
+    for u in plan.uses {
+        let st = u.style.clone()
+        if !u.note.is_empty() {
+            uses.push(StyleUse { style: st, note: u.note.clone() })
+        } else if u.slot >= 0 {
+            uses.push(StyleUse { style: st, image: brought[u.slot.to_u64()] })
+        } else {
+            uses.push(StyleUse { style: st })
+        }
+    }
+    (backdrop, uses, brought)
+}
+
+fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>, styles: Vec<StyleUse>) -> (Project, str) fails { Fault } {
     match change {
-        .Edits(edits) => p.edited_by(edits, images)?
+        .Edits(edits) => p.edited_by_with(edits, images, styles)?
         .Words { words, replace } => {
             if !replace && p.captions is .Some(c) && c.edited { refuse(HAND_CHANGED)? }
             let next = p.clone()
             if !next.take_words(words) { refuse(NOTHING_SAID)? }
-            next
+            (next, "")
         }
     }
 }
 
 /// Changes the recording in `dir` by `change` while no other Bloodcast without interface does, and gives it as it
 /// is then. `based_on` is the revision it must still have, or empty.
-fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8>> = []) -> OpenCast needs { std.sys.Fs } fails { Fault } {
+fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8>> = [], styles_file: str = "") -> OpenCast needs { std.sys.Fs } fails { Fault } {
     try {
         std.sys.Fs.with_lock("$dir/.lock", .Exclusive) {
             let was = open_cast(dir)?
             if !based_on.is_empty() && was.revision != based_on { refuse("the recording has changed since revision $based_on: it is at ${was.revision}. read it again")? }
-            let images = bring_images(dir, pictures, was.project.look.image)?
-            let next = try { was.project.changed_by(change, images)? } catch { Fault { why } => {
-                drop_images(dir, images)
-                fail Fault { why: why.clone() }
-            } }
+            let (next, note) = match change {
+                .Edits(edits) => {
+                    let mine = edits.clone()
+                    let plan = plan_edits(mine.clone(), pictures, styles_file)
+                    let (images, uses, brought) = bring_plan(dir, plan, was.project.look.image)?
+                    let made = try { was.project.changed_by(.Edits(mine), images, uses)? } catch { Fault { why } => {
+                        drop_images(dir, brought)
+                        fail Fault { why: why.clone() }
+                    } }
+                    made
+                }
+                .Words { words, replace } => was.project.changed_by(.Words { words: words.clone(), replace }, [], [])?
+            }
             next.save(dir)?
-            OpenCast { dir: dir.clone(), revision: revision_of(std.json.encode(next)), project: next }
+            OpenCast { dir: dir.clone(), revision: revision_of(std.json.encode(next)), project: next, note }
         }?
     } catch {
         std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" }
@@ -339,6 +404,20 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
             }
             tell(CastsView { recordings: out, in_all: all.len() })
         }
+        "list_styles" => {
+            let _ = taken<TakesNothing>(arguments)?
+            tell(styles_view(Styles.load(styles_path(settings_file()))))
+        }
+        "save_style" => {
+            let asked = taken<TakesStyle>(arguments)?
+            let cast = open_cast(cast_folder(asked.recording)?)?
+            let sf = styles_path(settings_file())
+            let done = style_save_from_project(sf, Styles {}, cast.dir, cast.project, asked.name)
+            if !done.why.is_empty() { refuse(done.why)? }
+            let i = done.styles.find(asked.name) ?? fail Fault { why: "the style was not saved" }
+            let st = done.styles.items[i].clone()
+            tell(style_view(st.clone(), std.text.eq_fold(done.styles.default_name(), st.name)))
+        }
         "get_recording" => {
             let cast = open_cast(cast_folder(taken<TakesRecording>(arguments)?.recording)?)?
             tell(cast.project.view(cast.dir, cast.revision))
@@ -354,8 +433,8 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
             if asked.edits.is_empty() { refuse("there is no edit in the list")? }
             if asked.revision is .Some(r) && r.is_empty() { refuse("revision is the one get_recording gave. leave it out to edit whatever there is")? }
             let pictures = pictures_of(asked.edits)?
-            let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits), pictures)?
-            tell(cast.project.view(cast.dir, cast.revision))
+            let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits), pictures, styles_path(settings_file()))?
+            tell(cast.project.view(cast.dir, cast.revision, cast.note))
         }
         "write_captions" => p.transcribe(taken<TakesHearing>(arguments)?)?
         "render_video" => p.render(taken<TakesRender>(arguments)?)?
@@ -549,11 +628,13 @@ fn Chore.finish_filming(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } 
     try {
         let (take, stop, tracks) = c.recorder[0].stop()?
         let absent = unrecorded(c.inputs.missing(tracks))
-        let p = Project.new(move take)
-        p.tracks = tracks
-        p.look.camera = Settings.load(settings_file()).camera_look
+        let sf = settings_file()
+        let styles_file = styles_path(sf)
+        let (p, style_note) = new_recording_project(move take, move tracks, Styles.load(styles_file), c.about.clone(), styles_file, Settings.load(sf).camera_look)
         p.settle(c.about)?
-        c.result = ChoreResult { recording: cast_name(c.about), revision: revision_of(std.json.encode(p)), file: c.about.clone(), note: if absent.is_empty() { stutter(stop) } else { absent } }
+        let base = if absent.is_empty() { stutter(stop) } else { absent }
+        let note = if style_note.is_empty() { base } else if base.is_empty() { style_note } else { "$style_note $base" }
+        c.result = ChoreResult { recording: cast_name(c.about), revision: revision_of(std.json.encode(p)), file: c.about.clone(), note }
         c.state = .Done
     } catch {
         Fault { why } => c.fail_with(why)

@@ -123,6 +123,19 @@ The recordings on this computer, newest first.
 
 - `limit` (integer): How many, 20 unless said
 
+### list_styles
+
+*only reads*
+
+The saved looks on this computer: each one's look, zoom amount, caption look and whether it has a backdrop image.
+
+### save_style
+
+Saves how a recording looks as a style of this computer: its look, zoom amount, caption look and its backdrop image. The name is new, is 1 to 32 characters, and names are unique ignoring case. Deleting a style stays with the person.
+
+- `recording` (string, needed): Its name, as list_recordings gives it, or the path of its .cast folder
+- `name` (string, needed): The name of the new style, 1 to 32 characters
+
 ### get_recording
 
 *only reads*
@@ -164,6 +177,7 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
+- apply_style {name}: applies one of the saved styles by its name, with its look, zoom amount, caption look and backdrop image
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `edits` (array, needed)
