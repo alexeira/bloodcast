@@ -45,7 +45,7 @@ test "a new text is at the playhead, selected, with the sample word selected for
         click_vein(mut s, 3.0, LANE)
         s.head = 5.0
         send(mut s, .AddText)
-        assert s.project.texts.len() == 1 && s.picked_text() == .Some(0) && s.zoom is .None && s.panel == 4
+        assert s.project.texts.len() == 1 && s.picked_text() == .Some(0) && s.zoom is .None && s.section is .Text && s.text_page is .Titles
         assert s.project.texts[0].start == 5.0 && s.project.texts[0].end == 8.0
         assert s.desk.typing && s.desk.entry.from() == 0 && s.desk.entry.to() == s.project.texts[0].words.len()
         type_words(mut s, "Hello")
@@ -82,7 +82,7 @@ test "a click on a text selects it, a click elsewhere lets go before it plays" {
         assert s.zoom == .Some(0)
         s.head = 1.0
         press_at(mut s, 0.5, 0.5)
-        assert s.picked_text() == .Some(0) && s.zoom is .None && s.panel == 4 && !s.desk.typing
+        assert s.picked_text() == .Some(0) && s.zoom is .None && s.section is .Text && s.text_page is .Titles && !s.desk.typing
         press_at(mut s, 0.05, 0.05)
         assert s.picked_text() is .None && !s.player.playing()
         // With nothing selected the same click plays, as it always did.
@@ -227,7 +227,7 @@ test "in the lane a click selects, the body moves and the edges set the times, n
         put_text(mut s, "when", 5.0, 9.0)
         lane(mut s, .Down, 7.0)
         lane(mut s, .Up, 7.0)
-        assert s.picked_text() == .Some(0) && s.panel == 4 && s.zoom is .None && about(s.head, 7.0) && s.history.done.is_empty()
+        assert s.picked_text() == .Some(0) && s.section is .Text && s.text_page is .Titles && s.zoom is .None && about(s.head, 7.0) && s.history.done.is_empty()
         drag_lane(mut s, 7.0, 10.0)
         assert about(s.project.texts[0].start, 8.0) && about(s.project.texts[0].end, 12.0) && s.history.done.len() == 1
         drag_lane(mut s, 8.0, 6.0)
@@ -323,7 +323,7 @@ test "one stay in the field is one step, and undo inside it is the field's own" 
         texts_key(mut s, .Words, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
         texts_key(mut s, .Words, .Backspace)
         assert s.project.texts[0].words == "new on" && s.history.done.len() == 1
-        send(mut s, .Panel(4))
+        send(mut s, .Section(.Text))
         assert !s.desk.typing && s.history.done.len() == 2
         send(mut s, .Undo)
         assert s.project.texts[0].words == "text"
@@ -358,6 +358,38 @@ test "each choice about a text changes it, is saved and is undone" {
         assert s.history.done.len() == 14 && s.desk.recent == [0x123456u32]
         while !s.history.done.is_empty() { send(mut s, .Undo) }
         assert s.snapshot() == before
+    } } }
+}
+
+test "the first text opens its lane little by little, the last closes it, and the ones between move nothing" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.lane_glides = true
+        s.time = 10.0
+        send(mut s, .AddText)
+        assert s.text_lane_h() == 0.0 && !s.text_lane_shows()
+        s.time = 10.06
+        let some = s.text_lane_h()
+        s.time = 10.12
+        assert some > 0.0 && s.text_lane_h() > some && s.text_lane_h() < TEXT_LANE
+        s.time = 10.3
+        s.settle_lane()
+        assert s.lane_glide is .None && s.text_lane_h() == TEXT_LANE && s.text_lane_shows()
+        send(mut s, .AddText)
+        assert s.lane_glide is .None && s.text_lane_h() == TEXT_LANE
+        send(mut s, .DeleteText)
+        assert s.lane_glide is .None
+        send(mut s, .PickText(0))
+        send(mut s, .DeleteText)
+        assert s.project.texts.is_empty() && s.text_lane_h() == TEXT_LANE
+        s.time = 10.4
+        // Undone half way, it turns back from where it was.
+        let some = s.text_lane_h()
+        send(mut s, .Undo)
+        assert some < TEXT_LANE && std.f32.abs(s.text_lane_h() - some) < 0.01
+        s.time = 11.0
+        s.settle_lane()
+        assert s.text_lane_h() == TEXT_LANE
     } } }
 }
 

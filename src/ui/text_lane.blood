@@ -76,8 +76,39 @@ pub fn State.lane_rows(s: State) -> Vec<Option<u64>> {
     rows
 }
 
-/// The height of the texts' lane: none while the recording has no texts.
-pub fn State.text_lane_h(s: State) -> f32 { if s.project.texts.is_empty() { 0.0 } else { TEXT_LANE } }
+/// How long the lane takes to make its room, or to give it back, in seconds.
+const LANE_OPENS: f64 = 0.24
+/// The first bars show once this much of the lane is open: before, they would stand over what is under it.
+const LANE_SHOWS: f32 = 24.0
+
+/// The texts' lane on its way: from what height, and since when.
+@derive(Copy)
+pub struct LaneGlide { pub from: f32, pub since: f64 }
+
+/// The height of the texts' lane: none while the recording has no texts, and what lies between while it opens
+/// with the first one or closes after the last.
+pub fn State.text_lane_h(s: State) -> f32 {
+    let rests: f32 = if s.project.texts.is_empty() { 0.0 } else { TEXT_LANE }
+    let .Some(g) = s.lane_glide else { return rests }
+    let left = 1.0 - clamp((s.time - g.since) / LANE_OPENS, 0.0, 1.0)
+    rests + (g.from - rests) * (left * left * left).to_f32()
+}
+
+/// Whether the texts' lane is open enough to hold its bars.
+pub fn State.text_lane_shows(s: State) -> bool { !s.project.texts.is_empty() && s.text_lane_h() >= LANE_SHOWS }
+
+/// Sends the lane on its way when what was done brought the first text or took the last. `high` is how high it
+/// was before, and `had` whether there were texts.
+fn State.glide_lane(mut s: State, high: f32, had: bool) {
+    if s.lane_glides && had == s.project.texts.is_empty() { s.lane_glide = .Some(LaneGlide { from: high, since: s.time }) }
+}
+
+/// Ends the glide once the lane is where it goes.
+fn State.settle_lane(mut s: State) {
+    let .Some(g) = s.lane_glide else { return }
+    s.dirty = true
+    if s.time - g.since >= LANE_OPENS { s.lane_glide = .None }
+}
 
 /// The height of the lanes under the artery.
 pub fn State.lane_h(s: State) -> f32 { s.text_lane_h() + s.caption_lane_h() }

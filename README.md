@@ -3,82 +3,164 @@
 # Bloodcast
 
 A native screen recorder for macOS and Windows that moves the camera for you, written in [Blood](https://blood-lang.org).
-Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer.
+Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
+yourself, or [ask your agent](#let-your-agent-edit).
+
+![A recording made with it: the camera follows each click, and the captions follow the voice](assets/demo.webp)
 
 > [!WARNING]
 > **Early alpha.** Blood itself is pre-alpha and changes without notice, and so will this. It has only been
-> tried on a couple of Macs and one Windows PC, with one display each. Keep the original of anything you cannot
-> record twice.
+> tried on a couple of Macs and one Windows PC. Keep the original of anything you cannot record twice.
 
-![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
+## Get it
 
-## What it does
-
-- **Records** a screen, a window or part of the screen at up to 60 frames a second. The controls never show in the video.
-- **Follows you.** Clicks become zooms, and the camera moves in straight, eased lines. Any zoom can be aimed by hand instead.
-- **Records you too.** Your camera, a microphone and the sound of the computer, each in a file of its own, so all of it can
-  still be changed afterwards. The camera steps aside before your pointer reaches it.
-- **Cuts and writes.** Take out any part with two clicks and bring it back with one, put titles over the video, and undo
-  anything. The recording itself is never touched.
-- **Captions from your voice**, with the word being said in red. You choose the speech model, and it runs on your
-  computer.
-- **Speeds up the slow parts.** Any piece from 0.25× to 16×, and a voice keeps its pitch.
-- **Redraws the pointer**, smoothed and sharp at any zoom, with motion blur and a splash on each click.
-- **Works with your agent.** Claude, or anything that speaks MCP, can cut, zoom, title, caption and render for you, and see
-  the result. The same goes for scripts, from the terminal or over a local API. [How](#agents-and-scripts).
-- **Renders fast.** 1080p at 4.7 times real time on an M3.
-- **Stays on your computer.** No account and no telemetry, and recordings never leave it. The app you download asks
-  GitHub once a day whether there is a newer version, and you can [turn that off](#updates). A speech model is downloaded
-  from Hugging Face only when you ask for it.
-
-## Try it
-
-### On a Mac
-
-It needs Apple Silicon and macOS 15 or later. In a terminal:
+On a Mac with Apple Silicon and macOS 15 or later:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/alexeira/bloodcast/main/install.sh | sh
 ```
 
-![A drop falls in the terminal and spells the name](assets/install.webp)
+[Read it first](install.sh) if you like: it checks the signature of the release and moves the app to Applications. macOS
+asks for the screen recording permission the first time. Allow it, then open the app again.
 
-It checks the signature of the release and moves the app to Applications. [Read it first](install.sh) if you like.
+On 64-bit Windows 11, download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
+extract all of it to a folder of yours, as Documents, and open `Bloodcast.exe`. It is not signed: More info → Run anyway.
 
-Or download [Bloodcast.dmg](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast.dmg) and drag the app to
-Applications. The alpha is not notarized by Apple, so macOS blocks it the first time you open it this way: allow it in
-System Settings → Privacy & Security → Open Anyway.
+<details>
+<summary>A disk image for the Mac, and updates</summary>
 
-macOS asks for the screen recording permission the first time. Allow it, then open the app again. It asks for the
-camera and the microphone only when you turn them on.
+[Bloodcast.dmg](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast.dmg) works too. The alpha is not
+notarized by Apple, so macOS blocks it the first time you open it this way: allow it in System Settings → Privacy &
+Security → Open Anyway.
 
-### On Windows
-
-The first version for Windows, and the least tried: so far on one PC with Windows 11 and an NVIDIA card. It is meant for
-64-bit Windows 11.
-
-Download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
-extract all of it and open `Bloodcast.exe`. It is not signed, so Windows may warn about an unknown publisher: More info →
-Run anyway. Keep the folder somewhere of yours, as Documents: the app writes there when it updates.
-
-If it does not work on yours, [tell me](https://github.com/alexeira/bloodcast/issues) which graphics card it has.
-
-### Updates
-
-When there is a newer version the bar says so, and one click installs it. Every update is checked against a key inside
-the app before anything is replaced. To stop looking for them on the Mac:
+When there is a newer version the bar shows UPDATE. One click downloads it, and RESTART or quitting installs it. Every
+update is checked against a key inside the app before anything is replaced. The settings can install them on their own,
+and this stops looking for them, on a Mac and on Windows:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
 ```
 
-And on Windows, in PowerShell:
-
 ```powershell
 New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 ```
 
-### Build it yourself
+</details>
+
+## What it does
+
+- **Records** a screen, a window or an area at up to 60 frames a second, with your camera, a microphone and the sound of the
+  computer. Each goes to a file of its own, so all of it can still be changed afterwards.
+- **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
+  each click splashes.
+- **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, and write
+  over the video. The recording itself is never touched.
+- **Captions from your voice**, with the word being said in colour, and saved as `.srt` too. The speech model runs on your
+  computer.
+- **Dresses it.** Patterns, colours or an image of yours behind it, cropped as you like, wide, square or vertical.
+- **Renders fast.** 1080p at 4.7 times real time on an M3.
+- **Stays on your computer.** No account and no telemetry. It connects to look for a newer version once a day, and to
+  download a speech model when you ask for one.
+
+## Let your agent edit
+
+Connect Claude Code, or [anything that speaks MCP](docs/agents.md#connect):
+
+```sh
+claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+And ask for the video you want:
+
+```text
+Clean up my last Bloodcast recording: cut the silences, add captions and a short title,
+put dunes.png behind it and give the clicks a yellow splatter.
+```
+
+![The editor while Claude works: the captions appear, the silences go, and the backdrop and the title change](assets/agent.webp)
+
+That is what Claude did with that request, in 55 seconds: 21 seconds of recording became 12. It looks at frames of its own
+work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
+
+The same tools are commands, for a script:
+
+```sh
+bloodcast list-recordings --limit 5
+bloodcast write-captions "Export screen"
+bloodcast render-video "Export screen" --size 1080
+```
+
+And a local HTTP API, for programs of this computer that have its token:
+
+```sh
+bloodcast serve
+```
+
+An agent cannot record your screen unless you add `--allow-recording`. What it reads or sees of a recording goes to
+whoever runs its model. [docs/agents.md](docs/agents.md) is written for agents: how to connect, how to have `bloodcast` as a
+command, recipes, and every tool.
+
+## Use it
+
+On Windows, Ctrl takes the place of Cmd.
+
+| Do | How |
+|---|---|
+| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return |
+| Stop | Shift Cmd 2 anywhere, or STOP |
+| Play, step a frame, step a second | Space, arrows, Shift arrows |
+| Add a zoom, and aim it | Z at the playhead, or click the empty lane under the artery. Select it, MANUAL, and drag the frame |
+| Cut a stretch out | the scissors, click where it starts and where it ends, and Backspace. Click the pin on the join to bring it back |
+| Change the speed | click a piece of the artery and choose |
+| Write on the video | T, then drag the text on the picture |
+| Write captions | Text on the rail, CAPTIONS, get a model, WRITE CAPTIONS |
+| Undo, redo | Cmd Z, Shift Cmd Z |
+| Render | Cmd E, or RENDER |
+
+![The editor, with a text over the video and a part cut out](assets/editor.png)
+
+<details>
+<summary>Everything else</summary>
+
+| Do | How |
+|---|---|
+| Record your camera, a microphone, the computer's sound | their switches on the bar. The settings beside them choose which, the countdown and the save folder |
+| Pause, start again, throw away | beside the timer. The last two ask first |
+| Move the bar | drag its six dots. A double click on them sends it back |
+| Open an earlier recording | RECORDINGS on the bar |
+| Trim | drag either end of the artery |
+| Cut at the playhead | C, S or Cmd B |
+| Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
+| Set the zoom amount | select a zoom for its own amount, or turn "amount (all zooms)" to set every zoom and new ones |
+| Change the backdrop | Backdrop on the rail: a pattern, a solid or an image. Ground and ink colour the patterns |
+| Crop the recording | Backdrop on the rail, crop, and drag the frame or type its numbers. LOCK keeps the ratio, reset clears it |
+| Change the pointer and the click splash | Pointer on the rail |
+| Open what a selection belongs to | click a zoom, a text, a caption, the camera or the pointer, and its section opens |
+| Change settings | the gear: General, Recording, Updates and About |
+
+</details>
+
+Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
+
+## How fast
+
+A 16 s window recording at 60 fps, on an M3 with 16 GB. The Mac's video encoder is the limit: composing costs the GPU
+0.8 ms a frame at 1080p.
+
+| Output | Time | Speed |
+|---|---|---|
+| 1080p H.265 | 3.4 s | 4.7× real time |
+| 1080p H.264 | 4.7 s | 3.4× |
+| 4K H.265 | 11.4 s | 1.4× |
+
+It limits recording too: an M3 keeps up with a 4K screen at 60 fps, but loses about one frame in ten of a 5K one in constant
+motion. When a screen or an area stops for a tenth of a second or more while it moves, the editor says when.
+
+## Not there yet
+
+An app notarized by Apple, a signed one for Windows, and Linux.
+
+## Contributing
 
 With [Blood](https://github.com/anomalyco/blood) installed, on a Mac:
 
@@ -87,128 +169,12 @@ git clone https://github.com/alexeira/bloodcast && cd bloodcast
 scripts/bundle.sh && open Bloodcast.app
 ```
 
-Without a signing certificate macOS ties the screen permission to one exact build. After building again, clear it and
-allow it once more:
-
-```sh
-tccutil reset ScreenCapture dev.bloodcast.app
-```
-
-On Windows it also takes LLVM, PowerShell 7 and Visual Studio's C++ build tools. Then `scripts\windows-app.ps1` leaves the
-app in `dist\windows`.
-
-## Use it
-
-On Windows, Ctrl takes the place of Cmd.
-
-| Do | How |
-|---|---|
-| Choose what to record | SCREEN, WINDOW or AREA on the bar, then point at it. A click keeps a window; an area is drawn, moved and stretched |
-| Record | press the drop, or Return |
-| Stop | Shift Cmd 2 anywhere, or STOP |
-| Record your camera, a microphone, the computer's sound | their switches on the bar. The settings beside them choose which, the countdown and the save folder |
-| Pause, start again, throw away | beside the timer. The last two ask first |
-| Move the bar | drag its six dots. A double click on them sends it back |
-| Open an earlier recording | RECORDINGS on the bar |
-| Play, step a frame, step a second | Space, arrows, Shift arrows |
-| Add a zoom | click the empty lane under the artery, or Z at the playhead |
-| Move, stretch or remove a zoom | drag it, drag its ends, Backspace |
-| Aim a zoom by hand | select it, MANUAL, then drag the frame on the picture |
-| Trim | drag either end of the artery |
-| Cut a stretch out | the scissors, then click where it starts and where it ends, and Backspace. C, S or Cmd or Ctrl+B cut at the playhead |
-| Bring back what was cut | click the pin on the join, drag an edge beside it, or show cuts |
-| Write on the video | T, then drag the text on the picture |
-| Change the speed | click a piece of the artery, or all of it when nothing is cut, and choose |
-| Write captions | CAPTIONS, get a model, then WRITE CAPTIONS. Click one to correct its words |
-| Undo, redo | Cmd or Ctrl+Z, with Shift to redo |
-| Render | Cmd E |
-
-Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
-
-## Agents and scripts
-
-Everything the editor decides can be asked for without it, with the same tools in three places:
-
-| For | Start it with |
-|---|---|
-| An agent, over MCP | `bloodcast mcp` |
-| A script or a terminal | `bloodcast edit-recording`, `render-video`... and `bloodcast help` for all of them |
-| Another program of this computer, over HTTP | `bloodcast serve` |
-
-On a Mac `bloodcast` is `/Applications/Bloodcast.app/Contents/MacOS/Bloodcast`. For Claude Code:
-
-```sh
-claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
-```
-
-Then ask for it: "take the silences out of my last recording, zoom in on the button I click, and render it vertical". An
-agent sees the frames it makes. With the recording open in the editor you watch it work, and undo what you do not like.
-
-Agents cannot record your screen unless you add `--allow-recording`. What one reads or sees of a recording goes to
-whoever runs its model. [docs/agents.md](docs/agents.md) is written for them:
-how to connect, recipes and every tool. `bloodcast guide` prints it.
-
-![The editor, with a text over the video and a part cut out](assets/editor.png)
-
-## How fast
-
-Measured on an M3 with 16 GB: a 16 s window recording at 60 fps.
-
-| Output | Time | Speed |
-|---|---|---|
-| 1080p H.265 | 3.4 s | 4.7× real time |
-| 1080p H.264 | 4.7 s | 3.4× |
-| 4K H.265 | 11.4 s | 1.4× |
-
-The Mac's video encoder is the limit. `ffmpeg` with VideoToolbox takes 3.3 s and 11.3 s just to transcode the same
-frames, and more encoders at once are no faster on this chip. Composing costs the GPU 0.8 ms a frame at 1080p.
-
-It limits recording too. An M3 keeps up with a 4K screen at 60 fps, but loses about one frame in ten of a 5K one in
-constant motion. A window or an area is lighter than the whole screen. When a screen or an area stops for a tenth of a
-second or more while it moves, the editor says when. macOS does not tell enough to know it of a window.
-
-## How it is built
-
-Everything in this repository is Blood, with shaders in Metal's own language: it calls ScreenCaptureKit, AVFoundation
-and Metal directly, and their counterparts on Windows. Windows and text come from Blood's `ui` package, which has Objective-C underneath.
-
-| Where | What |
-|---|---|
-| `src/motion.blood` | zooms, camera and pointer springs; pure and property tested |
-| `src/project.blood` | a recording and its edits, on disk |
-| `src/recording.blood`, `src/stage.blood` | what a recording holds, and where it lands on the canvas |
-| `src/platform.blood` | everything the app asks of the system, and the entry point |
-| `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
-| `src/win/` | the same for Windows, with Direct3D and Media Foundation |
-| `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
-| `src/mac/living.blood` | the artery and the drop |
-| `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
-| `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
-| `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
-| `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
-| `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |
-| `scripts/windows-app.ps1` | the app for Windows, in a zip |
-
-Every file shares the namespace `bloodcast`: folders sort the code and mean nothing to the compiler. Tests sit beside
-what they test.
-
-```sh
-scripts/check.sh    # what CI runs
-blood build -o bloodcast
-./bloodcast tour "wait 1; click 246 749; wait 1; say; shot zoom.png" some.cast
-```
-
-## Not there yet
-
-Subtitles from your voice, an app notarized by Apple, a signed one for Windows, Linux.
-
-## Contributing
-
-Bugs, ideas and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report anything that touches
-security or privacy [in private](SECURITY.md).
+Everything in this repository is Blood, with shaders in the system's own language, and no web view.
+[CONTRIBUTING.md](CONTRIBUTING.md) says where everything is and how to try a change. Bugs, ideas and pull requests are
+welcome, and anything that touches security or privacy goes [in private](SECURITY.md).
 
 ## Licence
 
 [MIT](LICENSE). The fonts are Open Mono and Anton, both under the SIL Open Font License (`assets/fonts`).
 
-The look is a tribute to [blood-lang.org](https://blood-lang.org), whose site appears in the pictures. This project is not part of Blood.
+The look is a tribute to [blood-lang.org](https://blood-lang.org). This project is not part of Blood.

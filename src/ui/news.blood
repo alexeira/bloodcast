@@ -1,0 +1,633 @@
+/// What's new: five small live pieces, a full bundled changelog and the once-after-updating rule.
+namespace bloodcast
+
+const NEWS_W: f32 = 920.0
+const NEWS_HEAD: f32 = 116.0
+const NEWS_FOOT: f32 = 48.0
+const NEWS_PAD: f32 = 24.0
+const NEWS_GAP: f32 = 10.0
+const NEWS_CARD_H: f32 = 156.0
+const NEWS_WIDE_H: f32 = 102.0
+const NEWS_DEMO_Y: f32 = 58.0
+const NEWS_DEMO_H: f32 = 86.0
+const S_NEWS_SPLASH: u32 = 60
+const S_NEWS_SWATCH: u32 = S_SWATCH
+const S_NEWS_PREVIEW: u32 = S_BACKDROP_IMAGE
+
+pub fn NewsUi.colour(s: NewsUi) -> ColourPicker {
+    let (hue, sat, val) = (s.pick_h, s.pick_s, s.pick_v)
+    let p = ColourPicker.new(.Ground, 0.0, 0.0, 0.0, 0.0, hsv_rgb(hue, sat, val))
+    p.h = hue
+    p.s = sat
+    p.v = val
+    p
+}
+
+fn news_height(s: State) -> f32 {
+    let (_, sh) = s.sheet_box()
+    std.f32.max(std.f32.min(620.0, sh - 96.0), 360.0)
+}
+
+fn news_modal(s: State) -> (f32, f32, f32, f32) {
+    let (sw, sh) = s.sheet_box()
+    let h = news_height(s)
+    (std.f32.max((sw - NEWS_W) / 2.0, 0.0), std.f32.max((sh - h) / 2.0, 0.0), NEWS_W, h)
+}
+
+fn card_wide(s: State, i: u64) -> (f32, f32, f32, f32) {
+    let (mx, my, _, _) = news_modal(s)
+    let top = my + NEWS_HEAD
+    let col = (NEWS_W - 2.0 * NEWS_PAD - NEWS_GAP) / 2.0
+    let x0 = mx + NEWS_PAD
+    let x1 = x0 + col + NEWS_GAP
+    if i == 4 { return (x0, top + 2.0 * (NEWS_CARD_H + NEWS_GAP), 2.0 * col + NEWS_GAP, NEWS_WIDE_H) }
+    let row = i / 2
+    let x = if i % 2 == 0 { x0 } else { x1 }
+    (x, top + row.to_f32() * (NEWS_CARD_H + NEWS_GAP), col, NEWS_CARD_H)
+}
+
+fn demo_rect(s: State, i: u64) -> (f32, f32, f32, f32) {
+    let (cx, cy, cw, ch) = card_wide(s, i)
+    if i == 4 { return (cx + 254.0, cy + 8.0, cw - 254.0 - 11.0, 86.0) }
+    (cx + 11.0, cy + NEWS_DEMO_Y, cw - 22.0, NEWS_DEMO_H)
+}
+
+fn backdrop_preview_rect(s: State) -> (f32, f32, f32, f32) {
+    let (dx, dy, _, _) = demo_rect(s, 3)
+    (dx + 9.0, dy + 8.0, 118.0, 70.0)
+}
+
+fn swatch_rect(s: State, i: u64) -> (f32, f32, f32, f32) {
+    let (dx, dy, _, _) = demo_rect(s, 3)
+    (dx + 137.0 + i.to_f32() * 24.0, dy + 14.0, 20.0, 20.0)
+}
+
+/// Whether What's new is owed and the app is at rest on Home. Never over a recording, countdown, render,
+/// transcription, the editor, a pick, or a sheet already open.
+pub fn State.news_at_rest(s: State) -> bool {
+    s.screen is .Home && s.bar_shows() && s.pick is .None && s.job is .None && s.recorder is .None
+        && s.sheet is .None && s.menu is .Shut && !s.tray && !s.asking_folder && !s.asking_image
+        && s.sure is .None && !s.desk.typing
+}
+
+/// Opens What's new, by itself or from About. Marks this version seen and remembered at the first showing.
+pub fn State.open_news(mut s: State, auto: bool) needs { std.sys.Fs } {
+    if s.sheet is .Some(.News) { return }
+    s.shut_menu()
+    s.pick = .None
+    s.target = .None
+    s.tray = false
+    s.sheet = .Some(.News)
+    s.sheet_up = false
+    s.no_feed = false
+    let splash_at = if s.calm { -10.0 } else { s.time + 0.18 }
+    s.news = NewsUi { opened_at: s.time, auto, full: s.news_doc.cards.len() == 0, dirty: true, splash_kind: .Ring, splash_at, splash_x: 0.5, splash_y: 0.45 }
+    s.settings.seen_news_version = VERSION.clone()
+    s.settings.last_version = VERSION.clone()
+    s.keep()
+}
+
+/// Called once a turn: shows What's new at the first safe rest after updating, or skips it while the user
+/// has not recorded anything yet. If this moment is busy, nothing is marked and the next rest tries again.
+pub fn State.turn_news(mut s: State) needs { std.sys.Fs } {
+    if s.sheet is .Some(.News) { return }
+    if !s.settings.news_pending(VERSION) { return }
+    if !s.news_at_rest() { return }
+    if !s.settings.has_recorded {
+        s.settings.last_version = VERSION.clone()
+        s.settings.seen_news_version = VERSION.clone()
+        s.keep()
+        return
+    }
+    s.open_news(true)
+}
+
+fn after_touch<M>(mut v: ui.View<M>, x: f32, y: f32) {
+    let tag = v.style(ui.Style { font: face(COND, 8.5), color: .Some(rgb(0x6a6663)), pad: ui.Insets.zero() })
+    put(mut v, "tag", x - 96.0, y + 5.0, 88.0, 12.0) { v =>
+        v.row("r", ui.Box { w: .Fixed(88.0), h: .Fixed(12.0), align: .Center, justify: .End }) { v => v.text("t", "CLICK TO TRY", tag) }
+    }
+}
+
+fn demo_tag<M>(mut v: ui.View<M>, x: f32, y: f32, words: str) {
+    let tag = v.style(ui.Style { font: face(COND, 8.5), color: .Some(rgb(0x6a6663)), pad: ui.Insets.zero() })
+    put(mut v, "tag", x, y, 64.0, 12.0) { v =>
+        v.row("r", ui.Box { w: .Fixed(64.0), h: .Fixed(12.0), align: .Center, justify: .End }) { v => v.text("t", words, tag) }
+    }
+}
+
+fn scene_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    let flags = ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_BC
+    c.tri_solid(a, b, d, rgb(color), flags)
+    c.tri_solid(a, d, e, rgb(color), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+}
+
+/// A small stand-in screen for the crop card, drawn here so the card never needs a recording.
+fn fake_recording(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    scene_box(mut c, 0.0, 0.0, w, h, 0x141312)
+    let ww = 132.0
+    let wh = 74.0
+    let wx = (w - ww) / 2.0
+    let wy = (h - wh) / 2.0
+    scene_box(mut c, wx, wy, ww, wh, 0x191817)
+    scene_box(mut c, wx, wy, ww, 1.6, 0x4a4540)
+    scene_box(mut c, wx, wy + wh - 1.6, ww, 1.6, 0x34302e)
+    scene_box(mut c, wx, wy, 1.6, wh, 0x4a4540)
+    scene_box(mut c, wx + ww - 1.6, wy, 1.6, wh, 0x34302e)
+    scene_box(mut c, wx, wy, ww, 13.0, 0x22201f)
+    scene_box(mut c, wx + 8.0, wy + 4.5, 4.0, 4.0, 0xdc1f3a)
+    scene_box(mut c, wx + 15.0, wy + 4.5, 4.0, 4.0, 0x8a857f)
+    scene_box(mut c, wx + 22.0, wy + 4.5, 4.0, 4.0, 0x55514d)
+    scene_box(mut c, wx + 12.0, wy + 22.0, 64.0, 4.0, 0x9a948e)
+    scene_box(mut c, wx + 12.0, wy + 30.0, 50.0, 4.0, 0x6d6863)
+    scene_box(mut c, wx + 12.0, wy + 46.0, 52.0, 17.0, 0x2788e8)
+    scene_box(mut c, wx + 26.0, wy + 52.5, 24.0, 4.0, 0xe8f4ff)
+    scene_box(mut c, wx + 78.0, wy + 21.0, 44.0, 24.0, 0xdc1f3a)
+    scene_box(mut c, wx + 83.0, wy + 28.0, 34.0, 4.0, 0x0a0a0a)
+    scene_box(mut c, wx + 83.0, wy + 35.0, 22.0, 4.0, 0x0a0a0a)
+    scene_box(mut c, wx + 78.0, wy + 55.0, 44.0, 3.0, 0x4a4540)
+}
+
+fn draw_card_body(mut v: ui.View<Msg>, s: State, i: u64, card: NewsCard, card_w: f32) {
+    let num = if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+    put(mut v, "text", 11.0, 10.0, card_w - 22.0, 48.0) { v =>
+        v.col("col", ui.Box { w: .Fixed(card_w - 22.0), gap: 2.0 }) { v =>
+            v.row("head", ui.Box { w: .Fixed(card_w - 22.0), h: .Fixed(18.0), align: .Center, gap: 7.0 }) { v =>
+                let st = ink(mut v, COND, 10.0, RED)
+                v.text("num", num, st)
+                say_in(mut v, "title", card.title.clone(), 13.0, WHITE)
+            }
+            prose(mut v, "desc", card.desc.clone(), 11.0, DIM, if i == 4 { 224.0 } else { card_w - 22.0 })
+        }
+    }
+}
+
+fn draw_splash_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    put(mut v, "splash", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            put(mut v, "scene", 0.0, 0.0, w, h) { v =>
+                v.stack("s", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+                    picture(mut v, "p", S_NEWS_SPLASH, w, h)
+                    v.canvas_static("objs", ui.Size { w, h }) { mut c =>
+                        scene_box(mut c, 12.0, 4.0, 130.0, 60.0, 0x1c1a19)
+                        scene_box(mut c, 12.0, 4.0, 130.0, 1.0, 0x3a3532)
+                        scene_box(mut c, 24.0, 42.0, 64.0, 18.0, 0x2788e8)
+                        scene_box(mut c, 262.0, 18.0, 132.0, 34.0, 0xdc1f3a)
+                    }
+                    put(mut v, "prompt1", 18.0, 8.0, 118.0, 10.0) { v => say_in(mut v, "t", "Bloodcast is requesting to", 7.5, 0xcfcac4) }
+                    put(mut v, "prompt2", 18.0, 18.0, 100.0, 10.0) { v => say_in(mut v, "t", "record this screen.", 7.5, 0xcfcac4) }
+                    put(mut v, "allow", 24.0, 42.0, 64.0, 18.0) { v =>
+                        v.row("r", ui.Box { w: .Fixed(64.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { v => say_in(mut v, "t", "Allow", 8.0, WHITE) }
+                    }
+                    put(mut v, "rec", 262.0, 18.0, 132.0, 34.0) { v =>
+                        v.row("r", ui.Box { w: .Fixed(132.0), h: .Fixed(34.0), align: .Center, justify: .Center }) { v =>
+                            let st = ink(mut v, BOLD, 11.0, VOID)
+                            v.text("t", "RECORDING", st)
+                        }
+                    }
+                    put(mut v, "meta", 268.0, 55.0, 120.0, 10.0) { v => say_in(mut v, "t", "screen · 1920 × 1080", 7.0, DIM) }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { button: .Left, .. } => .Send(.NewsSplash { x: clamp(e.x.to_f64() / w.to_f64(), 0.0, 1.0).to_f32(), y: clamp(e.y.to_f64() / h.to_f64(), 0.0, 1.0).to_f32() })
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+            demo_tag(mut v, w - 68.0, 5.0, "CLICK TO TRY")
+            put(mut v, "kinds", 6.0, h - 19.0, w - 12.0, 15.0) { v =>
+                v.row("r", ui.Box { w: .Fixed(w - 12.0), h: .Fixed(15.0), align: .Center, gap: 11.0 }) { v =>
+                    let kinds: [(SplashKind, str); 5] = [(.Ring, "RING"), (.Ripple, "RIPPLE"), (.Pulse, "PULSE"), (.Streaks, "STREAKS"), (.Splatter, "SPLATTER")]
+                    for pair in kinds {
+                        let (kind, word) = pair
+                        tab(mut v, word, word, s.news.splash_kind == kind, .NewsKind(kind), 0.0, 8.5)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_crop_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    put(mut v, "crop-demo", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        v.stack("scene", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            v.canvas_static("rec", ui.Size { w, h }) { c => fake_recording(mut c, w, h) }
+            let c = s.news.crop
+            let r = ui.Rect.new((c.x * w.to_f64()).to_f32(), (c.y * h.to_f64()).to_f32(), (c.w * w.to_f64()).to_f32(), (c.h * h.to_f64()).to_f32())
+            let active: Option<CropGrip> = match s.news.crop_hand { .Some(hand) => .Some(hand.grip), .None => s.news.crop_over }
+            draw_crop_rect(mut v, "frame", w, h, r, active, true)
+            v.on_input { move e =>
+                let (px, py) = (clamp(e.x.to_f64() / w.to_f64(), 0.0, 1.0).to_f32(), clamp(e.y.to_f64() / h.to_f64(), 0.0, 1.0).to_f32())
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.NewsCrop { touch: .Down, x: px, y: py })
+                    .Move => .Send(.NewsCrop { touch: .Move, x: px, y: py })
+                    .Up { .. } => .Send(.NewsCrop { touch: .Up, x: px, y: py })
+                    .Leave | .Cancel => .Send(.NewsCrop { touch: .Leave, x: px, y: py })
+                    _ => .Pass
+                }
+            }
+        }
+        let read = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(VOID, 0.84)), border_w: 1.0, border: .Some(rgb(LINE)) })
+        put(mut v, "readout", 4.0, 4.0, 68.0, 18.0) { v =>
+            v.row("r", ui.Box { w: .Fixed(68.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: read }) { v =>
+                say_in(mut v, "t", "${std.f64.round(s.news.crop.w * 100.0).to_u64()}% × ${std.f64.round(s.news.crop.h * 100.0).to_u64()}%", 10.0, WHITE)
+            }
+        }
+        demo_tag(mut v, w - 68.0, h - 15.0, "DRAG A CORNER")
+        }
+    }
+}
+
+fn picker_drag_msg(part: PickerPart, touch: Touch, x: f32, y: f32) -> Msg { .NewsPicker { part, touch, x, y } }
+
+fn draw_picker_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let p = s.news.colour()
+    let colour = p.rgb()
+    put(mut v, "picker", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        let sq = 68.0
+        put(mut v, "sv", 9.0, 6.0, sq, sq) { v =>
+            v.stack("s", ui.Box { w: .Fixed(sq), h: .Fixed(sq) }) { v =>
+                v.canvas_static("g", ui.Size { w: sq, h: sq }) { c =>
+                    draw_sv(mut c, sq, sq, p.h, 0.0, 1.0, 1.0, 0.0)
+                    picker_square_dot(mut c, sq, sq, p.s, p.v)
+                }
+                v.on_input { move e =>
+                    let (px, py) = (clamp(e.x.to_f64() / sq.to_f64(), 0.0, 1.0).to_f32(), clamp(e.y.to_f64() / sq.to_f64(), 0.0, 1.0).to_f32())
+                    match e.kind {
+                        .Down { button: .Left, .. } => .Send(picker_drag_msg(.Square, .Down, px, py))
+                        .Move => .Send(picker_drag_msg(.Square, .Move, px, py))
+                        .Up { .. } => .Send(picker_drag_msg(.Square, .Up, px, py))
+                        .Leave | .Cancel => .Send(picker_drag_msg(.Square, .Leave, px, py))
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+        let hue_w = 12.0
+        put(mut v, "hue", 86.0, 6.0, hue_w, sq) { v =>
+            v.stack("h", ui.Box { w: .Fixed(hue_w), h: .Fixed(sq) }) { v =>
+                v.canvas_static("g", ui.Size { w: hue_w, h: sq }) { c =>
+                    draw_hue_column(mut c, hue_w, sq)
+                    picker_hue_dot(mut c, hue_w, sq, p.h)
+                }
+                v.on_input { move e =>
+                    let (px, py) = (clamp(e.x.to_f64() / hue_w.to_f64(), 0.0, 1.0).to_f32(), clamp(e.y.to_f64() / sq.to_f64(), 0.0, 1.0).to_f32())
+                    match e.kind {
+                        .Down { button: .Left, .. } => .Send(picker_drag_msg(.Hue, .Down, px, py))
+                        .Move => .Send(picker_drag_msg(.Hue, .Move, px, py))
+                        .Up { .. } => .Send(picker_drag_msg(.Hue, .Up, px, py))
+                        .Leave | .Cancel => .Send(picker_drag_msg(.Hue, .Leave, px, py))
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+        put(mut v, "meta", 110.0, 8.0, w - 118.0, h - 10.0) { v =>
+            v.col("m", ui.Box { w: .Fixed(w - 118.0), gap: 5.0 }) { v =>
+                say_in(mut v, "l", "ground and ink", 10.0, DIM)
+                let sw = v.style(ui.Style { bg: .Some(rgb(colour)), border_w: 1.0, border: .Some(rgb(0x4a4440)) })
+                v.rect("sw", ui.Box { w: .Fixed(34.0), h: .Fixed(22.0), style: sw })
+                say_in(mut v, "hex", hex_words(colour), 11.0, WHITE)
+                v.row("presets", ui.Box { align: .Center, gap: 4.0 }) { v =>
+                    for c in [0xdc1f3au32, 0xe8a33d, 0xf2f2f2, 0x555555, 0x101010] {
+                        let hot = v.is_hovered(v.scope_id().child("p"))
+                        let st = v.style(ui.Style { bg: .Some(rgb(c)), border_w: 1.0, border: .Some(rgb(if colour == c || hot { WHITE } else { EDGE })) })
+                        v.stack("p", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: st }) { v => v.on_click(.NewsPickColour(c)) }
+                    }
+                }
+            }
+        }
+        demo_tag(mut v, w - 68.0, 5.0, "DRAG ME")
+        }
+    }
+}
+
+fn draw_backdrop_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let (pw, ph): (f32, f32) = (118.0, 70.0)
+    put(mut v, "preview", x + 9.0, y + 8.0, pw, ph) { v =>
+        v.stack("p", ui.Box { w: .Fixed(pw), h: .Fixed(ph) }) { v =>
+            picture(mut v, "img", S_NEWS_PREVIEW, pw, ph)
+            let frame = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(LINE)) })
+            v.rect("edge", ui.Box { w: .Fixed(pw), h: .Fixed(ph), style: frame })
+            let card = v.style(ui.Style { bg: .Some(rgb(0x151413)), border_w: 1.0, border: .Some(rgb(0x34312e)), shadow_blur: 7.0, shadow_dy: 3.0, shadow_alpha: 0.5 })
+            put(mut v, "card", 14.0, 11.0, pw - 28.0, ph - 22.0) { v => v.rect("r", ui.Box { w: .Fixed(pw - 28.0), h: .Fixed(ph - 22.0), style: card }) }
+            put(mut v, "title", 0.0, 21.0, pw, 18.0) { v =>
+                let st = v.style(ui.Style { font: face(POSTER, 10.0), color: .Some(rgb(WHITE)), pad: ui.Insets.zero() })
+                v.row("r", ui.Box { w: .Fixed(pw), h: .Fixed(18.0), align: .Center, justify: .Center }) { v => v.text("t", "A title", st) }
+            }
+        }
+    }
+    for i in 0..7u64 {
+        let (sw, sh): (f32, f32) = (20.0, 20.0)
+        let on = s.news.bd_kind == i
+        put(mut v, "sw$i", x + 137.0 + i.to_f32() * 24.0, y + 14.0, sw, sh) { v =>
+            v.stack("s", ui.Box { w: .Fixed(sw), h: .Fixed(sh) }) { v =>
+                v.on_click(.NewsSwatch(i))
+                picture(mut v, "p", S_NEWS_SWATCH + i.to_u32(), sw, sh)
+                let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(if on { RED } else { LINE })) })
+                v.rect("edge", ui.Box { w: .Fixed(sw), h: .Fixed(sh), style: frame })
+            }
+        }
+    }
+    let colors: [u32; 5] = [0xdc1f3a, 0xe8a33d, 0xf2f2f2, 0x555555, 0x101010]
+    for i in 0..5u64 {
+        let c = colors[i]
+        let on = s.news.bd_colours && s.news.bd_ground == c
+        let st = v.style(ui.Style { bg: .Some(rgb(c)), radius: 7.0, border_w: if on { 1.5 } else { 1.0 }, border: .Some(rgb(if on { RED } else { 0x6a6663 })) })
+        put(mut v, "dot$i", x + 139.0 + i.to_f32() * 18.0, y + 50.0, 14.0, 14.0) { v =>
+            v.stack("d", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: st }) { v => v.on_click(.NewsColour(c)) }
+        }
+    }
+    let _ = h
+    demo_tag(mut v, x + w - 68.0, y + 5.0, "PICK ONE")
+}
+
+fn rail_panel_words(section: Section) -> (str, str) {
+    match section {
+        .Backdrop => ("BACKDROP", "Patterns, a solid, an image, margin, corners and shape.")
+        .Zoom => ("ZOOM", "Where a zoom looks, how near it goes and how it gets there.")
+        .Pointer => ("POINTER", "Cursor size, smoothing, motion blur, click splashes and the trail.")
+        .Camera => ("CAMERA", "The picture of you: corner, size, roundness, mirror and shadow.")
+        .Text => ("TEXT", "Titles, captions, words and how they look.")
+    }
+}
+
+fn draw_rail_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    put(mut v, "rail-demo", x, y, w, h) { v =>
+        v.row("r", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center }) { v =>
+            v.row("rail", ui.Box { w: .Fixed(242.0), h: .Fixed(h), align: .Center, justify: .Center, gap: 1.0 }) { v =>
+                let items: [(Section, str, Icon); 5] = [
+                    (.Backdrop, "BACKDROP", .Backdrop), (.Zoom, "ZOOM", .Zoom), (.Pointer, "POINTER", .Pointer),
+                    (.Camera, "CAMERA", .Camera), (.Text, "TEXT", .Text)
+                ]
+                for item in items {
+                    let (sec, label, icon) = item
+                    rail_piece(mut v, 44.0, label, label, icon, s.news.rail == sec, .NewsRail(sec))
+                }
+            }
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fixed(h - 4.0), style: rule })
+            let (title, desc) = rail_panel_words(s.news.rail)
+            v.col("panel", ui.Box { w: .Fixed(w - 250.0), h: .Fixed(h), pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 4.0 }, gap: 5.0 }) { v =>
+                say_in(mut v, "title", title, 10.0, WHITE)
+                prose(mut v, "desc", desc, 10.0, DIM, w - 268.0)
+                v.row("bars", ui.Box { h: .Fixed(5.0), gap: 5.0 }) { v =>
+                    let red = v.style(ui.Style { bg: .Some(rgb(RED)) })
+                    let grey = v.style(ui.Style { bg: .Some(rgb(0x242220)) })
+                    v.rect("a", ui.Box { w: .Fixed((w - 280.0) * 0.42), h: .Fixed(5.0), style: red })
+                    v.rect("b", ui.Box { w: .Fixed((w - 280.0) * 0.27), h: .Fixed(5.0), style: grey })
+                    v.rect("c", ui.Box { w: .Fixed((w - 280.0) * 0.31), h: .Fixed(5.0), style: grey })
+                }
+            }
+        }
+    }
+    demo_tag(mut v, x + w - 68.0, y + 5.0, "CLICK THE RAIL")
+}
+
+fn draw_news_card(s: State, mut v: ui.View<Msg>, i: u64, card: NewsCard) {
+    if i >= 5 { return }
+    let (x, y, w, h) = card_wide(s, i)
+    let t = s.time - s.news.opened_at
+    let (alpha, lift) = if s.calm {
+        (clamp(t / 0.12, 0.0, 1.0).to_f32(), 0.0f32)
+    } else {
+        let delay = 0.02 + i.to_f64() * 0.035
+        let k = clamp((t - delay) / 0.24, 0.0, 1.0)
+        let inv = 1.0 - k
+        let ease = 1.0 - inv * inv * inv
+        (k.to_f32(), ((1.0 - ease) * 5.0).to_f32())
+    }
+    if alpha <= 0.01 { return }
+    let (ox, oy, _, _) = news_modal(s)
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x100f0e)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 0.0, opacity: alpha })
+    put(mut v, "card$i", x - ox, y - oy + lift, w, h) { v =>
+        v.stack("c", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ground }) { v =>
+            v.on_click(.Nothing)
+            draw_card_body(mut v, s, i, card.clone(), w)
+            let (rx, ry, dw, dh) = if i == 4 { (254.0f32, 8.0f32, w - 265.0, 86.0f32) } else { (11.0f32, NEWS_DEMO_Y, w - 22.0, NEWS_DEMO_H) }
+            match card.id {
+                "splashes" => draw_splash_demo(s, mut v, rx, ry, dw, dh)
+                "crop" => draw_crop_demo(s, mut v, rx, ry, dw, dh)
+                "picker" => draw_picker_demo(s, mut v, rx, ry, dw, dh)
+                "backdrops" => draw_backdrop_demo(s, mut v, rx, ry, dw, dh)
+                "rail" => draw_rail_demo(s, mut v, rx, ry, dw, dh)
+                _ => {
+                    let st = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(LINE)) })
+                    put(mut v, "demo", rx, ry, dw, dh) { v =>
+                        v.col("d", ui.Box { w: .Fixed(dw), h: .Fixed(dh), pad: ui.Insets.all(8.0), style: st }) { v =>
+                            say_in(mut v, "none", "No live demo for this card.", 11.0, DIM)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn changelog_view(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    put(mut v, "changelog", x, y, w, h) { v =>
+        v.scroll("scroll", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            v.col("notes", ui.Box { w: .Fixed(w - 12.0), gap: 12.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 12.0, bottom: 12.0 } }) { v =>
+                say_in(mut v, "all", "EVERYTHING IN ${VERSION.clone()}", 12.0, WHITE)
+                if s.news_doc.changelog.len() == 0 {
+                    say_in(mut v, "none", "No notes are bundled for this version.", 12.0, SOFT)
+                }
+                for i in 0..s.news_doc.changelog.len() {
+                    let note = s.news_doc.changelog[i]
+                    v.col("note$i", ui.Box { w: .Fixed(w - 24.0), gap: 2.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+                        v.row("head", ui.Box { align: .Center, gap: 7.0 }) { v =>
+                            let dot = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 2.0 })
+                            v.rect("dot", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot })
+                            if note.title.len() > 0 { say_in(mut v, "h", note.title.clone(), 12.0, WHITE) }
+                        }
+                        prose(mut v, "b", note.body.clone(), 12.0, SOFT, w - 40.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_news(s: State, mut v: ui.View<Msg>) {
+    let (mx, my, mw, mh) = news_modal(s)
+    let t = s.time - s.news.opened_at
+    let fade = if s.calm { 0.12 } else { 0.21 }
+    let alpha = clamp(t / fade, 0.0, 1.0).to_f32()
+    let (sw, sh) = s.sheet_box()
+    let scrim_a = (if s.calm { 0.58 * clamp(t / 0.12, 0.0, 1.0) } else { 0.58 * clamp(t / 0.18, 0.0, 1.0) }).to_f32()
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, scrim_a)) })
+    put(mut v, "scrim", 0.0, 0.0, sw, sh) { v =>
+        v.col("hit", ui.Box { w: .Fixed(sw), h: .Fixed(sh), style: dim }) { v => v.on_click(.SheetClose) }
+    }
+    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 0.0, opacity: alpha })
+    put(mut v, "news", mx, my, mw, mh) { v =>
+        v.stack("panel", ui.Box { w: .Fixed(mw), h: .Fixed(mh), style: ground }) { v =>
+            v.on_click(.Nothing)
+            let version = s.news_doc.version.clone()
+            let dash = version.find("-") ?? version.len()
+            let base = "${version[0..dash]}"
+            let suffix = if dash < version.len() { "${version[dash..version.len()]}" } else { "" }
+            // Header: kicker, version in the poster face, sub line.
+            put(mut v, "head", 0.0, 0.0, mw, NEWS_HEAD) { v =>
+                v.col("h", ui.Box { w: .Fixed(mw), h: .Fixed(NEWS_HEAD), pad: ui.Insets { left: NEWS_PAD, top: 16.0, right: NEWS_PAD, bottom: 0.0 }, gap: 0.0 }) { v =>
+                    v.row("kick", ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { v =>
+                        stamp(mut v, "new", "NEW", 10.0)
+                        let st = ink(mut v, COND, 11.0, SOFT)
+                        v.text("k", if s.news.full { "FULL CHANGELOG · ${version}" } else { "WHAT'S NEW IN BLOODCAST" }, st)
+                    }
+                    v.spacer("s0", .Fill, .Fixed(6.0))
+                    v.row("title", ui.Box { h: .Fixed(38.0), align: .Center, gap: 0.0 }) { v =>
+                        let main = v.style(ui.Style { font: face(POSTER, 34.0), color: .Some(rgb(WHITE)), pad: ui.Insets.zero(), text_trim: .Cap })
+                        v.text("base", base, main)
+                        if suffix.len() > 0 {
+                            let tail = v.style(ui.Style { font: face(POSTER, 34.0), color: .Some(rgb(RED)), pad: ui.Insets.zero(), text_trim: .Cap })
+                            v.text("suffix", suffix, tail)
+                        }
+                    }
+                    if !s.news.full {
+                        v.spacer("s1", .Fill, .Fixed(3.0))
+                        say_in(mut v, "sub", s.news_doc.sub.clone(), 12.0, SOFT)
+                    }
+                }
+            }
+            let grid_top = my + NEWS_HEAD
+            let grid_h = mh - NEWS_HEAD - NEWS_FOOT
+            if s.news.full {
+                changelog_view(s, mut v, NEWS_PAD, NEWS_HEAD, mw - 2.0 * NEWS_PAD, grid_h)
+            } else {
+                for i in 0..s.news_doc.cards.len() {
+                    if i < 5 { draw_news_card(s, mut v, i, s.news_doc.cards[i].clone()) }
+                }
+            }
+            let foot_y = mh - NEWS_FOOT
+            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            put(mut v, "foot-rule", NEWS_PAD, foot_y, mw - 2.0 * NEWS_PAD, 1.0) { v => v.rect("r", ui.Box { w: .Fixed(mw - 2.0 * NEWS_PAD), h: .Fixed(1.0), style: rule }) }
+            put(mut v, "foot", 0.0, foot_y, mw, NEWS_FOOT) { v =>
+                v.row("r", ui.Box { w: .Fixed(mw), h: .Fixed(NEWS_FOOT), align: .Center, gap: 18.0, pad: ui.Insets { left: NEWS_PAD, top: 0.0, right: NEWS_PAD, bottom: 0.0 } }) { v =>
+                    if s.news_doc.cards.len() > 0 {
+                        link(mut v, "full", if s.news.full { "← BACK TO CARDS" } else { "FULL CHANGELOG →" }, 11.0, RED, .NewsFull(!s.news.full))
+                    }
+                    link(mut v, "gh", "GITHUB ↗", 11.0, SOFT, .Releases)
+                    if !s.news.full {
+                        v.spacer("gap", .Fill, .Fixed(1.0))
+                        say_in(mut v, "note", "Settings and updates now have their place in one sheet.", 10.0, DIM)
+                    }
+                    v.space()
+                    stamp_button(mut v, "done", "DONE", 12.0, true, .SheetClose, 74.0, 32.0)
+                }
+            }
+        }
+    }
+    put(mut v, "close-slot", mx + mw - 46.0, my + 6.0, 40.0, 40.0) { v =>
+        v.row("close", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { v => close_button(mut v, "x", .SheetClose) }
+    }
+    v.key(.Escape, ui.Mods {}, .SheetClose)
+}
+
+/// The live pieces of What's new that live on the GPU: the splash scene through the real tiles' path,
+/// the backdrop swatches and their preview. Painted only while the sheet is showing the news.
+pub fn State.paint_news(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost } fails { Fault } {
+    let scale = s.win.scale
+    let (dx, dy, dw, dh) = demo_rect(s, 0)
+    let (pw, ph) = (px(dw, scale), px(dh, scale))
+    let kind = s.news.splash_kind
+    let since = s.time - s.news.splash_at
+    let live = s.news.splash_at > 0.0 && since >= 0.0 && since < splash_lasts(kind) + 0.12
+    let at = std.num.max(since, 0.0)
+    let look = Look { splash: true, splash_kind: kind, splash_colour: RED, ..Look {} }
+    let poster = splash_poster(kind)
+    let age = if live { at } else { poster }
+    let u = tile_uniforms(look, .None, pw.to_f64(), ph.to_f64(), .Some(kind), age)
+    u.splash_size = (ph.to_f64() * 0.46).to_f32()
+    u.clicks[0] = [s.news.splash_x * pw.to_f32(), s.news.splash_y * ph.to_f32(), std.num.max<f64>(age, 0.001).to_f32(), splash_code(kind)]
+    s.painter.tile(mut w, S_NEWS_SPLASH, pw, ph, u, 0, true)?
+    let take = Take { name: "", w: 1600, h: 900, scale: 1.0, duration: 1.0, frames: 1, dropped: 0, samples: [], clicks: [], cursors: [], looks: [] }
+    for i in 0..7u64 {
+        let (sx, sy, sw, sh) = swatch_rect(s, i)
+        let (ww, hh) = (px(sw, scale), px(sh, scale))
+        let swatch = Look { background: i, colours: false, shadow: 0.0, ..Look {} }
+        let su = uniforms(swatch, take, ww.to_f64(), hh.to_f64(), Pose {}, Pose {}, .None)
+        su.has_video = 0.0
+        s.painter.backdrop(mut w, S_NEWS_SWATCH + i.to_u32(), ww, hh, su)?
+    }
+    let (vx, vy, vw, vh) = backdrop_preview_rect(s)
+    let (ww, hh) = (px(vw, scale), px(vh, scale))
+    let chosen = Look { background: s.news.bd_kind, colours: s.news.bd_colours, ground: s.news.bd_ground, ink: s.news.bd_ink, shadow: 0.0, ..Look {} }
+    let pu = uniforms(chosen, take, ww.to_f64(), hh.to_f64(), Pose {}, Pose {}, .None)
+    pu.has_video = 0.0
+    s.painter.backdrop(mut w, S_NEWS_PREVIEW, ww, hh, pu)?
+    s.news.dirty = false
+    let _ = (dx, dy, vx, vy)
+}
+
+fn news_crop_grip(c: Crop, x: f64, y: f64) -> Option<CropGrip> { crop_grip_between(c.x, c.y, c.x + c.w, c.y + c.h, 0.055, x, y) }
+
+/// A touch on the crop card. The card has its own crop and never touches the project.
+pub fn State.touch_news_crop(mut s: State, touch: Touch, x: f32, y: f32) {
+    let (px, py) = (x.to_f64(), y.to_f64())
+    let c = s.news.crop
+    // The crop's frame is taken as fractions of the card.
+    match touch {
+        .Down => {
+            let grip = news_crop_grip(c, px, py)
+            s.news.crop_over = grip
+            match grip {
+                .Some(g) => {
+                    let ratio = if c.h > 0.0 { c.w / c.h } else { 1.0 }
+                    s.news.crop_hand = .Some(CropHand { grip: g, from_x: px, from_y: py, start: c, ratio, locked: false })
+                }
+                .None => s.news.crop_hand = .None
+            }
+            s.news.dirty = true
+        }
+        .Move => {
+            if s.news.crop_hand is .Some(hand) {
+                let moved = crop_moved(hand.start, hand.grip, hand.ratio, hand.locked, (px - hand.from_x) * 1000.0, (py - hand.from_y) * 1000.0, 1000.0, 1000.0)
+                s.news.crop = moved ?? Crop.full()
+            } else {
+                s.news.crop_over = news_crop_grip(c, px, py)
+            }
+            s.news.dirty = true
+        }
+        .Up | .Leave => {
+            if s.news.crop_hand is .Some(hand) {
+                let moved = crop_moved(hand.start, hand.grip, hand.ratio, hand.locked, (px - hand.from_x) * 1000.0, (py - hand.from_y) * 1000.0, 1000.0, 1000.0)
+                s.news.crop = moved ?? Crop.full()
+                s.news.crop_hand = .None
+            }
+            s.news.crop_over = if touch is .Up { news_crop_grip(c, px, py) } else { .None }
+            s.news.dirty = true
+        }
+    }
+}
+
+/// A touch on the picker card. It uses the real picker's HSV rules and never writes a colour into anything kept.
+pub fn State.touch_news_picker(mut s: State, part: PickerPart, touch: Touch, x: f32, y: f32) {
+    let p = s.news.colour()
+    let at = if part is .Square { p.at_square(x, y) } else { p.at_hue(y) }
+    match touch {
+        .Down => { p.drag = .Some(part); p = at }
+        .Move => if p.drag is .Some(_) { p = at }
+        .Up | .Leave => {
+            if p.drag is .Some(_) { p = at; p.drag = .None }
+        }
+    }
+    s.news.pick_h = p.h
+    s.news.pick_s = p.s
+    s.news.pick_v = p.v
+    s.news.dirty = true
+}
+
+pub fn State.pick_news_colour(mut s: State, color: u32) {
+    let p = s.news.colour().synced(color)
+    s.news.pick_h = p.h
+    s.news.pick_s = p.s
+    s.news.pick_v = p.v
+    s.news.dirty = true
+}

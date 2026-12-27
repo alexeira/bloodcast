@@ -31,13 +31,16 @@ pub enum Edit {
     Cut { start: f64, end: f64 }
     Restore { start: f64, end: f64 }
     Speed { start: f64, end: f64, rate: f64 = 1.0, sound: bool = true }
-    AddZoom { start: f64, end: f64, scale: f64 = 2.0, x: Option<f64> = .None, y: Option<f64> = .None }
+    /// Without a scale, the amount the recording has for all its zooms.
+    AddZoom { start: f64, end: f64, scale: Option<f64> = .None, x: Option<f64> = .None, y: Option<f64> = .None }
     ChangeZoom {
         index: u64, start: Option<f64> = .None, end: Option<f64> = .None, scale: Option<f64> = .None
         x: Option<f64> = .None, y: Option<f64> = .None, follow: Option<bool> = .None
     }
     RemoveZoom { index: u64 }
-    AutoZooms { scale: f64 = 2.0 }
+    AutoZooms { scale: Option<f64> = .None }
+    /// What every zoom has, and the ones added later.
+    ZoomAmount { scale: f64 }
     AddText { words: str, start: f64, end: f64, style: TextStyle = TextStyle {} }
     ChangeText { index: u64, words: Option<str> = .None, start: Option<f64> = .None, end: Option<f64> = .None, style: TextStyle = TextStyle {} }
     RemoveText { index: u64 }
@@ -51,6 +54,8 @@ pub enum Edit {
     Look {
         shape: Option<Shape> = .None, background: Option<u64> = .None, padding: Option<f64> = .None, radius: Option<f64> = .None
         shadow: Option<f64> = .None, cursor: Option<f64> = .None, blur: Option<f64> = .None, splash: Option<bool> = .None
+        splash_kind: Option<SplashKind> = .None, splash_color: Option<str> = .None
+        ground: Option<str> = .None, ink: Option<str> = .None, original_colors: bool = false
         camera_speed: Option<f64> = .None, pointer_smoothing: Option<f64> = .None, soft_start: Option<bool> = .None
     }
     Camera {
@@ -58,10 +63,15 @@ pub enum Edit {
         mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
     }
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// The part of the picture that shows, 0 to 1 of the recording. Nothing said shows all of it.
+    Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
+    /// An image of this computer, copied into the recording and put behind it.
+    BackdropImage { file: str }
 }
 
-/// How many grounds there are to choose from.
-const BACKGROUNDS: u64 = 6
+/// How many grounds there are to choose from by number. The one after them is an image.
+const BACKGROUNDS: u64 = 7
+const IMAGE_BACKGROUND: u64 = 7
 const LOUDEST_GAIN: f64 = 4.0
 const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
 
@@ -106,7 +116,7 @@ fn Project.place_zoom(mut p: Project, z: Zoom) fails { Fault } {
 /// `z` as the changes leave it. A point to look at holds the view there; `follow` lets it go after the pointer.
 fn aimed(z: Zoom, scale: Option<f64>, x: Option<f64>, y: Option<f64>, follow: Option<bool>) -> Zoom fails { Fault } {
     let out = z
-    out.scale = asked_within("scale", scale, z.scale, 1.2, 4.0)?
+    out.scale = asked_within("scale", scale, z.scale, SMALLEST_ZOOM, LARGEST_ZOOM)?
     out.x = asked_within("x", x, z.x, 0.0, 1.0)?
     out.y = asked_within("y", y, z.y, 0.0, 1.0)?
     if x is .Some(_) || y is .Some(_) { out.manual = true }
@@ -183,7 +193,25 @@ pub fn restored(cuts: Vec<Cut>, start: f64, end: f64) -> Vec<Cut> {
     tidy_cuts(out)
 }
 
-fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
+/// The crop asked for, on whole pixels, or none when it is all of the recording.
+fn Project.cropped(p: Project, x: f64, y: f64, width: f64, height: f64) -> Option<Crop> fails { Fault } {
+    let (wide, high) = (p.take.w.to_f64(), p.take.h.to_f64())
+    if !(x >= 0.0 && y >= 0.0 && x + width <= 1.000001 && y + height <= 1.000001) { refuse("a crop stays inside the recording: x + width and y + height are at most 1")? }
+    let (least_w, least_h) = (std.num.min<f64>(CROP_MIN.to_f64(), wide), std.num.min<f64>(CROP_MIN.to_f64(), high))
+    if !(width * wide >= least_w - 0.5 && height * high >= least_h - 0.5) { refuse("a crop is at least $CROP_MIN pixels each way")? }
+    crop_of_px(wide, high, x * wide, y * high, (x + width) * wide, (y + height) * high)
+}
+
+/// Makes the colours of the pattern the recording's own, so that changing one keeps the other.
+fn Look.own_colours(mut l: Look) {
+    if l.colours { return }
+    l.ground = default_ground(l.background)
+    l.ink = default_ink(l.background)
+    l.colours = true
+}
+
+/// `images` are the numbers the pictures of the backdrop edits have in the recording, in their order.
+fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault } {
     let long = p.take.duration
     match edit {
         .Trim { from, to } => {
@@ -209,7 +237,7 @@ fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
             if length < LEAST_KEPT - 0.000001 && length < p.kept().length() { refuse(KEEP_SOME)? }
             p.paces = paces
         }
-        .AddZoom { start, end, scale, x, y } => p.place_zoom(aimed(Zoom { start, end, scale }, .Some(scale), x, y, .None)?)?
+        .AddZoom { start, end, scale, x, y } => p.place_zoom(aimed(Zoom { start, end, scale: p.zoom_scale() }, scale, x, y, .None)?)?
         .ChangeZoom { index, start, end, scale, x, y, follow } => {
             known("zoom", index, p.zooms.len())?
             let z = aimed(p.zooms[index], scale, x, y, follow)?
@@ -222,7 +250,11 @@ fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
             known("zoom", index, p.zooms.len())?
             let _ = try p.zooms.remove(index)
         }
-        .AutoZooms { scale } => p.zooms = auto_zooms(p.take.clicks, long, asked_within("scale", .Some(scale), 2.0, 1.2, 4.0)?)
+        .AutoZooms { scale } => p.zooms = auto_zooms(p.take.clicks, long, asked_within("scale", scale, p.zoom_scale(), SMALLEST_ZOOM, LARGEST_ZOOM)?)
+        .ZoomAmount { scale } => {
+            p.zoom_amount = asked_within("scale", .Some(scale), p.zoom_amount, SMALLEST_ZOOM, LARGEST_ZOOM)?
+            for i in 0..p.zooms.len() { p.zooms[i].scale = p.zoom_amount }
+        }
         .AddText { words, start, end, style } => p.texts.push(p.timed_text(dressed(Text { words: words.clone() }, style)?, start, end)?)
         .ChangeText { index, words, start, end, style } => {
             known("text", index, p.texts.len())?
@@ -264,7 +296,7 @@ fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
             c.hidden = hidden ?? c.hidden
             p.captions = .Some(move c)
         }
-        .Look { shape, background, padding, radius, shadow, cursor, blur, splash, camera_speed, pointer_smoothing, soft_start } => {
+        .Look { shape, background, padding, radius, shadow, cursor, blur, splash, splash_kind, splash_color, ground, ink, original_colors, camera_speed, pointer_smoothing, soft_start } => {
             let l = p.look
             if background is .Some(n) { known("background", n, BACKGROUNDS)?; l.background = n }
             l.shape = shape ?? l.shape
@@ -273,7 +305,16 @@ fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
             l.shadow = asked_within("shadow", shadow, l.shadow, 0.0, 1.0)?
             l.cursor = asked_within("cursor", cursor, l.cursor, 1.0, 4.0)?
             l.blur = asked_within("blur", blur, l.blur, 0.0, 2.0)?
+            if splash_kind is .Some(k) { l.splash_kind = k; l.splash = true }
+            if splash_color is .Some(words) { l.splash_colour = colour("splash_color", words)? }
             l.splash = splash ?? l.splash
+            if original_colors { l.colours = false }
+            if ground is .Some(_) || ink is .Some(_) {
+                if l.background == IMAGE_BACKGROUND { refuse("the backdrop is an image, which has no ground or ink: choose a background too")? }
+                l.own_colours()
+                if ground is .Some(words) { l.ground = colour("ground", words)? }
+                if ink is .Some(words) { l.ink = colour("ink", words)? }
+            }
             l.camera_speed = asked_within("camera_speed", camera_speed, l.camera_speed, SLOWEST_CAMERA, QUICKEST)?
             l.pointer_smoothing = asked_within("pointer_smoothing", pointer_smoothing, l.pointer_smoothing, 0.34, MOST_SMOOTHING)?
             l.soft_start = soft_start ?? l.soft_start
@@ -297,16 +338,22 @@ fn Project.apply(mut p: Project, edit: Edit) fails { Fault } {
             p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
+        .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?
+        .BackdropImage { .. } => {
+            p.look.image = images.remove(0) catch { std.NotFound { .. } => fail Fault { why: "the image was not copied" } }
+            p.look.background = IMAGE_BACKGROUND
+        }
     }
 }
 
-/// `p` with all of `edits`, in order, or why one of them cannot be.
-pub fn Project.edited_by(p: Project, edits: Vec<Edit>) -> Project fails { Fault } {
+/// `p` with all of `edits`, in order, or why one of them cannot be. `images` as `apply` takes them.
+pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = []) -> Project fails { Fault } {
     let out = p.clone()
     out.cuts = cuts_in_force(out.from, out.to, out.cuts)
     out.paces = tidy_paces(out.paces)
+    let left = images.clone()
     for i in 0..edits.len() {
-        try { out.apply(edits[i])? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
+        try { out.apply(edits[i], mut left)? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
     }
     out
 }

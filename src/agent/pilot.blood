@@ -141,8 +141,6 @@ const NOT_ALLOWED: str = "the system does not let this program record the screen
 /// The longest a tool waits for a job, in seconds.
 const LONGEST_WAIT: f64 = 30.0
 
-pub fn bloodcast_version() -> str { "0.5.0-alpha" }
-
 fn tell<T: std.Json>(x: T) -> Told { Told { json: std.json.encode(x) } }
 
 /// Why `text` cannot be taken, for whoever wrote it to correct.
@@ -206,9 +204,39 @@ fn open_cast(dir: str) -> OpenCast needs { std.sys.Fs } fails { Fault } {
 /// What is done to a recording on the disk.
 enum CastChange { Edits(Vec<Edit>), Words(Vec<Word>) }
 
-fn Project.changed_by(p: Project, change: CastChange) -> Project fails { Fault } {
+/// The images that `edits` put behind a recording, in their order.
+fn pictures_of(edits: Vec<Edit>) -> Vec<Vec<u8>> needs { Native, std.sys.Fs } fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    for e in edits {
+        let file = match e {
+            .BackdropImage { file } => file.clone()
+            _ => continue
+        }
+        let picture = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Fault { why: "nothing was changed. there is no image to read at $file" } }
+        if !image_ok(file) { refuse("nothing was changed. $file is not an image")? }
+        out.push(picture)
+    }
+    out
+}
+
+/// Copies `pictures` into the recording in `dir` as backdrops, and gives their numbers there.
+fn bring_images(dir: str, pictures: Vec<Vec<u8>>, current: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let brought: Vec<u64> = []
+    for picture in pictures {
+        let n = next_backdrop(dir, current)
+        std.sys.Fs.write_atomic(backdrop_path(dir, n), picture)?
+        brought.push(n)
+    }
+    brought
+}
+
+fn drop_images(dir: str, images: Vec<u64>) needs { std.sys.Fs } {
+    for n in images { let _ = try std.sys.Fs.remove(backdrop_path(dir, n)) }
+}
+
+fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>) -> Project fails { Fault } {
     match change {
-        .Edits(edits) => p.edited_by(edits)?
+        .Edits(edits) => p.edited_by(edits, images)?
         .Words(words) => {
             let next = p.clone()
             if !next.take_words(words) { refuse(NOTHING_SAID)? }
@@ -219,12 +247,16 @@ fn Project.changed_by(p: Project, change: CastChange) -> Project fails { Fault }
 
 /// Changes the recording in `dir` by `change` while no other Bloodcast without interface does, and gives it as it
 /// is then. `based_on` is the revision it must still have, or empty.
-fn change_cast(dir: str, based_on: str, change: CastChange) -> OpenCast needs { std.sys.Fs } fails { Fault } {
+fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8>> = []) -> OpenCast needs { std.sys.Fs } fails { Fault } {
     try {
         std.sys.Fs.with_lock("$dir/.lock", .Exclusive) {
             let was = open_cast(dir)?
             if !based_on.is_empty() && was.revision != based_on { refuse("the recording has changed since revision $based_on: it is at ${was.revision}. read it again")? }
-            let next = was.project.changed_by(change)?
+            let images = bring_images(dir, pictures, was.project.look.image)?
+            let next = try { was.project.changed_by(change, images)? } catch { Fault { why } => {
+                drop_images(dir, images)
+                fail Fault { why: why.clone() }
+            } }
             next.save(dir)?
             OpenCast { dir: dir.clone(), revision: revision_of(std.json.encode(next)), project: next }
         }?
@@ -258,7 +290,7 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         "get_status" => {
             let _ = taken<TakesNothing>(arguments)?
             tell(StatusView {
-                version: bloodcast_version(), screen_recording_allowed: screen_allowed(), can_record: p.films
+                version: VERSION, screen_recording_allowed: screen_allowed(), can_record: p.films
                 recordings_folder: Settings.load(settings_file()).root(library_dir()), jobs: [c.view() for c in p.chores]
             })
         }
@@ -287,7 +319,8 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         "edit_recording" => {
             let asked = taken<TakesEdits>(arguments)?
             if asked.edits.is_empty() { refuse("there is no edit in the list")? }
-            let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits))?
+            let pictures = pictures_of(asked.edits)?
+            let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits), pictures)?
             tell(cast.project.view(cast.dir, cast.revision))
         }
         "write_captions" => p.transcribe(taken<TakesHearing>(arguments)?)?
@@ -360,7 +393,7 @@ fn preview_frame(asked: TakesFrame) -> Told needs { Native, std.sys.Env, std.sys
     let cast = open_cast(cast_folder(asked.recording)?)?
     if asked.size < 240 || asked.size > 2160 { refuse("size goes from 240 to 2160")? }
     if !(asked.at >= 0.0 && asked.at <= cast.project.take.duration) { refuse("the recording goes from 0 to ${to_milliseconds(cast.project.take.duration)} s")? }
-    let (w, h) = canvas(cast.project.look, cast.project.take, asked.size)
+    let (w, h) = canvas(cast.project.look, cast.project.take, asked.size, cast.project.crop_box())
     let out = std.path.join(temporary_dir(), "bloodcast-frame-${now_ns()}.png")
     let _ = still_png(cast.project, cast.dir, asked.at, w, h, out)?
     let told = tell(FrameView { file: out.clone(), width: w, height: h, at: to_milliseconds(cast.project.moment_at(asked.at).t) })

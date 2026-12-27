@@ -26,6 +26,8 @@ pub struct Framing {
     pub level: Option<f64> = .None
     /// The press fell beside the picture, so its release plays or pauses.
     pub beside: bool = false
+    /// The press fell on the recorded pointer, so its release opens Pointer and leaves the playing alone.
+    pub pointer_click: bool = false
 }
 
 /// Whether the open recording has a camera to set up.
@@ -106,6 +108,34 @@ pub fn State.on_picture(s: State) -> bool {
     s.picture_at(x * w, y * h) is .Some(_)
 }
 
+/// How far from the recorded pointer, in points of the preview, a click still takes it.
+const POINTER_REACH: f64 = 14.0
+
+/// Whether this recording has a recorded pointer that can be clicked on the preview.
+pub fn State.has_recorded_pointer(s: State) -> bool { s.project.take.cursors.len() > 0 }
+
+/// Whether the recorded pointer at this moment is under `px`, `py`, in points of the preview.
+pub fn State.pointer_at(s: State, px: f64, py: f64) -> bool {
+    if !s.has_recorded_pointer() { return false }
+    let now = s.moment()
+    let c = s.project.take.cursor_at(now.t)
+    if c >= s.project.take.cursors.len() { return false }
+    let pose = pose_at(s.poses, now.t)
+    if pose.x <= -0.02 || pose.x >= 1.02 || pose.y <= -0.02 || pose.y >= 1.02 { return false }
+    let (w, h) = s.preview_points()
+    let stage = s.project.stage(w, h)
+    let (x, y) = stage.spot(pose, pose.x, pose.y)
+    if x < 0.0 || x > w || y < 0.0 || y > h { return false }
+    std.f64.hypot(px - x, py - y) <= POINTER_REACH
+}
+
+/// Whether the pointer rests on the recorded pointer.
+pub fn State.on_pointer(s: State) -> bool {
+    let .Some((x, y)) = s.framing.pointer else { return false }
+    let (w, h) = s.preview_points()
+    s.pointer_at(x * w, y * h)
+}
+
 /// Bakes the camera's course again after a change to how it looks. The screen's motion is untouched.
 fn State.recamera(mut s: State) {
     s.camera_path = s.project.filmed_path(s.poses)
@@ -138,10 +168,14 @@ pub fn State.touch_picture(mut s: State, touch: Touch, x: f64, y: f64) needs { N
     s.framing.pointer = if touch is .Leave { .None } else { .Some((x, y)) }
     match touch {
         .Down => {
+            s.framing.pointer_click = false
+            s.framing.beside = false
             if s.picture_at(px, py) is .Some((cx, cy)) {
                 s.framing.hand = .Some(PictureHand { dx: cx - px, dy: cy - py, from_x: px, from_y: py })
                 s.framing.held = true
-                s.framing.beside = false
+            } else if s.pointer_at(px, py) {
+                s.release_picture()
+                s.framing.pointer_click = true
             } else {
                 s.release_picture()
                 s.framing.beside = true
@@ -164,10 +198,24 @@ pub fn State.touch_picture(mut s: State, touch: Touch, x: f64, y: f64) needs { N
             if s.framing.beside {
                 s.framing.beside = false
                 s.toggle_play()
-            } else { s.let_go_picture() }
+                s.let_go_picture()
+            } else if s.framing.pointer_click {
+                s.framing.pointer_click = false
+                s.let_go_picture()
+                s.section = .Pointer
+                s.dirty = true
+            } else {
+                let clicked = !(s.framing.hand is .None) && !s.framing.dragging
+                s.let_go_picture()
+                if clicked {
+                    s.section = .Camera
+                    s.dirty = true
+                }
+            }
         }
         .Leave => {
             s.framing.beside = false
+            s.framing.pointer_click = false
             s.let_go_picture()
         }
     }
@@ -188,7 +236,7 @@ pub fn State.arrow_picture(mut s: State, dx: i32, dy: i32, big: bool) {
 /// Whether this is a touch of something else than the camera picture, which takes the arrows from it.
 fn Msg.turns_away(m: Msg) -> bool {
     match m {
-        .Tick | .Size(_) | .Picture { .. } | .Arrow { .. } => false
+        .Tick | .Size(_) | .Picture { .. } | .Arrow { .. } | .RenderClose | .ColourClose | .ColourDrag { .. } | .ColourPick(_) => false
         .Vein { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
         _ => true
@@ -232,20 +280,22 @@ fn on_off(mut v: ui.View<Msg>, key: str, label: str, on: bool, yes: str, no: str
 
 fn draw_webcam_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     let c = s.project.look.camera
-    v.col("webcam", ui.Box { gap: 8.0 }) { v =>
-        on_off(mut v, "shown", "in the video", c.on, "SHOW", "HIDE", .Shown(true), .Shown(false))
-        dial(mut v, "size", "size", percent(c.size), w, s.share(.CameraSize).to_f32(), .LetGo) { x => .Turn { knob: .CameraSize, share: x } }
-        dial(mut v, "round", "roundness", percent(c.round), w, s.share(.CameraRound).to_f32(), .LetGo) { x => .Turn { knob: .CameraRound, share: x } }
-        dial(mut v, "shade", "shadow", percent(c.shadow), w, s.share(.CameraShadow).to_f32(), .LetGo) { x => .Turn { knob: .CameraShadow, share: x } }
-        on_off(mut v, "mirror", "mirror", c.mirror, "ON", "OFF", .Mirror(true), .Mirror(false))
-        dial(mut v, "zoomed", "size in zooms", percent(c.in_zoom), w, s.share(.CameraInZoom).to_f32(), .LetGo) { x => .Turn { knob: .CameraInZoom, share: x } }
-        say_in(mut v, "near", "near the pointer", 13.0, SOFT)
-        v.row("how", ui.Box { gap: 18.0 }) { v =>
-            choice(mut v, "aside", "MOVES ASIDE", c.near, NearPointer.Aside, .Near(.Aside))
-            choice(mut v, "fade", "FADES", c.near, NearPointer.Fade, .Near(.Fade))
-            choice(mut v, "stay", "STAYS", c.near, NearPointer.Stay, .Near(.Stay))
+    v.scroll("webcam", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.col("webcam", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
+            on_off(mut v, "shown", "in the video", c.on, "SHOW", "HIDE", .Shown(true), .Shown(false))
+            dial(mut v, "size", "size", percent(c.size), w, s.share(.CameraSize).to_f32(), .LetGo) { x => .Turn { knob: .CameraSize, share: x } }
+            dial(mut v, "round", "roundness", percent(c.round), w, s.share(.CameraRound).to_f32(), .LetGo) { x => .Turn { knob: .CameraRound, share: x } }
+            dial(mut v, "shade", "shadow", percent(c.shadow), w, s.share(.CameraShadow).to_f32(), .LetGo) { x => .Turn { knob: .CameraShadow, share: x } }
+            on_off(mut v, "mirror", "mirror", c.mirror, "ON", "OFF", .Mirror(true), .Mirror(false))
+            dial(mut v, "zoomed", "size in zooms", percent(c.in_zoom), w, s.share(.CameraInZoom).to_f32(), .LetGo) { x => .Turn { knob: .CameraInZoom, share: x } }
+            say_in(mut v, "near", "near the pointer", 13.0, SOFT)
+            v.row("how", ui.Box { gap: 18.0 }) { v =>
+                choice(mut v, "aside", "MOVES ASIDE", c.near, NearPointer.Aside, .Near(.Aside))
+                choice(mut v, "fade", "FADES", c.near, NearPointer.Fade, .Near(.Fade))
+                choice(mut v, "stay", "STAYS", c.near, NearPointer.Stay, .Near(.Stay))
+            }
+            link(mut v, "keep", "keep as my default", 13.0, RED, .KeepCamera)
+            if c != s.settings.camera_look { link(mut v, "mine", "back to my default", 13.0, DIM, .MyCamera) }
         }
-        link(mut v, "keep", "keep as my default", 13.0, RED, .KeepCamera)
-        if c != s.settings.camera_look { link(mut v, "mine", "back to my default", 13.0, DIM, .MyCamera) }
     }
 }

@@ -33,6 +33,13 @@ pub extern service Vault {
     @objc_class("NSFileManager") fn NSFileManager() -> Class
     @objc("defaultManager") fn files(c: Class) -> Obj
     @objc("isWritableFileAtPath:") fn writable(f: Obj, path: Obj) -> bool
+    @objc("attributesOfItemAtPath:error:") fn attrs(f: Obj, path: Obj, mut err: u64) -> Option<Obj>
+    @objc("fileSize") fn size_of(d: Obj) -> u64
+    @objc("createDirectoryAtPath:withIntermediateDirectories:attributes:error:") fn make_dir(f: Obj, path: Obj, mid: bool, attrs: Option<Obj>, mut err: u64) -> bool
+    @objc("removeItemAtPath:error:") fn remove_item(f: Obj, path: Obj, mut err: u64) -> bool
+    @objc("isRunning") fn task_running(t: Obj) -> bool
+    @objc("terminate") fn terminate(t: Obj)
+
     @objc("URLForDirectory:inDomain:appropriateForURL:create:error:") fn place(f: Obj, kind: u64, domain: u64, near: Obj, create: bool, mut err: u64) -> Option<Obj>
     @objc("path") fn url_path(u: Obj) -> Obj
     @objc_class("NSProcessInfo") fn NSProcessInfo() -> Class
@@ -101,13 +108,24 @@ fn fetch(url: str) -> Option<Obj> needs { Mac, Vault, std.Unsafe } {
     Vault.data_at(Vault.NSData(), Mac.url(Mac.NSURL(), text(url)), ignoring_caches, mut err)
 }
 
-/// The newest release at `feed`, if it can be reached and is genuine.
+/// The newest release at `feed`, whether a genuine answer came back, and why not when it did not.
+pub fn look_seen(feed: str, key: str) -> (bool, Option<bloodcast.Release>, str) needs { Mac, Vault, std.Unsafe } {
+    let .Some(message) = fetch("$feed/update.json") else { return (false, .None, "offline") }
+    let .Some(signature) = fetch("$feed/update.json.sig") else { return (false, .None, "offline") }
+    if !signed(key, message, signature) { return (false, .None, "unsigned") }
+    let .Some(words) = text_from(message) else { return (false, .None, "unsigned") }
+    let r = try { std.json.decode<bloodcast.Release>(words)? } catch { _ => return (false, .None, "unsigned") }
+    (true, .Some(r), "")
+}
+
+pub fn look_up_with(feed: str, key: str) -> (bool, Option<bloodcast.Release>) needs { Mac, Vault, std.Unsafe } {
+    let (reachable, found, _) = look_seen(feed, key)
+    (reachable, found)
+}
+
 pub fn look_up(feed: str, key: str) -> Option<bloodcast.Release> needs { Mac, Vault, std.Unsafe } {
-    let message = fetch("$feed/update.json") ?? return .None
-    let signature = fetch("$feed/update.json.sig") ?? return .None
-    if !signed(key, message, signature) { return .None }
-    let words = text_from(message) ?? return .None
-    try { .Some(std.json.decode<bloodcast.Release>(words)?) } catch { _ => .None }
+    let (_, found) = look_up_with(feed, key)
+    found
 }
 
 fn run_tool(path: str, args: Vec<str>) -> i32 needs { Mac, Vault, std.Unsafe } {
@@ -133,56 +151,120 @@ fn plist_word(info: Obj, key: str) -> str needs { Mac } {
 /// Whether macOS runs this copy from a hidden read-only place, as it does with a download that was never moved.
 pub fn moved_by_macos(app: str) -> bool { app.contains("/AppTranslocation/") }
 
-/// Puts release `r` in the place of `app` and returns the folder that now holds the old one.
-/// Nothing of `app` changes until the new version is whole and checked, and then both change places in one step.
-pub fn install(feed: str, r: bloodcast.Release, app: str) -> str needs { Mac, Vault, std.Unsafe } fails { bloodcast.Fault } {
-    let files = Vault.files(Vault.NSFileManager())
-    if moved_by_macos(app) || !Vault.writable(files, text(std.path.parent(app) ?? "/")) || !Vault.writable(files, text(app)) {
-        fail bloodcast.Fault { why: "move bloodcast to Applications first" }
-    }
-    let zip = fetch("$feed/Bloodcast.zip") ?? fail bloodcast.Fault { why: "the new version did not arrive" }
-    if Vault.data_len(zip) != r.size || digest(zip) != r.sha256 { fail bloodcast.Fault { why: "the new version arrived damaged" } }
+/// Whether `path` is there.
+fn here(path: str) -> bool needs { Mac, Vault } {
+    let err: u64 = 0
+    Vault.attrs(Vault.files(Vault.NSFileManager()), text(path), mut err) is .Some(_)
+}
 
+fn size_at(path: str) -> Option<u64> needs { Mac, Vault } {
+    let err: u64 = 0
+    let .Some(a) = Vault.attrs(Vault.files(Vault.NSFileManager()), text(path), mut err) else { return .None }
+    .Some(Vault.size_of(a))
+}
+
+/// Removes a folder this updater made, ignoring what is already gone.
+fn remove_dir(path: str) needs { Mac, Vault } {
+    if path.is_empty() { return }
+    let err: u64 = 0
+    let _ = Vault.remove_item(Vault.files(Vault.NSFileManager()), text(path), mut err)
+}
+
+fn work_dir(app: str) -> Option<str> needs { Mac, Vault, std.Unsafe } {
     let err: u64 = 0
     let replacing: u64 = 99
-    let place = Vault.place(files, replacing, 1, file_url(app), true, mut err) ?? fail fault("no room for the new version", .Some(Obj { raw: err }))
-    let dir = string_of(Vault.url_path(place))
+    let place = Vault.place(Vault.files(Vault.NSFileManager()), replacing, 1, file_url(app), true, mut err) ?? return .None
+    .Some(string_of(Vault.url_path(place)))
+}
+
+/// Whether the copy can be replaced where it sits. The two refusals are kept apart so the user is told
+/// which one happened.
+fn preflight(app: str) -> Option<bloodcast.UpdateTrouble> needs { Mac, Vault } {
+    if app.is_empty() { return .None }
+    if moved_by_macos(app) { return .Some(.Translocation) }
+    let files = Vault.files(Vault.NSFileManager())
+    if !Vault.writable(files, text(std.path.parent(app) ?? "/")) || !Vault.writable(files, text(app)) { return .Some(.ReadOnly) }
+    .None
+}
+
+fn trouble_of(code: str, why: str) -> bloodcast.UpdateTrouble {
+    match code {
+        "offline" => .Offline
+        "read-only" => .ReadOnly
+        "translocation" => .Translocation
+        "no-room" => .NoRoom
+        "damaged" => .Damaged
+        "not-whole" => .NotWhole
+        "unsigned" => .Unsigned
+        "not-replaced" => .NotReplaced
+        _ => .Other(why.clone())
+    }
+}
+
+/// Each side of a running errand has its own word: the worker writes the progress and the answer,
+/// the interface writes only the cancel flag. No field is ever copied from the other side.
+fn read_word(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0 { return 0 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(0)
+}
+
+fn write_word(addr: u64, value: u64) needs { std.Unsafe } {
+    if addr != 0 { std.ffi.MutPtr.from_raw<u64>(addr).write_at(0, value) }
+}
+
+fn download_to(feed: str, r: bloodcast.Release, dir: str, cell: std.ffi.MutPtr<ErrandCell>) -> Answer needs { Mac, Vault, std.Unsafe } {
+    let zip = "$dir/Bloodcast.zip"
+    let list = Mac.array_new(Mac.NSMutableArray())
+    for a in ["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "900", "--output", zip.clone(), "$feed/Bloodcast.zip"] { Mac.array_add(list, text(a)) }
+    let task = Vault.launch(Vault.NSTask(), text("/usr/bin/curl"), list)
+    let c = cell.read()
+    while Vault.task_running(task) {
+        if read_word(c.cancel_addr) != 0 {
+            Vault.terminate(task)
+            break
+        }
+        write_word(c.got_addr, std.num.min<u64>(size_at(zip.clone()) ?? 0, r.size))
+        let _ = Mac.usleep(40_000)
+    }
+    Vault.wait_task(task)
+    if read_word(c.cancel_addr) != 0 { remove_dir(dir); return Answer { cancelled: true } }
+    if Vault.exit_code(task) != 0 { remove_dir(dir); return Answer { trouble: "offline", why: "the new version did not arrive" } }
+    let err: u64 = 0
+    let .Some(packed) = Vault.data_at(Vault.NSData(), file_url(zip.clone()), 0, mut err) else { remove_dir(dir); return Answer { trouble: "damaged", why: "the new version arrived damaged" } }
+    if Vault.data_len(packed) != r.size || digest(packed) != r.sha256 { remove_dir(dir); return Answer { trouble: "damaged", why: "the new version arrived damaged" } }
+    if run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), dir.clone()]) != 0 { remove_dir(dir); return Answer { trouble: "not-whole", why: "the new version is not whole" } }
     let fresh = "$dir/Bloodcast.app"
-    if !Vault.data_save(zip, text("$dir/Bloodcast.zip"), true) || run_tool("/usr/bin/ditto", ["-x", "-k", "$dir/Bloodcast.zip", dir.clone()]) != 0 {
-        fail bloodcast.Fault { why: "no room for the new version" }
+    let .Some(info) = Vault.dict_at(Vault.NSDictionary(), text("$fresh/Contents/Info.plist")) else { remove_dir(dir); return Answer { trouble: "not-whole", why: "the new version is not whole" } }
+    if plist_word(info, "CFBundleIdentifier") != APP_ID || bloodcast.build_number(plist_word(info, "CFBundleVersion")) != r.build || !intact(fresh.clone()) {
+        remove_dir(dir)
+        return Answer { trouble: "not-whole", why: "the new version is not whole" }
     }
-    let info = Vault.dict_at(Vault.NSDictionary(), text("$fresh/Contents/Info.plist")) ?? fail bloodcast.Fault { why: "the new version is not whole" }
-    if plist_word(info, "CFBundleIdentifier") != APP_ID || bloodcast.build_number(plist_word(info, "CFBundleVersion")) != r.build || !intact(fresh) {
-        fail bloodcast.Fault { why: "the new version is not whole" }
-    }
-    let changed_places = provide { std.mem.Arena } {
-        let a = std.ffi.CStr.from_str(fresh) catch { std.Malformed { .. } => c"" }
-        let b = std.ffi.CStr.from_str(app) catch { std.Malformed { .. } => c"" }
+    Answer { staged: fresh }
+}
+
+/// Puts the checked copy at `staged` in the place of `app` in one step. Returns the folder that now holds
+/// the old copy, or nothing when macOS refused and the old copy is still whole where it was.
+pub fn exchange_app(staged: str, app: str) -> Option<str> needs { Mac, Vault, std.Unsafe } {
+    if !here(staged.clone()) || !here(app.clone()) { return .None }
+    let swapped = provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(staged.clone()) catch { std.Malformed { .. } => c"" }
+        let b = std.ffi.CStr.from_str(app.clone()) catch { std.Malformed { .. } => c"" }
         Vault.exchange(a, b, 2) == 0
     }
-    if !changed_places { fail bloodcast.Fault { why: "macOS did not let it be replaced" } }
-    dir
-}
-
-/// Opens `app` again once this process is gone, and clears the folder that holds the old version.
-pub fn open_again(app: str, old: str) needs { Mac, Vault, std.Unsafe } {
-    let when_gone = r##"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; rm -rf "$2"; open "$3""##
-    let list = Mac.array_new(Mac.NSMutableArray())
-    for a in ["-c", when_gone, "sh", "${Mac.getpid()}", old.clone(), app.clone()] { Mac.array_add(list, text(a)) }
-    let _ = Vault.launch(Vault.NSTask(), text("/bin/sh"), list)
+    if swapped { .Some(staged.clone()) } else { .None }
 }
 
 @derive(std.Json)
-struct Request { feed: str, app: str, install: Option<bloodcast.Release> }
+struct Request { feed: str, app: str, mode: str = "look", release: Option<bloodcast.Release> = .None, dir: str = "" }
 
 @derive(std.Json)
-struct Answer { found: Option<bloodcast.Release> = .None, old: str = "", why: str = "" }
+struct Answer { found: Option<bloodcast.Release> = .None, reachable: bool = false, staged: str = "", why: str = "", trouble: str = "", cancelled: bool = false }
 
 /// `answer` belongs to the errand until `finished` is signalled.
 @derive(Copy) @repr(C)
-struct ErrandCell { request: u64, request_len: u64, answer: u64, answer_len: u64, finished: u64 }
+struct ErrandCell { request: u64, request_len: u64, answer_addr: u64, answer_len_addr: u64, finished: u64, got_addr: u64, cancel_addr: u64 }
 
-/// A visit to the feed, away from the interface.
+/// A visit to the feed or a download, away from the interface.
 pub struct Errand { priv cell: std.ffi.MutPtr<ErrandCell>, priv finished: Obj }
 
 @target(os: "macos")
@@ -194,18 +276,21 @@ pub fn on_errand(ctx: std.ffi.Ptr<u8>) {
         let pool = Mac.pool_push()
         let answer = try {
             let q = std.json.decode<Request>(kept(c.request, c.request_len))?
-            match q.install {
-                .Some(r) => Answer { old: install(q.feed, r, q.app)? }
-                .None => Answer { found: look_up(q.feed, bloodcast.UPDATE_KEY) }
+            if q.mode == "download" {
+                match q.release {
+                    .Some(r) => download_to(q.feed, r, q.dir, cell),
+                    .None => Answer { trouble: "offline", why: "the update could not be read" }
+                }
+            } else {
+                let (reachable, found, trouble) = look_seen(q.feed, bloodcast.UPDATE_KEY)
+                Answer { found, reachable, trouble }
             }
         } catch {
-            bloodcast.Fault { why } => Answer { why }
             std.json.Bad { .. } => Answer { why: "the update could not be read" }
         }
         let (at, len) = keep(std.json.encode(answer))
-        c.answer = at
-        c.answer_len = len
-        cell.write(c)
+        write_word(c.answer_addr, at)
+        write_word(c.answer_len_addr, len)
         Mac.pool_pop(pool)
         let _ = Mac.sema_signal(Obj { raw: c.finished })
     }
@@ -215,33 +300,55 @@ fn Errand.start(q: Request) -> Errand needs { Mac, Work, Vault, std.Unsafe } {
     let (request, request_len) = keep(std.json.encode(q))
     let finished = Mac.sema_new(0)
     let cell = std.ffi.MutPtr.from_raw<ErrandCell>(Mac.calloc(1, std.mem.size_of<ErrandCell>()))
-    cell.write(ErrandCell { request, request_len, answer: 0, answer_len: 0, finished: finished.raw })
+    let answer_addr = Mac.calloc(1, 8)
+    let answer_len_addr = Mac.calloc(1, 8)
+    let got_addr = Mac.calloc(1, 8)
+    let cancel_addr = Mac.calloc(1, 8)
+    cell.write(ErrandCell { request, request_len, answer_addr, answer_len_addr, finished: finished.raw, got_addr, cancel_addr })
     Work.run(Work.global_queue(17, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Vault.on_errand_ptr())
     Errand { cell, finished }
 }
+
+/// Asks the errand to stop; it clears anything it had made.
+fn Errand.cancel(e: Errand) needs { std.Unsafe } {
+    write_word(e.cell.read().cancel_addr, 1)
+}
+
+fn Errand.got(e: Errand) -> u64 needs { std.Unsafe } { read_word(e.cell.read().got_addr) }
 
 /// The answer, once, when it has come. The errand is over after that.
 fn Errand.answer(e: Errand) -> Option<Answer> needs { Mac, std.Unsafe } {
     if Mac.sema_wait(e.finished, 0) != 0 { return .None }
     let c = e.cell.read()
-    let words = kept(c.answer, c.answer_len)
+    let words = kept(read_word(c.answer_addr), read_word(c.answer_len_addr))
     Mac.free(c.request)
-    Mac.free(c.answer)
+    Mac.free(read_word(c.answer_addr))
+    Mac.free(c.answer_addr)
+    Mac.free(c.answer_len_addr)
+    Mac.free(c.got_addr)
+    Mac.free(c.cancel_addr)
     Mac.free(e.cell.raw())
     .Some(std.json.decode<Answer>(words) catch { _ => Answer { why: "the update could not be read" } })
 }
 
-
 pub struct Updates {
     priv feed: str = ""
     priv app: str = ""
+    priv version: str = bloodcast.VERSION
     priv build: u64 = 0
     priv macos: u64 = 0
     priv errand: Option<Errand> = .None
     priv next: f64 = NOT_WHILE_STARTING
     priv old: str = ""
+    priv staged: str = ""
+    priv asking: bool = false
+    priv cancelled: bool = false
+    priv reopen: bool = false
     pub release: Option<bloodcast.Release> = .None
     pub phase: bloodcast.UpdatePhase = .Quiet
+    pub looked: bloodcast.Looked = .Unasked
+    /// The app's clock when the last look ended, or -1 before one has.
+    pub checked_at: f64 = -1.0
 }
 
 /// Before anything is known: no feed, so it never looks.
@@ -256,38 +363,149 @@ pub fn Updates.new() -> Updates needs { Mac, Vault, std.Unsafe } {
     Updates { feed, app: string_of(Vault.bundle_root(me)), build, macos: Vault.system(Vault.process(Vault.NSProcessInfo())).major.to_u64() }
 }
 
-/// Moves on with whatever is under way. `time` is the app's clock.
-pub fn Updates.turn(mut u: Updates, time: f64) needs { Mac, Work, Vault, std.Unsafe } {
+/// Whether this copy has somewhere to look. A build from source, or one told to skip, does not.
+pub fn Updates.can_look(u: Updates) -> bool { !u.feed.is_empty() }
+
+pub fn Updates.build(u: Updates) -> u64 { u.build }
+
+fn Updates.busy(u: Updates) -> bool { u.errand is .Some(_) || u.phase is .Downloading { .. } | .Looking }
+
+/// Moves on with whatever is under way. `time` is the app's clock; `auto` lets a found release download itself.
+pub fn Updates.turn(mut u: Updates, time: f64, auto: bool = false) needs { Mac, Work, Vault, std.Unsafe } {
     let answer: Option<Answer> = if u.errand is .Some(e) { e.answer() } else { .None }
     if move answer is .Some(a) {
+        let downloading = u.phase is .Downloading { .. }
         u.errand = .None
-        if a.why.len() > 0 { u.phase = .Failed(a.why.clone()) } else if a.old.len() > 0 {
-            u.old = a.old.clone()
-            u.phase = .Installed
-        } else if a.found is .Some(r) && r.suits(u.build, u.macos) {
-            u.release = .Some(r.clone())
-            u.phase = .Found
+        if downloading {
+            u.staged = ""
+            if a.cancelled || u.cancelled {
+                u.cancelled = false
+                if u.release is .Some(_) { u.phase = .Available }
+            } else if a.trouble.len() > 0 || a.why.len() > 0 {
+                u.phase = .Failed(trouble_of(a.trouble.clone(), a.why.clone()))
+            } else if !a.staged.is_empty() {
+                u.staged = a.staged.clone()
+                u.phase = .Ready
+            } else {
+                u.phase = .Failed(.Other("the update could not be read"))
+            }
+        } else if a.why.len() > 0 || a.trouble.len() > 0 || !a.reachable && !a.found.is_some() {
+            if u.asking { u.phase = .Failed(trouble_of(a.trouble.clone(), a.why.clone())); u.looked = .NoAnswer } else { if u.phase is .Looking { u.phase = .Quiet } }
+            u.asking = false
+        } else {
+            u.checked_at = time
+            if a.found is .Some(r) && r.suits(u.version, u.build, u.macos) {
+                u.release = .Some(r.clone())
+                u.phase = .Available
+                u.looked = .Unasked
+            } else {
+                if u.phase is .Looking { u.phase = .Quiet }
+                if u.asking { u.looked = .Latest }
+            }
+            u.asking = false
         }
     }
-    if u.feed.len() == 0 || u.errand is .Some(_) || !(u.phase is .Quiet) || time < u.next { return }
+    if u.phase is .Downloading { let .Some(e) = u.errand else { return }; if u.release is .Some(r) { u.phase = .Downloading { got: e.got(), total: r.size } } }
+    if u.feed.is_empty() || u.errand is .Some(_) { return }
+    if auto && u.phase is .Available { u.download(); return }
+    let wants = if u.phase is .Looking { true } else { u.phase is .Quiet && time >= u.next }
+    if !wants { return }
     u.next = time + ONE_DAY
-    u.errand = .Some(Errand.start(Request { feed: u.feed.clone(), app: u.app.clone(), install: .None }))
+    u.asking = u.phase is .Looking && u.looked is .Looking
+    if u.phase is .Quiet { u.phase = .Looking }
+    u.errand = .Some(Errand.start(Request { feed: u.feed.clone(), app: u.app.clone(), mode: "look" }))
 }
 
-pub fn Updates.accept(mut u: Updates) needs { Mac, Work, Vault, std.Unsafe } {
-    if u.errand is .Some(_) || !(u.phase is .Found | .Failed(_)) { return }
+/// Looks for a newer version now, because the user asks. Says whether it can: only an official build has a feed.
+pub fn Updates.look(mut u: Updates) -> bool {
+    if u.feed.is_empty() { return false }
+    if u.errand is .Some(_) || u.phase is .Downloading { .. } | .Ready | .Installing | .Installed { return false }
+    u.phase = .Looking
+    u.looked = .Looking
+    u.asking = true
+    u.next = 0.0
+    true
+}
+
+/// Downloads and checks the release found, leaving it staged for a safe restart or quit.
+pub fn Updates.download(mut u: Updates) needs { Mac, Work, Vault, std.Unsafe } {
+    if u.feed.is_empty() || u.errand is .Some(_) || !(u.phase is .Available | .Failed(_)) { return }
     let .Some(r) = u.release else { return }
-    let q = Request { feed: u.feed.clone(), app: u.app.clone(), install: .Some(r.clone()) }
-    u.phase = .Installing
-    u.errand = .Some(Errand.start(q))
+    if preflight(u.app.clone()) is .Some(t) { u.phase = .Failed(t); return }
+    let .Some(dir) = work_dir(u.app.clone()) else { u.phase = .Failed(.NoRoom); return }
+    u.cancelled = false
+    u.phase = .Downloading { got: 0, total: r.size }
+    u.errand = .Some(Errand.start(Request { feed: u.feed.clone(), app: u.app.clone(), mode: "download", release: .Some(r.clone()), dir }))
 }
 
-/// Call it as the app quits, after an installed update.
+/// Stops a download under way and forgets what it had made. The copy found stays offered.
+pub fn Updates.cancel_download(mut u: Updates) needs { std.Unsafe } {
+    if u.phase is .Downloading { .. } {
+        u.cancelled = true
+        if u.errand is .Some(e) { e.cancel() }
+        if u.release is .Some(_) { u.phase = .Available }
+    }
+}
+
+/// Swaps the checked copy in on an explicit restart. Returns whether the app should now quit and open again.
+pub fn Updates.restart(mut u: Updates) -> bool needs { Mac, Vault, std.Unsafe } {
+    if !(u.phase is .Ready) || u.staged.is_empty() { return false }
+    if exchange_app(u.staged.clone(), u.app.clone()) is .Some(old) {
+        remove_dir(old)
+        u.old = ""
+        u.staged = ""
+        u.phase = .Installed
+        u.reopen = true
+        let _ = run_tool("/usr/bin/open", ["-n", u.app.clone()])
+        true
+    } else {
+        remove_dir(u.staged.clone())
+        u.staged = ""
+        u.phase = .Failed(.NotReplaced)
+        false
+    }
+}
+
+/// Swaps a ready copy in as the app quits, without opening again. Returns whether it is installed.
+pub fn Updates.install_at_quit(mut u: Updates) -> bool needs { Mac, Vault, std.Unsafe } {
+    if u.phase is .Downloading { .. } { u.cancel_download(); return false }
+    if !(u.phase is .Ready) || u.staged.is_empty() { return false }
+    if exchange_app(u.staged.clone(), u.app.clone()) is .Some(old) {
+        remove_dir(old)
+        u.old = ""
+        u.staged = ""
+        u.phase = .Installed
+        u.reopen = false
+        true
+    } else {
+        remove_dir(u.staged.clone())
+        u.staged = ""
+        u.phase = .Failed(.NotReplaced)
+        false
+    }
+}
+
+/// Drops what was downloaded or was being downloaded without installing it.
+pub fn Updates.give_up(mut u: Updates) needs { Mac, Vault, std.Unsafe } {
+    if u.errand is .Some(e) { e.cancel() }
+    u.errand = .None
+    u.cancelled = false
+    if !u.staged.is_empty() { remove_dir(u.staged.clone()); u.staged = "" }
+    if u.phase is .Downloading { .. } | .Ready { u.phase = if u.release is .Some(_) { .Available } else { .Quiet } }
+}
+
+/// Call it as the app quits, after an installed update. The old copy was already cleared when it was replaced.
 pub fn Updates.leave(u: Updates) needs { Mac, Vault, std.Unsafe } {
-    if u.phase is .Installed { open_again(u.app, u.old) }
+    if u.phase is .Installed && !u.old.is_empty() { remove_dir(u.old.clone()) }
 }
 
 /// Whether this is the first time anyone opens the app here. Says so once.
+/// The system this copy runs on, as About says it.
+pub fn system_words() -> str needs { Mac, Vault } {
+    let v = Vault.system(Vault.process(Vault.NSProcessInfo()))
+    if v.patch > 0 { "macOS ${v.major}.${v.minor}.${v.patch}" } else { "macOS ${v.major}.${v.minor}" }
+}
+
 pub fn first_launch() -> bool needs { Mac, Vault } {
     let d = Vault.defaults(Vault.NSUserDefaults())
     let key = text("Welcomed")

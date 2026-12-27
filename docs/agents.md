@@ -85,6 +85,13 @@ breath of about 0.2 s at both ends, all in one `edit_recording`. Pauses may hold
  {"op": "add_text", "words": "The new button", "start": 8.4, "end": 11.5, "style": {"y": 0.85, "size": 0.08}}]
 ```
 
+**Dress it.** An image behind the recording, only its left half, and a splash of its own on each click:
+
+```json
+[{"op": "backdrop_image", "file": "/Users/me/Pictures/dunes.png"}, {"op": "crop", "width": 0.5},
+ {"op": "look", "splash_kind": "Ripple", "splash_color": "#FFAA00"}]
+```
+
 **A vertical version.** `{"op": "look", "shape": "Tall"}`, look at a few frames, and `render_video` to a new `output`. The shape
 stays in the recording: put it back afterwards if the person did not ask for it.
 
@@ -140,11 +147,13 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - trim {from?, to?}: where the video starts and ends
 - cut {start, end}: takes a stretch out. restore {start, end}: brings back what was cut in it
 - speed {start, end, rate 0.25-16, sound?}: rate 1 with sound is as recorded
-- add_zoom {start, end, scale 1.2-4, x?, y?}: follows the pointer unless x, y (0-1 of the recording) hold it on a point. change_zoom {index, start?, end?, scale?, x?, y?, follow?}, remove_zoom {index}, auto_zooms {scale?}: replaces all the zooms with one for each burst of clicks
-- add_text {words, start, end, style?}, change_text {index, words?, start?, end?, style?}, remove_text {index}. style: {x, y (middle, 0-1 of the canvas), size 0.02-0.3, font Anton|Mono|MonoItalic|MonoBold|MonoCondensed|System, color "#RRGGBB", align Left|Centre|Right, wrap 0.2-1, opacity, shadow, animation Rise|Words|Cut, attached (moves with the zooms), box_color "#RRGGBB"|"none", box_opacity}
-- caption_words {index, words}, remove_caption {index}, caption_style {font?, size? 0.03-0.14, color?, highlight? "#RRGGBB"|"none", box_color?, shadow?, group? Phrase|Few, y?, hidden?}
-- look {shape? Wide|Square|Tall|Source, background? 0-5, padding? 0-0.2, radius? 0-0.06, shadow? 0-1, cursor? 1-4, blur? 0-2, splash?, camera_speed? 0.4-2.5, pointer_smoothing? 0.34-3, soft_start?}
-- camera {on?, x?, y?, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow?}: the picture of the person
+- add_zoom {start, end, scale? 1.2-4, x?, y?}: follows the pointer unless x, y (0-1 of the recording) hold it on a point. change_zoom {index, start?, end?, scale?, x?, y?, follow?}, remove_zoom {index}, auto_zooms {scale?}: replaces all the zooms with one for each burst of clicks. zoom_amount {scale}: gives every zoom, and new ones, the same scale
+- add_text {words, start, end, style?}, change_text {index, words?, start?, end?, style?}, remove_text {index}. style: {x, y (middle, 0-1 of the canvas), size 0.02-0.3, font Anton|Mono|MonoItalic|MonoBold|MonoCondensed|System, color "#RRGGBB", align Left|Centre|Right, wrap 0.2-1, opacity 0-1, shadow 0-1, animation Rise|Words|Cut, attached (moves with the zooms), box_color "#RRGGBB"|"none", box_opacity 0-1}
+- caption_words {index, words}, remove_caption {index}, caption_style {font?, size? 0.03-0.14, color?, highlight? "#RRGGBB"|"none", box_color?, shadow? 0-1, group? Phrase|Few, y? 0-1, hidden?}
+- look {shape? Wide|Square|Tall|Source, background? 0 void, 1 fluid, 2 halftone, 3 bone, 4 clot, 5 hatch, 6 solid, ground? and ink? "#RRGGBB": the colours of the background, original_colors? true: puts its own back, padding? 0-0.2, radius? 0-0.06, shadow? 0-1, cursor? 1-4: the size of the pointer and of its splash, blur? 0-2, splash? true|false, splash_kind? Ring|Ripple|Pulse|Streaks|Splatter: what a click draws, splash_color? "#RRGGBB", camera_speed? 0.4-2.5, pointer_smoothing? 0.34-3, soft_start?}
+- backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
+- crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
+- camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
 
 - `recording` (string, needed): Its name or the path of its .cast folder

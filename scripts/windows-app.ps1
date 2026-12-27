@@ -71,7 +71,7 @@ blood build -o "$app\Bloodcast.exe"
 Stop-Unless ($LASTEXITCODE -eq 0) "the build failed"
 
 Set-AppIcon (Resolve-Path "$app\Bloodcast.exe").Path "assets\icon.png"
-Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png "$app\assets"
+Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png, assets\news "$app\assets"
 Copy-Item (Get-Runtime) $app
 New-Item -ItemType Directory "$app\assets\shaders" | Out-Null
 $baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
@@ -81,7 +81,7 @@ Copy-Item NOTICE "$app\NOTICE.txt"
 & (Join-Path $PSScriptRoot "ears.ps1") -Out $app
 # What the app knows about itself: without a feed it never connects to anything.
 if (-not $Build) { $Build = [uint64](Get-Date -Format "yyyyMMddHHmm") }
-$release = [ordered]@{ build = $Build; commit = $Commit; feed = $Feed } | ConvertTo-Json -Compress
+$release = [ordered]@{ version = $version; build = $Build; commit = $Commit; feed = $Feed } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path (Resolve-Path $app).Path "RELEASE.json"), $release)
 & "$env:SystemRoot\System32\tar.exe" -a -c -f "$Out\Bloodcast-$version-windows.zip" -C $Out Bloodcast
 Stop-Unless ($LASTEXITCODE -eq 0) "could not zip the app"

@@ -11,10 +11,53 @@ pub struct Uniforms {
     cwas_x: f32 = 0.0, cwas_y: f32 = 0.0, cur_alpha: f32 = 0.0, radius: f32 = 0.0
     shadow: f32 = 0.0, splash_x: f32 = 0.0, splash_y: f32 = 0.0, splash: f32 = -1.0
     splash_size: f32 = 0.0, background: f32 = 0.0, seed: f32 = 0.0, has_video: f32 = 1.0
+    /// The chosen backdrop image and its size in pixels.
+    img_w: f32 = 0.0, img_h: f32 = 0.0, img_on: f32 = 0.0, img_id: f32 = 0.0
+    /// The two colours a custom backdrop is drawn with, when `tinted` is 1.
+    ground_r: f32 = 0.0, ground_g: f32 = 0.0, ground_b: f32 = 0.0, ink_r: f32 = 0.0
+    ink_g: f32 = 0.0, ink_b: f32 = 0.0, splash_kind: f32 = 0.0, tinted: f32 = 0.0
+    /// The part of the source recording shown, in its own fractions.
+    crop_x: f32 = 0.0, crop_y: f32 = 0.0, crop_w: f32 = 1.0, crop_h: f32 = 1.0
+    /// The splash colour (rgb) and how many clicks are handed to the shader (a, 0..4).
+    splash_col: [f32; 4] = [0.0; 4]
+    /// Up to four live clicks: output pixels, seconds since the click, kind code.
+    clicks: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    /// Up to sixteen trail ghosts: output pixels, alpha, press.
+    trail: [[f32; 4]; 16] = [[0.0; 4]; 16]
+    /// Trail count (0 means the old single-sample pointer), plain-tile flag, current press, spare.
+    trail_meta: [f32; 4] = [0.0; 4]
 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Shape { Wide, Square, Tall, Source }
+
+/// The part of the recording shown: left, top, width and height, as fractions of the whole recording.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Crop { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 1.0, pub h: f64 = 1.0 }
+
+pub fn Crop.full() -> Crop { Crop {} }
+
+/// The crop held inside the recording, with neither side gone.
+pub fn Crop.held(c: Crop) -> Crop {
+    let w = clamp(c.w, 0.001, 1.0)
+    let h = clamp(c.h, 0.001, 1.0)
+    Crop { x: clamp(c.x, 0.0, 1.0 - w), y: clamp(c.y, 0.0, 1.0 - h), w, h }
+}
+
+pub fn Crop.is_full(c: Crop) -> bool { c.x == 0.0 && c.y == 0.0 && c.w == 1.0 && c.h == 1.0 }
+
+/// Whether a point of the whole recording, in its fractions, is inside the crop.
+pub fn Crop.inside(c: Crop, x: f64, y: f64) -> bool { x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h }
+
+/// A point of the whole recording as a fraction of the crop.
+pub fn Crop.local(c: Crop, x: f64, y: f64) -> (f64, f64) { ((x - c.x) / c.w, (y - c.y) / c.h) }
+
+/// A point of the crop as a fraction of the whole recording.
+pub fn Crop.global(c: Crop, u: f64, v: f64) -> (f64, f64) { (c.x + u * c.w, c.y + v * c.h) }
+
+/// How a click splashes. `Ring` is the ring with beads, which every recording had before there were kinds.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SplashKind { Ring, Ripple, Pulse, Streaks, Splatter }
 
 /// How the finished video looks. Sizes are fractions of the canvas's short side.
 @derive(Copy, Eq, Show, std.Json)
@@ -34,7 +77,54 @@ pub struct Look {
     pub pointer_smoothing: f64 = 1.0
     /// Zooms gather speed from rest.
     pub soft_start: bool = false
+    /// The backdrop image copied into this recording's folder: `0` for none, else the n-th `backdrop-n`.
+    pub image: u64 = 0
+    /// The colours chosen for the backdrop's ground and ink. `colours` is false until one is chosen.
+    pub ground: u32 = 0x0a0a0a
+    pub ink: u32 = 0xdc1f3a
+    pub colours: bool = false
+    pub splash_kind: SplashKind = .Ring
+    /// The colour of the click splash itself, apart from the backdrop's ink.
+    pub splash_colour: u32 = 0xdc1f3a
 }
+
+/// The ground colour of backdrop `kind` before any choice is made. Fluid and clot have their own dark end.
+pub fn default_ground(kind: u64) -> u32 {
+    match kind { 1 => 0x200308, 3 => 0xedece7, 4 => 0x3a060e, _ => 0x0a0a0a }
+}
+
+/// The ink colour of backdrop `kind` before any choice is made.
+pub fn default_ink(kind: u64) -> u32 { if kind == 5 { 0x2d2d2d } else { 0xdc1f3a } }
+
+pub fn Look.ground_here(l: Look) -> u32 { if l.colours { l.ground } else { default_ground(l.background) } }
+pub fn Look.ink_here(l: Look) -> u32 { if l.colours { l.ink } else { default_ink(l.background) } }
+
+/// The number the shader reads for the kind of click splash.
+pub fn splash_code(k: SplashKind) -> f32 {
+    match k { .Ring => 0.0, .Ripple => 1.0, .Pulse => 2.0, .Streaks => 3.0, .Splatter => 4.0 }
+}
+
+/// How long a click splash lasts, in seconds of recording. Mirrors `kindDur` in both shaders.
+pub fn splash_lasts(k: SplashKind) -> f64 {
+    match k { .Ring => 0.95, .Ripple => 1.10, .Pulse => 0.72, .Streaks => 0.66, .Splatter => 1.05 }
+}
+
+/// The moment of a splash shown on its poster tile, in seconds.
+pub fn splash_poster(k: SplashKind) -> f64 {
+    match k { .Ring => 0.44, .Ripple => 0.44, .Pulse => 0.30, .Streaks => 0.43, .Splatter => 0.26 }
+}
+
+/// One click ready for the shader: where it is on the canvas now, how long ago it was, and which splash it draws.
+@derive(Copy)
+pub struct SplashHit { pub x: f32, pub y: f32, pub age: f32, pub kind: SplashKind }
+
+/// One ghost of the pointer's time-shutter trail, already at the cursor's hotspot in output pixels.
+@derive(Copy)
+pub struct SplashGhost { pub x: f32, pub y: f32, pub alpha: f32, pub press: f32 }
+
+fn rgb_r(c: u32) -> f32 { (((c >> 16) & 255).to_f64() / 255.0).to_f32() }
+fn rgb_g(c: u32) -> f32 { (((c >> 8) & 255).to_f64() / 255.0).to_f32() }
+fn rgb_b(c: u32) -> f32 { ((c & 255).to_f64() / 255.0).to_f32() }
 
 /// A finished frame that the GPU may still be drawing, with everything it reads.
 /// One axis of the zoomed recording, which grows around `focus` from where it rests in the middle of `room`.
@@ -58,8 +148,14 @@ pub fn Stage.new(look: Look, w: f64, h: f64, src_w: f64, src_h: f64) -> Stage {
 
 pub fn Stage.room(s: Stage) -> Room { Room { x: s.room_w / s.rest_w, y: s.room_h / s.rest_h } }
 
-fn Stage.card(s: Stage, p: Pose) -> (f64, f64, f64, f64) {
+pub fn Stage.card(s: Stage, p: Pose) -> (f64, f64, f64, f64) {
     (slide(s.x, s.room_w, s.rest_w, p.zoom, p.focus_x), slide(s.y, s.room_h, s.rest_h, p.zoom, p.focus_y), s.rest_w * p.zoom, s.rest_h * p.zoom)
+}
+
+/// Where `x`, `y` of the recording's picture lands on the canvas, in canvas points.
+pub fn Stage.spot(s: Stage, p: Pose, x: f64, y: f64) -> (f64, f64) {
+    let (cx, cy, cw, ch) = s.card(p)
+    (cx + x * cw, cy + y * ch)
 }
 
 /// The part of the recording that a zoom centered on `x`, `y` shows: left, top, width and height, as fractions of it.
@@ -81,22 +177,42 @@ pub fn Stage.rest(s: Stage) -> (f64, f64, f64, f64) {
     (x / s.w, y / s.h, w / s.w, h / s.h)
 }
 
-pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cursor: Option<Cursor>) -> Uniforms {
-    let stage = Stage.new(look, w, h, take.w.to_f64(), take.h.to_f64())
+/// Output pixels per cursor point at a pose: the size the cursor has always drawn at.
+pub fn Stage.point(s: Stage, take: Take, st_w: f64, look: Look, zoom: f64) -> f64 {
+    take.scale * s.rest_w / st_w * look.cursor * (1.0 + (zoom - 1.0) * 0.75)
+}
+
+pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cursor: Option<Cursor>, crop: Option<Crop> = .None,
+    hits: Vec<SplashHit> = [], ghosts: Vec<SplashGhost> = [], press: f64 = 1.0) -> Uniforms {
+    let shown = match crop { .Some(c) => c.held(), .None => Crop.full() }
+    let full = match crop { .Some(_) => !shown.is_full(), .None => false }
+    let st_w = if full { take.w.to_f64() * shown.w } else { take.w.to_f64() }
+    let st_h = if full { take.h.to_f64() * shown.h } else { take.h.to_f64() }
+    let stage = Stage.new(look, w, h, st_w, st_h)
     let (x, y, cw, ch) = stage.card(now)
     let (ox, oy, ow, oh) = stage.card(was)
     let short = std.num.min<f64>(w, h)
+    let image_on = look.background == 7 && look.image > 0
+    let image_id = std.num.min<u64>(look.image, 1_000_000)
+    let kind: f64 = if image_on || look.background >= 6 { 6.0 } else { look.background.to_f64() }
     let u = Uniforms {
         out_w: w.to_f32(), out_h: h.to_f32(), src_w: take.w.to_f32(), src_h: take.h.to_f32()
         card_x: x.to_f32(), card_y: y.to_f32(), card_w: cw.to_f32(), card_h: ch.to_f32()
         was_x: mix(x, ox, look.blur).to_f32(), was_y: mix(y, oy, look.blur).to_f32()
         was_w: mix(cw, ow, look.blur).to_f32(), was_h: mix(ch, oh, look.blur).to_f32()
-        radius: (look.radius * short * now.zoom).to_f32(), shadow: look.shadow.to_f32(), background: look.background.to_f32()
+        radius: (look.radius * short * now.zoom).to_f32(), shadow: look.shadow.to_f32(), background: kind.to_f32()
+        img_on: if image_on { 1.0 } else { 0.0 }, img_id: if image_on { image_id.to_f32() } else { 0.0 }
+        ground_r: rgb_r(look.ground), ground_g: rgb_g(look.ground), ground_b: rgb_b(look.ground), ink_r: rgb_r(look.ink)
+        ink_g: rgb_g(look.ink), ink_b: rgb_b(look.ink), splash_kind: splash_code(look.splash_kind), tinted: if look.colours { 1.0 } else { 0.0 }
+        crop_x: if full { shown.x.to_f32() } else { 0.0 }, crop_y: if full { shown.y.to_f32() } else { 0.0 }
+        crop_w: if full { shown.w.to_f32() } else { 1.0 }, crop_h: if full { shown.h.to_f32() } else { 1.0 }
+        splash_col: [rgb_r(look.splash_colour), rgb_g(look.splash_colour), rgb_b(look.splash_colour), std.num.min<u64>(hits.len(), 4).to_f32()]
     }
     // Points to output pixels at rest, then most of the way along with the zoom.
-    let point = take.scale * stage.rest_w / take.w.to_f64() * look.cursor * (1.0 + (now.zoom - 1.0) * 0.75)
+    let point = stage.point(take, st_w, look, now.zoom)
+    u.splash_size = (point * 24.0).to_f32()
     if cursor is .Some(c) {
-        let size = point * now.press
+        let size = point * press
         let inside = now.x > -0.02 && now.x < 1.02 && now.y > -0.02 && now.y < 1.02
         u.cur_x = (x + now.x * cw - c.hot_x * size).to_f32()
         u.cur_y = (y + now.y * ch - c.hot_y * size).to_f32()
@@ -106,12 +222,57 @@ pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cu
         u.cur_h = (c.h * size).to_f32()
         u.cur_alpha = if inside { 1.0 } else { 0.0 }
     }
-    if look.splash && now.splash >= 0.0 {
-        u.splash = now.splash.to_f32()
-        u.splash_x = (x + now.splash_x * cw).to_f32()
-        u.splash_y = (y + now.splash_y * ch).to_f32()
-        u.splash_size = (point * 24.0).to_f32()
+    for i in 0..std.num.min<u64>(hits.len(), 4) {
+        let hit = hits[i]
+        u.clicks[i] = [hit.x, hit.y, hit.age, splash_code(hit.kind)]
+    }
+    let count = std.num.min<u64>(ghosts.len(), 16)
+    for i in 0..count {
+        let g = ghosts[i]
+        u.trail[i] = [g.x, g.y, g.alpha, g.press]
+    }
+    let disp: f32 = if hits.len() > 0 && (look.splash_kind is .Ripple | .Pulse) { 1.0 } else { 0.0 }
+    if count >= 2 {
+        u.trail_meta = [count.to_f32(), 0.0, press.to_f32(), disp]
+    } else {
+        u.trail_meta = [0.0, 0.0, press.to_f32(), disp]
     }
     u
+}
+
+/// The look of one selector tile: a flat dark ground, a splash in the middle and the pointer on it.
+pub fn tile_uniforms(look: Look, cursor: Option<Cursor>, w: f64, h: f64, kind: Option<SplashKind>, at: f64) -> Uniforms {
+    let disp: f32 = match kind { .Some(.Ripple) | .Some(.Pulse) => 1.0, _ => 0.0 }
+    let u = Uniforms {
+        out_w: w.to_f32(), out_h: h.to_f32(), src_w: w.to_f32(), src_h: h.to_f32()
+        card_x: 0.0, card_y: 0.0, card_w: w.to_f32(), card_h: h.to_f32()
+        was_x: 0.0, was_y: 0.0, was_w: w.to_f32(), was_h: h.to_f32()
+        background: 6.0, has_video: 0.0, shadow: 0.0
+        splash_size: (h * 0.30).to_f32()
+        splash_kind: match kind { .Some(k) => splash_code(k), .None => 0.0 }
+        splash_col: [rgb_r(look.splash_colour), rgb_g(look.splash_colour), rgb_b(look.splash_colour), if kind is .Some(_) { 1.0 } else { 0.0 }]
+        trail_meta: [0.0, 1.0, 1.0, disp]
+    }
+    if kind is .Some(k) {
+        u.clicks[0] = [(w * 0.5).to_f32(), (h * 0.5).to_f32(), std.num.max<f64>(at, 0.001).to_f32(), splash_code(k)]
+    }
+    if cursor is .Some(c) {
+        // The arrow sprite has room around its shape; other pointer shapes sit fuller in theirs.
+        let tall = if c.h > c.w * 1.2 { 0.62 } else { 0.42 }
+        let size = h * tall / std.num.max<f64>(c.h, 1.0)
+        u.cur_x = (w * 0.5 - c.hot_x * size).to_f32()
+        u.cur_y = (h * 0.5 - c.hot_y * size).to_f32()
+        u.cwas_x = u.cur_x
+        u.cwas_y = u.cur_y
+        u.cur_w = (c.w * size).to_f32()
+        u.cur_h = (c.h * size).to_f32()
+        u.cur_alpha = 1.0
+    }
+    u
+}
+
+/// Whether this frame has anything that moves: a live click, press, or a trail being corrected.
+pub fn Uniforms.busy(u: Uniforms) -> bool {
+    u.splash_col[3] > 0.5 || u.trail_meta[0] > 0.5 || std.f32.abs(u.trail_meta[2] - 1.0) > 0.0005
 }
 

@@ -36,7 +36,8 @@ fn wait_for_words(mut s: State) needs { Native, std.sys.Fs } {
 test "nothing is written without a model that is ready" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?
-        s.panel = 5
+        s.section = .Text
+        s.text_page = .Captions
         s.pretend_models()
         for state in [ModelState.Fetching { got: 5 }, .Checking, .Failed { why: "cut" }] {
             s.models[0].pretend_state("parakeet-v3", state.clone())
@@ -49,7 +50,8 @@ test "nothing is written without a model that is ready" {
 test "a model is downloaded, the captions are written from it, and undo takes them away" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?
-        s.panel = 5
+        s.section = .Text
+        s.text_page = .Captions
         s.pretend_models()
         assert s.caption_pane() is .Choosing && s.catalog()[s.chosen_model(s.catalog())].recommended
         assert !takes_language(s.catalog()[1]) && takes_language(s.catalog()[0])
@@ -79,7 +81,8 @@ test "a model is downloaded, the captions are written from it, and undo takes th
 test "a recording without sound offers nothing to write from, and a failure says why and offers the choices" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?
-        s.panel = 5
+        s.section = .Text
+        s.text_page = .Captions
         s.caps.hearing = [Hearing.pretend(0.0, "the model could not be read.")]
         let _ = s.watch_captions()
         assert s.caption_pane() is .Failed && s.caps.failed == "the model could not be read."
@@ -93,7 +96,8 @@ test "a recording without sound offers nothing to write from, and a failure says
 test "cancelling and leaving give up the writing" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = cutting_cast()?
-        s.panel = 5
+        s.section = .Text
+        s.text_page = .Captions
         s.caps.hearing = [Hearing.pretend(0.3, "")]
         let _ = s.watch_captions()
         assert s.caption_pane() is .Working && s.caps.share == 0.3
@@ -108,7 +112,8 @@ test "cancelling and leaving give up the writing" {
 test "writing again asks first only when there are changes, and keeps the old until the new words are in" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = captioned_cast()?
-        s.panel = 5
+        s.section = .Text
+        s.text_page = .Captions
         caption(mut s, .Again)
         assert s.caps.again && s.caption_pane() is .Choosing && s.has_captions()
         caption(mut s, .Keep)
@@ -133,7 +138,7 @@ test "a phrase is chosen, the playhead goes to it, and typing in its field is on
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
         let s = captioned_cast()?
         caption(mut s, .Pick(1))
-        assert s.panel == 5 && s.caps.picked == .Some(1) && s.head == 5.0 && s.lit_phrase() == .Some(1)
+        assert s.section is .Text && s.text_page is .Captions && s.caps.picked == .Some(1) && s.head == 5.0 && s.lit_phrase() == .Some(1)
         send(mut s, .FieldFocus(.Caption))
         assert s.desk.typing && s.field_value(.Caption) == "four five"
         send(mut s, .FieldKey { field: .Caption, key: .Space, mods: ui.Mods {} })
@@ -160,6 +165,19 @@ test "undo lets go of a phrase that is not there any more, however many are hear
         s.caps.picked = .Some(2)
         send(mut s, .Undo)
         assert s.caps.picked is .None
+    } } }
+}
+
+test "nothing over the timeline moves as the captions arrive or go" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = captioned_cast()?
+        let whole = s.lane_h()
+        assert whole == CAPTION_LANE && s.has_captions() && s.on_caption_lane(VEIN_H + 1.0)
+        s.project.captions = .None
+        assert s.lane_h() == whole && !s.on_caption_lane(VEIN_H + 1.0)
+        // Without sound there will never be any.
+        s.project.tracks = []
+        assert s.lane_h() == 0.0
     } } }
 }
 
@@ -238,7 +256,7 @@ test "a drag on the picture moves the captions down or up as one step, to the ce
         assert std.f64.abs(r.y + r.h / 2.0 - CAPTION_Y * h) < 1.0 && std.f64.abs(r.x + r.w / 2.0 - w / 2.0) < 1.0
         let x = 0.5
         send(mut s, .Picture { touch: .Down, x, y: CAPTION_Y })
-        assert s.panel == 5 && s.caps.picked == .Some(0) && !s.player.playing()
+        assert s.section is .Text && s.text_page is .Captions && s.caps.picked == .Some(0) && !s.player.playing()
         send(mut s, .Picture { touch: .Move, x, y: 0.3 })
         assert std.f64.abs(s.caption_style().y - 0.3) < 0.01 && s.history.done.is_empty()
         send(mut s, .Picture { touch: .Move, x, y: 0.5 + 4.0 / h })
@@ -257,7 +275,7 @@ test "the lane takes the playhead to a mark, and beside one moves it freely" {
         let y = VEIN_H + 7.0
         send(mut s, .Vein { touch: .Down, x: s.vein_x(5.4), y })
         send(mut s, .Vein { touch: .Up, x: s.vein_x(5.4), y })
-        assert s.caps.picked == .Some(1) && s.head == 5.0 && s.panel == 5
+        assert s.caps.picked == .Some(1) && s.head == 5.0 && s.section is .Text && s.text_page is .Captions
         send(mut s, .Vein { touch: .Down, x: s.vein_x(15.0), y })
         send(mut s, .Vein { touch: .Move, x: s.vein_x(16.0), y })
         send(mut s, .Vein { touch: .Up, x: s.vein_x(16.0), y })

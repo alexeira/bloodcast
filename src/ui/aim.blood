@@ -6,22 +6,26 @@ const CORNER: f64 = 16.0
 
 /// The selected zoom when it is aimed by hand and the picture shows its frame.
 pub fn State.aiming(s: State) -> Option<u64> {
-    if s.player.playing() || s.panel != 1 || s.job is .Some(_) { return .None }
+    if s.player.playing() || s.section != .Zoom || s.job is .Some(_) || s.cropping { return .None }
     let .Some(i) = s.zoom else { return .None }
     if i < s.project.zooms.len() && s.project.zooms[i].manual { .Some(i) } else { .None }
 }
 
 fn State.picture(s: State) -> Stage {
-    let (w, h) = canvas(s.project.look, s.project.take, 1080)
-    Stage.new(s.project.look, w.to_f64(), h.to_f64(), s.project.take.w.to_f64(), s.project.take.h.to_f64())
+    let (w, h) = canvas(s.project.look, s.project.take, 1080, s.project.crop_box())
+    s.project.stage(w.to_f64(), h.to_f64())
 }
 
 /// The frame of zoom `i` on the resting picture: left, top, width and height, as fractions of the canvas.
 pub fn State.frame_of(s: State, i: u64) -> (f64, f64, f64, f64) {
     let z = s.project.zooms[i]
+    let (zx, zy) = match s.project.crop_box() {
+        .None => (z.x, z.y)
+        .Some(c) => (clamp((z.x - c.x) / c.w, 0.0, 1.0), clamp((z.y - c.y) / c.h, 0.0, 1.0))
+    }
     let stage = s.picture()
     let (x, y, w, h) = stage.rest()
-    let (u, v, a, b) = stage.seen(z.scale, z.x, z.y)
+    let (u, v, a, b) = stage.seen(z.scale, zx, zy)
     (x + u * w, y + v * h, a * w, b * h)
 }
 
@@ -50,8 +54,16 @@ pub fn State.aim(mut s: State, i: u64, x: f64, y: f64) {
             let room = stage.room()
             let wide = 0.5 / std.num.max<f64>(1.0, s.project.zooms[i].scale / room.x)
             let high = 0.5 / std.num.max<f64>(1.0, s.project.zooms[i].scale / room.y)
-            s.project.zooms[i].x = clamp((x - dx - l) / w, wide, 1.0 - wide)
-            s.project.zooms[i].y = clamp((y - dy - t) / h, high, 1.0 - high)
+            let (ux, uy) = (clamp((x - dx - l) / w, wide, 1.0 - wide), clamp((y - dy - t) / h, high, 1.0 - high))
+            let (fx, fy) = match s.project.crop_box() {
+                .None => (ux, uy)
+                .Some(c) => {
+                    let (gx, gy) = c.global(ux, uy)
+                    (clamp(gx, 0.0, 1.0), clamp(gy, 0.0, 1.0))
+                }
+            }
+            s.project.zooms[i].x = fx
+            s.project.zooms[i].y = fy
         }
         .Corner { far, scale } => {
             let (sw, sh) = s.stage_size()
@@ -70,8 +82,13 @@ pub fn State.set_manual(mut s: State, on: bool) {
     let z = s.project.zooms[i]
     if on && z.x == 0.5 && z.y == 0.5 {
         let p = pose_at(s.poses, (z.start + z.end) / 2.0)
-        s.project.zooms[i].x = view_start(p.focus_x, z.scale) + 0.5 / z.scale
-        s.project.zooms[i].y = view_start(p.focus_y, z.scale) + 0.5 / z.scale
+        let (cx, cy) = (view_start(p.focus_x, z.scale) + 0.5 / z.scale, view_start(p.focus_y, z.scale) + 0.5 / z.scale)
+        let (fx, fy) = match s.project.crop_box() {
+            .None => (cx, cy)
+            .Some(c) => c.global(clamp(cx, 0.0, 1.0), clamp(cy, 0.0, 1.0))
+        }
+        s.project.zooms[i].x = clamp(fx, 0.0, 1.0)
+        s.project.zooms[i].y = clamp(fy, 0.0, 1.0)
     }
     s.project.zooms[i].manual = on
     s.rebake()
