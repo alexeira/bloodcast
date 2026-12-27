@@ -1,0 +1,370 @@
+namespace bloodcast
+
+
+struct GifSeen {
+    w: u64
+    h: u64
+    looping: Option<u64>
+    delays: Vec<u64>
+    frames: Vec<Vec<u8>>
+    rects: Vec<(u64, u64, u64, u64)>
+}
+
+fn gif_u16(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) }
+
+fn gif_lzw_entry(code: u64, clear: u64, entries: Vec<Vec<u8>>) -> Vec<u8> {
+    if code < clear { return [code.to_u8()] }
+    entries[code - clear - 2].clone()
+}
+
+fn gif_lzw_decode(data: [u8], min: u64) -> Vec<u8> {
+    let clear = 1u64 << min
+    let end = clear + 1
+    let entries: Vec<Vec<u8>> = []
+    let out: Vec<u8> = []
+    let next = clear + 2
+    let width = min + 1
+    let bitpos: u64 = 0
+    let prev: i64 = -1
+    let bits = data.len() * 8
+    while bitpos + width <= bits {
+        let code: u64 = 0
+        for b in 0..width {
+            let pos = bitpos + b
+            if (data[pos / 8].to_u64() >> (pos % 8)) & 1 != 0 { code |= 1 << b }
+        }
+        bitpos += width
+        if code == clear {
+            entries.clear()
+            next = clear + 2
+            width = min + 1
+            prev = -1
+            continue
+        }
+        if code == end { break }
+        if prev < 0 {
+            if code < clear { out.push(code.to_u8()) } else { break }
+            prev = code.to_i64()
+            continue
+        }
+        let entry: Vec<u8> = if code < next {
+            gif_lzw_entry(code, clear, entries)
+        } else if code == next {
+            let made = gif_lzw_entry(prev.to_u64(), clear, entries)
+            let first = made[0]
+            made.push(first)
+            made
+        } else { break }
+        if next < 4096 && !entry.is_empty() {
+            let made = gif_lzw_entry(prev.to_u64(), clear, entries)
+            let first = entry[0]
+            made.push(first)
+            entries.push(made)
+            next += 1
+            if next == (1 << width) && width < 12 { width += 1 }
+        }
+        for b in entry { out.push(b) }
+        prev = code.to_i64()
+    }
+    out
+}
+
+/// Decodes the GIF `data` into its frames as full RGB canvases, with each stored rectangle.
+fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
+    if data.len() < 13 { fail Fault { why: "too short" } }
+    let w = gif_u16(data, 6)
+    let h = gif_u16(data, 8)
+    let packed = data[10].to_u64()
+    let at: u64 = 13
+    if packed & 0x80 != 0 { at += 3 * (1u64 << ((packed & 7) + 1)) }
+    let canvas: Vec<u8> = std.Vec.zeroed_u8(w * h * 3)
+    let delays: Vec<u64> = []
+    let frames: Vec<Vec<u8>> = []
+    let rects: Vec<(u64, u64, u64, u64)> = []
+    let looping: Option<u64> = .None
+    let delay: u64 = 0
+    while at < data.len() {
+        let kind = data[at].to_u64()
+        at += 1
+        if kind == 0x3B { break }
+        if kind == 0x21 {
+            if at >= data.len() { fail Fault { why: "cut extension" } }
+            let label = data[at].to_u64()
+            at += 1
+            if label == 0xF9 && at + 6 <= data.len() {
+                let size = data[at].to_u64()
+                if size != 4 { fail Fault { why: "bad control block" } }
+                delay = gif_u16(data, at + 2)
+                at += 1 + size + 1
+            } else {
+                let first = true
+                while at < data.len() {
+                    let n = data[at].to_u64()
+                    at += 1
+                    if n == 0 { break }
+                    if first && label == 0xFF && n == 11 && at + 11 <= data.len() {
+                        let name = std.text.from_utf8_slice(data[at..at + 11]) catch { std.Malformed { .. } => "" }
+                        if name == "NETSCAPE2.0" && at + 16 <= data.len() && data[at + 11] == 3 && data[at + 12] == 1 {
+                            looping = .Some(gif_u16(data, at + 13))
+                        }
+                    }
+                    first = false
+                    at += n
+                }
+            }
+            continue
+        }
+        if kind != 0x2C { fail Fault { why: "unknown block $kind at $at" } }
+        if at + 9 > data.len() { fail Fault { why: "cut frame" } }
+        let x0 = gif_u16(data, at)
+        let y0 = gif_u16(data, at + 2)
+        let rw = gif_u16(data, at + 4)
+        let rh = gif_u16(data, at + 6)
+        let flags = data[at + 8].to_u64()
+        at += 9
+        let palette: Vec<u8> = []
+        if flags & 0x80 != 0 {
+            let entries = 1u64 << ((flags & 7) + 1)
+            for i in 0..entries * 3 {
+                if at + i < data.len() { palette.push(data[at + i]) } else { palette.push(0) }
+            }
+            at += entries * 3
+        }
+        if at >= data.len() { fail Fault { why: "cut picture" } }
+        let min = data[at].to_u64()
+        at += 1
+        let compressed: Vec<u8> = []
+        while at < data.len() {
+            let n = data[at].to_u64()
+            at += 1
+            if n == 0 { break }
+            for i in 0..n {
+                if at + i < data.len() { compressed.push(data[at + i]) } else { fail Fault { why: "cut data at $at of ${data.len()} n=$n" } }
+            }
+            at += n
+        }
+        let indices = gif_lzw_decode(compressed.view_of(), min)
+        if indices.len() < rw * rh { fail Fault { why: "short picture ${indices.len()} of ${rw * rh}" } }
+        for y in 0..rh {
+            for x in 0..rw {
+                let index = indices[y * rw + x].to_u64()
+                let c = index * 3
+                let (r, gg, bl) = if c + 2 < palette.len() { (palette[c], palette[c + 1], palette[c + 2]) } else { (0u8, 0u8, 0u8) }
+                let o = ((y0 + y) * w + x0 + x) * 3
+                if o + 2 < canvas.len() {
+                    canvas[o] = r
+                    canvas[o + 1] = gg
+                    canvas[o + 2] = bl
+                }
+            }
+        }
+        delays.push(delay)
+        frames.push(canvas.clone())
+        rects.push((x0, y0, rw, rh))
+        delay = 0
+    }
+    GifSeen { w, h, looping, delays, frames, rects }
+}
+
+fn gif_file(frames: Vec<(Vec<u8>, u16)>, w: u64, h: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = "/gif-test-${std.perf.now_ns()}.gif"
+    let g = GifWriter.create(path, w, h)?
+    for i in 0..frames.len() { g.add_rgb(frames[i].0.view_of(), frames[i].1)? }
+    g.finish()?
+    let data = std.sys.Fs.read(path)?
+    let _ = try std.sys.Fs.remove(path)
+    data
+}
+
+fn gif_seen(data: [u8]) -> GifSeen fails { Fault } { gif_decode(data)? }
+
+fn gif_rgb(w: u64, h: u64, fn_pixel: |u64, u64| -> (u8, u8, u8)) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = fn_pixel(x, y)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+    }
+    out
+}
+
+test "GIF delays add up to the video's length at every rate" {
+    for fps in GIF_RATES {
+        for length in [1.0f64, 2.5, 10.0, 63.7] {
+            let count = std.num.max<u64>(1, std.f64.round(length * fps.to_f64()).to_u64())
+            let sum: u64 = 0
+            for i in 0..count {
+                let d = gif_delay(i, fps).to_u64()
+                assert d >= 1
+                sum += d
+            }
+            assert sum == gif_delay_total(count, fps)
+            let video = std.f64.round(count.to_f64() / fps.to_f64() * 100.0).to_u64()
+            assert sum == video
+        }
+    }
+    assert gif_delay(0, 15) == 7 && gif_delay(1, 15) == 6
+    assert gif_delay(0, 25) == 4 && gif_delay(0, 10) == 10
+}
+
+test "GIF limits are the ones the interface and agents share" {
+    assert gif_size_ok(480) && gif_size_ok(720) && gif_size_ok(1080)
+    assert !gif_size_ok(1440) && !gif_size_ok(360) && !gif_size_ok(2160)
+    for fps in [10u64, 15, 20, 25] { assert gif_fps_ok(fps) }
+    assert !gif_fps_ok(30) && !gif_fps_ok(60) && !gif_fps_ok(12)
+}
+
+test "GIF beside the recording never replaces a file that is there" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        assert gif_beside("/a.cast", 720) == "/a 720p.gif"
+        std.sys.Fs.write("/a 720p.gif", [1])?
+        assert gif_beside("/a.cast", 720) == "/a 720p 2.gif"
+        std.sys.Fs.write("/a 720p 2.gif", [1])?
+        assert gif_beside("/a.cast", 720) == "/a 720p 3.gif"
+        assert gif_beside("/a.cast", 480) == "/a 480p.gif"
+    }
+}
+
+test "one-colour frames keep their exact colour, delays and the endless loop" {
+    provide { std.sys.MemFs } {
+        let rgb = gif_rgb(8, 6) { _, _ => (12u8, 34u8, 56u8) }
+        let data = gif_file([(rgb.clone(), 7)], 8, 6)?
+        let seen = gif_seen(data.view_of())?
+        assert seen.w == 8 && seen.h == 6 && seen.frames.len() == 1
+        assert seen.looping == .Some(0)
+        assert seen.delays == [7u64]
+        for i in 0..8 * 6u64 {
+            assert seen.frames[0][i * 3] == 12 && seen.frames[0][i * 3 + 1] == 34 && seen.frames[0][i * 3 + 2] == 56
+        }
+        // Repeating the same picture extends its delay instead of drawing it again.
+        let again = gif_file([(rgb.clone(), 7), (rgb.clone(), 6), (rgb.clone(), 7)], 8, 6)?
+        let held = gif_seen(again.view_of())?
+        assert held.frames.len() == 1 && held.delays == [20u64]
+    }
+}
+
+test "a solid colour followed by another colour is two frames with their own pixels" {
+    provide { std.sys.MemFs } {
+        let green = gif_rgb(10, 8) { _, _ => (0u8, 200u8, 0u8) }
+        let blue = gif_rgb(10, 8) { _, _ => (0u8, 0u8, 220u8) }
+        let seen = gif_seen(gif_file([(green.clone(), 5), (blue.clone(), 5)], 10, 8)?.view_of())?
+        assert seen.frames.len() == 2 && seen.delays == [5u64, 5]
+        for i in 0..10 * 8u64 {
+            assert seen.frames[0][i * 3] == 0 && seen.frames[0][i * 3 + 1] == 200 && seen.frames[0][i * 3 + 2] == 0
+            assert seen.frames[1][i * 3] == 0 && seen.frames[1][i * 3 + 1] == 0 && seen.frames[1][i * 3 + 2] == 220
+        }
+    }
+}
+
+test "frames with different palettes composite to what each frame on its own quantized to" {
+    provide { std.sys.MemFs } {
+        let first = gif_rgb(32, 32) { x, y => ((x * 8 + y).to_u8(), (y * 8).to_u8(), (x * 7 + y * 3).to_u8()) }
+        let second = gif_rgb(32, 32) { x, y => ((200 - x * 5).to_u8(), ((x * 9 + y * 5) % 256).to_u8(), (y * 7 + 40).to_u8()) }
+        let alone_first = gif_seen(gif_file([(first.clone(), 5)], 32, 32)?.view_of())?
+        let alone_second = gif_seen(gif_file([(second.clone(), 5)], 32, 32)?.view_of())?
+        assert alone_first.frames.len() == 1 && alone_second.frames.len() == 1
+        assert alone_first.frames[0] != alone_second.frames[0]
+        let both = gif_seen(gif_file([(first, 5), (second, 5)], 32, 32)?.view_of())?
+        assert both.frames.len() == 2
+        assert both.frames[0] == alone_first.frames[0]
+        assert both.frames[1] == alone_second.frames[0]
+    }
+}
+
+test "a stillness keeps the frame already on screen until the change" {
+    provide { std.sys.MemFs } {
+        let a = gif_rgb(6, 5) { _, _ => (10u8, 20u8, 30u8) }
+        let b = gif_rgb(6, 5) { _, _ => (200u8, 80u8, 40u8) }
+        for fps in GIF_RATES {
+            let seen = gif_seen(gif_file([(a.clone(), gif_delay(0, fps)), (a.clone(), gif_delay(1, fps)), (a.clone(), gif_delay(2, fps)), (b.clone(), gif_delay(3, fps))], 6, 5)?.view_of())?
+            assert seen.frames.len() == 2
+            assert seen.delays[0] == gif_delay_total(3, fps)
+            assert seen.delays[1] == gif_delay(3, fps).to_u64()
+            assert seen.delays[0] + seen.delays[1] == gif_delay_total(4, fps)
+            let start = std.f64.round(std.f64.abs(seen.delays[0].to_f64() / 100.0 - 3.0 / fps.to_f64()) * 1000.0).to_u64()
+            assert start <= 5
+            assert seen.frames[0][0] == 10 && seen.frames[1][0] == 200
+        }
+    }
+}
+
+test "a delay past 65535 is carried by a still duplicate instead of overflowing" {
+    provide { std.sys.MemFs } {
+        let a = gif_rgb(4, 3) { _, _ => (30u8, 60u8, 90u8) }
+        let seen = gif_seen(gif_file([(a.clone(), 65535), (a.clone(), 10)], 4, 3)?.view_of())?
+        assert seen.frames.len() == 2
+        assert seen.delays == [65535u64, 10]
+        for frame in seen.frames {
+            for i in 0..4 * 3u64 {
+                assert frame[i * 3] == 30 && frame[i * 3 + 1] == 60 && frame[i * 3 + 2] == 90
+            }
+        }
+    }
+}
+
+test "a single frame and a frame with more than 256 colours decode as written" {
+    provide { std.sys.MemFs } {
+        let two = gif_rgb(5, 3) { x, y => if (x + y) % 2 == 0 { (255u8, 0u8, 0u8) } else { (0u8, 0u8, 255u8) } }
+        let one = gif_seen(gif_file([(two.clone(), 4)], 5, 3)?.view_of())?
+        assert one.frames.len() == 1 && one.w == 5 && one.h == 3 && one.delays == [4u64]
+        for y in 0..3u64 {
+            for x in 0..5u64 {
+                let o = (y * 5 + x) * 3
+                if (x + y) % 2 == 0 { assert one.frames[0][o] == 255 && one.frames[0][o + 1] == 0 && one.frames[0][o + 2] == 0 } else {
+                    assert one.frames[0][o] == 0 && one.frames[0][o + 1] == 0 && one.frames[0][o + 2] == 255
+                }
+            }
+        }
+        let many = gif_rgb(32, 32) { x, y => ((x * 8 + y).to_u8(), (y * 8).to_u8(), (x * 7 + y * 3).to_u8()) }
+        let got = gif_seen(gif_file([(many.clone(), 10)], 32, 32)?.view_of())?
+        assert got.frames.len() == 1 && got.w == 32 && got.h == 32
+        let worst: i64 = 0
+        for i in 0..32 * 32u64 {
+            for c in 0..3u64 {
+                let diff = std.f64.abs(got.frames[0][i * 3 + c].to_f64() - many[i * 3 + c].to_f64()).to_i64()
+                if diff > worst { worst = diff }
+            }
+        }
+        // An adaptive palette with ordered dithering stays close to every colour.
+        assert worst <= 48
+    }
+}
+
+test "a changed frame stores only its changed rectangle and paints over the last one" {
+    provide { std.sys.MemFs } {
+        let first = gif_rgb(16, 12) { _, _ => (0u8, 0u8, 0u8) }
+        let second = gif_rgb(16, 12) { x, y => if x == 4 && y == 5 { (255u8, 255u8, 0u8) } else { (0u8, 0u8, 0u8) } }
+        let data = gif_file([(first, 5), (second, 5)], 16, 12)?
+        let seen = gif_seen(data.view_of())?
+        assert seen.frames.len() == 2 && seen.rects[0] == (0u64, 0u64, 16u64, 12u64)
+        assert seen.rects[1] == (4u64, 5u64, 1u64, 1u64)
+        let o = (5 * 16 + 4) * 3
+        assert seen.frames[1][o] == 255 && seen.frames[1][o + 1] == 255 && seen.frames[1][o + 2] == 0
+        let p = (0 * 16 + 0) * 3
+        assert seen.frames[1][p] == 0 && seen.frames[1][p + 1] == 0 && seen.frames[1][p + 2] == 0
+    }
+}
+
+test "GIF limit errors name the sizes and rates a GIF accepts" {
+    assert gif_limit_error(720, 15).is_empty() && gif_limit_error(480, 25).is_empty()
+    assert gif_limit_error(1440, 15) == "size with Gif is 480, 720 or 1080"
+    assert gif_limit_error(720, 60) == "fps with Gif is 10, 15, 20 or 25"
+}
+
+test "a busy 256-colour picture fills the LZW table and still decodes exactly" {
+    provide { std.sys.MemFs } {
+        let fixed = gif_rgb(128, 128) { x, y =>
+            let n = (x * 73 + y * 151 + (x * y) % 17) % 256
+            (((n / 16) * 16).to_u8(), (((n / 16) * 13 + (n % 16) * 3) % 256).to_u8(), ((n * 5 + 30) % 256).to_u8())
+        }
+        let seen = gif_seen(gif_file([(fixed.clone(), 5)], 128, 128)?.view_of())?
+        assert seen.frames.len() == 1 && seen.frames[0].len() == fixed.len()
+        let equal = true
+        for i in 0..fixed.len() { if seen.frames[0][i] != fixed[i] { equal = false; break } }
+        assert equal
+    }
+}

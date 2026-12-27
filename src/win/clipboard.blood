@@ -1,0 +1,62 @@
+/// Putting a file on the Windows clipboard as a dropped file.
+namespace bloodcast.win
+
+@target(os: "windows")
+pub shareable extern service Board {
+    fn open_clipboard(window: u64) -> i32 = "OpenClipboard";
+    fn empty_clipboard() -> i32 = "EmptyClipboard";
+    fn set_clipboard_data(format: u32, data: u64) -> u64 = "SetClipboardData";
+    fn close_clipboard() -> i32 = "CloseClipboard";
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn global_free(at: u64) -> u64 = "GlobalFree";
+    fn global_lock(at: u64) -> u64 = "GlobalLock";
+    fn global_unlock(at: u64) -> i32 = "GlobalUnlock";
+}
+
+/// UTF-16 units for a dropped path: its characters and the two ending zero characters.
+pub fn drop_file_chars(path: str) -> u64 { path.replace("/", "\\").len() + 2 }
+
+/// Puts the file at `path` on the clipboard as CF_HDROP. False when it is gone or Windows refuses.
+pub fn copy_file(path: str) -> bool needs { Services, std.Unsafe, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let windows = own_windows(.None)
+    if windows.len() == 0 { return false }
+    let placed = path.replace("/", "\\")
+    // The names are UTF-16, ending in two zero characters. GHND zeroes what was not written.
+    let chars = drop_file_chars(path)
+    let memory = Board.global_alloc(0x0042, 20 + chars * 2)
+    if memory == 0 { return false }
+    let at = Board.global_lock(memory)
+    if at == 0 {
+        let _ = Board.global_free(memory)
+        return false
+    }
+    // DROPFILES: offset of the names, a point at zero, no overlay, wide characters.
+    poke32(at, 20)
+    poke32(at + 4, 0)
+    poke32(at + 8, 0)
+    poke32(at + 12, 0)
+    poke32(at + 16, 1)
+    let bytes = std.bytes.of_str(placed)
+    let _ = Kernel.to_utf16(65001, 0, bytes.view_of(), placed.len().to_i32(), at + 20, chars.to_i32())
+    let _ = Board.global_unlock(memory)
+    let opened = false
+    for _ in 0..10u64 {
+        if Board.open_clipboard(windows[0]) != 0 {
+            opened = true
+            break
+        }
+        Kernel.sleep(10)
+    }
+    if !opened {
+        let _ = Board.global_free(memory)
+        return false
+    }
+    let _ = Board.empty_clipboard()
+    let drop_files: u32 = 15
+    let taken = Board.set_clipboard_data(drop_files, memory)
+    let _ = Board.close_clipboard()
+    // The clipboard owns the memory only when it took it.
+    if taken == 0 { let _ = Board.global_free(memory) }
+    taken != 0
+}

@@ -99,7 +99,7 @@ struct TakesEdits { recording: str, edits: Vec<Edit>, revision: Option<str> = .N
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesHearing { recording: str, model: Option<str> = .None, language: str = "auto", replace: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields)
-struct TakesRender { recording: str, size: u64 = 1080, fps: u64 = 60, codec: Codec = .Hevc, output: Option<str> = .None }
+struct TakesRender { recording: str, size: Option<u64> = .None, fps: Option<u64> = .None, codec: Codec = .Hevc, output: Option<str> = .None }
 @derive(std.Json) @std.Json(deny_unknown_fields)
 struct TakesSubtitles { recording: str, output: Option<str> = .None, replace: bool = false }
 @derive(std.Json) @std.Json(deny_unknown_fields)
@@ -473,17 +473,26 @@ fn Pilot.transcribe(mut p: Pilot, asked: TakesHearing) -> Told needs { Native, s
 fn Pilot.render(mut p: Pilot, asked: TakesRender) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let cast = open_cast(cast_folder(asked.recording)?)?
     if p.busy("render") { refuse("another render is under way: wait for it with get_job")? }
-    if !(asked.size == 720 || asked.size == 1080 || asked.size == 1440 || asked.size == 2160) { refuse("size is 720, 1080, 1440 or 2160")? }
-    if !(asked.fps == 30 || asked.fps == 60 || asked.fps == 120) { refuse("fps is 30, 60 or 120")? }
-    let out = if asked.output is .Some(path) { new_file(path, ".mp4")? } else { beside_cast(cast.dir, "${asked.size}p.mp4") }
+    let gif = asked.codec is .Gif
+    let size = asked.size ?? (if gif { 720 } else { 1080 })
+    let fps = asked.fps ?? (if gif { 15 } else { 60 })
+    if gif {
+        let wrong = gif_limit_error(size, fps)
+        if !wrong.is_empty() { refuse(wrong)? }
+    } else {
+        if !(size == 720 || size == 1080 || size == 1440 || size == 2160) { refuse("size is 720, 1080, 1440 or 2160 (with Gif, 480, 720 or 1080)")? }
+        if !(fps == 30 || fps == 60 || fps == 120) { refuse("fps is 30, 60 or 120 (with Gif, 10, 15, 20 or 25)")? }
+    }
+    let out = if asked.output is .Some(path) {
+        new_file(path, if gif { ".gif" } else { ".mp4" })?
+    } else if gif { gif_beside(cast.dir, size) } else { beside_cast(cast.dir, "${size}p.mp4") }
     // Written beside the target and renamed at the end, so giving up keeps an earlier render.
     let _ = try std.sys.Fs.remove("$out.part")
-    let job = Job.start(cast.project, cast.dir, "$out.part", Render { short: asked.size, fps: asked.fps, codec: asked.codec })
+    let job = Job.start(cast.project, cast.dir, "$out.part", Render { short: size, fps: fps, codec: asked.codec })
     let together = cast.project.most_texts_together()
     let note = if together > MOST_TEXTS { "$together texts are on screen at once: only the first $MOST_TEXTS are drawn" } else { "" }
     p.follow(Chore { id: "", kind: .Render, about: cast.dir.clone(), out, result: ChoreResult { note }, started_ns: now_ns(), job: [job] })
 }
-
 fn Pilot.download(mut p: Pilot, model: str) -> Told needs { Native } fails { Fault } {
     p.need_models()
     if (p.models[0].catalog.find_index { x => x.id == model }) is .None { refuse("there is no model $model: list_models gives them")? }

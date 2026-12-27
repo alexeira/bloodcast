@@ -172,9 +172,34 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .AddZoom => if !s.cropping { s.add_zoom(s.head); s.save() }
         .CutZoom => { s.cut_zoom(); s.save() }
-        .Short(n) => s.render.short = n
-        .Fps(n) => s.render.fps = n
+        .Short(n) => if s.render.codec is .Gif { s.gif_short = n } else { s.render.short = n }
+        .Fps(n) => if s.render.codec is .Gif { s.gif_fps = n } else { s.render.fps = n }
         .Kind(c) => s.render.codec = c
+        .Copy => {
+            if s.job_out.is_empty() {
+                s.job_copied_at = -1.0
+                s.job_note = "there is no file to copy"
+            } else if s.touring {
+                // A tour never touches the clipboard.
+                if std.sys.Fs.exists(s.job_out) ?? false {
+                    s.job_copied_at = s.time
+                    s.job_note = ""
+                } else {
+                    s.job_copied_at = -1.0
+                    s.job_note = copy_failure_note(false)
+                }
+            } else {
+                let there = std.sys.Fs.exists(s.job_out) ?? false
+                if there && copy_file(s.job_out) {
+                    s.job_copied_at = s.time
+                    s.job_note = ""
+                } else {
+                    s.job_copied_at = -1.0
+                    s.job_note = copy_failure_note(there)
+                }
+            }
+            s.dirty = true
+        }
         .Render => { let _ = s.close_colour(); s.start_render() }
         .Cancel => if s.job is .Some(j) { j.cancel() }
         .Update => s.on_update(mut cmds)
@@ -221,7 +246,7 @@ fn Msg.leaves_piece(m: Msg) -> bool {
         .BackdropImage | .GroundColour(_) | .InkColour(_) | .OriginalColours | .SplashOff | .SplashKind(_) => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
         .AddText | .PickText(_) | .Captions(_) => true
-        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
+        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .Copy | .News | .Home => true
         _ => false
     }
 }
