@@ -1,0 +1,239 @@
+namespace bloodcast
+
+fn tx_phrase(line: str, from: f64, each: f64, hold: f64) -> Caption {
+    let words: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        words.push(Word { start, end: start + hold, text: parts[i].clone() })
+    }
+    Caption { words }
+}
+
+fn tx_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tx.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/tx.cast".clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 30.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    s.project.to = 30.0
+    s.project.tracks = [Track { kind: .Microphone, file: "mic.m4a" }]
+    s.project.captions = .Some(Captions { phrases: [tx_phrase("one two three four", 1.0, 0.6, 0.5)], language: "en".clone() })
+    s.poses = s.project.poses()
+    s.begin_history()
+    s.section = .Text
+    s.text_page = .Captions
+    s
+}
+
+fn tx_phrases(s: State) -> Vec<Caption> {
+    match s.project.captions {
+        .Some(c) => c.phrases.clone()
+        _ => []
+    }
+}
+
+fn tx_send(mut s: State, move msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg, mut cmds)
+}
+
+fn tx_caption(mut s: State, move msg: CaptionMsg) needs { Native, std.sys.Env, std.sys.Fs } {
+    tx_send(mut s, .Captions(msg))
+}
+
+fn tx_spot(mut s: State, index: u64) -> (f32, f32) {
+    s.turn_transcript()
+    let layout = s.caps.tx_layout
+    let row = layout.word_row[index]
+    for p in layout.rows[row].pieces {
+        if p.index == index { return (p.x + 2.0, (row - s.caps.tx_first).to_f32() * TRANSCRIPT_ROW + 5.0) }
+    }
+    (0.0, 0.0)
+}
+
+fn tx_click_words(mut s: State, index: u64, shift: bool = false) needs { Native } {
+    let (x, y) = tx_spot(mut s, index)
+    s.touch_words(.Down, x, y, shift)
+    s.touch_words(.Up, x, y, shift)
+}
+
+test "transcript flows into rows, breaks paragraphs at long pauses, and draws only what is visible" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    let words = caption_words_flat(tx_phrases(s))
+    let kept = s.project.kept()
+    let narrow = transcript_layout(words, kept, 100.0)
+    assert narrow.rows.len() >= 2 && narrow.words.len() == 4
+    let paused: Vec<Word> = [Word { start: 1.0, end: 1.4, text: "one".clone() }, Word { start: 3.0, end: 3.4, text: "two".clone() }]
+    let broken = transcript_layout(paused, kept, 248.0)
+    assert broken.rows.len() == 3 && broken.rows[1].pieces.is_empty()
+    let many: Vec<Word> = []
+    for i in 0..20000u64 {
+        let start = i.to_f64() * 0.36
+        many.push(Word { start, end: start + 0.25, text: "word$i".clone() })
+    }
+    s.project.take.duration = many[19999].end + 1.0
+    s.project.to = s.project.take.duration
+    s.project.captions = .Some(Captions { phrases: [Caption { words: many }], language: "en".clone() })
+    s.caps.tx_stale = true
+    s.turn_transcript()
+    assert s.caps.tx_layout.rows.len() > 1000
+    s.follow_words()
+    let w = ui.Scene.open<Msg>(1024u64, 1240.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Main, s, mut v) })
+    assert ui.Scene.node_count(w) < 4000
+    } } }
+}
+
+test "a click moves the playhead, shift-click and drag select a range, and the wheel scrolls" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    s.turn_transcript()
+    tx_click_words(mut s, 1)
+    assert s.caps.tx_pick == .Some(WordRange { from: 1, to: 2 })
+    assert std.f64.abs(s.head - 1.6) < 0.001
+    tx_click_words(mut s, 3, true)
+    assert s.caps.tx_pick == .Some(WordRange { from: 1, to: 4 })
+    let (x, y) = tx_spot(mut s, 0)
+    let (ex, ey) = tx_spot(mut s, 2)
+    s.touch_words(.Down, x, y, false)
+    s.touch_words(.Move, ex, ey, false)
+    s.touch_words(.Up, ex, ey, false)
+    assert s.caps.tx_pick == .Some(WordRange { from: 0, to: 3 })
+    // The same drag through the state leaves no undo step of its own.
+    s.begin_history()
+    let (ax, ay) = tx_spot(mut s, 0)
+    let (cx, cy) = tx_spot(mut s, 2)
+    tx_caption(mut s, .WordTouch { touch: .Down, x: ax, y: ay, shift: false })
+    tx_caption(mut s, .WordTouch { touch: .Move, x: cx, y: cy, shift: false })
+    tx_caption(mut s, .WordTouch { touch: .Up, x: cx, y: cy, shift: false })
+    assert s.caps.tx_pick == .Some(WordRange { from: 0, to: 3 }) && s.history.done.is_empty()
+    s.caps.tx_first = 0
+    tx_caption(mut s, .Wheel(100000.0))
+    assert s.caps.tx_first <= s.caps.tx_layout.rows.len()
+    tx_caption(mut s, .Wheel(-100000.0))
+    assert s.caps.tx_first == 0
+    } } }
+}
+
+test "cut and restore of selected words are one step each, saved, and leave the caption words alone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    tx_send(mut s, .TextPage(.Captions))
+    let before = tx_phrases(s)
+    tx_click_words(mut s, 1)
+    tx_caption(mut s, .CutWords)
+    assert s.project.cuts.len() == 1 && tx_phrases(s) == before
+    let cut = s.project.cuts[0]
+    assert cut.start >= 1.5 && cut.start <= 1.6 && cut.end >= 2.1 && cut.end <= 2.2
+    assert s.history.done.len() == 1 && Project.load("/tx.cast")?.cuts == s.project.cuts
+    s.turn_transcript()
+    assert s.caps.tx_layout.words[1].cut && !s.caps.tx_layout.words[0].cut && !s.caps.tx_layout.words[2].cut
+    // The same selection now offers restore, which is one more step.
+    tx_caption(mut s, .RestoreWords)
+    assert s.project.cuts.is_empty() && s.history.done.len() == 2 && Project.load("/tx.cast")?.cuts.is_empty()
+    tx_send(mut s, .Undo)
+    assert s.project.cuts == [cut]
+    s.turn_transcript()
+    assert s.caps.tx_layout.words[1].cut
+    tx_send(mut s, .Redo)
+    assert s.project.cuts.is_empty()
+    } } }
+}
+
+test "Backspace cuts the selected words, and Delete cuts or restores them as one step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    tx_click_words(mut s, 1)
+    tx_click_words(mut s, 2, true)
+    tx_send(mut s, .Remove)
+    assert s.project.cuts.len() == 1 && s.history.done.len() == 1
+    let cut = s.project.cuts[0]
+    tx_send(mut s, .Remove)
+    assert s.project.cuts.is_empty() && s.history.done.len() == 2
+    tx_send(mut s, .Undo)
+    assert s.project.cuts == [cut]
+    } } }
+}
+
+test "correcting a caption's words never cuts the video, and cutting words never changes the text" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    tx_click_words(mut s, 1)
+    tx_caption(mut s, .CutWords)
+    let cuts = s.project.cuts.clone()
+    let before = tx_phrases(s)
+    tx_caption(mut s, .Pick(0))
+    assert s.caps.fix && s.caps.picked == .Some(0)
+    tx_send(mut s, .FieldFocus(.Caption))
+    tx_send(mut s, .FieldKey { field: .Caption, key: .Space, mods: ui.Mods {} })
+    tx_send(mut s, .Typed { field: .Caption, text: "more" })
+    tx_send(mut s, .FieldKey { field: .Caption, key: .Enter, mods: ui.Mods {} })
+    assert s.project.cuts == cuts && tx_phrases(s)[0].text() != before[0].text()
+    } } }
+}
+
+test "filler words preview before anything changes, start with only clear ones chosen, and remove in one step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    s.project.captions = .Some(Captions { phrases: [tx_phrase("one um two like the the three", 1.0, 0.5, 0.4)], language: "en".clone() })
+    s.begin_history()
+    s.caps.tx_stale = true
+    let s0 = s.project.cuts.clone()
+    tx_caption(mut s, .FindFillers)
+    assert s.caps.filler_open && s.project.cuts == s0 && s.history.done.is_empty()
+    let clear: u64 = 0
+    let optional: u64 = 0
+    let repeated: u64 = 0
+    for c in s.caps.filler {
+        if c.kind is .Clear { assert c.on; clear += 1 } else { assert !c.on; if c.kind is .Optional { optional += 1 } else { repeated += 1 } }
+    }
+    assert clear == 1 && optional == 1 && repeated == 1
+    tx_caption(mut s, .RemoveFillers)
+    assert !s.caps.filler_open && s.project.cuts.len() == 1 && s.history.done.len() == 1
+    let kept = s.project.kept()
+    let words = caption_words_flat(tx_phrases(s))
+    assert !word_mostly_kept(kept, words[1]) && word_mostly_kept(kept, words[3]) && word_mostly_kept(kept, words[5])
+    assert Project.load("/tx.cast")?.cuts == s.project.cuts
+    tx_send(mut s, .Undo)
+    assert s.project.cuts.is_empty()
+    } } }
+}
+
+test "each filler word can be deselected or chosen, and a missing one is said carefully" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+    let s = tx_cast()?
+    s.project.captions = .Some(Captions { phrases: [tx_phrase("one um two like three", 1.0, 0.5, 0.4)], language: "en".clone() })
+    s.begin_history()
+    tx_caption(mut s, .FindFillers)
+    assert s.caps.filler.len() == 2
+    tx_caption(mut s, .ToggleFiller(0))
+    tx_caption(mut s, .ToggleFiller(1))
+    assert !s.caps.filler[0].on && s.caps.filler[1].on
+    tx_caption(mut s, .RemoveFillers)
+    let kept = s.project.kept()
+    let words = caption_words_flat(tx_phrases(s))
+    assert word_mostly_kept(kept, words[1]) && !word_mostly_kept(kept, words[3]) && s.history.done.len() == 1
+    // Spanish is chosen by the caption's language.
+    let es = tx_cast()?
+    es.project.captions = .Some(Captions { phrases: [tx_phrase("hola este bueno eh", 1.0, 0.5, 0.4)], language: "es".clone() })
+    tx_caption(mut es, .FindFillers)
+    assert es.caps.filler_language == "es" && es.caps.filler.len() == 3
+    for c in es.caps.filler { if c.text == "eh" { assert c.kind is .Clear && c.on } else { assert c.kind is .Optional && !c.on } }
+    // No clear filler found says what that can and cannot mean.
+    let none = tx_cast()?
+    none.project.captions = .Some(Captions { phrases: [tx_phrase("hello there", 1.0, 0.5, 0.4)], language: "en".clone() })
+    none.begin_history()
+    let cuts = none.project.cuts.clone()
+    tx_caption(mut none, .FindFillers)
+    assert none.caps.filler_open && none.caps.filler.is_empty() && none.caps.filler_note == NO_FILLERS_FOUND
+    assert none.project.cuts == cuts && none.history.done.is_empty()
+    tx_caption(mut none, .CloseFillers)
+    assert !none.caps.filler_open
+    } } }
+}

@@ -28,8 +28,21 @@ pub enum CaptionMsg {
     Stop
     /// From a failure back to the choices.
     Choose
-    /// The list of words, or how they look.
+    /// The transcript of words, or how they look.
     Look(bool)
+    /// The list of phrases to correct their words.
+    Fix(bool)
+    /// The pointer on the transcript, in its own points, and whether shift is held.
+    WordTouch { touch: Touch, x: f32, y: f32, shift: bool }
+    /// Cutting and restoring the selected words.
+    CutWords
+    RestoreWords
+    /// Finding, choosing and removing filler words.
+    FindFillers
+    ToggleFiller(u64)
+    FillerSeek(u64)
+    RemoveFillers
+    CloseFillers
     Show(bool)
     /// A phrase of the list, and one of its row.
     Pick(u64)
@@ -62,6 +75,8 @@ pub struct CaptionDesk {
     pub again: bool = false
     pub asking: bool = false
     pub look: bool = false
+    /// Correcting the words of a phrase instead of the transcript.
+    pub fix: bool = false
     pub picked: Option<u64> = .None
     /// The words of the field while it has the caret, the phrase they are of and how that was before.
     pub typed: str = ""
@@ -81,6 +96,24 @@ pub struct CaptionDesk {
     /// The line a dragged caption snapped to, down the canvas, and where the caption is on the preview.
     pub level: Option<f64> = .None
     pub place: Option<TextRect> = .None
+    /// The transcript rows, rebuilt when the captions, cuts or window change.
+    pub tx_layout: TranscriptLayout = TranscriptLayout {}
+    pub tx_stale: bool = true
+    pub tx_first: u64 = 0
+    pub tx_pick: Option<WordRange> = .None
+    pub tx_anchor: Option<u64> = .None
+    pub tx_press: bool = false
+    pub tx_shift: bool = false
+    pub tx_followed: Option<u64> = .None
+    pub tx_wheel: f32 = 0.0
+    /// The filler words previewed before any are cut.
+    pub filler_open: bool = false
+    pub filler: Vec<FillerChoice> = []
+    pub filler_first: u64 = 0
+    pub filler_language: str = ""
+    pub filler_note: str = ""
+    /// The language the captions being written are heard in.
+    pub written_language: str = ""
 }
 
 pub fn Field.of_captions(f: Field) -> bool { f is .Caption | .CaptionColour | .CaptionLit | .CaptionBox }
@@ -158,7 +191,6 @@ pub fn State.follow_captions(mut s: State) {
 }
 
 fn State.scroll_captions(mut s: State, by: f32) {
-    // A handler is told how far to go down the list, the reverse of how the system's event says it.
     s.caps.wheel += by
     let step: f32 = 12.0
     while s.caps.wheel >= step { s.caps.wheel -= step; s.caps.first += 1 }
@@ -166,6 +198,25 @@ fn State.scroll_captions(mut s: State, by: f32) {
     let spans = s.caption_list().len()
     let rows = s.caption_rows()
     s.caps.first = std.num.min<u64>(s.caps.first, if spans > rows { spans - rows } else { 0 })
+    s.turn_transcript()
+    s.caps.tx_wheel += by
+    while s.caps.tx_wheel >= step {
+        s.caps.tx_wheel -= step
+        if s.caps.filler_open { s.caps.filler_first += 1 } else if !s.caps.look && !s.caps.fix { s.caps.tx_first += 1 }
+    }
+    while s.caps.tx_wheel <= -step {
+        s.caps.tx_wheel += step
+        if s.caps.filler_open { if s.caps.filler_first > 0 { s.caps.filler_first -= 1 } } else if !s.caps.look && !s.caps.fix { if s.caps.tx_first > 0 { s.caps.tx_first -= 1 } }
+    }
+    if s.caps.filler_open {
+        let n = s.caps.filler.len()
+        let shown = s.filler_rows(SIDE - 44.0)
+        s.caps.filler_first = std.num.min<u64>(s.caps.filler_first, if n > shown { n - shown } else { 0 })
+    } else if !s.caps.look && !s.caps.fix {
+        let shown = s.transcript_rows()
+        let n = s.caps.tx_layout.rows.len()
+        s.caps.tx_first = std.num.min<u64>(s.caps.tx_first, if n > shown { n - shown } else { 0 })
+    }
     s.dirty = true
 }
 
@@ -180,6 +231,8 @@ pub fn State.pick_phrase(mut s: State, i: u64) {
     s.release_picture()
     s.caps.picked = .Some(i)
     s.caps.look = false
+    s.caps.fix = true
+    s.caps.filler_open = false
     s.section = .Text
     s.text_page = .Captions
     s.dirty = true
@@ -212,6 +265,7 @@ fn State.write_captions(mut s: State) needs { Native, std.sys.Fs } {
     let model = models[s.chosen_model(models)].clone()
     let .Some(path) = s.models[0].path(model.id) else { return }
     let language = if takes_language(model) { s.settings.speech_language.clone() } else { "auto" }
+    s.caps.written_language = language.clone()
     s.caps.failed = ""
     s.caps.share = 0.0
     s.caps.asking = false
@@ -230,6 +284,12 @@ fn State.take_words(mut s: State, words: Vec<Word>) needs { std.sys.Fs } {
         s.caps.failed = NOTHING_SAID
         return
     }
+    if s.project.captions is .Some(was) {
+        let c = was.clone()
+        c.language = s.caps.written_language.clone()
+        s.project.captions = .Some(move c)
+    }
+    s.audio_changed()
     s.caps.again = false
     s.caps.picked = .None
     s.caps.first = 0
@@ -271,6 +331,7 @@ pub fn State.watch_captions(mut s: State) -> bool needs { Native, std.sys.Fs } {
 
 fn State.change_captions(mut s: State) {
     s.caps.saved = ""
+    s.audio_changed()
     s.text_changed()
 }
 
@@ -361,7 +422,8 @@ pub fn State.picked_phrase(s: State) -> Option<Caption> {
 
 /// Whether Backspace is for the selected phrase: nothing else is selected over it.
 pub fn State.phrase_to_remove(s: State) -> bool {
-    s.section is .Text && s.text_page is .Captions && s.caption_pane() is .Done && s.caps.picked is .Some(_) && s.zoom is .None && s.piece is .None && s.desk.picked is .None
+    s.section is .Text && s.text_page is .Captions && s.caption_pane() is .Done && s.caps.fix && !s.caps.look && !s.caps.filler_open
+        && s.caps.picked is .Some(_) && s.zoom is .None && s.piece is .None && s.desk.picked is .None
 }
 
 fn State.save_srt(mut s: State) needs { std.sys.Fs } {
@@ -514,7 +576,16 @@ pub fn State.on_captions(mut s: State, msg: CaptionMsg) needs { Native, std.sys.
         .Write => s.write_captions()
         .Stop => s.stop_writing()
         .Choose => s.caps.failed = ""
-        .Look(on) => s.caps.look = on
+        .Look(on) => { s.caps.look = on; s.caps.fix = false; s.caps.filler_open = false }
+        .Fix(on) => { s.caps.fix = on; if on { s.caps.look = false; s.caps.filler_open = false } }
+        .WordTouch { touch, x, y, shift } => s.touch_words(touch, x, y, shift)
+        .CutWords => s.cut_picked_words()
+        .RestoreWords => s.restore_picked_words()
+        .FindFillers => s.find_fillers()
+        .ToggleFiller(i) => s.toggle_filler(i)
+        .FillerSeek(i) => s.seek_filler(i)
+        .RemoveFillers => s.remove_fillers()
+        .CloseFillers => s.close_fillers()
         .Show(on) => if s.project.captions is .Some(was) && was.hidden == on {
             let c = was.clone()
             c.hidden = !on
