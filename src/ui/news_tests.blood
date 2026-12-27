@@ -1,8 +1,28 @@
 namespace bloodcast
 
-fn news_ready(settings: Settings) -> State needs { Native } fails { Fault } {
+fn news_card(id: str, title: str) -> NewsCard { NewsCard { id: id.clone(), title: title.clone(), desc: "A card".clone() } }
+
+fn news_note(where: str) -> NewsNote { NewsNote { title: "A change".clone(), body: "Notes from $where.".clone() } }
+
+fn news_doc(version: str, cards: Vec<NewsCard>, notes: Vec<NewsNote>) -> NewsDoc {
+    NewsDoc { version: version.clone(), sub: if cards.is_empty() { "" } else { "Things to try." }, cards: cards.clone(), changelog: notes.clone() }
+}
+
+fn news_state(settings: Settings, book: NewsBook) -> State needs { Native } fails { Fault } {
     let painter = Painter.new()?
-    State { painter: move painter, settings_file: "/h/settings.json", settings: settings.clone(), touring: true, news_doc: NewsDoc { version: VERSION.clone(), cards: [NewsCard { id: "splashes", title: "Five", desc: "A card" }] } }
+    State { painter: move painter, settings_file: "/h/settings.json", settings: settings.clone(), touring: true, news_book: book.clone() }
+}
+
+fn news_ready(settings: Settings) -> State needs { Native } fails { Fault } {
+    let doc = news_doc(VERSION.clone(), [news_card("splashes", "Five")], [news_note(VERSION.clone())])
+    let book = NewsBook.of(VERSION.clone(), settings.seen_news_version.clone(), [doc])
+    news_state(settings, book)?
+}
+
+fn versioned_docs(with_070_cards: bool = true, with_070_notes: bool = true) -> Vec<NewsDoc> {
+    let d070 = news_doc("0.7.0-alpha", if with_070_cards { [news_card("splashes", "Seven")] } else { [] }, if with_070_notes { [news_note("0.7.0-alpha")] } else { [] })
+    let d060 = news_doc("0.6.0-alpha", [news_card("picker", "Six")], [news_note("0.6.0-alpha")])
+    [d070, d060]
 }
 
 test "an old settings file belongs to an existing install and is owed this version's news" {
@@ -25,6 +45,151 @@ test "the bundled notes are read, and a version with none still names itself" {
         let missing = NewsDoc.load("/assets", "9.9.9-nothing")
         assert missing.version == "9.9.9-nothing" && missing.cards.len() == 0 && missing.changelog.len() == 0
     }
+}
+
+test "NewsBook.load reads all bundled pages up to the current version, newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets/news")?
+        let w070 = "{\"version\":\"0.7.0-alpha\",\"sub\":\"\",\"cards\":[{\"id\":\"splashes\",\"title\":\"Seven\",\"desc\":\"A card\"}],\"changelog\":[{\"title\":\"Seven note\",\"body\":\"Words.\"}]}"
+        let w060 = "{\"version\":\"0.6.0-alpha\",\"sub\":\"try\",\"cards\":[{\"id\":\"picker\",\"title\":\"Six\",\"desc\":\"A card\"}],\"changelog\":[{\"title\":\"Six note\",\"body\":\"Words.\"}]}"
+        let w080 = "{\"version\":\"0.8.0-alpha\",\"sub\":\"\",\"cards\":[],\"changelog\":[{\"title\":\"Future\",\"body\":\"Words.\"}]}"
+        std.sys.Fs.write("/assets/news/0.6.0-alpha.json", std.bytes.of_str(w060))?
+        std.sys.Fs.write("/assets/news/0.7.0-alpha.json", std.bytes.of_str(w070))?
+        std.sys.Fs.write("/assets/news/0.8.0-alpha.json", std.bytes.of_str(w080))?
+        let book = NewsBook.load("/assets", "0.7.0-alpha", "0.5.1-alpha")
+        assert book.docs.len() == 2 && book.docs[0].version == "0.7.0-alpha" && book.docs[1].version == "0.6.0-alpha"
+        assert book.unseen_cards() && book.card_pages() == [0u64, 1] && book.changelog_pages() == [0u64, 1]
+        let seen_060 = NewsBook.load("/assets", "0.7.0-alpha", "0.6.0-alpha")
+        assert seen_060.card_pages() == [0u64] && seen_060.changelog_pages() == [0u64]
+        let seen_061 = NewsBook.load("/assets", "0.7.0-alpha", "0.6.1-alpha")
+        assert seen_061.card_pages() == [0u64] && seen_061.changelog_pages() == [0u64]
+        let seen_none = NewsBook.load("/assets", "0.7.0-alpha", "")
+        assert seen_none.card_pages() == [0u64, 1] && seen_none.changelog_pages() == [0u64, 1]
+    }
+}
+
+test "versions compare by the existing rule, never as text" {
+    assert version_after("0.7.0-alpha", "0.6.1-alpha")
+    assert !version_after("0.6.0-alpha", "0.6.1-alpha")
+    assert !version_after("0.7.0-alpha", "0.7.0-beta")
+    assert version_after("0.10.0-alpha", "0.9.0-alpha")
+    assert version_after("0.6.0-alpha", "")
+    assert !version_after("", "0.6.0-alpha")
+}
+
+test "new user is not interrupted and fresh settings seed the current version" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let fresh = Settings {}
+        assert fresh.adopt("0.7.0-alpha", false) && fresh.last_version == "0.7.0-alpha" && fresh.seen_news_version == "0.7.0-alpha" && !fresh.has_recorded
+        let book = NewsBook.of("0.7.0-alpha", fresh.seen_news_version.clone(), versioned_docs())
+        let s = news_state(fresh, book)?
+        s.turn_news()
+        assert s.sheet is .None && !s.news_book.unseen_cards()
+        assert s.settings.seen_news_version == "0.7.0-alpha"
+        }
+    } }
+}
+
+test "0.5.1 to 0.7.0 sees 0.6.0 and 0.7.0 cards newest first, once" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let settings = Settings { last_version: "0.5.1-alpha", seen_news_version: "0.5.1-alpha", has_recorded: true }
+        let book = NewsBook.of("0.7.0-alpha", settings.seen_news_version.clone(), versioned_docs())
+        let s = news_state(settings, book)?
+        s.turn_news()
+        assert s.sheet == .Some(.News) && !s.news.full && s.news.page == 0 && s.news.auto
+        let pages = s.news_book.card_pages()
+        assert pages.len() == 2 && s.news_book.docs[pages[0]].version == "0.7.0-alpha" && s.news_book.docs[pages[1]].version == "0.6.0-alpha"
+        let notes = s.news_book.changelog_pages()
+        assert notes.len() == 2 && s.news_book.docs[notes[0]].version == "0.7.0-alpha" && s.news_book.docs[notes[1]].version == "0.6.0-alpha"
+        send(mut s, .NewsPage(1))
+        assert s.news.page == 1
+        send(mut s, .NewsPage(7))
+        assert s.news.page == 1
+        send(mut s, .NewsPage(0))
+        assert s.news.page == 0
+        assert s.settings.seen_news_version == "0.7.0-alpha" && s.settings.last_version == "0.7.0-alpha"
+        s.shut_sheet()
+        s.turn_news()
+        assert s.sheet is .None
+        let next = news_state(s.settings.clone(), NewsBook.of("0.7.0-alpha", s.settings.seen_news_version.clone(), versioned_docs()))?
+        next.turn_news()
+        assert next.sheet is .None
+        }
+    } }
+}
+
+test "0.6.0 seen to 0.7.0 sees only the new cards and the new changelog" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let settings = Settings { last_version: "0.6.0-alpha", seen_news_version: "0.6.0-alpha", has_recorded: true }
+        let book = NewsBook.of("0.7.0-alpha", settings.seen_news_version.clone(), versioned_docs())
+        let s = news_state(settings, book)?
+        s.turn_news()
+        assert s.sheet == .Some(.News) && !s.news.full
+        let pages = s.news_book.card_pages()
+        assert pages.len() == 1 && s.news_book.docs[pages[0]].version == "0.7.0-alpha"
+        let notes = s.news_book.changelog_pages()
+        assert notes.len() == 1 && s.news_book.docs[notes[0]].version == "0.7.0-alpha"
+        }
+    } }
+}
+
+test "0.6.0 not seen still gets its cards on 0.7.0" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let settings = Settings { last_version: "0.6.0-alpha", seen_news_version: "", has_recorded: true }
+        let book = NewsBook.of("0.7.0-alpha", settings.seen_news_version.clone(), versioned_docs())
+        let s = news_state(settings, book)?
+        s.turn_news()
+        assert s.sheet == .Some(.News) && !s.news.full
+        let pages = s.news_book.card_pages()
+        assert pages.len() == 2 && s.news_book.docs[pages[0]].version == "0.7.0-alpha" && s.news_book.docs[pages[1]].version == "0.6.0-alpha"
+        let notes = s.news_book.changelog_pages()
+        assert notes.len() == 2
+        }
+    } }
+}
+
+test "0.6.1 test install to 0.7.0 sees only 0.7.0" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let settings = Settings { last_version: "0.6.1-alpha", seen_news_version: "0.6.1-alpha", has_recorded: true }
+        let book = NewsBook.of("0.7.0-alpha", settings.seen_news_version.clone(), versioned_docs())
+        let s = news_state(settings, book)?
+        s.turn_news()
+        assert s.sheet == .Some(.News) && !s.news.full
+        let pages = s.news_book.card_pages()
+        assert pages.len() == 1 && s.news_book.docs[pages[0]].version == "0.7.0-alpha"
+        let notes = s.news_book.changelog_pages()
+        assert notes.len() == 1 && s.news_book.docs[notes[0]].version == "0.7.0-alpha"
+        }
+    } }
+}
+
+test "a version with no cards never interrupts, while unseen older cards still do" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+        let seen_settings = Settings { last_version: "0.6.0-alpha", seen_news_version: "0.6.0-alpha", has_recorded: true }
+        let seen = news_state(seen_settings, NewsBook.of("0.7.0-alpha", "0.6.0-alpha", versioned_docs(false, true)))?
+        seen.turn_news()
+        assert seen.sheet is .None && seen.settings.seen_news_version == "0.6.0-alpha"
+        let notes = seen.news_book.changelog_pages()
+        assert notes.len() == 1 && seen.news_book.docs[notes[0]].version == "0.7.0-alpha"
+        send(mut seen, .SheetNews)
+        assert seen.sheet == .Some(.News) && seen.news.full && !seen.news.auto
+        // Someone coming from 0.5.1 still sees 0.6.0's cards even when 0.7.0 only has fixes.
+        let skipping = Settings { last_version: "0.5.1-alpha", seen_news_version: "0.5.1-alpha", has_recorded: true }
+        let s = news_state(skipping, NewsBook.of("0.7.0-alpha", "0.5.1-alpha", versioned_docs(false, true)))?
+        s.turn_news()
+        assert s.sheet == .Some(.News) && !s.news.full
+        let pages = s.news_book.card_pages()
+        assert pages.len() == 1 && s.news_book.docs[pages[0]].version == "0.6.0-alpha"
+        let all = s.news_book.changelog_pages()
+        assert all.len() == 2 && s.news_book.docs[all[0]].version == "0.7.0-alpha" && s.news_book.docs[all[1]].version == "0.6.0-alpha"
+        }
+    } }
 }
 
 test "What's new opens by itself once at rest on Home, and waits while the editor is open" {
@@ -83,11 +248,13 @@ test "a version without cards opens straight to its changelog, and About opens i
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
         provide { std.sys.MemFs } {
             let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
-            s.news_doc = NewsDoc { version: VERSION.clone(), changelog: [NewsNote { title: "A change", body: "Only notes for this one." }] }
+            let notes = news_doc(VERSION.clone(), [], [news_note(VERSION.clone())])
+            s.news_book = NewsBook.of(VERSION.clone(), s.settings.seen_news_version.clone(), [notes])
             send(mut s, .SheetNews)
             assert s.sheet == .Some(.News) && s.news.full && !s.news.auto
             s.shut_sheet()
-            s.news_doc = NewsDoc { version: VERSION.clone(), cards: [NewsCard { id: "splashes", title: "Five", desc: "A card" }] }
+            let cards = news_doc(VERSION.clone(), [news_card("splashes", "Five")], [])
+            s.news_book = NewsBook.of(VERSION.clone(), s.settings.seen_news_version.clone(), [cards])
             send(mut s, .SheetNews)
             assert s.sheet == .Some(.News) && !s.news.full
         }
@@ -117,6 +284,74 @@ test "the live cards keep their own state and never change a project or the sett
             send(mut s, .NewsRail(.Pointer))
             assert s.news.bd_kind == 3 && s.news.bd_ground == 0xe8a33d && s.news.rail is .Pointer
             assert s.settings == kept_settings && s.project.look == kept_look && s.project.crop == kept_crop
+        }
+    } }
+}
+
+test "each colour preset in the picker card can be chosen through the real card and only the pointed one hovers" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
+            s.news_book = NewsBook.of(VERSION.clone(), s.settings.seen_news_version.clone(), [news_doc(VERSION.clone(), [news_card("picker", "Pick")], [])])
+            s.calm = true
+            s.sheet = .Some(.News)
+            s.news = NewsUi { opened_at: 0.0, auto: false, full: false, dirty: true }
+            s.time = 10.0
+            let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let presets = ui.Id.root().child("news").child("panel").child("card0").child("c").child("picker").child("all").child("meta").child("m").child("presets")
+            let colors: [u32; 5] = [0xdc1f3a, 0xe8a33d, 0xf2f2f2, 0x555555, 0x101010]
+            let order: [u64; 8] = [4u64, 0, 2, 1, 3, 0, 4, 2]
+            for i in order {
+                let key = "p$i"
+                let id = presets.child(key)
+                let r = w.rect_of(id) ?? fail Fault { why: "colour preset $key is not drawn" }
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert w.hovered() == id
+                for k in 0..5u64 { if k != i { assert w.hovered() != presets.child("p$k") } }
+                w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                assert s.news.colour().rgb() == colors[i]
+            }
+        }
+    } }
+}
+
+test "the command that connects an agent is copied whole, with a path that has spaces in quotes" {
+    assert connect_line("/Applications/Bloodcast.app/Contents/MacOS/Bloodcast") == "claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp"
+    assert connect_line("C:\\My Apps\\Bloodcast.exe") == "claude mcp add bloodcast -- \"C:\\My Apps\\Bloodcast.exe\" mcp"
+}
+
+test "a click on the agent's cards copies the command, and asks for one thing or takes it back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = news_ready(Settings { last_version: VERSION.clone(), seen_news_version: VERSION.clone(), has_recorded: true })?
+            s.news_book = NewsBook.of(VERSION.clone(), s.settings.seen_news_version.clone(), [news_doc(VERSION.clone(), [news_card("connect", "Connect"), news_card("ask", "Ask")], [])])
+            s.program = "/a/Bloodcast"
+            s.calm = true
+            s.sheet = .Some(.News)
+            s.news = NewsUi { opened_at: 0.0, auto: false, full: false, dirty: true }
+            s.time = 10.0
+            let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Sheet, s, mut v) })
+            let panel = ui.Id.root().child("news").child("panel")
+            let asks = panel.child("card1").child("c").child("ask").child("all").child("asks").child("r")
+            let targets: Vec<ui.Id> = [panel.child("card0").child("c").child("connect").child("all"), asks.child("a0"), asks.child("a3"), asks.child("a0")]
+            for id in targets {
+                let r = w.rect_of(id) ?? fail Fault { why: "a card is not drawn" }
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            }
+            assert s.news.copied && s.desk.clip_out == .Some(connect_line("/a/Bloodcast"))
+            assert !s.news.asked[0] && !s.news.asked[1] && !s.news.asked[2] && s.news.asked[3]
         }
     } }
 }

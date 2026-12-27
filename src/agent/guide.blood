@@ -1,0 +1,151 @@
+/// What an agent is told of Bloodcast. `docs/agents.md` is this same text: `scripts/agent-guide.sh` writes it.
+namespace bloodcast
+
+/// What an agent knows before it reads the guide.
+pub const AGENT_SUMMARY: str = r#"Bloodcast records the screen and edits the recordings: zooms that follow the pointer, cuts, speeds, texts, captions, and the finished video. Work in this order: list_recordings, get_recording, edit_recording, preview_frame to look at the result, render_video. All times are seconds of the recording, not of the video. Editing never touches the filmed files. Tools that take long answer with a job: follow it with get_job and wait. Read bloodcast://guide for recipes."#
+
+const GUIDE_BEFORE: str = r##"# Bloodcast for agents
+
+Bloodcast records the screen and turns the recording into a finished video: zooms that follow the pointer, cuts,
+speeds, texts, captions. This is how a program uses it without its interface. The same tools are commands of the
+terminal, an MCP server and a local HTTP API, with the same names, arguments and answers.
+
+This text is also `bloodcast guide`, the resource `bloodcast://guide` and `GET /`.
+
+## Connect
+
+On a Mac the program is `/Applications/Bloodcast.app/Contents/MacOS/Bloodcast`, and on Windows the `Bloodcast.exe` of its
+folder. In a terminal or a script of Windows use the `bloodcast-cli.exe` beside it, which is the same program and one that they
+wait for. Below it is called `bloodcast`. To have that name in a Mac's terminal use a script: a symbolic link would not find the
+fonts of the app.
+
+```sh
+printf '#!/bin/sh\nexec /Applications/Bloodcast.app/Contents/MacOS/Bloodcast "$@"\n' | sudo tee /usr/local/bin/bloodcast >/dev/null
+sudo chmod +x /usr/local/bin/bloodcast
+```
+
+**MCP**, over standard input and output:
+
+```sh
+claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
+```
+
+```json
+{ "mcpServers": { "bloodcast": { "command": "/Applications/Bloodcast.app/Contents/MacOS/Bloodcast", "args": ["mcp"] } } }
+```
+
+**Terminal.** The answer is JSON on the output; progress and errors go to the error output, with exit code 1. A command
+that starts a job waits for its end. Hyphens and underscores are the same.
+
+```sh
+bloodcast list-recordings --limit 5
+bloodcast preview-frame "2026-12-25 17.23.56 Display" --at 3.5
+bloodcast edit-recording --json - < edits.json
+bloodcast render-video --help
+```
+
+**HTTP**, for programs of this computer. `bloodcast serve` listens on `127.0.0.1:4777` (`--port` changes it) and writes its
+address and a new token in `api.json`, in `~/Library/Application Support/Bloodcast` or `%APPDATA%\Bloodcast`.
+
+```sh
+note="$HOME/Library/Application Support/Bloodcast/api.json"
+curl -s "$(jq -r .url "$note")/v1/tools/get_recording" \
+  -H "Authorization: Bearer $(jq -r .token "$note")" -d '{"recording":"2026-12-25 17.23.56 Display"}'
+```
+
+`GET /v1/tools` lists the tools with their schemas, `POST /v1/tools/NAME` uses one, and `GET /openapi.json` describes it all.
+A refusal is a 400 with `{"code":...,"message":...}`, and the message says what to do.
+
+**Recording the screen** is off in both servers until the person starts them with `--allow-recording`. The system also
+has to allow it: on a Mac the permission is that of the app that runs Bloodcast, such as the terminal or the agent.
+
+## What to know
+
+- **Times are seconds of the recording**, before any cut or speed. `video` in `get_recording` maps them: each piece goes
+  from `start` to `end` of the recording and begins `at` seconds into the video.
+- **Edits are safe.** They live in `cast.json`; the filmed files are never changed. A list of edits is applied whole or not
+  at all, and an error says which one was refused and why.
+- **`revision`** tells one state from another. Send back the one you read, and an edit decided on something that has
+  changed since is refused instead of applied.
+- **The editor may be open.** It takes up your changes within a second, and the person can undo them there. If both
+  change the same recording at the same moment, the person's change stays.
+- **Look at your work.** `preview_frame` shows the finished picture. In MCP it comes in the answer; elsewhere `file` says
+  where it is.
+- **Jobs belong to the session** that started them. When it ends, a recording is stopped and kept, and the rest is given up.
+- **Ask first** before filming the screen, downloading a model or discarding a recording.
+
+## Recipes
+
+**Take out the silences.** `write_captions`, wait for its job, and read `pauses` in `get_transcript`. Cut each one leaving a
+breath of about 0.2 s at both ends, all in one `edit_recording`. Pauses may hold clicks: `get_recording` tells when.
+
+```json
+{"recording": "demo", "revision": "…", "edits": [{"op": "cut", "start": 4.4, "end": 6.9}, {"op": "cut", "start": 12.1, "end": 13.0}]}
+```
+
+**Speed up a wait** instead of cutting it: `{"op": "speed", "start": 20, "end": 41, "rate": 8, "sound": false}`.
+
+**Point at something.** A zoom held on a place, and words over it:
+
+```json
+[{"op": "add_zoom", "start": 8, "end": 12, "scale": 2.2, "x": 0.75, "y": 0.3},
+ {"op": "add_text", "words": "The new button", "start": 8.4, "end": 11.5, "style": {"y": 0.85, "size": 0.08}}]
+```
+
+**Dress it.** An image behind the recording, only its left half, and a splash of its own on each click:
+
+```json
+[{"op": "backdrop_image", "file": "/Users/me/Pictures/dunes.png"}, {"op": "crop", "width": 0.5},
+ {"op": "look", "splash_kind": "Ripple", "splash_color": "#FFAA00"}]
+```
+
+**A vertical version.** `{"op": "look", "shape": "Tall"}`, look at a few frames, and `render_video` to a new `output`. The shape
+stays in the recording: put it back afterwards if the person did not ask for it.
+
+**From nothing to a video.** `list_sources`, `start_recording`, `stop_recording`, whose result names the recording, already
+with a zoom for each burst of clicks. Then edit, look and render.
+
+## Tools
+"##
+
+/// One thing a tool takes, as a line of the reference.
+fn taken_line(key: str, one: std.json.Value, needed: bool) -> str {
+    let kind = if one.get_view("type") is .Some(k) { k.as_str() ?? "" } else { "" }
+    let about = if one.get_view("description") is .Some(d) { ": ${d.as_str() ?? ""}" } else { "" }
+    let choices = ""
+    if one.get_view("enum") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(c) { choices.push("${if i > 0 { ", " } else { " of " }}${c.as_str() ?? c.encode()}") }
+        }
+    }
+    "- `$key` ($kind$choices${if needed { ", needed" } else { "" }})$about\n"
+}
+
+/// What a tool does and takes, for a person or an agent to read.
+pub fn tool_reference(tool: AgentTool) -> str {
+    let out = "${tool.about}\n"
+    let takes = std.json.Value.parse(tool.takes) catch { std.json.Bad { .. } => return out }
+    let needed: Vec<str> = []
+    if takes.get_view("required") is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(k) && k.as_str() is .Some(key) { needed.push(key) } }
+    }
+    if takes.get_view("properties") is .Some(all) && all is .Object { keys, values } && keys.len() > 0 {
+        out.push("\n")
+        for i in 0..keys.len() { out.push(taken_line(keys[i], values[i], needed.contains(keys[i]))) }
+    }
+    out
+}
+
+pub fn agent_guide() -> str {
+    let out = GUIDE_BEFORE
+    for t in agent_tools(true) {
+        let marks: Vec<str> = []
+        if t.reads { marks.push("only reads") }
+        if t.starts_job { marks.push("starts a job") }
+        if t.films { marks.push("needs `--allow-recording` in a server") }
+        out.push("\n### ${t.name}\n\n")
+        if !marks.is_empty() { out.push("*${std.text.join(marks, ", ")}*\n\n") }
+        out.push(tool_reference(t))
+    }
+    out
+}

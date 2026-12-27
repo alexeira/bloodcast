@@ -31,6 +31,15 @@ pub fn State.begin_history(mut s: State) {
     s.history = History { seen: s.snapshot() }
 }
 
+/// Makes `now` the last step, with the one before it to go back to.
+fn History.step_to(mut h: History, now: str) {
+    h.done.push(h.seen.clone())
+    if h.done.len() > MOST_STEPS { let _ = try h.done.remove(0) }
+    h.seen = now.clone()
+    h.undone.clear()
+    h.arrowed_at = .None
+}
+
 /// Whether a gesture is under way, so that what it has changed so far is not a step yet.
 fn State.holding(s: State) -> bool {
     !(s.grip is .None) || !(s.hold is .None) || s.framing.hand is .Some(_) || s.turning
@@ -43,12 +52,12 @@ pub fn State.note_edit(mut s: State, arrow: bool = false) {
     let now = s.snapshot()
     if now == s.history.seen { return }
     let joins = arrow && (if s.history.arrowed_at is .Some(at) { s.time - at < ONE_HOLD } else { false })
-    if !joins {
-        s.history.done.push(s.history.seen.clone())
-        if s.history.done.len() > MOST_STEPS { let _ = try s.history.done.remove(0) }
+    if joins {
+        s.history.seen = now
+        s.history.undone.clear()
+    } else {
+        s.history.step_to(now)
     }
-    s.history.seen = now
-    s.history.undone.clear()
     s.history.arrowed_at = if arrow { .Some(s.time) } else { .None }
 }
 
@@ -71,8 +80,14 @@ pub fn State.redo(mut s: State) needs { std.sys.Fs } {
     s.take_step(move after)
 }
 
-/// Puts the project back as `step` has it, and everything that follows from it.
+/// Goes to `step`, and keeps it.
 fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
+    s.put_back(move step)
+    s.save()
+}
+
+/// Puts the project as `step` has it, and everything that follows from it.
+fn State.put_back(mut s: State, move step: str) {
     let next = try { std.json.decode<Project>(step)? } catch { std.json.Bad { .. } => return }
     let picked: Option<Zoom> = if s.zoom is .Some(i) && i < s.project.zooms.len() { .Some(s.project.zooms[i]) } else { .None }
     let count = s.project.zooms.len()
@@ -103,5 +118,4 @@ fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
     s.over = .None
     s.over_frame = .None
     s.rebake()
-    s.save()
 }

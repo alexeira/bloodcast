@@ -6,11 +6,18 @@ commit. Only the latest version gets fixes.
 
 ## What it does with your data
 
-- It records only between the countdown and the stop, and only what you pointed at.
+- The app records only between the countdown and the stop, and only what you pointed at.
 - It opens the camera and the microphone only while their switches are on.
 - Recordings, pointer positions and clicks are plain files in `~/Movies/Bloodcast`, `Videos\Bloodcast` on Windows, or the
   folder you choose. They are not encrypted.
 - It does not read the keyboard: only its own shortcuts.
+- The tools for agents and scripts exist only while you run them: the app opens no port and starts no server. `bloodcast mcp`
+  talks only to the program that started it. `bloodcast serve` listens on 127.0.0.1, wants a token that is new each time and is
+  kept in a file only you can read, and refuses web pages and other host names.
+- An agent with these tools reads your recordings, sees frames of them, changes their edits, and writes new videos, subtitles
+  and captions. What it reads goes wherever that agent sends it. It cannot delete a recording it did not just make.
+- It can film the screen, and list your windows, only if you start the server with `--allow-recording`. That has no countdown and
+  shows nothing of ours on the screen, so give it to agents you would let watch.
 - The app you download fetches a small file from this repository's releases once a day, and the new version if you ask for
   it. GitHub sees that request like any download. Builds from source do not.
 - When you ask for a speech model, it comes from huggingface.co and the storage it points to, over HTTPS, and is kept only

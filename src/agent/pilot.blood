@@ -1,0 +1,648 @@
+/// Bloodcast without its interface: it answers the tools of `src/agent/tools.blood` and follows what they start.
+/// The terminal, the MCP server and the local API only carry questions to it and answers back.
+namespace bloodcast
+
+/// The answer to a tool: one JSON value, and the picture that goes with it.
+pub struct Told {
+    pub json: str
+    /// The PNG to show, in the temporary folder.
+    pub picture: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ChoreState { Running, Paused, Done, Failed, Cancelled }
+
+/// A job as it is told.
+@derive(std.Json)
+pub struct ChoreView {
+    pub job: str
+    pub kind: str
+    pub state: ChoreState
+    pub progress: Option<f64> = .None
+    pub seconds: f64 = 0.0
+    @std.Json(omit_empty: true)
+    pub error: str = ""
+    pub result: Option<ChoreResult> = .None
+}
+
+/// What a job leaves: the recording it was about, its new revision, and the file it wrote.
+@derive(std.Json)
+pub struct ChoreResult {
+    @std.Json(omit_empty: true)
+    pub recording: str = ""
+    @std.Json(omit_empty: true)
+    pub revision: str = ""
+    @std.Json(omit_empty: true)
+    pub file: str = ""
+    @std.Json(omit_empty: true)
+    pub note: str = ""
+}
+
+pub enum ChoreKind { Recording, Render, Transcription, Download }
+
+/// Something started and followed. Only the list of its kind holds anything, and only until it ends.
+pub struct Chore {
+    pub id: str
+    pub kind: ChoreKind
+    pub state: ChoreState = .Running
+    pub share: f64 = 0.0
+    pub seconds: f64 = 0.0
+    pub why: str = ""
+    pub result: ChoreResult = ChoreResult {}
+    /// The recording's folder, or the model's id.
+    pub about: str
+    pub out: str = ""
+    pub inputs: Inputs = Inputs {}
+    pub most: Option<f64> = .None
+    priv started_ns: i64
+    priv recorder: Vec<Recorder> = []
+    priv job: Vec<Job> = []
+    priv hearing: Vec<Hearing> = []
+}
+
+pub struct Pilot { priv films: bool, priv chores: Vec<Chore> = [], priv models: Vec<Models> = [] }
+
+fn shared_pilot(films: bool) -> std.sync.Shared<std.sync.Mutex<Pilot>> { std.sync.Shared.new_mutex<Pilot>(Pilot { films }) }
+
+/// The pilot as those who carry its answers see it.
+pub service Helm {
+    fn call(name: str, arguments: str) -> Told fails { Fault }
+    /// Moves on with what was started, without waiting. Something has to call it a few times a second.
+    fn turn()
+    /// Ends everything: a recording is kept, and the rest is given up.
+    fn close()
+}
+
+pub layer Helm.Live(films: bool): Helm needs { Native, std.sys.Env, std.sys.Fs } {
+    let pilot: std.sync.Shared<std.sync.Mutex<Pilot>> = shared_pilot(films)
+
+    fn call(name: str, arguments: str) -> Told fails { Fault } { std.sync.Shared.with_mutex(pilot, { mut p => p.answer(name, arguments)? }) }
+    fn turn() { std.sync.Shared.with_mutex(pilot, { mut p => p.turn() }) }
+    fn close() { std.sync.Shared.with_mutex(pilot, { mut p => p.close() }) }
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesNothing {}
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesLimit { limit: u64 = 20 }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesRecording { recording: str }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesTranscript { recording: str, words: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesFrame { recording: str, at: f64, size: u64 = 720 }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesEdits { recording: str, edits: Vec<Edit>, revision: Option<str> = .None }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesHearing { recording: str, model: Option<str> = .None, language: str = "auto", replace: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesRender { recording: str, size: u64 = 1080, fps: u64 = 60, codec: Codec = .Hevc, output: Option<str> = .None }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesSubtitles { recording: str, output: Option<str> = .None }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesModel { model: str }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesArea { x: f64, y: f64, w: f64, h: f64 }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesSource {
+    display: Option<u32> = .None, window: Option<u32> = .None, area: Option<TakesArea> = .None
+    sound: bool = false, microphone: Option<str> = .None, camera: Option<str> = .None, seconds: Option<f64> = .None, name: str = ""
+}
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesPause { paused: bool }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesStop { discard: bool = false }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesJob { job: str, wait: f64 = 0.0 }
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct TakesCancel { job: str }
+
+@derive(std.Json)
+struct StatusView { version: str, screen_recording_allowed: bool, can_record: bool, recordings_folder: str, jobs: Vec<ChoreView> }
+@derive(std.Json)
+struct CastsView { recordings: Vec<CastLine>, in_all: u64 }
+@derive(std.Json)
+struct FrameView { @std.Json(omit_empty: true) file: str = "", width: u64, height: u64, at: f64 }
+@derive(std.Json)
+struct FileView { file: str }
+@derive(std.Json)
+struct ModelView { model: str, name: str, about: str, megabytes: u64, ready: bool, recommended: bool, takes_language: bool }
+@derive(std.Json)
+struct ModelsView { models: Vec<ModelView> }
+@derive(std.Json)
+struct ScreenView { id: u32, name: str, width: u64, height: u64 }
+@derive(std.Json)
+struct DeviceView { id: str, name: str }
+@derive(std.Json)
+struct SourcesView { displays: Vec<ScreenView>, windows: Vec<ScreenView>, microphones: Vec<DeviceView>, cameras: Vec<DeviceView> }
+
+const NOT_ALLOWED: str = "the system does not let this program record the screen. on a Mac, allow the app that runs it, such as the terminal or the agent, in System Settings, Privacy & Security, Screen & System Audio Recording, and open that app again"
+/// The longest a tool waits for a job, in seconds.
+const LONGEST_WAIT: f64 = 30.0
+
+fn tell<T: std.Json>(x: T) -> Told { Told { json: std.json.encode(x) } }
+
+/// Why `text` cannot be taken, for whoever wrote it to correct.
+fn misread(bad: std.json.Bad, text: str) -> str {
+    let at = text.floor_char_boundary(std.num.min<u64>(bad.at, text.len()))
+    let until = text.floor_char_boundary(std.num.min<u64>(at + 40, text.len()))
+    let near = if at < until { ", near: ${text[at..until]}" } else { "" }
+    let .Some(name) = bad.field else { return "that is not the JSON this takes$near" }
+    if bad.found is .Missing { return "$name is needed and is missing$near" }
+    if bad.expected == "a known field" { return "nothing here is called $name$near" }
+    if name == "op" { return "there is no edit called that$near" }
+    "$name is ${match bad.expected { "f64" => "a number", "u64" | "u32" => "a whole number", "str" => "a text", "bool" => "true or false", _ => "not one of its choices, whose capitals count" }}$near"
+}
+
+fn taken<T: std.Json>(arguments: str) -> T fails { Fault } {
+    let text = if arguments.is_empty() { "{}" } else { arguments }
+    std.json.decode<T>(text) catch { bad => fail Fault { why: misread(bad, text) } }
+}
+
+fn ChoreKind.word(k: ChoreKind) -> str { match k { .Recording => "recording", .Render => "render", .Transcription => "transcription", .Download => "download" } }
+
+fn Chore.over(c: Chore) -> bool { !(c.state is .Running | .Paused) }
+
+fn Chore.view(c: Chore) -> ChoreView {
+    ChoreView {
+        job: c.id.clone(), kind: c.kind.word(), state: c.state, progress: if c.kind is .Recording { .None } else { .Some(to_milliseconds(c.share)) }
+        seconds: to_milliseconds(c.seconds), error: c.why.clone(), result: if c.state is .Done { .Some(c.result.clone()) } else { .None }
+    }
+}
+
+fn Chore.fail_with(mut c: Chore, why: str) {
+    c.state = .Failed
+    c.why = why.clone()
+}
+
+/// A recording read from the disk, with the text it was read from.
+struct OpenCast { dir: str, project: Project, revision: str }
+
+/// The folder `named`: a path, or the name of a recording in the folders where they are kept.
+fn cast_folder(named: str) -> str needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let bare = if named.ends_with("/") { "${named[0..named.len() - 1]}" } else { named.clone() }
+    if bare.contains("/") || bare.contains("\\") {
+        if !bare.ends_with(".cast") { refuse("a recording is a folder that ends in .cast, and $named is not")? }
+        if !(std.sys.Fs.exists("$bare/$PROJECT") ?? false) { refuse("there is no recording in $named")? }
+        return bare
+    }
+    let wanted = bare.replace(".cast", "")
+    for c in casts(Settings.load(settings_file()).folder) { if c.name == wanted { return c.dir.clone() } }
+    fail Fault { why: "there is no recording called $named: list_recordings gives the names" }
+}
+
+fn open_cast(dir: str) -> OpenCast needs { std.sys.Fs } fails { Fault } {
+    try {
+        let text = std.sys.Fs.read_text("$dir/$PROJECT")?
+        OpenCast { dir: dir.clone(), project: std.json.decode<Project>(text)?, revision: revision_of(text) }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail Fault { why: "the recording in $dir cannot be read" }
+    }
+}
+
+/// What is done to a recording on the disk.
+enum CastChange { Edits(Vec<Edit>), Words(Vec<Word>) }
+
+/// The images that `edits` put behind a recording, in their order.
+fn pictures_of(edits: Vec<Edit>) -> Vec<Vec<u8>> needs { Native, std.sys.Fs } fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    for e in edits {
+        let file = match e {
+            .BackdropImage { file } => file.clone()
+            _ => continue
+        }
+        let picture = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail Fault { why: "nothing was changed. there is no image to read at $file" } }
+        if !image_ok(file) { refuse("nothing was changed. $file is not an image")? }
+        out.push(picture)
+    }
+    out
+}
+
+/// Copies `pictures` into the recording in `dir` as backdrops, and gives their numbers there.
+fn bring_images(dir: str, pictures: Vec<Vec<u8>>, current: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let brought: Vec<u64> = []
+    for picture in pictures {
+        let n = next_backdrop(dir, current)
+        std.sys.Fs.write_atomic(backdrop_path(dir, n), picture)?
+        brought.push(n)
+    }
+    brought
+}
+
+fn drop_images(dir: str, images: Vec<u64>) needs { std.sys.Fs } {
+    for n in images { let _ = try std.sys.Fs.remove(backdrop_path(dir, n)) }
+}
+
+fn Project.changed_by(p: Project, change: CastChange, images: Vec<u64>) -> Project fails { Fault } {
+    match change {
+        .Edits(edits) => p.edited_by(edits, images)?
+        .Words(words) => {
+            let next = p.clone()
+            if !next.take_words(words) { refuse(NOTHING_SAID)? }
+            next
+        }
+    }
+}
+
+/// Changes the recording in `dir` by `change` while no other Bloodcast without interface does, and gives it as it
+/// is then. `based_on` is the revision it must still have, or empty.
+fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8>> = []) -> OpenCast needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.with_lock("$dir/.lock", .Exclusive) {
+            let was = open_cast(dir)?
+            if !based_on.is_empty() && was.revision != based_on { refuse("the recording has changed since revision $based_on: it is at ${was.revision}. read it again")? }
+            let images = bring_images(dir, pictures, was.project.look.image)?
+            let next = try { was.project.changed_by(change, images)? } catch { Fault { why } => {
+                drop_images(dir, images)
+                fail Fault { why: why.clone() }
+            } }
+            next.save(dir)?
+            OpenCast { dir: dir.clone(), revision: revision_of(std.json.encode(next)), project: next }
+        }?
+    } catch {
+        std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" }
+        Fault { why } => fail Fault { why: why.clone() }
+    }
+}
+
+/// A file that was asked for by name: of the kind it says, in a folder there is, and not there yet.
+fn new_file(path: str, ending: str) -> str needs { std.sys.Fs } fails { Fault } {
+    if !path.ends_with(ending) { refuse("$path does not end in $ending")? }
+    if (std.sys.Fs.exists(path) ?? false) { refuse("$path is there already, and only a new file is written")? }
+    let folder = std.path.parent(path) ?? "."
+    if !(std.sys.Fs.exists(if folder.is_empty() { "." } else { folder }) ?? false) { refuse("there is no folder $folder")? }
+    path.clone()
+}
+
+/// What `name` can be in the name of a file.
+fn safe_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c >= 32 && c != 127 && !(c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') { out.push_scalar(c) } else { out.push("-") } }
+    out.trim()
+}
+
+fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let turn = Turn.begin()
+    defer turn.end()
+    p.move_on()
+    match name {
+        "get_status" => {
+            let _ = taken<TakesNothing>(arguments)?
+            tell(StatusView {
+                version: VERSION, screen_recording_allowed: screen_allowed(), can_record: p.films
+                recordings_folder: Settings.load(settings_file()).root(library_dir()), jobs: [c.view() for c in p.chores]
+            })
+        }
+        "list_recordings" => {
+            let limit = taken<TakesLimit>(arguments)?.limit
+            let all = casts(Settings.load(settings_file()).folder)
+            let out: Vec<CastLine> = []
+            for c in all {
+                if out.len() >= limit { break }
+                // A folder that is not a whole recording is no recording.
+                let cast = open_cast(c.dir) catch { Fault { .. } => continue }
+                out.push(cast.project.line(c.dir))
+            }
+            tell(CastsView { recordings: out, in_all: all.len() })
+        }
+        "get_recording" => {
+            let cast = open_cast(cast_folder(taken<TakesRecording>(arguments)?.recording)?)?
+            tell(cast.project.view(cast.dir, cast.revision))
+        }
+        "get_transcript" => {
+            let asked = taken<TakesTranscript>(arguments)?
+            let cast = open_cast(cast_folder(asked.recording)?)?
+            tell(cast.project.transcript(cast.dir, cast.revision, asked.words)?)
+        }
+        "preview_frame" => preview_frame(taken<TakesFrame>(arguments)?)?
+        "edit_recording" => {
+            let asked = taken<TakesEdits>(arguments)?
+            if asked.edits.is_empty() { refuse("there is no edit in the list")? }
+            let pictures = pictures_of(asked.edits)?
+            let cast = change_cast(cast_folder(asked.recording)?, asked.revision ?? "", .Edits(asked.edits), pictures)?
+            tell(cast.project.view(cast.dir, cast.revision))
+        }
+        "write_captions" => p.transcribe(taken<TakesHearing>(arguments)?)?
+        "render_video" => p.render(taken<TakesRender>(arguments)?)?
+        "save_subtitles" => {
+            let asked = taken<TakesSubtitles>(arguments)?
+            let cast = open_cast(cast_folder(asked.recording)?)?
+            let words = cast.project.srt()
+            if words.is_empty() { refuse(NO_CAPTIONS)? }
+            let out = if asked.output is .Some(path) { new_file(path, ".srt")? } else { beside_cast(cast.dir, "1080p.srt") }
+            std.sys.Fs.write_atomic(out, std.bytes.of_str(words)) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
+            tell(FileView { file: out })
+        }
+        "list_models" => {
+            let _ = taken<TakesNothing>(arguments)?
+            p.need_models()
+            let m = p.models[0]
+            tell(ModelsView { models: [ModelView {
+                model: x.id.clone(), name: x.name.clone(), about: x.about.clone(), megabytes: x.bytes / 1_000_000
+                ready: m.state(x.id) == .Ready, recommended: x.recommended, takes_language: takes_language(x)
+            } for x in m.catalog] })
+        }
+        "download_model" => p.download(taken<TakesModel>(arguments)?.model)?
+        "list_sources" => {
+            let _ = taken<TakesNothing>(arguments)?
+            p.may_film()?
+            let found = sources()?
+            tell(SourcesView {
+                displays: [ScreenView { id: s.id, name: s.name.clone(), width: s.w, height: s.h } for s in found if s.kind is .Display]
+                windows: [ScreenView { id: s.id, name: if s.detail.is_empty() { s.name.clone() } else { "${s.name}: ${s.detail}" }, width: s.w, height: s.h } for s in found if s.kind is .Window]
+                microphones: [DeviceView { id: d.id.clone(), name: d.name.clone() } for d in microphones()]
+                cameras: [DeviceView { id: d.id.clone(), name: d.name.clone() } for d in cameras()]
+            })
+        }
+        "start_recording" => p.film(taken<TakesSource>(arguments)?)?
+        "pause_recording" => {
+            let on = taken<TakesPause>(arguments)?.paused
+            let i = p.filming()?
+            p.chores[i].recorder[0].hold(on)
+            p.chores[i].state = if on { .Paused } else { .Running }
+            tell(p.chores[i].view())
+        }
+        "stop_recording" => {
+            let discard = taken<TakesStop>(arguments)?.discard
+            let i = p.filming()?
+            if discard { p.chores[i].discard() } else { p.chores[i].finish_filming() }
+            tell(p.chores[i].view())
+        }
+        "get_job" => {
+            let asked = taken<TakesJob>(arguments)?
+            let i = p.chore(asked.job)?
+            let until = now_ns() + (clamp(asked.wait, 0.0, LONGEST_WAIT) * 1_000_000_000.0).to_i64()
+            while !p.chores[i].over() && now_ns() < until {
+                nap(50)
+                p.move_on()
+            }
+            tell(p.chores[i].view())
+        }
+        "cancel_job" => {
+            let i = p.chore(taken<TakesCancel>(arguments)?.job)?
+            if p.chores[i].kind is .Recording { refuse("a recording is ended with stop_recording")? }
+            p.cancel(i)
+            tell(p.chores[i].view())
+        }
+        _ => fail Fault { why: "there is no tool called $name" }
+    }
+}
+
+fn preview_frame(asked: TakesFrame) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let cast = open_cast(cast_folder(asked.recording)?)?
+    if asked.size < 240 || asked.size > 2160 { refuse("size goes from 240 to 2160")? }
+    if !(asked.at >= 0.0 && asked.at <= cast.project.take.duration) { refuse("the recording goes from 0 to ${to_milliseconds(cast.project.take.duration)} s")? }
+    let (w, h) = canvas(cast.project.look, cast.project.take, asked.size, cast.project.crop_box())
+    let out = std.path.join(temporary_dir(), "bloodcast-frame-${now_ns()}.png")
+    let _ = still_png(cast.project, cast.dir, asked.at, w, h, out)?
+    let told = tell(FrameView { file: out.clone(), width: w, height: h, at: to_milliseconds(cast.project.moment_at(asked.at).t) })
+    told.picture = out
+    told
+}
+
+fn Pilot.need_models(mut p: Pilot) needs { Native } { if p.models.is_empty() { p.models.push(Models.new()) } }
+
+fn Pilot.chore(p: Pilot, id: str) -> u64 fails { Fault } { p.chores.find_index { c => c.id == id } ?? fail Fault { why: "there is no job $id in this session: get_status lists them" } }
+
+/// Takes on a new job and tells it.
+fn Pilot.follow(mut p: Pilot, move c: Chore) -> Told {
+    let n: u64 = 1
+    for other in p.chores { if other.kind.word() == c.kind.word() { n += 1 } }
+    c.id = "${c.kind.word()}-$n"
+    let told = tell(c.view())
+    p.chores.push(move c)
+    told
+}
+
+/// Whether a job of the kind called `word` is under way.
+fn Pilot.busy(p: Pilot, word: str) -> bool { (p.chores.find_index { c => c.kind.word() == word && !c.over() }) is .Some(_) }
+
+fn Pilot.transcribe(mut p: Pilot, asked: TakesHearing) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let cast = open_cast(cast_folder(asked.recording)?)?
+    if p.busy("transcription") { refuse("another transcription is under way")? }
+    if cast.project.spoken() is .None { refuse(NO_VOICE)? }
+    if !plain_language(asked.language) { refuse("language is a code such as es, or auto")? }
+    if !asked.replace && cast.project.captions is .Some(c) && c.edited { refuse("its captions were changed by hand: say replace to lose that")? }
+    p.need_models()
+    let m = p.models[0]
+    let id = if asked.model is .Some(id) { id.clone() } else {
+        let ready = [x.clone() for x in m.catalog if m.state(x.id) == .Ready]
+        if ready.is_empty() { refuse("no speech model is on this computer: download_model gets one")? }
+        ready[ready.find_index { x => x.recommended } ?? 0].id.clone()
+    }
+    let i = m.catalog.find_index { x => x.id == id } ?? fail Fault { why: "there is no model $id: list_models gives them" }
+    let .Some(path) = m.path(id) else { fail Fault { why: "the model $id is not on this computer: download_model gets it" } }
+    let language = if takes_language(m.catalog[i]) { asked.language.clone() } else { "auto" }
+    let hearing = Hearing.start(cast.project, cast.dir, path, language)
+    p.follow(Chore { id: "", kind: .Transcription, about: cast.dir.clone(), started_ns: now_ns(), hearing: [hearing] })
+}
+
+fn Pilot.render(mut p: Pilot, asked: TakesRender) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let cast = open_cast(cast_folder(asked.recording)?)?
+    if p.busy("render") { refuse("another render is under way: wait for it with get_job")? }
+    if !(asked.size == 720 || asked.size == 1080 || asked.size == 1440 || asked.size == 2160) { refuse("size is 720, 1080, 1440 or 2160")? }
+    if !(asked.fps == 30 || asked.fps == 60 || asked.fps == 120) { refuse("fps is 30, 60 or 120")? }
+    let out = if asked.output is .Some(path) { new_file(path, ".mp4")? } else { beside_cast(cast.dir, "${asked.size}p.mp4") }
+    // Written beside the target and renamed at the end, so giving up keeps an earlier render.
+    let _ = try std.sys.Fs.remove("$out.part")
+    let job = Job.start(cast.project, cast.dir, "$out.part", Render { short: asked.size, fps: asked.fps, codec: asked.codec })
+    let together = cast.project.most_texts_together()
+    let note = if together > MOST_TEXTS { "$together texts are on screen at once: only the first $MOST_TEXTS are drawn" } else { "" }
+    p.follow(Chore { id: "", kind: .Render, about: cast.dir.clone(), out, result: ChoreResult { note }, started_ns: now_ns(), job: [job] })
+}
+
+fn Pilot.download(mut p: Pilot, model: str) -> Told needs { Native } fails { Fault } {
+    p.need_models()
+    if (p.models[0].catalog.find_index { x => x.id == model }) is .None { refuse("there is no model $model: list_models gives them")? }
+    if (p.chores.find_index { c => c.kind is .Download && c.about == model && !c.over() }) is .Some(i) { return tell(p.chores[i].view()) }
+    p.models[0].fetch(model)
+    p.follow(Chore { id: "", kind: .Download, about: model.clone(), started_ns: now_ns() })
+}
+
+fn Pilot.may_film(p: Pilot) needs { Native } fails { Fault } {
+    if !p.films { refuse("this session cannot record: start it with --allow-recording")? }
+    if !screen_allowed() {
+        ask_for_screen()
+        refuse(NOT_ALLOWED)?
+    }
+}
+
+/// Which job is the recording under way.
+fn Pilot.filming(p: Pilot) -> u64 fails { Fault } { p.chores.find_index { c => c.kind is .Recording && !c.over() } ?? fail Fault { why: "nothing is being recorded" } }
+
+/// The device `asked` for among those there are. `default` is the one the system uses.
+fn device_named(asked: Option<str>, there: Vec<Device>, what: str) -> Option<str> fails { Fault } {
+    let .Some(id) = asked else { return .None }
+    if there.is_empty() { refuse("there is no $what")? }
+    if id == "default" || id.is_empty() { return .Some("") }
+    if (there.find_index { d => d.id == id }) is .None { refuse("there is no $what $id: list_sources gives them")? }
+    .Some(id.clone())
+}
+
+fn picked_source(asked: TakesSource) -> Source needs { Native } fails { Fault } {
+    let named: u64 = (if asked.display is .Some(_) { 1u64 } else { 0 }) + (if asked.window is .Some(_) { 1u64 } else { 0 }) + (if asked.area is .Some(_) { 1u64 } else { 0 })
+    if named > 1 { refuse("name one of display, window and area")? }
+    if asked.area is .Some(a) {
+        if !(a.w >= 16.0 && a.h >= 16.0) { refuse("an area is at least 16 by 16 points")? }
+        return Source { kind: .Area, id: main_display().id, name: "Area", detail: "", w: a.w.to_u64(), h: a.h.to_u64(), area: Spot { x: a.x, y: a.y, w: a.w, h: a.h } }
+    }
+    let (kind, id): (SourceKind, u32) = if asked.window is .Some(id) { (.Window, id) } else { (.Display, asked.display ?? main_display().id) }
+    let found = sources()?
+    let i = found.find_index { s => s.kind == kind && s.id == id } ?? fail Fault { why: "that is not on screen: list_sources gives what is" }
+    found[i].clone()
+}
+
+fn Pilot.film(mut p: Pilot, asked: TakesSource) -> Told needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+    p.may_film()?
+    if p.busy("recording") { refuse("something is being recorded already")? }
+    if asked.seconds is .Some(secs) && !(secs >= 1.0 && secs <= 14400.0) { refuse("seconds goes from 1 to 14400")? }
+    let inputs = Inputs { sound: asked.sound, mic: device_named(asked.microphone, microphones(), "microphone")?, camera: device_named(asked.camera, cameras(), "camera")? }
+    let source = picked_source(asked)?
+    let name = safe_name(if asked.name.is_empty() { "${stamp_now()} ${source.name}" } else { asked.name.clone() })
+    let dir = fresh_cast(Settings.load(settings_file()).root(library_dir()), if name.is_empty() { stamp_now() } else { name })
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
+    let recorder = Recorder.start(source, dir, inputs) catch {
+        Fault { why } => {
+            let _ = try remove_cast(dir)
+            fail Fault { why: why.clone() }
+        }
+    }
+    p.follow(Chore { id: "", kind: .Recording, about: dir, inputs, most: asked.seconds, started_ns: now_ns(), recorder: [recorder] })
+}
+
+/// Ends a recording and keeps it, as the app would.
+fn Chore.finish_filming(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
+    c.seconds = c.recorder[0].elapsed()
+    try {
+        let (take, stop, tracks) = c.recorder[0].stop()?
+        let absent = unrecorded(c.inputs.missing(tracks))
+        let p = Project.new(move take)
+        p.tracks = tracks
+        p.look.camera = Settings.load(settings_file()).camera_look
+        p.save(c.about)?
+        c.result = ChoreResult { recording: cast_name(c.about), revision: revision_of(std.json.encode(p)), file: c.about.clone(), note: if absent.is_empty() { stutter(stop) } else { absent } }
+        c.state = .Done
+    } catch {
+        Fault { why } => c.fail_with(why)
+        std.sys.IoError { path, .. } => c.fail_with("could not write to $path")
+    }
+    c.recorder = []
+}
+
+fn Chore.discard(mut c: Chore) needs { Native, std.sys.Fs } {
+    // It is being thrown away, so a movie that could not be finished changes nothing.
+    let _ = try c.recorder[0].stop()
+    c.recorder = []
+    c.state = .Cancelled
+    try { remove_cast(c.about)? } catch { std.sys.IoError { path, .. } => c.fail_with("could not delete $path") }
+}
+
+/// Moves one job on, without waiting for it.
+fn Chore.move_on(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
+    if c.over() { return }
+    c.seconds = (now_ns() - c.started_ns).to_f64() / 1_000_000_000.0
+    match c.kind {
+        .Recording => {
+            c.seconds = c.recorder[0].elapsed()
+            if c.most is .Some(most) && c.seconds >= most { c.finish_filming() }
+        }
+        .Render => match c.job[0].state() {
+            .Running { share, .. } => c.share = share
+            .Failed { why } => {
+                c.end_render()
+                c.fail_with(why)
+            }
+            .Done { .. } => {
+                c.end_render()
+                c.share = 1.0
+                c.result.recording = cast_name(c.about)
+                c.result.file = c.out.clone()
+                c.state = .Done
+                try { std.sys.Fs.rename("${c.out}.part", c.out)? } catch { std.sys.IoError { path, .. } => c.fail_with("could not write to $path") }
+            }
+        }
+        .Transcription => match c.hearing[0].look() {
+            .Working { share } => c.share = share
+            .Failed { why } => {
+                c.hearing = []
+                c.fail_with(why)
+            }
+            .Done { words } => {
+                c.hearing = []
+                c.share = 1.0
+                try {
+                    let cast = change_cast(c.about, "", .Words(words))?
+                    c.result = ChoreResult { recording: cast_name(c.about), revision: cast.revision.clone() }
+                    c.state = .Done
+                } catch { Fault { why } => c.fail_with(why) }
+            }
+        }
+        // `Pilot.move_on` follows these: the models know how they go.
+        .Download => {}
+    }
+}
+
+/// Lets go of a render that is over.
+fn Chore.end_render(mut c: Chore) needs { Native } {
+    c.job[0].close()
+    c.job = []
+}
+
+fn Pilot.move_on(mut p: Pilot) needs { Native, std.sys.Env, std.sys.Fs } {
+    if !p.models.is_empty() { p.models[0].turn() }
+    for i in 0..p.chores.len() {
+        p.chores[i].move_on()
+        if !(p.chores[i].kind is .Download) || p.chores[i].over() { continue }
+        let id = p.chores[i].about.clone()
+        match p.models[0].state(id) {
+            .Fetching { got } => {
+                let k = p.models[0].catalog.find_index { m => m.id == id } ?? 0
+                p.chores[i].share = got.to_f64() / p.models[0].catalog[k].bytes.to_f64()
+            }
+            .Checking => p.chores[i].share = 1.0
+            .Ready => {
+                p.chores[i].share = 1.0
+                p.chores[i].state = .Done
+            }
+            .Failed { why } => p.chores[i].fail_with(why)
+            .Absent => p.chores[i].state = .Cancelled
+        }
+    }
+}
+
+pub fn Pilot.turn(mut p: Pilot) needs { Native, std.sys.Env, std.sys.Fs } {
+    let turn = Turn.begin()
+    defer turn.end()
+    p.move_on()
+}
+
+/// Gives up a job, and waits until it has let go of its files.
+fn Pilot.cancel(mut p: Pilot, i: u64) needs { Native, std.sys.Fs } {
+    if p.chores[i].over() { return }
+    match p.chores[i].kind {
+        .Recording => return
+        .Render => {
+            p.chores[i].job[0].cancel()
+            while p.chores[i].job[0].state() is .Running { .. } { nap(20) }
+            p.chores[i].end_render()
+            let _ = try std.sys.Fs.remove("${p.chores[i].out}.part")
+        }
+        .Transcription => {
+            p.chores[i].hearing[0].stop()
+            p.chores[i].hearing = []
+        }
+        .Download => p.models[0].cancel(p.chores[i].about)
+    }
+    p.chores[i].state = .Cancelled
+}
+
+pub fn Pilot.close(mut p: Pilot) needs { Native, std.sys.Env, std.sys.Fs } {
+    let turn = Turn.begin()
+    defer turn.end()
+    p.move_on()
+    for i in 0..p.chores.len() {
+        if p.chores[i].over() { continue }
+        if p.chores[i].kind is .Recording { p.chores[i].finish_filming() } else { p.cancel(i) }
+    }
+}

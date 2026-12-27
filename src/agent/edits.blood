@@ -1,0 +1,359 @@
+/// The changes to a recording that can be asked for in words, from a terminal or by an agent. They follow the
+/// editor's rules, but where the editor would stop a hand short, these say why not and change nothing.
+/// Times are seconds of the recording, whatever is cut or sped up.
+namespace bloodcast
+
+/// How a text looks. What is left out stays as it was, or as a new text has it.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TextStyle {
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    pub size: Option<f64> = .None
+    pub font: Option<TextFont> = .None
+    /// `#RRGGBB`, as every colour here.
+    pub color: Option<str> = .None
+    pub align: Option<TextAlign> = .None
+    pub wrap: Option<f64> = .None
+    pub opacity: Option<f64> = .None
+    pub shadow: Option<f64> = .None
+    pub animation: Option<TextAnimation> = .None
+    pub attached: Option<bool> = .None
+    /// The ground behind the words, or `none`.
+    pub box_color: Option<str> = .None
+    pub box_opacity: Option<f64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "snake_case", deny_unknown_fields)
+pub enum Edit {
+    Trim { from: Option<f64> = .None, to: Option<f64> = .None }
+    Cut { start: f64, end: f64 }
+    Restore { start: f64, end: f64 }
+    Speed { start: f64, end: f64, rate: f64 = 1.0, sound: bool = true }
+    /// Without a scale, the amount the recording has for all its zooms.
+    AddZoom { start: f64, end: f64, scale: Option<f64> = .None, x: Option<f64> = .None, y: Option<f64> = .None }
+    ChangeZoom {
+        index: u64, start: Option<f64> = .None, end: Option<f64> = .None, scale: Option<f64> = .None
+        x: Option<f64> = .None, y: Option<f64> = .None, follow: Option<bool> = .None
+    }
+    RemoveZoom { index: u64 }
+    AutoZooms { scale: Option<f64> = .None }
+    /// What every zoom has, and the ones added later.
+    ZoomAmount { scale: f64 }
+    AddText { words: str, start: f64, end: f64, style: TextStyle = TextStyle {} }
+    ChangeText { index: u64, words: Option<str> = .None, start: Option<f64> = .None, end: Option<f64> = .None, style: TextStyle = TextStyle {} }
+    RemoveText { index: u64 }
+    CaptionWords { index: u64, words: str }
+    RemoveCaption { index: u64 }
+    CaptionStyle {
+        font: Option<TextFont> = .None, size: Option<f64> = .None, color: Option<str> = .None, highlight: Option<str> = .None
+        box_color: Option<str> = .None, shadow: Option<f64> = .None, group: Option<CaptionGroup> = .None, y: Option<f64> = .None
+        hidden: Option<bool> = .None
+    }
+    Look {
+        shape: Option<Shape> = .None, background: Option<u64> = .None, padding: Option<f64> = .None, radius: Option<f64> = .None
+        shadow: Option<f64> = .None, cursor: Option<f64> = .None, blur: Option<f64> = .None, splash: Option<bool> = .None
+        splash_kind: Option<SplashKind> = .None, splash_color: Option<str> = .None
+        ground: Option<str> = .None, ink: Option<str> = .None, original_colors: bool = false
+        camera_speed: Option<f64> = .None, pointer_smoothing: Option<f64> = .None, soft_start: Option<bool> = .None
+    }
+    Camera {
+        on: Option<bool> = .None, x: Option<f64> = .None, y: Option<f64> = .None, size: Option<f64> = .None, round: Option<f64> = .None
+        mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
+    }
+    Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// The part of the picture that shows, 0 to 1 of the recording. Nothing said shows all of it.
+    Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
+    /// An image of this computer, copied into the recording and put behind it.
+    BackdropImage { file: str }
+}
+
+/// How many grounds there are to choose from by number. The one after them is an image.
+const BACKGROUNDS: u64 = 7
+const IMAGE_BACKGROUND: u64 = 7
+const LOUDEST_GAIN: f64 = 4.0
+const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
+
+fn refuse(why: str) fails { Fault } { fail Fault { why: why.clone() } }
+
+/// `asked` when it is there and from `lo` to `hi`, else what there `was`.
+fn asked_within(name: str, asked: Option<f64>, was: f64, lo: f64, hi: f64) -> f64 fails { Fault } {
+    let x = asked ?? return was
+    if !(x >= lo && x <= hi) { refuse("$name goes from $lo to $hi, and $x is not there")? }
+    x
+}
+
+fn colour(name: str, words: str) -> u32 fails { Fault } { parse_hex(words) ?? fail Fault { why: "$name is a colour such as #DC1F3A, not \"$words\"" } }
+
+/// The stretch from `start` to `end`, held to the recording's end when it is a hair past it.
+fn stretch_of(start: f64, end: f64, duration: f64) -> Piece fails { Fault } {
+    if !(start >= 0.0 && end <= duration + 0.05) { refuse("$start to $end is not inside the recording, which lasts ${to_milliseconds(duration)} s")? }
+    let last = std.num.min<f64>(end, duration)
+    if !(last > start) { refuse("a stretch ends after it starts, and $start to $end does not")? }
+    Piece { start, end: last }
+}
+
+fn known(what: str, index: u64, count: u64) fails { Fault } {
+    if index >= count { refuse(if count == 0 { "there is no $what $index: there are none" } else { "there is no $what $index: they go from 0 to ${count - 1}" })? }
+}
+
+/// Puts `z` in its place among the zooms, which never overlap.
+fn Project.place_zoom(mut p: Project, z: Zoom) fails { Fault } {
+    let s = stretch_of(z.start, z.end, p.take.duration)?
+    if s.end - s.start < MIN_ZOOM - 0.000001 { refuse("a zoom lasts at least $MIN_ZOOM s")? }
+    let at: u64 = 0
+    for i in 0..p.zooms.len() {
+        let other = p.zooms[i]
+        if s.start < other.end && s.end > other.start { refuse("the zoom from ${to_milliseconds(other.start)} to ${to_milliseconds(other.end)} is there already: change it, or remove it")? }
+        if other.start < s.start { at = i + 1 }
+    }
+    let placed = z
+    placed.end = s.end
+    let _ = try p.zooms.insert(at, placed)
+}
+
+/// `z` as the changes leave it. A point to look at holds the view there; `follow` lets it go after the pointer.
+fn aimed(z: Zoom, scale: Option<f64>, x: Option<f64>, y: Option<f64>, follow: Option<bool>) -> Zoom fails { Fault } {
+    let out = z
+    out.scale = asked_within("scale", scale, z.scale, SMALLEST_ZOOM, LARGEST_ZOOM)?
+    out.x = asked_within("x", x, z.x, 0.0, 1.0)?
+    out.y = asked_within("y", y, z.y, 0.0, 1.0)?
+    if x is .Some(_) || y is .Some(_) { out.manual = true }
+    if follow is .Some(on) { out.manual = !on }
+    out
+}
+
+fn dressed(text: Text, style: TextStyle) -> Text fails { Fault } {
+    let t = text.clone()
+    t.x = asked_within("x", style.x, t.x, 0.0, 1.0)?
+    t.y = asked_within("y", style.y, t.y, 0.0, 1.0)?
+    t.size = asked_within("size", style.size, t.size, SMALLEST_SIZE, LARGEST_SIZE)?
+    t.wrap = asked_within("wrap", style.wrap, t.wrap, NARROWEST_WRAP, 1.0)?
+    t.opacity = asked_within("opacity", style.opacity, t.opacity, 0.0, 1.0)?
+    t.shadow = asked_within("shadow", style.shadow, t.shadow, 0.0, 1.0)?
+    t.font = style.font ?? t.font
+    t.align = style.align ?? t.align
+    t.animation = style.animation ?? t.animation
+    t.attached = style.attached ?? t.attached
+    if style.color is .Some(c) { t.color = colour("color", c)? }
+    t.backing = grounded(t.backing, style.box_color)?
+    if style.box_opacity is .Some(_) {
+        let ground: TextBacking = if t.backing is .Some(b) { b } else { TextBacking {} }
+        ground.opacity = asked_within("box_opacity", style.box_opacity, ground.opacity, 0.0, 1.0)?
+        t.backing = .Some(ground)
+    }
+    t
+}
+
+/// The ground behind some words once `asked` is its colour, or takes it away with `none`.
+fn grounded(was: Option<TextBacking>, asked: Option<str>) -> Option<TextBacking> fails { Fault } {
+    let .Some(words) = asked else { return was }
+    if words == "none" { return .None }
+    let ground: TextBacking = if was is .Some(b) { b } else { TextBacking {} }
+    ground.color = colour("box_color", words)?
+    .Some(ground)
+}
+
+fn Project.timed_text(p: Project, text: Text, start: f64, end: f64) -> Text fails { Fault } {
+    let s = stretch_of(start, end, p.take.duration)?
+    if s.end - s.start < MIN_TEXT - 0.000001 { refuse("a text lasts at least $MIN_TEXT s")? }
+    if text.words.trim().is_empty() { refuse("a text says something")? }
+    let t = text.clone()
+    t.start = s.start
+    t.end = s.end
+    t
+}
+
+/// Makes `phrases` the captions, as changed by hand.
+fn Project.rephrase(mut p: Project, move phrases: Vec<Caption>) {
+    let .Some(was) = p.captions else { return }
+    let c = was.clone()
+    c.phrases = move phrases
+    c.edited = true
+    p.captions = .Some(move c)
+}
+
+fn Project.phrases(p: Project) -> Vec<Caption> fails { Fault } {
+    let .Some(c) = p.captions else { fail Fault { why: NO_CAPTIONS } }
+    c.phrases.clone()
+}
+
+/// `cuts` without what they take from `start` to `end`.
+pub fn restored(cuts: Vec<Cut>, start: f64, end: f64) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for c in tidy_cuts(cuts) {
+        if c.end <= start || c.start >= end {
+            out.push(c)
+            continue
+        }
+        if c.start < start { out.push(Cut { start: c.start, end: start }) }
+        if c.end > end { out.push(Cut { start: end, end: c.end }) }
+    }
+    tidy_cuts(out)
+}
+
+/// The crop asked for, on whole pixels, or none when it is all of the recording.
+fn Project.cropped(p: Project, x: f64, y: f64, width: f64, height: f64) -> Option<Crop> fails { Fault } {
+    let (wide, high) = (p.take.w.to_f64(), p.take.h.to_f64())
+    if !(x >= 0.0 && y >= 0.0 && x + width <= 1.000001 && y + height <= 1.000001) { refuse("a crop stays inside the recording: x + width and y + height are at most 1")? }
+    let (least_w, least_h) = (std.num.min<f64>(CROP_MIN.to_f64(), wide), std.num.min<f64>(CROP_MIN.to_f64(), high))
+    if !(width * wide >= least_w - 0.5 && height * high >= least_h - 0.5) { refuse("a crop is at least $CROP_MIN pixels each way")? }
+    crop_of_px(wide, high, x * wide, y * high, (x + width) * wide, (y + height) * high)
+}
+
+/// Makes the colours of the pattern the recording's own, so that changing one keeps the other.
+fn Look.own_colours(mut l: Look) {
+    if l.colours { return }
+    l.ground = default_ground(l.background)
+    l.ink = default_ink(l.background)
+    l.colours = true
+}
+
+/// `images` are the numbers the pictures of the backdrop edits have in the recording, in their order.
+fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault } {
+    let long = p.take.duration
+    match edit {
+        .Trim { from, to } => {
+            let a = asked_within("from", from, p.from, 0.0, long)?
+            let b = std.num.min<f64>(asked_within("to", to, p.to, 0.0, long + 0.05)?, long)
+            if b - a < LEAST_KEPT || a > latest_from(b, p.cuts, p.paces) + 0.000001 { refuse(KEEP_SOME)? }
+            p.from = a
+            p.to = b
+        }
+        .Cut { start, end } => match removal(p.from, p.to, p.cuts, stretch_of(start, end, long)?, MAX_CUTS, p.paces) {
+            .Made(cuts) => p.cuts = cuts.clone()
+            .TooShort => refuse(KEEP_SOME)?
+            .Full => refuse(CUTS_FULL)?
+        }
+        .Restore { start, end } => {
+            let s = stretch_of(start, end, long)?
+            p.cuts = restored(p.cuts, s.start, s.end)
+        }
+        .Speed { start, end, rate, sound } => {
+            let s = stretch_of(start, end, long)?
+            let paces = paced_piece(p.from, p.to, long, p.cuts, p.paces, s, asked_within("rate", .Some(rate), 1.0, SLOWEST, FASTEST)?, sound)
+            let length = kept_pieces(p.from, p.to, p.cuts, paces).length()
+            if length < LEAST_KEPT - 0.000001 && length < p.kept().length() { refuse(KEEP_SOME)? }
+            p.paces = paces
+        }
+        .AddZoom { start, end, scale, x, y } => p.place_zoom(aimed(Zoom { start, end, scale: p.zoom_scale() }, scale, x, y, .None)?)?
+        .ChangeZoom { index, start, end, scale, x, y, follow } => {
+            known("zoom", index, p.zooms.len())?
+            let z = aimed(p.zooms[index], scale, x, y, follow)?
+            z.start = start ?? z.start
+            z.end = end ?? z.end
+            let _ = try p.zooms.remove(index)
+            p.place_zoom(z)?
+        }
+        .RemoveZoom { index } => {
+            known("zoom", index, p.zooms.len())?
+            let _ = try p.zooms.remove(index)
+        }
+        .AutoZooms { scale } => p.zooms = auto_zooms(p.take.clicks, long, asked_within("scale", scale, p.zoom_scale(), SMALLEST_ZOOM, LARGEST_ZOOM)?)
+        .ZoomAmount { scale } => {
+            p.zoom_amount = asked_within("scale", .Some(scale), p.zoom_amount, SMALLEST_ZOOM, LARGEST_ZOOM)?
+            for i in 0..p.zooms.len() { p.zooms[i].scale = p.zoom_amount }
+        }
+        .AddText { words, start, end, style } => p.texts.push(p.timed_text(dressed(Text { words: words.clone() }, style)?, start, end)?)
+        .ChangeText { index, words, start, end, style } => {
+            known("text", index, p.texts.len())?
+            let t = dressed(p.texts[index], style)?
+            if words is .Some(w) { t.words = w.clone() }
+            p.texts[index] = p.timed_text(t, start ?? t.start, end ?? t.end)?
+        }
+        .RemoveText { index } => {
+            known("text", index, p.texts.len())?
+            let _ = try p.texts.remove(index)
+        }
+        .CaptionWords { index, words } => {
+            let phrases = p.phrases()?
+            known("caption", index, phrases.len())?
+            let next = reworded(phrases[index], p.kept(), words)
+            if next.words.is_empty() { refuse("a caption says something: remove_caption takes one away")? }
+            phrases[index] = next
+            p.rephrase(move phrases)
+        }
+        .RemoveCaption { index } => {
+            let phrases = p.phrases()?
+            known("caption", index, phrases.len())?
+            let _ = try phrases.remove(index)
+            p.rephrase(move phrases)
+        }
+        .CaptionStyle { font, size, color, highlight, box_color, shadow, group, y, hidden } => {
+            let .Some(was) = p.captions else { fail Fault { why: NO_CAPTIONS } }
+            let c = was.clone()
+            let s = c.style.clone()
+            s.font = font ?? s.font
+            s.size = asked_within("size", size, s.size, CAPTION_SMALLEST, CAPTION_LARGEST)?
+            s.shadow = asked_within("shadow", shadow, s.shadow, 0.0, 1.0)?
+            s.y = asked_within("y", y, s.y, 0.0, 1.0)?
+            s.group = group ?? s.group
+            if color is .Some(words) { s.color = colour("color", words)? }
+            if highlight is .Some(words) { s.highlight = if words == "none" { .None } else { .Some(colour("highlight", words)?) } }
+            s.backing = grounded(s.backing, box_color)?
+            c.style = s
+            c.hidden = hidden ?? c.hidden
+            p.captions = .Some(move c)
+        }
+        .Look { shape, background, padding, radius, shadow, cursor, blur, splash, splash_kind, splash_color, ground, ink, original_colors, camera_speed, pointer_smoothing, soft_start } => {
+            let l = p.look
+            if background is .Some(n) { known("background", n, BACKGROUNDS)?; l.background = n }
+            l.shape = shape ?? l.shape
+            l.padding = asked_within("padding", padding, l.padding, 0.0, 0.2)?
+            l.radius = asked_within("radius", radius, l.radius, 0.0, 0.06)?
+            l.shadow = asked_within("shadow", shadow, l.shadow, 0.0, 1.0)?
+            l.cursor = asked_within("cursor", cursor, l.cursor, 1.0, 4.0)?
+            l.blur = asked_within("blur", blur, l.blur, 0.0, 2.0)?
+            if splash_kind is .Some(k) { l.splash_kind = k; l.splash = true }
+            if splash_color is .Some(words) { l.splash_colour = colour("splash_color", words)? }
+            l.splash = splash ?? l.splash
+            if original_colors { l.colours = false }
+            if ground is .Some(_) || ink is .Some(_) {
+                if l.background == IMAGE_BACKGROUND { refuse("the backdrop is an image, which has no ground or ink: choose a background too")? }
+                l.own_colours()
+                if ground is .Some(words) { l.ground = colour("ground", words)? }
+                if ink is .Some(words) { l.ink = colour("ink", words)? }
+            }
+            l.camera_speed = asked_within("camera_speed", camera_speed, l.camera_speed, SLOWEST_CAMERA, QUICKEST)?
+            l.pointer_smoothing = asked_within("pointer_smoothing", pointer_smoothing, l.pointer_smoothing, 0.34, MOST_SMOOTHING)?
+            l.soft_start = soft_start ?? l.soft_start
+            p.look = l
+        }
+        .Camera { on, x, y, size, round, mirror, in_zoom, near, shadow } => {
+            let c = p.look.camera
+            c.on = on ?? c.on
+            c.x = asked_within("x", x, c.x, 0.0, 1.0)?
+            c.y = asked_within("y", y, c.y, 0.0, 1.0)?
+            c.size = asked_within("size", size, c.size, 0.12, 0.6)?
+            c.round = asked_within("round", round, c.round, 0.0, 1.0)?
+            c.in_zoom = asked_within("in_zoom", in_zoom, c.in_zoom, 0.4, 1.0)?
+            c.shadow = asked_within("shadow", shadow, c.shadow, 0.0, 1.0)?
+            c.mirror = mirror ?? c.mirror
+            c.near = near ?? c.near
+            p.look.camera = c
+        }
+        .Track { kind, enabled, gain } => {
+            let i = p.tracks.find_index { t => t.kind == kind } ?? fail Fault { why: "nothing like that was recorded: get_recording lists the tracks there are" }
+            p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
+            p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
+        }
+        .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?
+        .BackdropImage { .. } => {
+            p.look.image = images.remove(0) catch { std.NotFound { .. } => fail Fault { why: "the image was not copied" } }
+            p.look.background = IMAGE_BACKGROUND
+        }
+    }
+}
+
+/// `p` with all of `edits`, in order, or why one of them cannot be. `images` as `apply` takes them.
+pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = []) -> Project fails { Fault } {
+    let out = p.clone()
+    out.cuts = cuts_in_force(out.from, out.to, out.cuts)
+    out.paces = tidy_paces(out.paces)
+    let left = images.clone()
+    for i in 0..edits.len() {
+        try { out.apply(edits[i], mut left)? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
+    }
+    out
+}

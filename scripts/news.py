@@ -10,6 +10,12 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CARDS = {
+    "0.7.0-alpha": [
+        {"id": "connect", "title": "Let your agent edit",
+         "desc": "One command, once. It cannot film your screen."},
+        {"id": "ask", "title": "Ask for the video you want",
+         "desc": "You see each change as it lands, and can undo it."},
+    ],
     "0.6.0-alpha": [
         {"id": "splashes", "title": "Five click splashes",
          "desc": "Ring, ripple, pulse, streaks or splatter. Click the scene, or pick another kind."},
@@ -23,7 +29,7 @@ CARDS = {
          "desc": "Backdrop, Zoom, Pointer, Camera and Text. Pick one; the right panel follows."},
     ],
 }
-SUB = "Five things to try, right here."
+COUNTS = ["", "One thing", "Two things", "Three things", "Four things", "Five things"]
 
 
 def package_version():
@@ -43,7 +49,8 @@ def update_version():
 
 
 def notes(version):
-    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    # The app shows plain words.
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").replace("`", "")
     heading = "## " + version
     lines = text.splitlines()
     inside = False
@@ -89,7 +96,7 @@ def document(version):
     cards = CARDS.get(version, [])
     return {
         "version": version,
-        "sub": SUB if cards else "",
+        "sub": f"{COUNTS[len(cards)]} to try, right here." if cards else "",
         "cards": cards,
         "changelog": notes(version),
     }

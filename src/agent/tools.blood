@@ -1,0 +1,131 @@
+/// What can be asked of Bloodcast without its interface. This one list is the commands of the terminal, the tools of
+/// the MCP server, the paths of the local API and the reference in the guide.
+namespace bloodcast
+
+pub struct AgentTool {
+    pub name: str
+    pub title: str
+    pub about: str
+    /// JSON Schema of what it takes.
+    pub takes: str
+    /// Changes nothing anywhere.
+    pub reads: bool = false
+    /// Can replace or delete something that was there.
+    pub destroys: bool = false
+    /// Starts something that goes on after the answer, and answers with its job.
+    pub starts_job: bool = false
+    /// Films the screen, so a server offers it only when it was started with `--allow-recording`.
+    pub films: bool = false
+    /// Connects to another computer.
+    pub connects: bool = false
+}
+
+const EDITS_ABOUT: str = r##"Changes the edits of a recording: all of the list, in order, or nothing if one is refused. The filmed files are never touched. Times are seconds of the recording, not of the video. An index is the one get_recording gives, and counts as the list stands when that edit's turn comes: remove from the last to the first. Each edit is an object with "op":
+- trim {from?, to?}: where the video starts and ends
+- cut {start, end}: takes a stretch out. restore {start, end}: brings back what was cut in it
+- speed {start, end, rate 0.25-16, sound?}: rate 1 with sound is as recorded
+- add_zoom {start, end, scale? 1.2-4, x?, y?}: follows the pointer unless x, y (0-1 of the recording) hold it on a point. change_zoom {index, start?, end?, scale?, x?, y?, follow?}, remove_zoom {index}, auto_zooms {scale?}: replaces all the zooms with one for each burst of clicks. zoom_amount {scale}: gives every zoom, and new ones, the same scale
+- add_text {words, start, end, style?}, change_text {index, words?, start?, end?, style?}, remove_text {index}. style: {x, y (middle, 0-1 of the canvas), size 0.02-0.3, font Anton|Mono|MonoItalic|MonoBold|MonoCondensed|System, color "#RRGGBB", align Left|Centre|Right, wrap 0.2-1, opacity 0-1, shadow 0-1, animation Rise|Words|Cut, attached (moves with the zooms), box_color "#RRGGBB"|"none", box_opacity 0-1}
+- caption_words {index, words}, remove_caption {index}, caption_style {font?, size? 0.03-0.14, color?, highlight? "#RRGGBB"|"none", box_color?, shadow? 0-1, group? Phrase|Few, y? 0-1, hidden?}
+- look {shape? Wide|Square|Tall|Source, background? 0 void, 1 fluid, 2 halftone, 3 bone, 4 clot, 5 hatch, 6 solid, ground? and ink? "#RRGGBB": the colours of the background, original_colors? true: puts its own back, padding? 0-0.2, radius? 0-0.06, shadow? 0-1, cursor? 1-4: the size of the pointer and of its splash, blur? 0-2, splash? true|false, splash_kind? Ring|Ripple|Pulse|Streaks|Splatter: what a click draws, splash_color? "#RRGGBB", camera_speed? 0.4-2.5, pointer_smoothing? 0.34-3, soft_start?}
+- backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
+- crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
+- camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
+- track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}"##
+
+const RECORDING_ONLY: str = r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name, as list_recordings gives it, or the path of its .cast folder"}},"required":["recording"],"additionalProperties":false}"#
+const NOTHING_TAKEN: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+/// Every tool, in the order an agent would want them. Without `films`, those that film are left out.
+pub fn agent_tools(films: bool) -> Vec<AgentTool> {
+    let all: Vec<AgentTool> = [
+        AgentTool {
+            name: "get_status", title: "Status", reads: true, takes: NOTHING_TAKEN
+            about: "The version, whether the screen may be recorded, the folder of the recordings and every job of this session."
+        },
+        AgentTool {
+            name: "list_recordings", title: "List recordings", reads: true
+            about: "The recordings on this computer, newest first."
+            takes: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"description":"How many, 20 unless said"}},"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "get_recording", title: "Read a recording", reads: true, takes: RECORDING_ONLY
+            about: "Everything decided about a recording: its length, trim, cuts, zooms, texts, tracks and look, the clicks in it, and how the video maps to it. Read it before editing."
+        },
+        AgentTool {
+            name: "get_transcript", title: "Read what is said", reads: true
+            about: "The captions of a recording with their times, and the pauses between words, which are good places to cut. Needs write_captions first."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"words":{"type":"boolean","description":"Give the times of each word too"}},"required":["recording"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "preview_frame", title: "See a frame", reads: true
+            about: "The finished picture at one moment of the recording, with its zoom, texts and captions, as a PNG. Look at it after an edit."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"at":{"type":"number","description":"Seconds of the recording. One that was cut shows the next moment kept"},"size":{"type":"integer","minimum":240,"maximum":2160,"description":"The short side in pixels, 720 unless said"}},"required":["recording","at"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "edit_recording", title: "Edit a recording", destroys: true, about: EDITS_ABOUT
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["trim","cut","restore","speed","add_zoom","change_zoom","remove_zoom","auto_zooms","zoom_amount","add_text","change_text","remove_text","caption_words","remove_caption","caption_style","look","camera","track","crop","backdrop_image"]}},"required":["op"]}},"revision":{"type":"string","description":"The revision the edits were decided on. If the recording has changed since, nothing is done"}},"required":["recording","edits"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "write_captions", title: "Write captions", destroys: true, starts_job: true
+            about: "Writes captions from the voice of a recording, on this computer. Needs a speech model: see list_models. Its job ends with the captions in the recording."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"model":{"type":"string","description":"The id of a downloaded model. Without it, the recommended one that is ready"},"language":{"type":"string","description":"A code such as es, or auto"},"replace":{"type":"boolean","description":"Write them again although the ones there were changed by hand"}},"required":["recording"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "render_video", title: "Render the video", destroys: true, starts_job: true
+            about: "Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"size":{"type":"integer","enum":[720,1080,1440,2160],"description":"The short side in pixels, 1080 unless said"},"fps":{"type":"integer","enum":[30,60,120],"description":"60 unless said"},"codec":{"type":"string","enum":["Hevc","H264"],"description":"Hevc unless said. H264 plays in more places"},"output":{"type":"string","description":"A new .mp4 file to write instead"}},"required":["recording"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "save_subtitles", title: "Save subtitles", destroys: true
+            about: "Writes the captions as an .srt file in the video's time, beside the recording or to a new file."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"output":{"type":"string","description":"A new .srt file to write instead"}},"required":["recording"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "list_models", title: "List speech models", reads: true, takes: NOTHING_TAKEN
+            about: "The speech models that captions can be written with, and which are on this computer."
+        },
+        AgentTool {
+            name: "download_model", title: "Download a speech model", starts_job: true, connects: true
+            about: "Downloads a speech model from Hugging Face, from 80 to 580 MB. The only tool that connects to the internet: ask the person first."
+            takes: r#"{"type":"object","properties":{"model":{"type":"string","description":"Its id, as list_models gives it"}},"required":["model"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "list_sources", title: "List what can be recorded", reads: true, takes: NOTHING_TAKEN, films: true
+            about: "The displays, windows, microphones and cameras that can be recorded now."
+        },
+        AgentTool {
+            name: "start_recording", title: "Record the screen", starts_job: true, films: true
+            about: "Starts filming a display, a window or an area at once, without a countdown or anything on screen that says so: tell the person before. Ends with stop_recording, after `seconds`, or when this session does, and is kept in all three."
+            takes: r#"{"type":"object","properties":{"display":{"type":"integer","description":"Its id. The main display when no source is named"},"window":{"type":"integer","description":"Its id, as list_sources gives it"},"area":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}},"required":["x","y","w","h"],"additionalProperties":false,"description":"In points, from the top left of the main display"},"sound":{"type":"boolean","description":"What the computer plays"},"microphone":{"type":"string","description":"The id of a microphone, or default"},"camera":{"type":"string","description":"The id of a camera, or default"},"seconds":{"type":"number","minimum":1,"maximum":14400,"description":"Stop by itself after this long"},"name":{"type":"string","description":"What to call it"}},"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "pause_recording", title: "Pause or go on", films: true
+            about: "Holds the recording under way, or goes on with it. Held time is in none of its files."
+            takes: r#"{"type":"object","properties":{"paused":{"type":"boolean","description":"true holds it, false goes on"}},"required":["paused"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "stop_recording", title: "Stop recording", films: true, destroys: true
+            about: "Ends the recording under way and keeps it, with a zoom for each burst of clicks. With discard it is deleted."
+            takes: r#"{"type":"object","properties":{"discard":{"type":"boolean","description":"Delete it instead of keeping it. There is no way back"}},"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "get_job", title: "Follow a job", reads: true
+            about: "How a job goes: running, paused, done, failed or cancelled, its progress from 0 to 1, and its result."
+            takes: r#"{"type":"object","properties":{"job":{"type":"string"},"wait":{"type":"number","minimum":0,"maximum":30,"description":"Answer when it ends, or after this many seconds"}},"required":["job"],"additionalProperties":false}"#
+        },
+        AgentTool {
+            name: "cancel_job", title: "Cancel a job", destroys: true
+            about: "Gives up a render, a transcription or a download. A recording is ended with stop_recording instead."
+            takes: r#"{"type":"object","properties":{"job":{"type":"string"}},"required":["job"],"additionalProperties":false}"#
+        },
+    ]
+    all.retain { t => films || !t.films }
+    all
+}
+
+/// The tool a person or a program means by `name`, in which a hyphen is as good as an underscore.
+pub fn tool_named(tools: Vec<AgentTool>, name: str) -> Option<u64> {
+    let wanted = name.replace("-", "_")
+    tools.find_index { t => t.name == wanted }
+}
