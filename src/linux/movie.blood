@@ -1,0 +1,169 @@
+/// Writes the screen to a movie with GStreamer, on the encoder of the graphics card when there is one.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Gst {
+    fn init(count: u64, arguments: u64) = "gst_init";
+    fn factory(name: std.ffi.CStr) -> u64 = "gst_element_factory_find";
+    fn launch(text: std.ffi.CStr, mut error: u64) -> u64 = "gst_parse_launch";
+    fn named(pipeline: u64, name: std.ffi.CStr) -> u64 = "gst_bin_get_by_name";
+    fn set(object: u64, name: std.ffi.CStr, value: std.ffi.CStr) = "gst_util_set_object_arg";
+    fn set_state(element: u64, state: i32) -> i32 = "gst_element_set_state";
+    fn new_buffer(allocator: u64, size: u64, parameters: u64) -> u64 = "gst_buffer_new_allocate";
+    fn map(buffer: u64, info: u64, flags: i32) -> i32 = "gst_buffer_map";
+    fn unmap(buffer: u64, info: u64) = "gst_buffer_unmap";
+    fn same_picture(buffer: u64, flags: i32, offset: u64, size: u64) -> u64 = "gst_buffer_copy_region";
+    fn push(source: u64, buffer: u64) -> i32 = "gst_app_src_push_buffer";
+    fn waiting(source: u64) -> u64 = "gst_app_src_get_current_level_buffers";
+    fn end(source: u64) -> i32 = "gst_app_src_end_of_stream";
+    fn bus(element: u64) -> u64 = "gst_element_get_bus";
+    fn message(bus: u64, nanoseconds: u64, kinds: i32) -> u64 = "gst_bus_timed_pop_filtered";
+    fn message_error(message: u64, mut error: u64, details: u64) = "gst_message_parse_error";
+    fn hold(object: u64) -> u64 = "gst_mini_object_ref";
+    fn drop_small(object: u64) = "gst_mini_object_unref";
+    fn drop_object(object: u64) = "gst_object_unref";
+}
+
+const STOPPED: i32 = 1
+const PLAYING: i32 = 4
+const ENDED: i32 = 1
+const WENT_WRONG: i32 = 2
+/// Frames waiting for the encoder beyond which a new one is left out.
+const MOST_WAITING: u64 = 4
+
+/// An encoder and what comes before it, in GStreamer's words. `$kbits` is how much it may write in a second.
+struct Encoder { name: str, words: str }
+
+fn encoders(kbits: u64) -> Vec<Encoder> {
+    // Handing the card RGB takes 12 ms a frame at 1080p on an Iris Xe, and NV12 made here takes 7 with its encoding.
+    let nv12 = "videoconvert n-threads=4 ! video/x-raw,format=NV12,colorimetry=bt709 ! queue max-size-buffers=2"
+    [
+        Encoder { name: "vah264enc", words: "$nv12 ! vah264enc rate-control=vbr bitrate=$kbits key-int-max=30 b-frames=0" }
+        Encoder { name: "vah264lpenc", words: "$nv12 ! vah264lpenc rate-control=vbr bitrate=$kbits key-int-max=30 b-frames=0" }
+        Encoder { name: "nvh264enc", words: "$nv12 ! nvh264enc bitrate=$kbits gop-size=30 bframes=0" }
+        Encoder { name: "x264enc", words: "$nv12 ! x264enc speed-preset=veryfast tune=zerolatency bitrate=$kbits key-int-max=30 bframes=0" }
+        Encoder { name: "openh264enc", words: "videoconvert n-threads=4 ! video/x-raw,format=I420,colorimetry=bt709 ! openh264enc bitrate=${kbits * 1000} gop-size=30" }
+    ]
+}
+
+pub struct Movie {
+    priv pipeline: u64
+    priv source: u64
+    priv bus: u64
+    /// The last picture given to the encoder, for the ones that only repeat it.
+    priv last: u64 = 0
+    priv w: u64
+    priv h: u64
+    pub written: u64 = 0
+    pub encoder: str
+}
+
+/// The name of a stream's pixels in GStreamer. The fourth byte of a screen means nothing.
+fn pixels_named(format: u32) -> str { if format == RGBX || format == RGBA { "RGBx" } else { "BGRx" } }
+
+/// Opens a movie `w` by `h` at `path`, for pictures in the `format` of the stream.
+pub fn Movie.open(path: str, w: u64, h: u64, format: u32) -> Movie needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    Gst.init(0, 0)
+    let kbits = std.num.max<u64>(w * h * 12, 12_000_000) / 1000
+    let why = "there is no H.264 encoder: GStreamer's plugins for one are not installed"
+    for e in encoders(kbits) {
+        let factory = provide { std.mem.Arena } { Gst.factory(std.ffi.CStr.from_str(e.name) catch { std.Malformed { .. } => c"" }) }
+        if factory == 0 { continue }
+        Gst.drop_object(factory)
+        let words = "appsrc name=screen format=time is-live=true block=false max-buffers=8 max-bytes=0 caps=video/x-raw,format=${pixels_named(format)},width=$w,height=$h,framerate=60/1,colorimetry=sRGB ! ${e.words} ! h264parse ! queue ! mp4mux ! filesink name=file"
+        let opened = provide { std.mem.Arena } {
+            let error: u64 = 0
+            let pipeline = Gst.launch(std.ffi.CStr.from_str(words) catch { std.Malformed { .. } => c"" }, mut error)
+            if pipeline == 0 {
+                why = "the ${e.name} encoder did not start: ${error_words(error)}"
+                0
+            } else {
+                if error != 0 { let _ = error_words(error) }
+                let file = Gst.named(pipeline, c"file")
+                Gst.set(file, c"location", std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" })
+                Gst.drop_object(file)
+                pipeline
+            }
+        }
+        if opened == 0 { continue }
+        let refused: i32 = 0
+        if Gst.set_state(opened, PLAYING) == refused {
+            let _ = Gst.set_state(opened, STOPPED)
+            Gst.drop_object(opened)
+            why = "the ${e.name} encoder did not start"
+            continue
+        }
+        return Movie { pipeline: opened, source: Gst.named(opened, c"screen"), bus: Gst.bus(opened), w, h, encoder: e.name.clone() }
+    }
+    fail bloodcast.Fault { why }
+}
+
+/// Whether the encoder can take another picture now.
+pub fn Movie.has_room(m: Movie) -> bool needs { Services } { Gst.waiting(m.source) < MOST_WAITING }
+
+/// Sends `buffer`, whose picture is shown from `at` for `lasts`, in nanoseconds.
+fn Movie.send(mut m: Movie, buffer: u64, at: i64, lasts: i64) needs { Services, std.Unsafe } {
+    let shown_at: u64 = 72
+    let shown_for: u64 = 88
+    poke64(buffer + shown_at, at.cast_unsigned())
+    poke64(buffer + shown_for, lasts.cast_unsigned())
+    if m.last != 0 { Gst.drop_small(m.last) }
+    m.last = Gst.hold(buffer)
+    let _ = Gst.push(m.source, buffer)
+    m.written += 1
+}
+
+const FRAME_NS: i64 = 16_666_667
+
+/// Adds the picture of `look` at `at` nanoseconds. A window that has shrunk leaves black beside it.
+pub fn Movie.add(mut m: Movie, look: Look, at: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let buffer = Gst.new_buffer(0, m.w * m.h * 4, 0)
+    let info = block(104)
+    defer Posix.free(info)
+    let to_write: i32 = 2
+    if buffer == 0 || Gst.map(buffer, info, to_write) == 0 { fail bloodcast.Fault { why: "there was no memory for a picture" } }
+    let into = peek64(info + 16)
+    let row = m.w * 4
+    if look.stride == row && look.h >= m.h && look.w >= m.w {
+        let _ = Posix.copy(into, look.picture, row * m.h)
+    } else {
+        let wide = std.num.min<u64>(look.w, m.w) * 4
+        if wide < row || look.h < m.h { let _ = Posix.fill(into, 0, row * m.h) }
+        for y in 0..std.num.min<u64>(look.h, m.h) { let _ = Posix.copy(into + y * row, look.picture + y * look.stride, wide) }
+    }
+    Gst.unmap(buffer, info)
+    m.send(buffer, at, FRAME_NS)
+}
+
+/// Shows the last picture again at `at`.
+pub fn Movie.repeat(mut m: Movie, at: i64, lasts: i64 = FRAME_NS) needs { Services, std.Unsafe } {
+    if m.last == 0 { return }
+    let only_pixels: i32 = 8
+    m.send(Gst.same_picture(m.last, only_pixels, 0, std.u64.MAX), at, lasts)
+}
+
+/// What has gone wrong with the encoder, if anything has.
+pub fn Movie.trouble(m: Movie, wait_ns: u64 = 0, kinds: i32 = WENT_WRONG) -> Option<str> needs { Services, std.Unsafe } {
+    let message = Gst.message(m.bus, wait_ns, kinds)
+    if message == 0 { return if wait_ns > 0 { .Some("the movie could not be finished in time") } else { .None } }
+    defer Gst.drop_small(message)
+    let kind_field: u64 = 64
+    if peek32(message + kind_field) == ENDED.cast_unsigned() { return .None }
+    let error: u64 = 0
+    Gst.message_error(message, mut error, 0)
+    .Some(error_words(error))
+}
+
+/// Holds the last picture until `length` nanoseconds and closes the file.
+pub fn Movie.finish(mut m: Movie, length: i64, last: i64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if length - last > 2 * FRAME_NS { m.repeat(length - FRAME_NS) }
+    let _ = Gst.end(m.source)
+    let half_a_minute: u64 = 30_000_000_000
+    if m.trouble(half_a_minute, ENDED | WENT_WRONG) is .Some(why) { fail bloodcast.Fault { why: "the movie could not be written: $why" } }
+}
+
+pub fn Movie.close(m: Movie) needs { Services } {
+    let _ = Gst.set_state(m.pipeline, STOPPED)
+    if m.last != 0 { Gst.drop_small(m.last) }
+    for o in [m.source, m.bus, m.pipeline] { Gst.drop_object(o) }
+}

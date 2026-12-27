@@ -1,0 +1,31 @@
+/// Writes the pointer's pictures as PNG files.
+namespace bloodcast.linux
+
+fn png_part(mut out: std.bytes.Bytes, kind: str, body: [u8]) {
+    let part = std.bytes.Bytes.new()
+    part.push_str(kind)
+    part.push_bytes(body)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(part.view_of())
+    out.push_u32_be(std.hash.crc32(part.view_of()))
+}
+
+/// A PNG of `pixels`, straight-alpha RGBA in rows of `w`.
+pub fn png_of(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [137u8, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b) }
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(w.to_u32())
+    header.push_u32_be(h.to_u32())
+    let eight_bits_with_alpha: [u8; 5] = [8, 6, 0, 0, 0]
+    for b in eight_bits_with_alpha { header.push_byte(b) }
+    png_part(mut out, "IHDR", header.view_of())
+    let rows = std.bytes.Bytes.with_capacity((w * 4 + 1) * h)
+    for y in 0..h {
+        rows.push_byte(0)
+        rows.push_bytes(pixels[y * w * 4..(y + 1) * w * 4])
+    }
+    png_part(mut out, "IDAT", std.compress.deflate.deflate_zlib(rows.view_of()).view_of())
+    png_part(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}

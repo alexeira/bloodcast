@@ -1,0 +1,32 @@
+namespace bloodcast.linux
+
+test "a parameter is written as PipeWire's own macros write it" {
+    let o = PodObject.new(0x40003, 3)
+    o.put(1, Pod.ids([2]))
+    o.put(0x20002, Pod.long(0), MANDATORY)
+    // The same bytes come out of spa_pod_builder in PipeWire 1.6: sizes leave out the header and the padding of the last value.
+    assert o.bytes() == [
+        56, 0, 0, 0, 15, 0, 0, 0, 3, 0, 4, 0, 3, 0, 0, 0
+        1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0
+        2, 0, 2, 0, 8, 0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+}
+
+test "what was written is found again, the preferred value of a choice first" {
+    let o = PodObject.new(0x40003, 4)
+    o.put(0x20001, Pod.ids([8, 8, 12, 7], CHOICE_ENUM))
+    o.put(0x20003, Pod.rectangles([(1920, 1080), (1, 1), (8192, 8192)], CHOICE_RANGE))
+    o.put(6, Pod.ints([14], CHOICE_FLAGS))
+    let bytes = o.bytes()
+    assert pod_property(bytes.view_of(), 0x20001) is .Some((8, _))
+    assert pod_property(bytes.view_of(), 0x20003) == .Some((1920, 1080))
+    assert pod_property(bytes.view_of(), 6) is .Some((14, _))
+    assert pod_property(bytes.view_of(), 99) is .None
+}
+
+test "a parameter cut short is never read past its end" {
+    let o = PodObject.new(0x40003, 4)
+    o.put(0x20003, Pod.rectangles([(1920, 1080), (1, 1), (8192, 8192)], CHOICE_RANGE))
+    let bytes = o.bytes()
+    for n in 0..bytes.len() { assert pod_property(bytes.view_of()[0..n], 0x20003) is .None }
+}

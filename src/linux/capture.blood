@@ -1,0 +1,313 @@
+/// The shared stream: the pictures of the screen, and the pointer beside them.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Pipewire {
+    fn init(count: u64, arguments: u64) = "pw_init";
+    fn new_loop(name: std.ffi.CStr, properties: u64) -> u64 = "pw_thread_loop_new";
+    fn inner_loop(outer: u64) -> u64 = "pw_thread_loop_get_loop";
+    fn start_loop(outer: u64) -> i32 = "pw_thread_loop_start";
+    fn stop_loop(outer: u64) = "pw_thread_loop_stop";
+    fn drop_loop(outer: u64) = "pw_thread_loop_destroy";
+    fn lock(outer: u64) = "pw_thread_loop_lock";
+    fn unlock(outer: u64) = "pw_thread_loop_unlock";
+    fn new_context(inner: u64, properties: u64, extra: u64) -> u64 = "pw_context_new";
+    fn drop_context(context: u64) = "pw_context_destroy";
+    fn connect_file(context: u64, file: i32, properties: u64, extra: u64) -> u64 = "pw_context_connect_fd";
+    fn disconnect(core: u64) -> i32 = "pw_core_disconnect";
+    fn properties(text: std.ffi.CStr) -> u64 = "pw_properties_new_string";
+    fn new_stream(core: u64, name: std.ffi.CStr, properties: u64) -> u64 = "pw_stream_new";
+    fn listen(stream: u64, hook: u64, events: u64, data: u64) = "pw_stream_add_listener";
+    fn connect(stream: u64, direction: u32, target: u32, flags: u32, offers: u64, count: u32) -> i32 = "pw_stream_connect";
+    fn settle(stream: u64, offers: u64, count: u32) -> i32 = "pw_stream_update_params";
+    fn state(stream: u64, mut why: u64) -> i32 = "pw_stream_get_state";
+    fn next(stream: u64) -> u64 = "pw_stream_dequeue_buffer";
+    fn give_back(stream: u64, buffer: u64) -> i32 = "pw_stream_queue_buffer";
+    fn drop_stream(stream: u64) = "pw_stream_destroy";
+}
+
+const FORMAT_OBJECT: u32 = 0x40003
+const BUFFERS_OBJECT: u32 = 0x40004
+const META_OBJECT: u32 = 0x40005
+const ENUM_FORMAT: u32 = 3
+const FORMAT: u32 = 4
+const BUFFERS: u32 = 5
+const META: u32 = 6
+const VIDEO_FORMAT: u32 = 0x20001
+const VIDEO_MODIFIER: u32 = 0x20002
+const VIDEO_SIZE: u32 = 0x20003
+const VIDEO_RATE: u32 = 0x20004
+const VIDEO_MAX_RATE: u32 = 0x20005
+const RGBX: u32 = 7
+const BGRX: u32 = 8
+const RGBA: u32 = 11
+const BGRA: u32 = 12
+const IN_MEMORY: u32 = 1
+const IN_FILE: u32 = 2
+const ON_CARD: u32 = 3
+const HEADER_META: u32 = 1
+const POINTER_META: u32 = 5
+const BROKEN_CHUNK: u32 = 1
+/// Rows one after another, which the processor can read. The other layouts are the graphics card's own.
+const IN_ROWS: u64 = 0
+
+/// The bytes of a pointer picture `side` pixels square, with the two headers before it.
+fn pointer_room(side: u32) -> u32 { 28 + 20 + side * side * 4 }
+
+/// What the stream settled on, written by PipeWire's thread while it holds its lock.
+@derive(Copy) @repr(C)
+struct Settled { stream: u64, format: u32, w: u32, h: u32, changes: u32 }
+
+/// What the pictures may come as. A compositor that only shares memory of the graphics card needs the first; one that
+/// has none in rows takes the second.
+pub fn offers() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for on_card in [true, false] {
+        let o = PodObject.new(FORMAT_OBJECT, ENUM_FORMAT)
+        let video: u32 = 2
+        let raw: u32 = 1
+        o.put(1, Pod.ids([video]))
+        o.put(2, Pod.ids([raw]))
+        o.put(VIDEO_FORMAT, Pod.ids([BGRX, BGRX, BGRA, RGBX, RGBA], CHOICE_ENUM))
+        if on_card { o.put(VIDEO_MODIFIER, Pod.long(IN_ROWS), MANDATORY) }
+        o.put(VIDEO_SIZE, Pod.rectangles([(1920, 1080), (1, 1), (16384, 16384)], CHOICE_RANGE))
+        o.put(VIDEO_RATE, Pod.fractions([(0, 1), (0, 1), (240, 1)], CHOICE_RANGE))
+        o.put(VIDEO_MAX_RATE, Pod.fractions([(60, 1), (1, 1), (240, 1)], CHOICE_RANGE))
+        out.push(o.bytes())
+    }
+    out
+}
+
+/// What the buffers have to carry, once the format is known.
+fn wants() -> Vec<Vec<u8>> {
+    let buffers = PodObject.new(BUFFERS_OBJECT, BUFFERS)
+    buffers.put(1, Pod.ints([8, 2, 16], CHOICE_RANGE))
+    buffers.put(6, Pod.ints([(1 << IN_MEMORY) | (1 << IN_FILE) | (1 << ON_CARD)], CHOICE_FLAGS))
+    let header = PodObject.new(META_OBJECT, META)
+    header.put(1, Pod.ids([HEADER_META]))
+    header.put(2, Pod.ints([32]))
+    let pointer = PodObject.new(META_OBJECT, META)
+    pointer.put(1, Pod.ids([POINTER_META]))
+    // niri offers exactly 384 pixels: without it in the range, the pointer is left out without a word.
+    pointer.put(2, Pod.ints([pointer_room(64), pointer_room(1), pointer_room(1024)], CHOICE_RANGE))
+    [buffers.bytes(), header.bytes(), pointer.bytes()]
+}
+
+/// Calls `use_them` with a C array of `params`.
+fn with_params(params: Vec<Vec<u8>>, use_them: (u64, u32) -> i32) -> i32 needs { Posix, std.Unsafe } {
+    let list = block(params.len() * 8)
+    for i in 0..params.len() { poke64(list + i * 8, placed(params[i].view_of())) }
+    let result = use_them(list, params.len().to_u32())
+    for i in 0..params.len() { Posix.free(peek64(list + i * 8)) }
+    Posix.free(list)
+    result
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_format")
+fn on_format(data: u64, id: u32, param: u64) {
+    if param == 0 || id != FORMAT { return }
+    provide { std.Unsafe } {
+        provide { Posix, Pipewire } {
+            let size = 8 + peek32(param).to_u64()
+            let bytes: Vec<u8> = [peek8(param + i) for i in 0..size]
+            let cell = std.ffi.MutPtr.from_raw<Settled>(data)
+            let s = cell.read()
+            let (format, _) = pod_property(bytes.view_of(), VIDEO_FORMAT) ?? (0, 0)
+            let (w, h) = pod_property(bytes.view_of(), VIDEO_SIZE) ?? (0, 0)
+            s.format = format
+            s.w = w
+            s.h = h
+            s.changes += 1
+            cell.write(s)
+            let stream = s.stream
+            let _ = with_params(wants()) { list, count => Pipewire.settle(stream, list, count) }
+        }
+    }
+}
+
+pub struct Capture {
+    priv turning: u64
+    priv context: u64
+    priv core: u64
+    priv stream: u64
+    priv settled: u64
+    priv hook: u64
+    priv events: u64
+}
+
+/// Joins the stream that was granted.
+pub fn Capture.open(g: Granted) -> Capture needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    Pipewire.init(0, 0)
+    let turning = Pipewire.new_loop(c"bloodcast", 0)
+    let context = Pipewire.new_context(Pipewire.inner_loop(turning), 0, 0)
+    let _ = Pipewire.start_loop(turning)
+    Pipewire.lock(turning)
+    defer Pipewire.unlock(turning)
+    let core = Pipewire.connect_file(context, g.remote, 0, 0)
+    if core == 0 { fail bloodcast.Fault { why: "PipeWire did not answer" } }
+    let stream = Pipewire.new_stream(core, c"bloodcast", Pipewire.properties(c"media.type=Video media.category=Capture media.role=Screen"))
+    let settled = block(std.mem.size_of<Settled>())
+    std.ffi.MutPtr.from_raw<Settled>(settled).write(Settled { stream, format: 0, w: 0, h: 0, changes: 0 })
+    let hook = block(48)
+    let events = block(96)
+    let version_and_format_slot: u64 = 40
+    // The first field is the version of the structure, 2.
+    std.ffi.MutPtr.from_raw<u32>(events).write(2)
+    std.ffi.MutPtr.from_raw<std.ffi.CFn<fn(u64, u32, u64) -> ()>>(events + version_and_format_slot).write(Callbacks.format())
+    Pipewire.listen(stream, hook, events, settled)
+    let input: u32 = 0
+    let connect_itself: u32 = 1
+    let node = g.node
+    let joined = with_params(offers()) { list, count => Pipewire.connect(stream, input, node, connect_itself, list, count) }
+    if joined < 0 { fail bloodcast.Fault { why: "PipeWire did not hand over the screen (${joined})" } }
+    Capture { turning, context, core, stream, settled, hook, events }
+}
+
+/// Why the stream has ended, once it has.
+pub fn Capture.failure(c: Capture) -> Option<str> needs { Services, std.Unsafe } {
+    Pipewire.lock(c.turning)
+    defer Pipewire.unlock(c.turning)
+    let why: u64 = 0
+    let state = Pipewire.state(c.stream, mut why)
+    if state == -1 { return .Some("the system stopped sharing the screen: ${text_at(why)}") }
+    if state == 0 { return .Some("the system stopped sharing the screen") }
+    .None
+}
+
+/// A picture of the pointer, as straight-alpha RGBA.
+pub struct Shape { pub w: u64, pub h: u64, pub hot_x: i32, pub hot_y: i32, pub pixels: Vec<u8> }
+
+/// One buffer of the stream. `picture` is where its rows start, or 0 when it only tells of the pointer.
+pub struct Look {
+    pub at_ns: i64
+    pub w: u64
+    pub h: u64
+    pub format: u32
+    pub picture: u64 = 0
+    pub stride: u64 = 0
+    /// Where the pointer is in the picture, or nothing when it is away or unsaid.
+    pub pointer: Option<(i32, i32)> = .None
+    pub shape: Option<Shape> = .None
+    priv buffer: u64
+    priv mapped: u64 = 0
+    priv mapped_length: u64 = 0
+    priv card: i32 = -1
+}
+
+/// A colour that was multiplied by its alpha, as it was before.
+pub fn unmultiplied(value: u8, alpha: u8) -> u8 {
+    if alpha == 0 { return 0 }
+    std.num.min<u32>(255, (value.to_u32() * 255 + alpha.to_u32() / 2) / alpha.to_u32()).to_u8()
+}
+
+fn shape_at(pointer: u64, room: u64) -> Option<Shape> needs { std.Unsafe } {
+    let offset = peek32(pointer + 24).to_u64()
+    if offset == 0 || offset + 20 > room { return .None }
+    let bitmap = pointer + offset
+    let format = peek32(bitmap)
+    let (w, h) = (peek32(bitmap + 4).to_u64(), peek32(bitmap + 8).to_u64())
+    let stride = peek32(bitmap + 12).to_u64()
+    let start = peek32(bitmap + 16).to_u64()
+    if w == 0 || h == 0 || start == 0 || stride < w * 4 || offset + start + stride * h > room { return .None }
+    let blue_first = format == BGRA
+    if !blue_first && format != RGBA { return .None }
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let at = bitmap + start + y * stride + x * 4
+            let a = peek8(at + 3)
+            let first = unmultiplied(peek8(at), a)
+            let last = unmultiplied(peek8(at + 2), a)
+            pixels.push(if blue_first { last } else { first })
+            pixels.push(unmultiplied(peek8(at + 1), a))
+            pixels.push(if blue_first { first } else { last })
+            pixels.push(a)
+        }
+    }
+    .Some(Shape { w, h, hot_x: peek_i32(pointer + 16), hot_y: peek_i32(pointer + 20), pixels })
+}
+
+const READ_BEGINS: u64 = 1
+const READ_ENDS: u64 = 5
+const SYNC: u64 = 0x4008_6200
+
+fn sync(card: i32, flags: u64) needs { Posix, std.Unsafe } {
+    let at = block(8)
+    poke64(at, flags)
+    let _ = Posix.control(card, SYNC, at)
+    Posix.free(at)
+}
+
+/// The next buffer that has arrived, to be given back with `Capture.done`.
+pub fn Capture.next(c: Capture) -> Option<Look> needs { Services, std.Unsafe } {
+    Pipewire.lock(c.turning)
+    let buffer = Pipewire.next(c.stream)
+    let s = std.ffi.MutPtr.from_raw<Settled>(c.settled).read()
+    Pipewire.unlock(c.turning)
+    if buffer == 0 { return .None }
+    let inside = peek64(buffer)
+    let now = now_ns()
+    let look = Look { at_ns: now, w: s.w.to_u64(), h: s.h.to_u64(), format: s.format, buffer }
+    let metas = peek64(inside + 8)
+    let broken = false
+    for i in 0..peek32(inside).to_u64() {
+        let kind = peek32(metas + i * 16)
+        let room = peek32(metas + i * 16 + 4).to_u64()
+        let at = peek64(metas + i * 16 + 8)
+        if kind == HEADER_META && room >= 32 {
+            // niri leaves the time out, and some count it on a clock of their own.
+            let stated = peek64(at + 8).cast_signed()
+            if stated <= now && now - stated < 1_000_000_000 { look.at_ns = stated }
+            broken = (peek32(at) & 2) != 0
+        }
+        if kind == POINTER_META && room >= 28 && peek32(at) != 0 {
+            look.pointer = .Some((peek_i32(at + 8), peek_i32(at + 12)))
+            look.shape = shape_at(at, room)
+        }
+    }
+    if peek32(inside + 4) == 0 || broken || s.w == 0 { return .Some(move look) }
+    let data = peek64(inside + 16)
+    let kind = peek32(data)
+    let chunk = peek64(data + 32)
+    let (offset, size, stride) = (peek32(chunk).to_u64(), peek32(chunk + 4), peek32(chunk + 8).to_u64())
+    // An empty chunk says the picture is the last one, and only the pointer moved.
+    if size == 0 || (peek32(chunk + 12) & BROKEN_CHUNK) != 0 { return .Some(move look) }
+    look.stride = if stride == 0 { look.w * 4 } else { stride }
+    if kind == IN_MEMORY {
+        look.picture = peek64(data + 24) + offset
+    } else {
+        let file = peek_i32(data + 8)
+        let start = peek32(data + 16).to_u64()
+        let length = std.num.max<u64>(peek32(data + 20).to_u64(), offset + look.stride * look.h)
+        let readable: i32 = 1
+        let shared: i32 = 1
+        let at = Posix.map(0, start + length, readable, shared, file, 0)
+        if at == std.u64.MAX { return .Some(move look) }
+        look.mapped = at
+        look.mapped_length = start + length
+        look.picture = at + start + offset
+        if kind == ON_CARD {
+            look.card = file
+            sync(file, READ_BEGINS)
+        }
+    }
+    .Some(move look)
+}
+
+pub fn Capture.done(c: Capture, look: Look) needs { Services, std.Unsafe } {
+    if look.card >= 0 { sync(look.card, READ_ENDS) }
+    if look.mapped != 0 { let _ = Posix.unmap(look.mapped, look.mapped_length) }
+    Pipewire.lock(c.turning)
+    let _ = Pipewire.give_back(c.stream, look.buffer)
+    Pipewire.unlock(c.turning)
+}
+
+pub fn Capture.close(c: Capture) needs { Services } {
+    Pipewire.stop_loop(c.turning)
+    Pipewire.drop_stream(c.stream)
+    let _ = Pipewire.disconnect(c.core)
+    Pipewire.drop_context(c.context)
+    Pipewire.drop_loop(c.turning)
+    for at in [c.settled, c.hook, c.events] { Posix.free(at) }
+}

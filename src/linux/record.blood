@@ -1,0 +1,317 @@
+/// Records a display or a window to a movie, and the pointer and the clicks beside it.
+///
+/// As on Windows, the whole recording lives on a thread of its own, which takes its order and leaves its result as
+/// JSON. The system's dialog picks what is recorded, so the recording starts once the user has answered it.
+namespace bloodcast.linux
+
+const MAX_SHAPES: u64 = 24
+const TICKS_A_SECOND: f64 = 10_000_000.0
+
+@derive(std.Json)
+struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str }
+
+@derive(std.Json)
+struct Outcome {
+    failed: str = ""
+    take: Option<bloodcast.Take> = .None
+    stop_at: f64 = 0.0
+    stop_lasts: f64 = 0.0
+    encoder: str = ""
+    clicks_read: bool = false
+}
+
+/// Shared with the recording thread. It writes before it posts `ready` or ends, and is read only after.
+@derive(Copy) @repr(C)
+struct Cell { order: u64, order_len: u64, outcome: u64, outcome_len: u64, ready: u64, stop: u64, started_ns: i64, running: u64 }
+
+pub struct Recorder {
+    priv cell: std.ffi.MutPtr<Cell>
+    priv thread: u64
+    priv gate: u64
+    pub started_ns: i64
+}
+
+/// The pointer's way through a recording.
+struct Trail {
+    points: Vec<bloodcast.Point> = []
+    clicks: Vec<bloodcast.Point> = []
+    shapes: Vec<Shape> = []
+    looks: Vec<bloodcast.CursorChange> = []
+    /// Where it was last, as fractions of the picture.
+    x: f64 = -1.0
+    y: f64 = -1.0
+    /// Its last picture is the empty one.
+    bare: bool = false
+}
+
+/// How many pixels of the stream make a point. niri says that every window is one point wide, which tells nothing.
+pub fn stream_scale(pixels: u64, points: i32) -> f64 {
+    if points <= 1 { return 1.0 }
+    let scale = pixels.to_f64() / points.to_f64()
+    if scale < 0.5 || scale > 8.0 { 1.0 } else { scale }
+}
+
+/// Notes what a buffer says of the pointer, in a picture `w` by `h`.
+fn Trail.note(mut t: Trail, holds: bloodcast.Holds, look: Look) {
+    if look.w == 0 || look.h == 0 { return }
+    if look.shape is .Some(shape) {
+        t.bare = shape.w <= 1 && shape.h <= 1
+        t.wears(holds, look.at_ns, shape)
+    }
+    let .Some((x, y)) = look.pointer else { return }
+    // niri leaves the pointer empty in the corner while it is outside the window being recorded.
+    if t.bare && x == 0 && y == 0 {
+        t.x = -1.0
+        t.y = -1.0
+        return
+    }
+    t.moved(holds, look.at_ns, x.to_f64() / look.w.to_f64(), y.to_f64() / look.h.to_f64())
+}
+
+fn Trail.moved(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, x: f64, y: f64) {
+    t.x = x
+    t.y = y
+    let (ticks, held) = bloodcast.recorded_ticks(holds, at_ns / 100)
+    if !held { bloodcast.note_point(mut t.points, ticks, x, y) }
+}
+
+/// Notes which picture the pointer has, once for as long as it keeps it. Times are seconds of the recording's clock
+/// until the first frame is known.
+fn Trail.wears(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, shape: Shape) {
+    let found = t.shapes.len()
+    for i in 0..t.shapes.len() {
+        let s = t.shapes.get_view(i)
+        if s is .Some(old) && old.w == shape.w && old.h == shape.h && old.hot_x == shape.hot_x && old.hot_y == shape.hot_y && old.pixels == shape.pixels { found = i }
+    }
+    if found == t.shapes.len() {
+        if found == MAX_SHAPES { return }
+        t.shapes.push(Shape { w: shape.w, h: shape.h, hot_x: shape.hot_x, hot_y: shape.hot_y, pixels: shape.pixels.clone() })
+    }
+    if t.looks.len() > 0 && t.looks[t.looks.len() - 1].cursor == found { return }
+    t.looks.push(bloodcast.CursorChange { t: bloodcast.recorded_ticks(holds, at_ns / 100).0.to_f64() / TICKS_A_SECOND, cursor: found })
+}
+
+fn Trail.click(mut t: Trail, holds: bloodcast.Holds, at_ns: i64) {
+    let (ticks, held) = bloodcast.recorded_ticks(holds, at_ns / 100)
+    if !held && t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0 { t.clicks.push(bloodcast.Point { ticks, x: t.x, y: t.y }) }
+}
+
+/// Writes the pointer's pictures into `dir`, for a screen of `scale` pixels per point.
+fn Trail.save(t: Trail, dir: str, scale: f64) -> Vec<bloodcast.Cursor> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<bloodcast.Cursor> = []
+    for i in 0..t.shapes.len() {
+        if t.shapes.get_view(i) is .Some(s) {
+            std.sys.Fs.write("$dir/cursor-$i.png", png_of(s.pixels.view_of(), s.w, s.h))?
+            out.push(bloodcast.Cursor { w: s.w.to_f64() / scale, h: s.h.to_f64() / scale, hot_x: s.hot_x.to_f64() / scale, hot_y: s.hot_y.to_f64() / scale })
+        }
+    }
+    out
+}
+
+fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.sys.Host, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
+    let c = cell.read()
+    let granted = ask_for_stream(if o.window { .Window } else { .Display }, c.stop)?
+    defer granted.close()
+    let capture = Capture.open(granted)?
+    defer capture.close()
+    let buttons = Buttons.open()
+    defer buttons.close()
+    // What was pressed in the system's dialog is no click of the recording.
+    let _ = buttons.presses()
+
+    let trail = Trail {}
+    let movies: Vec<Movie> = []
+    defer { for i in 0..movies.len() { movies[i].close() } }
+    let (w, h) = (0u64, 0u64)
+    let scale = 1.0
+    let opened = now_ticks()
+    let start: i64 = 0
+    let end: i64 = 0
+    let due: i64 = 0
+    let last: i64 = 0
+    let dropped: u64 = 0
+    let holes = bloodcast.Holes {}
+    let polled: i64 = 0
+    // A picture came during a hold and nothing newer has reached the movie.
+    let stale: Option<Look> = .None
+    loop {
+        if end == 0 && Posix.try_wait(c.stop) == 0 { end = now_ticks() }
+        let holds = bloodcast.holds_at(o.gate)
+        let (here, _) = bloodcast.recorded_ticks(holds, now_ticks())
+        if start != 0 { holes.look(here - start) }
+        while capture.next() is .Some(look) {
+            let keep_it = false
+            trail.note(holds, look)
+            if look.picture != 0 && (end == 0 || look.at_ns / 100 <= end) {
+                if movies.len() == 0 {
+                    w = look.w / 2 * 2
+                    h = look.h / 2 * 2
+                    if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
+                    scale = stream_scale(look.w, granted.w)
+                    movies.push(Movie.open("${o.dir}/${bloodcast.MOVIE}", w, h, look.format)?)
+                    if granted.pointer == POINTER_HIDDEN {
+                        if themed_arrow(scale) is .Some(arrow) { trail.wears(holds, look.at_ns, arrow) }
+                    }
+                    let now = cell.read()
+                    now.started_ns = look.at_ns
+                    now.running = 1
+                    cell.write(now)
+                    let _ = Posix.post(c.ready)
+                }
+                let (seen, held) = bloodcast.recorded_ticks(holds, look.at_ns / 100)
+                if held { keep_it = true } else {
+                    if start == 0 { start = seen }
+                    let at = seen - start
+                    if at >= 0 && (movies[0].written == 0 || at > last) && bloodcast.take_frame(mut due, at) {
+                        if movies[0].has_room() {
+                            movies[0].add(look, at * 100)?
+                            dropped += holes.show(at)
+                            last = at
+                            if stale is .Some(old) { capture.done(old) }
+                            stale = .None
+                        } else {
+                            dropped += 1
+                            holes.miss()
+                        }
+                    }
+                }
+            }
+            if keep_it {
+                if stale is .Some(old) { capture.done(old) }
+                stale = .Some(move look)
+            } else {
+                capture.done(look)
+            }
+        }
+        // A screen that is still after a hold sends nothing, though its picture may have changed while held.
+        if stale is .Some(waiting) && bloodcast.resume_ticks(holds, now_ticks()) is .Some(resumed) {
+            if start == 0 { start = resumed }
+            let at = resumed - start
+            if movies[0].written == 0 || at > last {
+                let _ = bloodcast.take_frame(mut due, at)
+                movies[0].add(waiting, at * 100)?
+                dropped += holes.show(at)
+                last = at
+            }
+            capture.done(waiting)
+            stale = .None
+        }
+        let now = now_ns()
+        if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && granted.w > 0 && now - polled > 8_000_000 {
+            polled = now
+            if hyprland_pointer(o.hyprland) is .Some((x, y)) {
+                trail.moved(holds, now, (x - granted.x.to_f64()) / granted.w.to_f64(), (y - granted.y.to_f64()) / granted.h.to_f64())
+            }
+        }
+        for at in buttons.presses() { trail.click(holds, at) }
+        if capture.failure() is .Some(why) {
+            // What was recorded until the user stopped the sharing from the system's own sign is kept.
+            if start == 0 { fail bloodcast.Fault { why } }
+            if end == 0 { end = now_ticks() }
+            break
+        }
+        if movies.len() > 0 && movies[0].trouble() is .Some(why) { fail bloodcast.Fault { why: "the movie could not be written: $why" } }
+        if end != 0 && now_ticks() - end >= 1_000_000 { break }
+        if start == 0 && end == 0 && movies.len() == 0 && now_ticks() - opened > 50_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        nap(2)
+    }
+    if stale is .Some(old) { capture.done(old) }
+    if start == 0 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+    let (stopped, _) = bloodcast.recorded_ticks(bloodcast.holds_at(o.gate), end)
+    let length = std.num.max<i64>(stopped - start, last + bloodcast.FRAME_TICKS)
+    dropped += holes.show(length)
+    movies[0].finish(length * 100, last * 100)?
+    let duration = length.to_f64() / TICKS_A_SECOND
+    let zero = start.to_f64() / TICKS_A_SECOND
+    let cursors = trail.save(o.dir, scale)?
+    let take = bloodcast.Take {
+        name: o.name.clone(), w, h, scale, duration
+        frames: movies[0].written, dropped
+        samples: bloodcast.samples(trail.points, start, duration)
+        clicks: bloodcast.samples(trail.clicks, start, duration)
+        cursors, looks: [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in trail.looks]
+    }
+    Outcome { take: .Some(take), stop_at: holes.at.to_f64() / TICKS_A_SECOND, stop_lasts: holes.lasts.to_f64() / TICKS_A_SECOND, encoder: movies[0].encoder.clone(), clicks_read: buttons.any() }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_record")
+fn record_thread(at: u64) -> u64 {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { Services } {
+            let cell = std.ffi.MutPtr.from_raw<Cell>(at)
+            let first = cell.read()
+            let outcome = try {
+                record(std.json.decode<Order>(kept(first.order, first.order_len))?, cell)?
+            } catch {
+                bloodcast.Fault { why } => Outcome { failed: why.clone() }
+                std.sys.IoError { path, .. } => Outcome { failed: "could not write to $path" }
+                std.json.Bad { .. } => Outcome { failed: "the order to record could not be read" }
+            }
+            let c = cell.read()
+            let (out, length) = keep(std.json.encode(outcome))
+            c.outcome = out
+            c.outcome_len = length
+            cell.write(c)
+            let _ = Posix.post(c.ready)
+        }
+    }
+    0
+}
+
+/// Frees what the thread and its starter shared, and returns what the thread left.
+fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Posix, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = Posix.join_thread(thread, 0)
+    let c = cell.read()
+    let text = kept(c.outcome, c.outcome_len)
+    for at in [c.ready, c.stop, c.order, c.outcome, cell.raw()] { Posix.free(at) }
+    std.json.decode<Outcome>(text) catch { std.json.Bad { .. } => fail bloodcast.Fault { why: "the recording ended without a result" } }
+}
+
+/// Asks the user what to share and starts recording it into the existing folder `dir`. Waits for the answer.
+pub fn Recorder.start(source: bloodcast.Source, dir: str) -> Recorder needs { Services, std.sys.Env, std.Unsafe } fails { bloodcast.Fault } {
+    let gate = block(std.mem.size_of<bloodcast.Gate>())
+    std.ffi.MutPtr.from_raw<bloodcast.Gate>(gate).write(bloodcast.Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let (order, order_len) = keep(std.json.encode(Order {
+        dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket() ?? ""
+    }))
+    let cell = std.ffi.MutPtr.from_raw<Cell>(block(std.mem.size_of<Cell>()))
+    let ready = block(SEMAPHORE)
+    let stop = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(ready, 0, 0)
+    let _ = Posix.new_semaphore(stop, 0, 0)
+    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0 })
+    let id = block(8)
+    let refused = Posix.start_thread(id, 0, Callbacks.record(), cell.raw()) != 0
+    let thread = peek64(id)
+    Posix.free(id)
+    if refused { fail bloodcast.Fault { why: "could not start recording" } }
+    while Posix.wait(ready) != 0 {}
+    let c = cell.read()
+    if c.running == 0 {
+        Posix.free(gate)
+        fail bloodcast.Fault { why: end_thread(cell, thread)?.failed.clone() }
+    }
+    Recorder { cell, thread, gate, started_ns: c.started_ns }
+}
+
+/// Holds the recording, or goes on with it.
+pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Posix, std.Unsafe } { bloodcast.hold_at(r.gate, on, now_ns()) }
+
+/// What a recording left, and what the user may want to know of how it went.
+pub struct Finished { pub take: bloodcast.Take, pub stop: bloodcast.Stop, pub encoder: str, pub clicks_read: bool }
+
+/// Stops recording and finishes the files.
+pub fn Recorder.stop(r: Recorder) -> Finished needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = Posix.post(r.cell.read().stop)
+    let outcome = end_thread(r.cell, r.thread)?
+    Posix.free(r.gate)
+    if !outcome.failed.is_empty() { fail bloodcast.Fault { why: outcome.failed.clone() } }
+    let encoder = outcome.encoder.clone()
+    let (at, lasts, clicks_read) = (outcome.stop_at, outcome.stop_lasts, outcome.clicks_read)
+    let take = match move outcome.take {
+        .Some(t) => t
+        .None => fail bloodcast.Fault { why: "the recording ended without a result" }
+    }
+    Finished { take, stop: bloodcast.Stop { at, lasts }, encoder, clicks_read }
+}

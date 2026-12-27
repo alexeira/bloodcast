@@ -1,0 +1,109 @@
+/// PipeWire's binary parameters. The C library only offers them as inline functions, which nothing can link to.
+namespace bloodcast.linux
+
+const POD_ID: u32 = 3
+const POD_INT: u32 = 4
+const POD_LONG: u32 = 5
+const POD_RECTANGLE: u32 = 10
+const POD_FRACTION: u32 = 11
+const POD_OBJECT: u32 = 15
+const POD_CHOICE: u32 = 19
+
+pub const CHOICE_RANGE: u32 = 1
+pub const CHOICE_ENUM: u32 = 3
+pub const CHOICE_FLAGS: u32 = 4
+/// A property the other side must understand, or the whole offer is off.
+pub const MANDATORY: u32 = 8
+
+/// The value of a property. A choice starts with the preferred value.
+pub struct Pod { priv kind: u32, priv choice: u32 = 0, priv values: std.bytes.Bytes, priv one: u32 }
+
+pub fn Pod.ids(values: Vec<u32>, choice: u32 = 0) -> Pod {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_le(v) }
+    Pod { kind: POD_ID, choice, values: out, one: 4 }
+}
+pub fn Pod.ints(values: Vec<u32>, choice: u32 = 0) -> Pod {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_le(v) }
+    Pod { kind: POD_INT, choice, values: out, one: 4 }
+}
+pub fn Pod.long(value: u64) -> Pod {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(value)
+    Pod { kind: POD_LONG, values: out, one: 8 }
+}
+pub fn Pod.rectangles(values: Vec<(u32, u32)>, choice: u32 = 0) -> Pod { pairs(POD_RECTANGLE, values, choice) }
+pub fn Pod.fractions(values: Vec<(u32, u32)>, choice: u32 = 0) -> Pod { pairs(POD_FRACTION, values, choice) }
+
+fn pairs(kind: u32, values: Vec<(u32, u32)>, choice: u32) -> Pod {
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        out.push_u32_le(v.0)
+        out.push_u32_le(v.1)
+    }
+    Pod { kind, choice, values: out, one: 8 }
+}
+
+fn pad(mut out: std.bytes.Bytes) { while out.len() % 8 != 0 { out.push_byte(0) } }
+
+fn Pod.write(p: Pod, mut out: std.bytes.Bytes) {
+    if p.choice == 0 {
+        out.push_u32_le(p.one)
+        out.push_u32_le(p.kind)
+    } else {
+        out.push_u32_le((16 + p.values.len()).to_u32())
+        out.push_u32_le(POD_CHOICE)
+        out.push_u32_le(p.choice)
+        out.push_u32_le(0)
+        out.push_u32_le(p.one)
+        out.push_u32_le(p.kind)
+    }
+    out.push_bytes(p.values.view_of())
+    pad(mut out)
+}
+
+/// One object being written: what it is, and its properties.
+pub struct PodObject { priv kind: u32, priv id: u32, priv body: std.bytes.Bytes }
+
+pub fn PodObject.new(kind: u32, id: u32) -> PodObject { PodObject { kind, id, body: std.bytes.Bytes.new() } }
+
+pub fn PodObject.put(mut o: PodObject, key: u32, value: Pod, flags: u32 = 0) {
+    o.body.push_u32_le(key)
+    o.body.push_u32_le(flags)
+    value.write(mut o.body)
+}
+
+pub fn PodObject.bytes(o: PodObject) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((8 + o.body.len()).to_u32())
+    out.push_u32_le(POD_OBJECT)
+    out.push_u32_le(o.kind)
+    out.push_u32_le(o.id)
+    out.push_bytes(o.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn word(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// The two words that the property `key` of an object holds, the first of them when it is a choice. A value of one
+/// word has a zero after it.
+pub fn pod_property(bytes: [u8], key: u32) -> Option<(u32, u32)> {
+    if bytes.len() < 16 || word(bytes, 4) != POD_OBJECT { return .None }
+    let end = std.num.min<u64>(bytes.len(), 8 + word(bytes, 0).to_u64())
+    let at: u64 = 16
+    while at + 16 <= end {
+        let size = word(bytes, at + 8).to_u64()
+        let value = at + 16
+        if value + size > end { return .None }
+        if word(bytes, at) == key {
+            let from = if word(bytes, at + 12) == POD_CHOICE { value + 16 } else { value }
+            if from + 4 > value + size { return .None }
+            return .Some((word(bytes, from), if from + 8 <= value + size { word(bytes, from + 4) } else { 0 }))
+        }
+        at = value + (size + 7) / 8 * 8
+    }
+    .None
+}

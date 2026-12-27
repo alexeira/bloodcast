@@ -1,0 +1,76 @@
+/// The buttons of the mouse and the touchpad, read from the kernel: Wayland tells no program of a click outside its
+/// own windows. It takes a rule of udev that the user installs, and without it a recording has no clicks.
+namespace bloodcast.linux
+
+const LEFT_BUTTON: u16 = 0x110
+const RIGHT_BUTTON: u16 = 0x111
+const KEYS: u16 = 1
+const EVENT: u64 = 24
+const EVENTS_AT_ONCE: u64 = 64
+/// Asks which keys a device has, 96 bytes of bits.
+const ITS_KEYS: u64 = 0x8060_4521
+const SET_CLOCK: u64 = 0x4004_45a0
+
+pub struct Buttons { priv files: Vec<i32>, priv room: u64 }
+
+fn key_in(bits: [u8], key: u64) -> bool { (bits[key / 8] >> (key % 8).to_u8()) & 1 != 0 }
+
+/// Whether the bits at `bits` have the left button and no letter: a keyboard is none of our business.
+pub fn clicks_only(bits: [u8]) -> bool {
+    let letter_a: u64 = 30
+    key_in(bits, LEFT_BUTTON.to_u64()) && !key_in(bits, letter_a)
+}
+
+pub fn Buttons.open() -> Buttons needs { Services, std.Unsafe } {
+    let files: Vec<i32> = []
+    let bits = block(96)
+    defer Posix.free(bits)
+    for i in 0..256u64 {
+        let file = provide { std.mem.Arena } {
+            let without_waiting: i32 = 0x800 | 0x80000
+            Posix.open(std.ffi.CStr.from_str("/dev/input/event$i") catch { std.Malformed { .. } => c"" }, without_waiting, 0)
+        }
+        if file < 0 { continue }
+        let _ = Posix.fill(bits, 0, 96)
+        let asked = Posix.control(file, ITS_KEYS, bits)
+        let found: Vec<u8> = [peek8(bits + k) for k in 0..96u64]
+        if asked < 0 || !clicks_only(found.view_of()) {
+            let _ = Posix.close(file)
+            continue
+        }
+        let monotonic = block(8)
+        std.ffi.MutPtr.from_raw<i32>(monotonic).write(1)
+        let _ = Posix.control(file, SET_CLOCK, monotonic)
+        Posix.free(monotonic)
+        files.push(file)
+    }
+    Buttons { files, room: block(EVENT * EVENTS_AT_ONCE) }
+}
+
+/// Whether there is anything to read clicks from.
+pub fn Buttons.any(b: Buttons) -> bool { b.files.len() > 0 }
+
+/// When each press since the last call happened, in nanoseconds of the monotonic clock.
+pub fn Buttons.presses(b: Buttons) -> Vec<i64> needs { Services, std.Unsafe } {
+    let out: Vec<i64> = []
+    for file in b.files {
+        loop {
+            let length = Posix.read(file, b.room, EVENT * EVENTS_AT_ONCE)
+            if length < EVENT.to_i64() { break }
+            for i in 0..length.to_u64() / EVENT {
+                let at = b.room + i * EVENT
+                let code = peek16(at + 18)
+                let pressed: i32 = 1
+                if peek16(at + 16) == KEYS && (code == LEFT_BUTTON || code == RIGHT_BUTTON) && peek_i32(at + 20) == pressed {
+                    out.push((peek64(at) * 1_000_000_000 + peek64(at + 8) * 1000).cast_signed())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Buttons.close(b: Buttons) needs { Services } {
+    for file in b.files { let _ = Posix.close(file) }
+    Posix.free(b.room)
+}

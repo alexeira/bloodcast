@@ -1,0 +1,222 @@
+/// The desktop portal: the system's own dialog picks what is recorded, and hands over a PipeWire stream of it.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Gio {
+    fn session_bus(kind: i32, cancel: u64, mut error: u64) -> u64 = "g_bus_get_sync";
+    fn unique_name(bus: u64) -> u64 = "g_dbus_connection_get_unique_name";
+    fn call(bus: u64, name: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: u64, reply: u64, flags: i32, timeout: i32, cancel: u64, mut error: u64) -> u64 = "g_dbus_connection_call_sync";
+    fn call_for_file(bus: u64, name: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: u64, reply: u64, flags: i32, timeout: i32, sent: u64, mut files: u64, cancel: u64, mut error: u64) -> u64 = "g_dbus_connection_call_with_unix_fd_list_sync";
+    fn subscribe(bus: u64, sender: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr, path: std.ffi.CStr, first: u64, flags: i32, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64) -> ()>, data: u64, freed: u64) -> u32 = "g_dbus_connection_signal_subscribe";
+    fn unsubscribe(bus: u64, id: u32) = "g_dbus_connection_signal_unsubscribe";
+    fn take_file(files: u64, index: i32, mut error: u64) -> i32 = "g_unix_fd_list_get";
+    fn new_context() -> u64 = "g_main_context_new";
+    fn push_context(context: u64) = "g_main_context_push_thread_default";
+    fn pop_context(context: u64) = "g_main_context_pop_thread_default";
+    fn turn_context(context: u64, wait: i32) -> i32 = "g_main_context_iteration";
+    fn drop_context(context: u64) = "g_main_context_unref";
+    fn parse(kind: u64, text: std.ffi.CStr, limit: u64, end: u64, mut error: u64) -> u64 = "g_variant_parse";
+    fn child(value: u64, index: u64) -> u64 = "g_variant_get_child_value";
+    fn count(value: u64) -> u64 = "g_variant_n_children";
+    fn lookup(dictionary: u64, key: std.ffi.CStr, kind: u64) -> u64 = "g_variant_lookup_value";
+    fn unwrap(value: u64) -> u64 = "g_variant_get_variant";
+    fn number(value: u64) -> u32 = "g_variant_get_uint32";
+    fn signed(value: u64) -> i32 = "g_variant_get_int32";
+    fn text(value: u64, length: u64) -> u64 = "g_variant_get_string";
+    fn hold(value: u64) -> u64 = "g_variant_ref";
+    fn drop_value(value: u64) = "g_variant_unref";
+    fn drop_object(object: u64) = "g_object_unref";
+    fn drop_error(error: u64) = "g_error_free";
+}
+
+const PORTAL: std.ffi.CStr = c"org.freedesktop.portal.Desktop"
+const DESKTOP: std.ffi.CStr = c"/org/freedesktop/portal/desktop"
+const SCREENCAST: std.ffi.CStr = c"org.freedesktop.portal.ScreenCast"
+
+pub const POINTER_HIDDEN: u32 = 1
+pub const POINTER_IN_PICTURE: u32 = 2
+/// The pointer comes beside the picture, which is what lets it be moved and enlarged afterwards.
+pub const POINTER_APART: u32 = 4
+
+/// What the user picked. `x`, `y`, `w` and `h` are where it is on the desktop, in points, as far as the system says.
+pub struct Granted {
+    pub node: u32
+    pub remote: i32
+    pub pointer: u32
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    priv bus: u64
+    priv session: str
+}
+
+/// The words of a GError, which is freed.
+fn error_words(error: u64) -> str needs { Services, std.Unsafe } {
+    if error == 0 { return "no reason given" }
+    let words = text_at(peek64(error + 8))
+    Gio.drop_error(error)
+    words
+}
+
+fn no_portal(error: u64) -> bloodcast.Fault needs { Services, std.Unsafe } {
+    bloodcast.Fault { why: "the desktop portal cannot share the screen: ${error_words(error)}" }
+}
+
+/// Written by the signal of an answer, on the thread that turns the context.
+@derive(Copy) @repr(C)
+struct Answer { arrived: u64, values: u64 }
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_answer")
+fn on_answer(_bus: u64, _sender: u64, _path: u64, _interface: u64, _signal: u64, values: u64, data: u64) {
+    provide { std.Unsafe } {
+        provide { Gio } {
+            std.ffi.MutPtr.from_raw<Answer>(data).write(Answer { arrived: 1, values: Gio.hold(values) })
+        }
+    }
+}
+
+/// The bus name as a path has it: `:1.42` is `1_42`.
+pub fn sender_part(unique: str) -> str { unique.replace(":", "").replace(".", "_") }
+
+struct Desk { bus: u64, context: u64, sender: str, asked: u64 = 0 }
+
+/// Asks the portal for `method` and waits for its answer. `arguments` are GVariant text up to where the token
+/// goes, and `closing` is what comes after it: a tuple of one ends in a comma. The user may take as long as they like in the dialog; `stopped` gives up.
+fn Desk.ask(mut d: Desk, method: std.ffi.CStr, arguments: str, stop: u64, closing: str = "})") -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    d.asked += 1
+    let token = "bloodcast${d.asked}"
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("/org/freedesktop/portal/desktop/request/${d.sender}/$token") catch { std.Malformed { .. } => c"" }
+        let words = std.ffi.CStr.from_str("$arguments'handle_token': <'$token'>$closing") catch { std.Malformed { .. } => c"" }
+        let cell = block(std.mem.size_of<Answer>())
+        defer Posix.free(cell)
+        // Before the call, or a quick answer would be missed.
+        let id = Gio.subscribe(d.bus, PORTAL, c"org.freedesktop.portal.Request", c"Response", path, 0, 0, Callbacks.answer(), cell, 0)
+        defer Gio.unsubscribe(d.bus, id)
+        let error: u64 = 0
+        let values = Gio.parse(0, words, 0, 0, mut error)
+        if values == 0 { fail no_portal(error) }
+        let reply = Gio.call(d.bus, PORTAL, DESKTOP, SCREENCAST, method, values, 0, 0, 30_000, 0, mut error)
+        if reply == 0 { fail no_portal(error) }
+        Gio.drop_value(reply)
+        loop {
+            while Gio.turn_context(d.context, 0) != 0 {}
+            if std.ffi.MutPtr.from_raw<Answer>(cell).read().arrived != 0 { break }
+            if stop != 0 && Posix.try_wait(stop) == 0 {
+                let _ = Posix.post(stop)
+                fail bloodcast.Fault { why: "cancelled" }
+            }
+            nap(10)
+        }
+        let answer = std.ffi.MutPtr.from_raw<Answer>(cell).read().values
+        defer Gio.drop_value(answer)
+        let code = Gio.child(answer, 0)
+        let status = Gio.number(code)
+        Gio.drop_value(code)
+        if status == 1 { fail bloodcast.Fault { why: "nothing was chosen to record" } }
+        if status != 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }
+        Gio.child(answer, 1)
+    }
+}
+
+/// The number that `key` of the portal's screen cast interface holds, or 0.
+fn Desk.offers(d: Desk, key: str) -> u32 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    provide { std.mem.Arena } {
+        let error: u64 = 0
+        let words = std.ffi.CStr.from_str("('org.freedesktop.portal.ScreenCast', '$key')") catch { std.Malformed { .. } => c"" }
+        let reply = Gio.call(d.bus, PORTAL, DESKTOP, c"org.freedesktop.DBus.Properties", c"Get", Gio.parse(0, words, 0, 0, mut error), 0, 0, 10_000, 0, mut error)
+        if reply == 0 { fail no_portal(error) }
+        let boxed = Gio.child(reply, 0)
+        let value = Gio.unwrap(boxed)
+        let n = Gio.number(value)
+        Gio.drop_value(value)
+        Gio.drop_value(boxed)
+        Gio.drop_value(reply)
+        n
+    }
+}
+
+fn pair_in(dictionary: u64, key: std.ffi.CStr) -> (i32, i32) needs { Gio } {
+    let value = Gio.lookup(dictionary, key, 0)
+    if value == 0 { return (0, 0) }
+    let first = Gio.child(value, 0)
+    let second = Gio.child(value, 1)
+    let out = (Gio.signed(first), Gio.signed(second))
+    Gio.drop_value(first)
+    Gio.drop_value(second)
+    Gio.drop_value(value)
+    out
+}
+
+/// How the pointer is asked for, out of what the portal offers: apart, or not at all, so that it can be drawn from
+/// somewhere else.
+pub fn pointer_mode(offered: u32) -> u32 {
+    if (offered & POINTER_APART) != 0 { POINTER_APART } else if (offered & POINTER_HIDDEN) != 0 { POINTER_HIDDEN } else { POINTER_IN_PICTURE }
+}
+
+/// Shows the system's dialog for a display or a window and opens what is picked. `stop` is a semaphore that gives up
+/// the wait once it is posted, or 0.
+pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    // The answers arrive on the context that is current as they are subscribed to.
+    let context = Gio.new_context()
+    Gio.push_context(context)
+    defer {
+        Gio.pop_context(context)
+        Gio.drop_context(context)
+    }
+    let error: u64 = 0
+    let session_bus: i32 = 2
+    let bus = Gio.session_bus(session_bus, 0, mut error)
+    if bus == 0 { fail no_portal(error) }
+    let d = Desk { bus, context, sender: sender_part(text_at(Gio.unique_name(bus))) }
+    let pointer = pointer_mode(d.offers("AvailableCursorModes")?)
+    let opened = d.ask(c"CreateSession", "({'session_handle_token': <'bloodcast'>, ", stop, "},)")?
+    let handle = Gio.lookup(opened, c"session_handle", 0)
+    if handle == 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }
+    let session = text_at(Gio.text(handle, 0))
+    Gio.drop_value(handle)
+    Gio.drop_value(opened)
+    let types: u32 = if kind is .Window { 2 } else { 1 }
+    Gio.drop_value(d.ask(c"SelectSources", "(objectpath '$session', {'types': <uint32 $types>, 'multiple': <false>, 'cursor_mode': <uint32 $pointer>, ", stop)?)
+    let started = d.ask(c"Start", "(objectpath '$session', '', {", stop)?
+    defer Gio.drop_value(started)
+    let streams = Gio.lookup(started, c"streams", 0)
+    if streams == 0 || Gio.count(streams) == 0 { fail bloodcast.Fault { why: "the system shared nothing" } }
+    let stream = Gio.child(streams, 0)
+    let id = Gio.child(stream, 0)
+    let about = Gio.child(stream, 1)
+    let node = Gio.number(id)
+    let (x, y) = pair_in(about, c"position")
+    let (w, h) = pair_in(about, c"size")
+    for v in [id, about, stream, streams] { Gio.drop_value(v) }
+    Granted { node, remote: d.remote_of(session)?, pointer, x, y, w, h, bus, session }
+}
+
+/// The PipeWire connection on which only the shared stream can be seen.
+fn Desk.remote_of(d: Desk, session: str) -> i32 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    provide { std.mem.Arena } {
+        let error: u64 = 0
+        let files: u64 = 0
+        let words = std.ffi.CStr.from_str("(objectpath '$session', @a{sv} {})") catch { std.Malformed { .. } => c"" }
+        let reply = Gio.call_for_file(d.bus, PORTAL, DESKTOP, SCREENCAST, c"OpenPipeWireRemote", Gio.parse(0, words, 0, 0, mut error), 0, 0, 10_000, 0, mut files, 0, mut error)
+        if reply == 0 { fail no_portal(error) }
+        Gio.drop_value(reply)
+        let file = if files == 0 { -1 } else { Gio.take_file(files, 0, mut error) }
+        if files != 0 { Gio.drop_object(files) }
+        if file < 0 { fail no_portal(error) }
+        file
+    }
+}
+
+/// Ends the sharing, which takes down the system's sign of it.
+pub fn Granted.close(g: Granted) needs { Services, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let error: u64 = 0
+        let path = std.ffi.CStr.from_str(g.session) catch { std.Malformed { .. } => c"" }
+        let reply = Gio.call(g.bus, PORTAL, path, c"org.freedesktop.portal.Session", c"Close", 0, 0, 0, 5_000, 0, mut error)
+        if reply != 0 { Gio.drop_value(reply) } else { let _ = error_words(error) }
+    }
+    Gio.drop_object(g.bus)
+}

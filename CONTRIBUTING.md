@@ -20,7 +20,8 @@ project weighs a change against:
   picture still stops long enough to be seen, the editor says when.
 - **Rendering stays at the speed of the video encoder.** A change to `export.blood`, `gpu.blood` or `shader.blood`
   comes with its time before and after.
-- **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that Blood does not ship.
+- **It stays native and small.** No web view, no Objective-C or Swift here, no dependency that neither Blood nor the system
+  ships. On Linux that means PipeWire and GStreamer.
 - **It stays on your computer.** No account and no telemetry. The look for updates and a speech model the user asks for
   are the only connections there will be. The local API only listens, on this computer, while someone runs it.
 
@@ -65,6 +66,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
 | `src/win/` | the same for Windows, with Direct3D and Media Foundation |
+| `src/linux/` | the recorder for Linux on Wayland, with the desktop portal, PipeWire and GStreamer; the app itself does not run there yet |
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |

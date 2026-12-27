@@ -1,0 +1,95 @@
+namespace bloodcast.linux
+
+test "the pointer is asked for apart, and left out rather than baked into the picture" {
+    assert pointer_mode(7) == POINTER_APART
+    assert pointer_mode(3) == POINTER_HIDDEN
+    assert pointer_mode(2) == POINTER_IN_PICTURE
+}
+
+test "a bus name is written as the portal's paths have it" { assert sender_part(":1.42") == "1_42" }
+
+test "a device with letters is a keyboard, whatever buttons it says it has" {
+    let bits: Vec<u8> = Vec.filled(96, 0)
+    assert !clicks_only(bits.view_of())
+    bits[34] = 1
+    assert clicks_only(bits.view_of())
+    bits[3] = 64
+    assert !clicks_only(bits.view_of())
+}
+
+test "Hyprland's answer is read, and anything else is no position" {
+    assert position_said("1280, -7\n") == .Some((1280.0, -7.0))
+    assert position_said("unknown request") is .None
+    assert position_said("") is .None
+}
+
+test "a colour comes back from its alpha" {
+    assert unmultiplied(64, 128) == 128
+    assert unmultiplied(255, 255) == 255
+    assert unmultiplied(9, 0) == 0
+    assert unmultiplied(200, 100) == 255
+}
+
+fn put(mut out: std.bytes.Bytes, words: Vec<u32>) { for w in words { out.push_u32_le(w) } }
+
+/// A theme's file with one picture a pixel wide for each size, whose colour is its size.
+fn theme_file(sizes: Vec<u32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Xcur")
+    put(mut out, [16, 0x10000, sizes.len().to_u32()])
+    for i in 0..sizes.len() { put(mut out, [0xFFFD_0002, sizes[i], (16 + sizes.len() * 12 + i * 40).to_u32()]) }
+    for s in sizes { put(mut out, [36, 0xFFFD_0002, s, 1, 1, 1, 0, 0, 0, 0xFF00_0000 | s]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the arrow nearest to the screen's scale is taken from the theme" {
+    let file = theme_file([24, 48, 96])
+    for (wanted, found) in [(20u64, 24u8), (24, 24), (50, 48), (200, 96)] {
+        let .Some(shape) = cursor_picture(file.view_of(), wanted) else { assert false; return }
+        assert shape.pixels == [0, 0, found, 255]
+    }
+}
+
+test "a theme's file that is cut short gives no arrow" {
+    let file = theme_file([24, 48])
+    for n in 0..file.len() { let _ = cursor_picture(file.view_of()[0..n], 24) }
+    assert cursor_picture(file.view_of()[0..60], 24) is .None
+}
+
+test "a pointer's PNG holds the pixels it was given" {
+    let pixels: Vec<u8> = [220, 31, 58, 255, 0, 0, 0, 0, 1, 2, 3, 128, 255, 255, 255, 255]
+    let file = png_of(pixels.view_of(), 2, 2)
+    let at: u64 = 8 + 25
+    let size = (file[at].to_u64() << 24) | (file[at + 1].to_u64() << 16) | (file[at + 2].to_u64() << 8) | file[at + 3].to_u64()
+    let rows = try std.compress.deflate.inflate_zlib(file.view_of()[at + 8..at + 8 + size], std.compress.deflate.Options {})
+    let .Ok(raw) = rows else { assert false; return }
+    assert raw == [0, 220, 31, 58, 255, 0, 0, 0, 0, 0, 1, 2, 3, 128, 255, 255, 255, 255]
+}
+
+test "a size the compositor makes up does not become the scale" {
+    assert stream_scale(3840, 1920) == 2.0
+    assert stream_scale(1920, 1536) == 1.25
+    assert stream_scale(1910, 1) == 1.0
+    assert stream_scale(1910, 0) == 1.0
+}
+
+fn seen(at_ns: i64, x: i32, y: i32, side: u64) -> Look {
+    let shape: Option<Shape> = if side == 0 { .None } else { .Some(Shape { w: side, h: side, hot_x: 0, hot_y: 0, pixels: Vec.filled(side * side * 4, 0) }) }
+    Look { at_ns, w: 200, h: 100, format: 8, pointer: .Some((x, y)), shape, buffer: 0 }
+}
+
+test "a click while the pointer is outside the recorded window is not one of its corner" {
+    let t = Trail {}
+    let holds = bloodcast.Holds {}
+    t.note(holds, seen(0, 100, 50, 24))
+    t.click(holds, 1_000_000)
+    t.note(holds, seen(20_000_000, 0, 0, 1))
+    t.click(holds, 30_000_000)
+    t.note(holds, seen(40_000_000, 0, 0, 0))
+    t.click(holds, 50_000_000)
+    assert t.clicks == [bloodcast.Point { ticks: 10_000, x: 0.5, y: 0.5 }]
+    // Back inside, the corner itself is a place like any other.
+    t.note(holds, seen(60_000_000, 0, 0, 24))
+    t.click(holds, 70_000_000)
+    assert t.clicks.len() == 2 && t.clicks[1].x == 0.0
+}

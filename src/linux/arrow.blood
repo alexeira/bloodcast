@@ -1,0 +1,89 @@
+/// The pointer where the system does not hand it over: Hyprland says where it is on a socket of its own, and the
+/// picture is the arrow of the user's theme.
+namespace bloodcast.linux
+
+fn word_le(bytes: [u8], at: u64) -> u64 {
+    if at + 4 > bytes.len() { return 0 }
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+/// The picture of an Xcursor file whose size is nearest to `wanted` pixels.
+pub fn cursor_picture(file: [u8], wanted: u64) -> Option<Shape> {
+    if file.len() < 16 || file[0] != 'X' || file[1] != 'c' || file[2] != 'u' || file[3] != 'r' { return .None }
+    let image: u64 = 0xFFFD_0002
+    let best: Option<(u64, u64)> = .None
+    let first = word_le(file, 4)
+    for i in 0..std.num.min<u64>(word_le(file, 12), 4096) {
+        let at = first + i * 12
+        if word_le(file, at) != image { continue }
+        let size = word_le(file, at + 4)
+        let away = std.num.max<u64>(size, wanted) - std.num.min<u64>(size, wanted)
+        if best is .Some((nearest, _)) && away >= nearest { continue }
+        best = .Some((away, word_le(file, at + 8)))
+    }
+    let (_, at) = best ?? return .None
+    let (w, h) = (word_le(file, at + 16), word_le(file, at + 20))
+    if w == 0 || h == 0 || w > 1024 || h > 1024 || at + 36 + w * h * 4 > file.len() { return .None }
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for i in 0..w * h {
+        let p = at + 36 + i * 4
+        let a = file[p + 3]
+        pixels.push(unmultiplied(file[p + 2], a))
+        pixels.push(unmultiplied(file[p + 1], a))
+        pixels.push(unmultiplied(file[p], a))
+        pixels.push(a)
+    }
+    .Some(Shape { w, h, hot_x: word_le(file, at + 24).to_u32().cast_signed(), hot_y: word_le(file, at + 28).to_u32().cast_signed(), pixels })
+}
+
+/// The arrow of the user's pointer theme, drawn for a screen of `scale` pixels per point.
+pub fn themed_arrow(scale: f64) -> Option<Shape> needs { std.sys.Env, std.sys.Fs } {
+    let size = std.num.parse_u64(std.sys.Env.var("XCURSOR_SIZE") ?? "24") ?? 24
+    let home = std.sys.Env.var("HOME") ?? ""
+    for theme in [std.sys.Env.var("XCURSOR_THEME") ?? "default", "default", "Adwaita", "breeze_cursors"] {
+        for dir in ["$home/.local/share/icons", "$home/.icons", "/usr/share/icons"] {
+            for name in ["left_ptr", "default"] {
+                let bytes = std.sys.Fs.read("$dir/$theme/cursors/$name") catch { std.sys.IoError { .. } => continue }
+                if cursor_picture(bytes.view_of(), std.f64.round(size.to_f64() * scale).to_u64()) is .Some(shape) { return .Some(move shape) }
+            }
+        }
+    }
+    .None
+}
+
+/// Where Hyprland takes questions, or nothing in any other compositor.
+pub fn hyprland_socket() -> Option<str> needs { std.sys.Env } {
+    let which = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? return .None
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? return .None
+    .Some("$run/hypr/$which/.socket.sock")
+}
+
+/// `x, y` as Hyprland writes it, in points of the desktop.
+pub fn position_said(reply: str) -> Option<(f64, f64)> {
+    let parts = reply.trim().split(",")
+    if parts.len() != 2 { return .None }
+    .Some((std.num.parse_f64(parts[0].trim()) ?? return .None, std.num.parse_f64(parts[1].trim()) ?? return .None))
+}
+
+/// Where the pointer is on the desktop, as Hyprland says at `path`.
+pub fn hyprland_pointer(path: str) -> Option<(f64, f64)> needs { Services, std.Unsafe } {
+    let unix: i32 = 1
+    let stream: i32 = 1
+    if path.len() > 107 { return .None }
+    let socket = Posix.socket(unix, stream | 0x80000, 0)
+    if socket < 0 { return .None }
+    defer { let _ = Posix.close(socket) }
+    let address = block(110)
+    defer Posix.free(address)
+    poke8(address, 1)
+    for i in 0..path.len() { poke8(address + 2 + i, path.byte(i)) }
+    if Posix.connect(socket, address, 110) != 0 { return .None }
+    let (question, length) = keep("cursorpos")
+    defer Posix.free(question)
+    if Posix.send(socket, question, length, 0x4000) != length.to_i64() { return .None }
+    let room = block(64)
+    defer Posix.free(room)
+    let got = Posix.read(socket, room, 63)
+    if got <= 0 { return .None }
+    position_said(kept(room, got.to_u64()))
+}

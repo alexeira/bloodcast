@@ -1,0 +1,37 @@
+/// The recorder alone, until the app itself runs here: `bloodcast-linux record SECONDS DIR [window] [hold]`.
+namespace bloodcast.linux
+
+const USAGE: str = "usage: bloodcast-linux record SECONDS DIR.cast [window] [hold]"
+
+fn tool(args: Vec<str>) needs { std.sys.Host, Services, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
+    if args.len() < 3 || args[0] != "record" { fail bloodcast.Fault { why: USAGE } }
+    let seconds = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => fail bloodcast.Fault { why: USAGE } }
+    let dir = args[2]
+    std.sys.Fs.make_dir_all(dir)?
+    let window = args.contains("window")
+    let source = bloodcast.Source { kind: if window { .Window } else { .Display }, id: 0, name: if window { "Window" } else { "Entire screen" }, detail: "", w: 0, h: 0 }
+    let r = Recorder.start(source, dir)?
+    std.sys.Stdio.eprintln("recording")
+    if args.contains("hold") {
+        nap(seconds.to_u32() * 333)
+        r.hold(true)
+        nap(seconds.to_u32() * 333)
+        r.hold(false)
+        nap(seconds.to_u32() * 334)
+    } else {
+        nap(seconds.to_u32() * 1000)
+    }
+    let made = r.stop()?
+    let take = made.take
+    std.sys.Stdio.eprintln("${take.w}×${take.h} at scale ${take.scale} with ${made.encoder}: ${take.frames} frames, ${take.dropped} dropped, longest stop ${made.stop.lasts} s at ${made.stop.at}, ${take.duration} s, ${take.samples.len()} pointer samples, ${take.cursors.len()} pointers, ${take.clicks.len()} clicks")
+    if !made.clicks_read { std.sys.Stdio.eprintln("clicks were not recorded: the rule that lets bloodcast read them is not installed") }
+    bloodcast.Project.new(move made.take).save(dir)?
+}
+
+/// Runs what the arguments ask for and returns the exit status.
+pub fn command_line() -> u8 needs { std.sys.Host, Services, std.Unsafe } {
+    try { tool(std.os.args())?; 0 } catch {
+        bloodcast.Fault { why } => { std.sys.Stdio.eprintln("bloodcast: $why"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodcast: $path: $kind"); 1 }
+    }
+}
