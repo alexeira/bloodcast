@@ -70,6 +70,8 @@ Connect Claude Code, or [anything that speaks MCP](docs/agents.md#connect):
 claude mcp add bloodcast -- /Applications/Bloodcast.app/Contents/MacOS/Bloodcast mcp
 ```
 
+On Windows it is the `Bloodcast.exe` of its folder.
+
 And ask for the video you want:
 
 ```text
@@ -82,7 +84,7 @@ put dunes.png behind it and give the clicks a yellow splatter.
 That is what Claude did with that request, in 55 seconds: 21 seconds of recording became 12. It looks at frames of its own
 work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
 
-The same tools are commands, for a script:
+The same tools are commands, for a script. On Windows they are those of `bloodcast-cli.exe`:
 
 ```sh
 bloodcast list-recordings --limit 5

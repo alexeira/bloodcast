@@ -51,6 +51,17 @@ function Set-AppIcon($program, $picture) {
   $source.Dispose()
 }
 
+# A terminal does not wait for a program with windows, nor learn how it ended, and PowerShell cannot send what it says to a
+# file. This is the same program marked as one of the console.
+function Copy-ForTerminals($program, $copy) {
+  $windows = 2; $console = 3
+  $bytes = [IO.File]::ReadAllBytes($program)
+  $subsystem = [BitConverter]::ToInt32($bytes, 0x3C) + 24 + 68
+  Stop-Unless ([BitConverter]::ToUInt16($bytes, $subsystem) -eq $windows) "Bloodcast.exe is not a program with windows"
+  $bytes[$subsystem] = $console
+  [IO.File]::WriteAllBytes($copy, $bytes)
+}
+
 function Get-Runtime {
   $studio = "${env:ProgramFiles(x86)}\Microsoft Visual Studio"
   $found = Get-ChildItem "$studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" -ErrorAction SilentlyContinue |
@@ -71,6 +82,8 @@ blood build -o "$app\Bloodcast.exe"
 Stop-Unless ($LASTEXITCODE -eq 0) "the build failed"
 
 Set-AppIcon (Resolve-Path "$app\Bloodcast.exe").Path "assets\icon.png"
+$folder = (Resolve-Path $app).Path
+Copy-ForTerminals "$folder\Bloodcast.exe" "$folder\bloodcast-cli.exe"
 Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png, assets\news "$app\assets"
 Copy-Item (Get-Runtime) $app
 New-Item -ItemType Directory "$app\assets\shaders" | Out-Null

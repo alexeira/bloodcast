@@ -4,7 +4,7 @@
 
 - **Your agent can edit for you.** Connect Claude, or anything that speaks MCP, with `bloodcast mcp` and ask: take the silences out, zoom in here, write captions, make it vertical, render. It sees frames of what it makes.
 - **You watch it work.** With the recording open in the editor, what the agent changes shows within a second, and undo takes it back.
-- **The same from the terminal and over HTTP.** Every tool is a command, such as `bloodcast render-video`, and `bloodcast serve` gives a local API to programs of this computer that have its token.
+- **The same from the terminal and over HTTP.** Every tool is a command, such as `bloodcast render-video` (`bloodcast-cli.exe` on Windows), and `bloodcast serve` gives a local API to programs of this computer that have its token.
 - **It films only if you say so.** An agent cannot record your screen unless you start the server with `--allow-recording`.
 - **A guide for agents.** `docs/agents.md`, or `bloodcast guide`, says how to connect, with recipes and every tool.
 
