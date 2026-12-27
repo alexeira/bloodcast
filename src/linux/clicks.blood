@@ -2,6 +2,7 @@
 /// own windows. It takes a rule of udev that the user installs, and without it a recording has no clicks.
 namespace bloodcast.linux
 
+const NO_SUCH_DEVICE: i32 = 19
 const LEFT_BUTTON: u16 = 0x110
 const RIGHT_BUTTON: u16 = 0x111
 const KEYS: u16 = 1
@@ -11,7 +12,17 @@ const EVENTS_AT_ONCE: u64 = 64
 const ITS_KEYS: u64 = 0x8060_4521
 const SET_CLOCK: u64 = 0x4004_45a0
 
-pub struct Buttons { priv files: Vec<i32>, priv room: u64 }
+pub struct Buttons {
+    /// The number of each device in /dev/input, and its open file.
+    priv files: Vec<(u64, i32)> = []
+    /// The devices that are no mouse.
+    priv others: Vec<u64> = []
+    priv looked_ns: i64 = 0
+    priv room: u64
+}
+
+/// How often a mouse that was just plugged in is looked for.
+const LOOKOUT_NS: i64 = 1_000_000_000
 
 fn key_in(bits: [u8], key: u64) -> bool { (bits[key / 8] >> (key % 8).to_u8()) & 1 != 0 }
 
@@ -22,10 +33,18 @@ pub fn clicks_only(bits: [u8]) -> bool {
 }
 
 pub fn Buttons.open() -> Buttons needs { Services, std.Unsafe } {
-    let files: Vec<i32> = []
+    let b = Buttons { room: block(EVENT * EVENTS_AT_ONCE) }
+    b.look()
+    b
+}
+
+/// Takes in the mice there are now.
+fn Buttons.look(mut b: Buttons) needs { Services, std.Unsafe } {
+    b.looked_ns = now_ns()
     let bits = block(96)
     defer Posix.free(bits)
     for i in 0..256u64 {
+        if b.files.any({ f => f.0 == i }) || b.others.contains(i) { continue }
         let file = provide { std.mem.Arena } {
             let without_waiting: i32 = 0x800 | 0x80000
             Posix.open(std.ffi.CStr.from_str("/dev/input/event$i") catch { std.Malformed { .. } => c"" }, without_waiting, 0)
@@ -36,26 +55,29 @@ pub fn Buttons.open() -> Buttons needs { Services, std.Unsafe } {
         let found: Vec<u8> = [peek8(bits + k) for k in 0..96u64]
         if asked < 0 || !clicks_only(found.view_of()) {
             let _ = Posix.close(file)
+            b.others.push(i)
             continue
         }
         let monotonic = block(8)
         std.ffi.MutPtr.from_raw<i32>(monotonic).write(1)
         let _ = Posix.control(file, SET_CLOCK, monotonic)
         Posix.free(monotonic)
-        files.push(file)
+        b.files.push((i, file))
     }
-    Buttons { files, room: block(EVENT * EVENTS_AT_ONCE) }
 }
 
 /// Whether there is anything to read clicks from.
 pub fn Buttons.any(b: Buttons) -> bool { b.files.len() > 0 }
 
 /// When each press since the last call happened, in nanoseconds of the monotonic clock.
-pub fn Buttons.presses(b: Buttons) -> Vec<i64> needs { Services, std.Unsafe } {
+pub fn Buttons.presses(mut b: Buttons) -> Vec<i64> needs { Services, std.Unsafe } {
     let out: Vec<i64> = []
-    for file in b.files {
+    if now_ns() - b.looked_ns > LOOKOUT_NS { b.look() }
+    let gone: Vec<u64> = []
+    for (i, file) in b.files {
         loop {
             let length = Posix.read(file, b.room, EVENT * EVENTS_AT_ONCE)
+            if length < 0 && peek_i32(Posix.error_at()) == NO_SUCH_DEVICE { gone.push(i) }
             if length < EVENT.to_i64() { break }
             for i in 0..length.to_u64() / EVENT {
                 let at = b.room + i * EVENT
@@ -67,10 +89,16 @@ pub fn Buttons.presses(b: Buttons) -> Vec<i64> needs { Services, std.Unsafe } {
             }
         }
     }
+    for i in gone {
+        if b.files.find_index({ f => f.0 == i }) is .Some(at) {
+            let _ = Posix.close(b.files[at].1)
+            let _ = b.files.remove(at) catch { std.NotFound => (0u64, 0i32) }
+        }
+    }
     out
 }
 
 pub fn Buttons.close(b: Buttons) needs { Services } {
-    for file in b.files { let _ = Posix.close(file) }
+    for (_, file) in b.files { let _ = Posix.close(file) }
     Posix.free(b.room)
 }

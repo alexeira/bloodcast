@@ -7,15 +7,86 @@ const BEAT: f64 = 1.0
 const SURE_AFTER: f64 = 0.35
 const SURE_FOR: f64 = 3.0
 
+/// Said on Linux, where a recording without clicks has no zooms of its own.
+const CLICKLESS: str = "clicks were not recorded: bloodcast has no permission to read the mouse."
+
 /// What cannot be undone, and so is asked twice.
 @derive(Copy, Eq, Show)
 pub enum Ask { Again, Discard }
+
+/// Whether `kind` is what is being chosen.
+fn State.picks(s: State, kind: SourceKind) -> bool { s.pick == .Some(kind) || !(s.asking is .None) && s.asking_for == kind }
+
+/// Has the system ask what to record. The recording waits for the answer, and then for its countdown.
+fn State.ask_to_record(mut s: State, kind: SourceKind) needs { Native, std.sys.Env, std.sys.Fs } {
+    let again = !(s.asking is .None) && s.asking_for == kind
+    s.drop_asking()
+    if again { return }
+    s.menu = .Shut
+    s.tray = false
+    s.asking_for = kind
+    try {
+        s.check_folder()
+        let name = if kind is .Window { "Window" } else { "Screen" }
+        let dir = fresh_cast(s.settings.root(library_dir()), "${stamp_now()} $name")
+        std.sys.Fs.make_dir_all(dir)?
+        s.taking = dir.clone()
+        s.asking = .Some(Recorder.ask(Source { kind, id: 0, name, detail: "", w: 0, h: 0 }, dir)?)
+    } catch {
+        Fault { why } => s.give_up(why)
+        std.sys.IoError { path, .. } => s.give_up("could not write to $path")
+    }
+}
+
+/// Forgets what was being asked, or what was agreed to and has not begun.
+fn State.drop_asking(mut s: State) needs { Native, std.sys.Fs } {
+    let old: Option<Recorder> = .None
+    std.mem.swap(mut old, mut s.asking)
+    if move old is .Some(r) {
+        // Nothing was kept, so a movie that was never written changes nothing.
+        let _ = try r.stop()
+        let _ = try remove_cast(s.taking)
+        s.taking = ""
+    }
+    s.agreed = false
+}
+
+/// Takes in what the user answered to the system.
+fn State.hear_answer(mut s: State) needs { Native, std.sys.Fs } {
+    if s.agreed { return }
+    let answer = if s.asking is .Some(r) { r.heard() } else { return }
+    match answer {
+        .Waiting => {}
+        .Agreed => {
+            s.agreed = true
+            s.notice = ""
+            s.wait_then_record()
+        }
+        .Refused { why } => {
+            s.asking = .None
+            s.give_up(why)
+        }
+    }
+}
 
 fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.notice = ""
     s.close_ear()
     s.held = false
     s.sure = .None
+    if s.agreed {
+        std.mem.swap(mut s.recorder, mut s.asking)
+        s.agreed = false
+        let agreed = s.take_recorder()
+        if move agreed is .Some(r) {
+            r.go()
+            s.recorder = .Some(move r)
+        }
+        s.asked = Inputs {}
+        s.screen = .Recording
+        s.elapsed = 0.0
+        return
+    }
     s.taking = ""
     try {
         let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
@@ -61,6 +132,8 @@ fn State.count_down(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     }
 }
 
+fn State.ended_elsewhere(s: State) -> bool needs { Native } { if s.recorder is .Some(r) { r.over() } else { false } }
+
 fn State.take_recorder(mut s: State) -> Option<Recorder> {
     let old: Option<Recorder> = .None
     std.mem.swap(mut old, mut s.recorder)
@@ -79,7 +152,7 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         if !s.settings.has_recorded { s.settings.has_recorded = true; s.keep() }
         s.list_casts()
         s.edit(move p, s.taking.clone())
-        s.remark = if absent.len() > 0 { absent } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") { "saved to ${library_words()}: the save folder cannot be used." } else { stutter(stop) }
+        s.remark = if absent.len() > 0 { absent } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") { "saved to ${library_words()}: the save folder cannot be used." } else if !reads_clicks() { CLICKLESS } else { stutter(stop) }
     } catch {
         Fault { why } => { s.notice = why.clone() }
         std.sys.IoError { path, .. } => { s.notice = "could not write to $path" }
@@ -147,9 +220,15 @@ fn State.discard(mut s: State) needs { Native, std.sys.Fs } {
 }
 
 /// Deletes the recording being made and records the same source from the start.
-fn State.start_again(mut s: State) needs { Native, std.sys.Fs } {
+fn State.start_again(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !(s.screen is .Recording) || !s.sure_of(.Again) { return }
     s.drop_take()
+    if system_picks() {
+        s.screen = .Home
+        let kind = s.asking_for
+        s.ask_to_record(kind)
+        return
+    }
     s.wait_then_record()
 }
 
@@ -172,5 +251,5 @@ fn State.count_in(mut s: State) needs { Native } {
 
 /// Cancels a countdown, or ends a recording.
 fn State.stop(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
-    if s.screen is .Counting { s.screen = .Home; s.pick = .None } else { s.end() }
+    if s.screen is .Counting { s.screen = .Home; s.pick = .None; s.drop_asking() } else { s.end() }
 }

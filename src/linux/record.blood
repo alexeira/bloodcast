@@ -22,7 +22,7 @@ struct Outcome {
 
 /// Shared with the recording thread. It writes before it posts `ready` or ends, and is read only after.
 @derive(Copy) @repr(C)
-struct Cell { order: u64, order_len: u64, outcome: u64, outcome_len: u64, ready: u64, stop: u64, started_ns: i64, running: u64 }
+struct Cell { order: u64, order_len: u64, outcome: u64, outcome_len: u64, ready: u64, stop: u64, running: u64 }
 
 pub struct Recorder {
     priv cell: std.ffi.MutPtr<Cell>
@@ -132,12 +132,16 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let dropped: u64 = 0
     let holes = bloodcast.Holes {}
     let polled: i64 = 0
+    let was_held = true
     // A picture came during a hold and nothing newer has reached the movie.
     let stale: Option<Look> = .None
     loop {
         if end == 0 && Posix.try_wait(c.stop) == 0 { end = now_ticks() }
         let holds = bloodcast.holds_at(o.gate)
-        let (here, _) = bloodcast.recorded_ticks(holds, now_ticks())
+        let (here, held_now) = bloodcast.recorded_ticks(holds, now_ticks())
+        // A pointer at rest sends nothing as a hold ends.
+        if was_held && !held_now && trail.x >= 0.0 { trail.moved(holds, now_ns(), trail.x, trail.y) }
+        was_held = held_now
         if start != 0 { holes.look(here - start) }
         while capture.next() is .Some(look) {
             let keep_it = false
@@ -153,7 +157,6 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
                         if themed_arrow(scale) is .Some(arrow) { trail.wears(holds, look.at_ns, arrow) }
                     }
                     let now = cell.read()
-                    now.started_ns = look.at_ns
                     now.running = 1
                     cell.write(now)
                     let _ = Posix.post(c.ready)
@@ -204,7 +207,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             }
         }
         for at in buttons.presses() { trail.click(holds, at) }
-        if capture.failure() is .Some(why) {
+        let stopped = if granted.over() { Option<str>.Some("the system stopped sharing the screen") } else { capture.failure() }
+        if stopped is .Some(why) {
             // What was recorded until the user stopped the sharing from the system's own sign is kept.
             if start == 0 { fail bloodcast.Fault { why } }
             if end == 0 { end = now_ticks() }
@@ -268,31 +272,63 @@ fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Posix,
     std.json.decode<Outcome>(text) catch { std.json.Bad { .. } => fail bloodcast.Fault { why: "the recording ended without a result" } }
 }
 
-/// Asks the user what to share and starts recording it into the existing folder `dir`. Waits for the answer.
-pub fn Recorder.start(source: bloodcast.Source, dir: str) -> Recorder needs { Services, std.sys.Env, std.Unsafe } fails { bloodcast.Fault } {
+/// Asks the user what to share, to record it into the existing folder `dir`. It comes back at once: `heard` says what
+/// they answered, and nothing is kept until `go`.
+pub fn Recorder.ask(source: bloodcast.Source, dir: str) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let gate = block(std.mem.size_of<bloodcast.Gate>())
     std.ffi.MutPtr.from_raw<bloodcast.Gate>(gate).write(bloodcast.Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
+    let asked_ns = now_ns()
+    // Held from the start, so that the screen as it is when the countdown ends is the first frame.
+    bloodcast.hold_at(gate, true, asked_ns)
     let (order, order_len) = keep(std.json.encode(Order {
-        dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket() ?? ""
+        dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket()
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(block(std.mem.size_of<Cell>()))
     let ready = block(SEMAPHORE)
     let stop = block(SEMAPHORE)
     let _ = Posix.new_semaphore(ready, 0, 0)
     let _ = Posix.new_semaphore(stop, 0, 0)
-    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0 })
+    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, running: 0 })
     let id = block(8)
     let refused = Posix.start_thread(id, 0, Callbacks.record(), cell.raw()) != 0
     let thread = peek64(id)
     Posix.free(id)
     if refused { fail bloodcast.Fault { why: "could not start recording" } }
-    while Posix.wait(ready) != 0 {}
-    let c = cell.read()
-    if c.running == 0 {
-        Posix.free(gate)
-        fail bloodcast.Fault { why: end_thread(cell, thread)?.failed.clone() }
-    }
-    Recorder { cell, thread, gate, started_ns: c.started_ns }
+    Recorder { cell, thread, gate, started_ns: asked_ns }
+}
+
+/// What the user answered: nothing yet, that it can go, or why it cannot. After a refusal the recorder is gone.
+pub fn Recorder.heard(r: Recorder) -> bloodcast.Permission needs { Services, std.Unsafe } {
+    if Posix.try_wait(r.cell.read().ready) != 0 { return .Waiting }
+    if r.cell.read().running != 0 { return .Agreed }
+    Posix.free(r.gate)
+    let outcome = end_thread(r.cell, r.thread) catch { bloodcast.Fault { why } => return .Refused { why: why.clone() } }
+    .Refused { why: if outcome.failed == NOTHING_CHOSEN { "" } else { outcome.failed.clone() } }
+}
+
+/// Whether it has ended by itself, as when the user stops the sharing from the system's own sign. `stop` gives what was
+/// kept until then.
+pub fn Recorder.over(r: Recorder) -> bool needs { Posix, std.Unsafe } {
+    let ready = r.cell.read().ready
+    if Posix.try_wait(ready) != 0 { return false }
+    let _ = Posix.post(ready)
+    true
+}
+
+/// Starts keeping what the screen shows.
+pub fn Recorder.go(mut r: Recorder) needs { Posix, std.Unsafe } { r.hold(false) }
+
+/// Seconds kept so far.
+pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Posix, std.Unsafe } {
+    let (at, _) = bloodcast.holds_at(r.gate).place(now_ns())
+    std.num.max<f64>((at - r.started_ns).to_f64() / 1_000_000_000.0, 0.0)
+}
+
+/// Whether clicks can be read here, which takes a rule the user installs.
+pub fn reads_clicks() -> bool needs { Services, std.Unsafe } {
+    let buttons = Buttons.open()
+    defer buttons.close()
+    buttons.any()
 }
 
 /// Holds the recording, or goes on with it.

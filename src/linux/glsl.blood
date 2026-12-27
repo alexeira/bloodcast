@@ -1,0 +1,113 @@
+/// The shaders of Windows as OpenGL takes them. HLSL and GLSL differ in few words here, so they are changed as a
+/// shader is built, and every system but the Mac draws from one text.
+namespace bloodcast.linux
+
+/// What a shader starts with: the other language's names for the same things.
+const PRELUDE: str = r##"#version 450 core
+layout(local_size_x = 16, local_size_y = 16) in;
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define int2 ivec2
+#define uint2 uvec2
+#define uint3 uvec3
+#define float2x2 mat2
+#define mul(v, m) ((m) * (v))
+#define lerp mix
+#define frac fract
+#define saturate(x) clamp(x, 0.0, 1.0)
+#define rsqrt inversesqrt
+#define luma_at(uv, lod) textureLod(luma, uv, lod).r
+#define chroma_at(uv, lod) textureLod(chroma, uv, lod).rg
+#define eye_y_at(uv, lod) textureLod(eye_y, uv, lod).r
+#define eye_c_at(uv, lod) textureLod(eye_c, uv, lod).rg
+// Some of the edges run downwards, which GLSL leaves undefined for its own.
+float ramp(float a, float b, float x) {
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+#define smoothstep ramp
+"##
+
+/// What cannot be done by naming things anew. Each is in one of the shaders.
+pub const PHRASES: [(str, str); 23] = [
+    ("c <= 0.04045 ? c / 12.92 : pow(abs((c + 0.055) / 1.055), 2.4)", "mix(pow(abs((c + 0.055) / 1.055), vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)))"),
+    ("l <= 0.0031308 ? l * 12.92 : 1.055 * pow(abs(l), 1.0 / 2.4) - 0.055", "mix(1.055 * pow(abs(l), vec3(1.0 / 2.4)) - 0.055, l * 12.92, lessThanEqual(l, vec3(0.0031308)))"),
+    ("all(px > lo) && all(px < hi)", "all(greaterThan(px, lo)) && all(lessThan(px, hi))"),
+    ("all(px > lo - 1.0) && all(px < hi + 1.0)", "all(greaterThan(px, lo - 1.0)) && all(lessThan(px, hi + 1.0))"),
+    ("!any(at < -1.0) && !any(at > size + 1.0)", "!any(lessThan(at, vec2(-1.0))) && !any(greaterThan(at, size + 1.0))"),
+    ("cursor.GetDimensions(pixels_wide, pixels_high);", "pixels_wide = uint(textureSize(cursor, 0).x);"),
+    ("back.Load(int3(int2(px), 0))", "texelFetch(back, ivec2(px), 0)"),
+    ("back.Load(int3(at, 0))", "texelFetch(back, ivec2(at), 0)"),
+    ("cursor.SampleLevel(sprite, ", "textureLod(cursor, "),
+    ("picture.SampleLevel(bilinear, ", "textureLod(picture, "),
+    ("inks[n].SampleLevel(sprite, ", "textureLod(inks[n], "),
+    ("luma.SampleLevel(bilinear, ", "luma_at("),
+    ("chroma.SampleLevel(bilinear, ", "chroma_at("),
+    ("eye_y.SampleLevel(bilinear, ", "eye_y_at("),
+    ("eye_c.SampleLevel(bilinear, ", "eye_c_at("),
+    (" : SV_DispatchThreadID", ""),
+    ("[numthreads(16, 16, 1)]", ""),
+    ("[loop] ", ""),
+    ("[forcecase] ", ""),
+    ("static const ", "const "),
+    // A shader of OpenGL is only sure of 32 pictures, and the frame and the camera take six.
+    ("inks[32]", "inks[26]"),
+    ("INK(24) INK(25) INK(26) INK(27)", "INK(24) INK(25)"),
+    ("INK(28) INK(29) INK(30) INK(31)", "")
+]
+
+/// What is between `from` and `to` in `line`.
+fn between(line: str, from: str, to: str) -> str {
+    let parts = line.split(from)
+    if parts.len() < 2 { return "" }
+    parts[1].split(to)[0].trim().clone()
+}
+
+/// The pictures a shader writes: the name, the kind HLSL gives it and the one GLSL does, and what makes four numbers of
+/// the value written.
+const WRITTEN: [(str, str, str, str); 5] = [
+    ("out_rgb", "unorm float4", "rgba8", ""),
+    ("result", "unorm float4", "rgba8", ""),
+    ("out_back", "float4", "rgba16f", ""),
+    ("out_y", "unorm float", "r8", ", 0.0, 0.0, 0.0"),
+    ("out_c", "unorm float2", "rg8", ", 0.0, 0.0")
+]
+
+fn line_in_glsl(line: str) -> str {
+    let bare = line.trim()
+    if bare.starts_with("SamplerState ") { return "" }
+    if bare.starts_with("cbuffer ") {
+        let name = between(bare, "cbuffer ", ":")
+        let slot = between(bare, "register(b", ")")
+        return "layout(std140, binding = $slot) uniform $name {${bare.replace("cbuffer $name : register(b$slot) {", "")}"
+    }
+    if bare.starts_with("Texture2D<") {
+        return "layout(binding = ${between(bare, "register(t", ")")}) uniform sampler2D ${between(bare, "> ", ":")};"
+    }
+    for (name, _, format, _) in WRITTEN {
+        if bare.starts_with("RWTexture2D<") && between(bare, "> ", ":") == name {
+            return "layout($format, binding = ${between(bare, "register(u", ")")}) uniform writeonly image2D $name;"
+        }
+    }
+    for (name, _, _, rest) in WRITTEN {
+        if !bare.starts_with("$name[") { continue }
+        let place = between(bare, "$name[", "] = ")
+        let value = between(bare, "] = ", ";")
+        return "imageStore($name, ivec2($place), vec4($value$rest));"
+    }
+    line.clone()
+}
+
+/// The shader `entry` of the HLSL `source`, in GLSL.
+pub fn glsl_of(source: str, entry: str) -> str {
+    let changed = source.clone()
+    for (from, to) in PHRASES { changed = changed.replace(from, to) }
+    let out = PRELUDE
+    for line in changed.split("\n") {
+        out.push(line_in_glsl(line))
+        out.push("\n")
+    }
+    out.push("void main() { $entry(gl_GlobalInvocationID); }\n")
+    out
+}

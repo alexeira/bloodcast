@@ -372,12 +372,24 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             focus: .NoKey, visible: s.panel_ready(s.bubble.up)
         } })
     }
+    s.place_new_panel()
     // A panel still to be dressed is not left waiting for the next breath.
     if s.panel_waits() { sh.every("dress", std.time.millis(16), .Tick) }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
-    let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
+    let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() || s.asking is .Some(_) { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
+}
+
+/// Says where the panel that is about to open goes. They open one at a time.
+fn State.place_new_panel(s: State) needs { Native } {
+    let next: Win = if s.sheet is .Some(_) { .Sheet } else if s.screen is .Counting | .Recording { .Hud } else if !(s.menu is .Shut) { .Menu } else { .Bar }
+    if s.touring || s.standing.contains(next) { return }
+    match next {
+        .Sheet => place_panel(.None)
+        .Menu => place_panel(.Some(BAR_FOOT + s.bar_height() + 2.0))
+        _ => place_panel(.Some(BAR_FOOT))
+    }
 }
 
 /// Whether a floating panel may be shown. Windows gives a new one a backdrop that is a black square until it
@@ -506,6 +518,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.watch_disk() { r.invalidate(.Main) }
         s.update.turn(s.time, s.settings.auto_update)
         s.turn_news()
+        s.hear_answer()
+        if s.ended_elsewhere() { s.end() }
         s.count_down()
         s.listen()
         s.turn_bar()
@@ -527,6 +541,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             let none: Vec<Seen> = []
             s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
         }
+        s.standing = [r.slot_id(i) for i in 0..r.open_count()]
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
         let at: Win = match s.screen {
@@ -536,10 +551,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
-            let _ = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
+            let there = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(at)
-        }
-        marked = .Some(at)
+            marked = if there { .Some(at) } else { .None }
+        } else { marked = .Some(at) }
         let what = at
         // Several windows make the loop turn at the screen's rate, so what only breathes is held to its own.
         let due = s.lively() || s.breathing() && s.time - painted >= 0.036
@@ -627,7 +642,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         let (control, slider) = under_pointer(mut r)
         s.pointer = s.shown(control, slider)
-        if !touring && (control || s.pointer != .Arrow || pointed) { show_pointer(s.pointer) }
+        if !touring && (control || s.pointer != .Arrow || pointed) {
+            show_pointer(s.pointer)
+            let _ = r.with_window(at) { mut w => show_pointer_in(mut w, s.pointer) }
+        }
         pointed = s.pointer != .Arrow
         if touring {
             // Without a window nothing else turns the main run loop, which AVPlayer reports on.

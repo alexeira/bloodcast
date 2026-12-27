@@ -1,0 +1,52 @@
+/// Reads and writes picture files, with the libraries of GNOME that GStreamer already brings.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Pictures {
+    fn open(path: std.ffi.CStr, mut error: u64) -> u64 = "gdk_pixbuf_new_from_file";
+    fn upright(picture: u64) -> u64 = "gdk_pixbuf_apply_embedded_orientation";
+    fn with_alpha(picture: u64, replace: i32, r: u8, g: u8, b: u8) -> u64 = "gdk_pixbuf_add_alpha";
+    fn width(picture: u64) -> i32 = "gdk_pixbuf_get_width";
+    fn height(picture: u64) -> i32 = "gdk_pixbuf_get_height";
+    fn row(picture: u64) -> i32 = "gdk_pixbuf_get_rowstride";
+    fn pixels(picture: u64) -> u64 = "gdk_pixbuf_get_pixels";
+}
+
+/// Straight RGBA, rows from the top. The caller frees `pixels`.
+@derive(Copy)
+pub struct Pixels { pub pixels: u64, pub w: u64, pub h: u64 }
+
+pub fn read_picture(path: str) -> Pixels needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let error: u64 = 0
+    let file = provide { std.mem.Arena } { Pictures.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, mut error) }
+    if file == 0 { fail bloodcast.Fault { why: "could not read $path: ${error_words(error)}" } }
+    let upright = Pictures.upright(file)
+    let full = Pictures.with_alpha(upright, 0, 0, 0, 0)
+    Gio.drop_object(file)
+    Gio.drop_object(upright)
+    let (w, h) = (Pictures.width(full).to_u64(), Pictures.height(full).to_u64())
+    let row = Pictures.row(full).to_u64()
+    let from = Pictures.pixels(full)
+    let out = block(w * h * 4)
+    for y in 0..h { let _ = Posix.copy(out + y * w * 4, from + y * row, w * 4) }
+    Gio.drop_object(full)
+    Pixels { pixels: out, w, h }
+}
+
+pub fn image_ok(path: str) -> bool needs { Services, std.Unsafe } {
+    let p = read_picture(path) catch { bloodcast.Fault { .. } => return false }
+    Posix.free(p.pixels)
+    true
+}
+
+/// Multiplies the colours of `count` RGBA pixels by their alpha.
+pub fn multiply(pixels: u64, count: u64) needs { std.Unsafe } {
+    for i in 0..count {
+        let p = peek32(pixels + i * 4)
+        let a = p >> 24
+        if a == 255 { continue }
+        let out = a << 24
+        for shift in [0u32, 8, 16] { out |= ((((p >> shift) & 255) * a + 127) / 255) << shift }
+        poke32(pixels + i * 4, out)
+    }
+}

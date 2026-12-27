@@ -1,0 +1,316 @@
+/// Renders a project to a movie with the decoder, compositor and encoder of the graphics card.
+///
+/// As on the other systems, a frame that would repeat the last one is not encoded again; the last one is simply shown
+/// for longer.
+namespace bloodcast.linux
+
+/// A repeated frame is written at least this often, in seconds, so players can seek.
+const LONGEST_HOLD: f64 = 0.5
+/// Frames on their way from the card at once.
+const ON_THE_WAY: u64 = 3
+
+/// Frame `i` of a movie, in nanoseconds.
+pub fn frame_moment(frame: u64, fps: u64) -> i64 { (frame * 1_000_000_000 / fps).to_i64() }
+
+/// The frames being drawn, each with the copy of it that goes to the encoder and the moment it is shown at.
+struct Belt { plates: Vec<Plates> = [], hauls: Vec<Haul> = [], moments: [i64; 3] = [0; 3], sent: u64 = 0, taken: u64 = 0 }
+
+/// Hands the oldest frame to the encoder.
+fn Belt.pass(mut b: Belt, mut movie: Movie) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let i = b.taken % ON_THE_WAY
+    if !b.hauls[i].arrived(10 * A_SECOND_NS) { fail bloodcast.Fault { why: "the graphics card did not finish a frame" } }
+    movie.add_planes(b.hauls[i].open()?, b.moments[i])?
+    b.hauls[i].shut()
+    b.taken += 1
+    if movie.trouble() is .Some(why) { fail bloodcast.Fault { why: "the movie could not be written: $why" } }
+}
+
+fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if !p.sounds().is_empty() { fail bloodcast.Fault { why: SOUNDLESS } }
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
+    let poses = p.poses()
+    let r = Renderer.new()?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let kept = p.kept()
+    let reader = Reader.open(dir, kept.pieces[0].from)?
+    defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
+    let bits = w * h * how.fps / 10
+    let movie = Movie.open_for_frames(out, w, h, how.codec, how.fps, if how.codec is .H264 { bits * 3 / 2 } else { bits })?
+    defer movie.close()
+    let belt = Belt {}
+    for _ in 0..ON_THE_WAY {
+        belt.plates.push(plates(w, h)?)
+        belt.hauls.push(Haul {})
+    }
+    defer {
+        for i in 0..ON_THE_WAY {
+            belt.plates[i].release()
+            belt.hauls[i].close()
+        }
+    }
+    let clock = Stopwatch.new()
+    defer clock.close()
+
+    let step = 1.0 / how.fps.to_f64()
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = bloodcast.Rendered { frames: count }
+    let last = bloodcast.Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let piece: u64 = 0
+    for i in 0..count {
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        // The first frame after a join is always drawn: nothing before it tells what it shows.
+        let joined = moment.piece != piece
+        piece = moment.piece
+        // Read through a short cut, or from the key frame before the end of a long one.
+        if joined { reader.jump(moment.since)? }
+        let (shot, fresh) = reader.at(t)?
+        let pose = bloodcast.pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
+        let texts = p.texts_at(poses, t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
+        last_inset = inset
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        let (u, _) = p.frame(poses, t, bloodcast.blur_step(step, moment.rate), w.to_f64(), h.to_f64(), moment.since)
+        if belt.sent - belt.taken == ON_THE_WAY { belt.pass(mut movie)? }
+        let k = belt.sent % ON_THE_WAY
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
+        clock.start()
+        r.draw(shot, .Planar(belt.plates[k]), w, h, u, cursor, overlay(eye, inset), lettering, dir)?
+        clock.stop()
+        belt.hauls[k].send_plates(belt.plates[k])
+        belt.moments[k] = frame_moment(i, how.fps)
+        belt.sent += 1
+        made.written += 1
+        share.write(i.to_f64() / count.to_f64())
+        if Posix.try_wait(cancel) == 0 { fail bloodcast.Fault { why: "cancelled" } }
+    }
+    while belt.taken < belt.sent { belt.pass(mut movie)? }
+    movie.finish(frame_moment(count, how.fps), frame_moment(last_at, how.fps))?
+    made.gpu = clock.total()
+    say_error("encoder: ${movie.encoder}\n")
+    made
+}
+
+/// Said instead of leaving the sound out of a video without a word.
+const SOUNDLESS: str = "this recording has sound, which cannot be exported on Linux yet"
+
+fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let r = Renderer.new()?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let moment = p.moment_at(t)
+    let t = moment.t
+    let reader = Reader.open(dir, t)?
+    defer reader.close()
+    let (shot, _) = reader.at(t)?
+    let poses = p.poses()
+    let (u, cursor) = p.frame(poses, t, bloodcast.blur_step(1.0 / 60.0, moment.rate), w.to_f64(), h.to_f64(), moment.since)
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
+    let (eye, _) = roll.frame(t)?
+    let inset = p.inset(p.filmed_path(poses), t, w.to_f64(), h.to_f64())
+    let target = image(w, h, RGBA8)?
+    defer release_image(target)
+    let clock = Stopwatch.new()
+    defer clock.close()
+    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
+    clock.start()
+    r.draw(shot, .Rgb(target), w, h, u, cursor, overlay(eye, inset), lettering, dir)?
+    clock.stop()
+    let took = clock.total()
+    let copy = Haul {}
+    defer copy.close()
+    copy.send(target)
+    if !copy.arrived(10 * A_SECOND_NS) { fail bloodcast.Fault { why: "the graphics card did not finish the frame" } }
+    let size = w * h * 4
+    let pixels: buf<u8> = std.buf.filled<u8>(size, 0)
+    let at = copy.open()?
+    Posix.copy_out(mut std.buf.slice_u8_mut(mut pixels, 0, size), at, size)
+    copy.shut()
+    std.sys.Fs.write(out, png_of(std.buf.slice_u8_mut(mut pixels, 0, size), w, h))?
+    took
+}
+
+/// Adds `full_rate_box` to the movie at `path`, and says whether it did. Only its end is written.
+fn declare_full_rate(path: str) -> bool needs { Services, std.Unsafe } {
+    let to_read_and_write: i32 = 0x80002
+    let file = provide { std.mem.Arena } { Posix.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, to_read_and_write, 0) }
+    if file < 0 { return false }
+    defer { let _ = Posix.close(file) }
+    let from_the_end: i32 = 2
+    let end = Posix.go_to(file, 0, from_the_end)
+    let head = block(8)
+    defer Posix.free(head)
+    let at: i64 = 0
+    loop {
+        if Posix.read_at(file, head, 8, at) != 8 { return false }
+        let size = ((peek8(head).to_u64() << 24) | (peek8(head + 1).to_u64() << 16) | (peek8(head + 2).to_u64() << 8) | peek8(head + 3).to_u64()).to_i64()
+        if kept(head + 4, 4) == "moov" {
+            // Only a movie whose index comes last can grow at its end.
+            if size < 8 || at + size != end { return false }
+            let mark = bloodcast.full_rate_box()
+            let grown = std.bytes.Bytes.new()
+            grown.push_u32_be((size.to_u64() + mark.len()).to_u32())
+            return Posix.write_at(file, mark.view_of(), mark.len(), end) == mark.len().to_i64() && Posix.write_at(file, grown.view_of(), 4, at) == 4
+        }
+        if size == 1 {
+            // A long part keeps its size in the eight bytes after its name.
+            if Posix.read_at(file, head, 8, at + 8) != 8 { return false }
+            size = 0
+            for i in 0..8u64 { size = size * 256 + peek8(head + i).to_i64() }
+        }
+        if size < 8 { return false }
+        at += size
+    }
+}
+
+/// One frame or one movie to render, as the thread is told.
+@derive(std.Json)
+struct Errand { project: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, still: bool = false, t: f64 = 0.0, w: u64 = 0, h: u64 = 0 }
+
+@derive(std.Json)
+struct Report { failed: str = "", frames: u64 = 0, written: u64 = 0, gpu: f64 = 0.0, seconds: f64 = 0.0 }
+
+/// Shared with the render thread. `share` is read while it runs; the report only after it has posted `over`.
+@derive(Copy) @repr(C)
+struct Counter { errand: u64, errand_len: u64, report: u64, report_len: u64, share: u64, cancel: u64, over: u64 }
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_render")
+fn render_thread(at: u64) -> u64 {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { Services } {
+            let counter = std.ffi.MutPtr.from_raw<Counter>(at)
+            let c = counter.read()
+            let began = now_ns()
+            let report = try {
+                let e = std.json.decode<Errand>(kept(c.errand, c.errand_len))?
+                if e.still {
+                    Report { gpu: still_now(e.project, e.dir, e.t, e.w, e.h, e.out)? }
+                } else {
+                    let made = render_now(e.project, e.dir, e.out, e.how, c.cancel, std.ffi.MutPtr.from_raw<f64>(c.share)) catch {
+                        bloodcast.Fault { why } => {
+                            // Half a movie is worth nothing.
+                            let _ = try std.sys.Fs.remove(e.out)
+                            fail bloodcast.Fault { why: why.clone() }
+                        }
+                    }
+                    if bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
+                    Report { frames: made.frames, written: made.written, gpu: made.gpu }
+                }
+            } catch {
+                bloodcast.Fault { why } => Report { failed: why.clone() }
+                std.sys.IoError { path, .. } => Report { failed: "could not write to $path" }
+                std.json.Bad { .. } => Report { failed: "the project could not be read" }
+            }
+            report.seconds = (now_ns() - began).to_f64() / 1_000_000_000.0
+            let done = counter.read()
+            let (out, length) = keep(std.json.encode(report))
+            done.report = out
+            done.report_len = length
+            counter.write(done)
+            let _ = Posix.post(c.over)
+        }
+    }
+    0
+}
+
+/// A render on a thread of its own. `thread` is 0 when it could not start.
+pub struct Job { priv counter: std.ffi.MutPtr<Counter>, priv thread: u64, priv began_ns: i64 }
+
+fn start_errand(e: Errand) -> Job needs { Services, std.Unsafe } {
+    let (errand, errand_len) = keep(std.json.encode(e))
+    let counter = std.ffi.MutPtr.from_raw<Counter>(block(std.mem.size_of<Counter>()))
+    let c = Counter { errand, errand_len, report: 0, report_len: 0, share: block(8), cancel: block(SEMAPHORE), over: block(SEMAPHORE) }
+    let _ = Posix.new_semaphore(c.cancel, 0, 0)
+    let _ = Posix.new_semaphore(c.over, 0, 0)
+    counter.write(c)
+    let id = block(8)
+    let thread = if Posix.start_thread(id, 0, Callbacks.render(), counter.raw()) == 0 { peek64(id) } else { 0 }
+    Posix.free(id)
+    Job { counter, thread, began_ns: now_ns() }
+}
+
+fn Job.running(j: Job) -> bool needs { Services, std.Unsafe } {
+    if j.thread == 0 { return false }
+    let over = j.counter.read().over
+    if Posix.try_wait(over) != 0 { return true }
+    let _ = Posix.post(over)
+    false
+}
+
+/// What the thread left. Only after it has ended.
+fn Job.report(j: Job) -> Report needs { std.Unsafe } {
+    if j.thread == 0 { return Report { failed: "could not start rendering" } }
+    let c = j.counter.read()
+    std.json.decode<Report>(kept(c.report, c.report_len)) catch { std.json.Bad { .. } => Report { failed: "the render ended without a result" } }
+}
+
+pub fn Job.start(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render) -> Job needs { Services, std.Unsafe } {
+    start_errand(Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how })
+}
+
+pub fn Job.state(j: Job) -> bloodcast.JobState needs { Services, std.Unsafe } {
+    if j.running() { return .Running { share: std.ffi.MutPtr.from_raw<f64>(j.counter.read().share).read(), seconds: (now_ns() - j.began_ns).to_f64() / 1_000_000_000.0 } }
+    let r = j.report()
+    if !r.failed.is_empty() { return .Failed(r.failed.clone()) }
+    .Done { seconds: r.seconds, frames: r.frames }
+}
+
+pub fn Job.cancel(j: Job) needs { Posix, std.Unsafe } { let _ = Posix.post(j.counter.read().cancel) }
+
+/// Waits for the thread and frees what it shared.
+pub fn Job.close(j: Job) needs { Posix, std.Unsafe } {
+    if j.thread != 0 { let _ = Posix.join_thread(j.thread, 0) }
+    let c = j.counter.read()
+    for at in [c.errand, c.report, c.share, c.cancel, c.over, j.counter.raw()] { Posix.free(at) }
+}
+
+/// Runs an errand on its own thread, telling `tick` how far it is, and cancels it when `tick` says so.
+fn on_thread(e: Errand, tick: f64 -> bool) -> Report needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let j = start_errand(e)
+    defer j.close()
+    while j.running() {
+        if !tick(std.ffi.MutPtr.from_raw<f64>(j.counter.read().share).read()) { j.cancel() }
+        nap(20)
+    }
+    let report = j.report()
+    if !report.failed.is_empty() { fail bloodcast.Fault { why: report.failed.clone() } }
+    report
+}
+
+/// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
+/// `tick` gets the share done and answers whether to carry on.
+pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let report = on_thread(Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how }, tick)?
+    let _ = tick(1.0)
+    bloodcast.Rendered { frames: report.frames, written: report.written, gpu: report.gpu }
+}
+
+/// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the card's seconds.
+pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let errand = Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how: bloodcast.Render {}, still: true, t, w, h }
+    on_thread(errand, { _ => true })?.gpu
+}

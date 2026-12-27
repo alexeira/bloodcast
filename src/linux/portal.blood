@@ -14,6 +14,7 @@ pub shareable extern service Gio {
     fn push_context(context: u64) = "g_main_context_push_thread_default";
     fn pop_context(context: u64) = "g_main_context_pop_thread_default";
     fn turn_context(context: u64, wait: i32) -> i32 = "g_main_context_iteration";
+    fn hold_context(context: u64) -> u64 = "g_main_context_ref";
     fn drop_context(context: u64) = "g_main_context_unref";
     fn parse(kind: u64, text: std.ffi.CStr, limit: u64, end: u64, mut error: u64) -> u64 = "g_variant_parse";
     fn child(value: u64, index: u64) -> u64 = "g_variant_get_child_value";
@@ -26,12 +27,15 @@ pub shareable extern service Gio {
     fn hold(value: u64) -> u64 = "g_variant_ref";
     fn drop_value(value: u64) = "g_variant_unref";
     fn drop_object(object: u64) = "g_object_unref";
+    fn hold_object(object: u64) -> u64 = "g_object_ref";
     fn drop_error(error: u64) = "g_error_free";
 }
 
 const PORTAL: std.ffi.CStr = c"org.freedesktop.portal.Desktop"
 const DESKTOP: std.ffi.CStr = c"/org/freedesktop/portal/desktop"
 const SCREENCAST: std.ffi.CStr = c"org.freedesktop.portal.ScreenCast"
+const FILES: std.ffi.CStr = c"org.freedesktop.portal.FileChooser"
+pub const NOTHING_CHOSEN: str = "nothing was chosen"
 
 pub const POINTER_HIDDEN: u32 = 1
 pub const POINTER_IN_PICTURE: u32 = 2
@@ -49,6 +53,11 @@ pub struct Granted {
     pub h: i32 = 0
     priv bus: u64
     priv session: str
+    /// Where the portal says that the sharing is over: what is subscribed to, the cell it writes and the context it is
+    /// heard on.
+    priv ends: u32
+    priv cell: u64
+    priv context: u64
 }
 
 /// The words of a GError, which is freed.
@@ -80,13 +89,50 @@ fn on_answer(_bus: u64, _sender: u64, _path: u64, _interface: u64, _signal: u64,
 /// The bus name as a path has it: `:1.42` is `1_42`.
 pub fn sender_part(unique: str) -> str { unique.replace(":", "").replace(".", "_") }
 
-struct Desk { bus: u64, context: u64, sender: str, asked: u64 = 0 }
+/// `mark` tells what this one asks from what any other did: the portal knows a question by its name alone.
+struct Desk { bus: u64, context: u64, sender: str, mark: str, asked: u64 = 0 }
+
+/// Speaks to the portal from this thread, until `close`.
+fn Desk.open() -> Desk needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let error: u64 = 0
+    let session_bus: i32 = 2
+    let bus = Gio.session_bus(session_bus, 0, mut error)
+    if bus == 0 { fail no_portal(error) }
+    // The answers arrive on the context that is current as they are subscribed to.
+    let context = Gio.new_context()
+    Gio.push_context(context)
+    Desk { bus, context, sender: sender_part(text_at(Gio.unique_name(bus))), mark: "bloodcast${now_ns()}" }
+}
+
+fn Desk.close(d: Desk) needs { Services } {
+    Gio.pop_context(d.context)
+    Gio.drop_context(d.context)
+    Gio.drop_object(d.bus)
+}
+
+/// The number that the desktop has set for `key`, if it has.
+fn Desk.setting(d: Desk, group: str, key: str) -> Option<u32> needs { Services, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let error: u64 = 0
+        let words = std.ffi.CStr.from_str("('$group', '$key')") catch { std.Malformed { .. } => c"" }
+        let reply = Gio.call(d.bus, PORTAL, DESKTOP, c"org.freedesktop.portal.Settings", c"ReadOne", Gio.parse(0, words, 0, 0, mut error), 0, 0, 1_000, 0, mut error)
+        if reply == 0 {
+            let _ = error_words(error)
+            return .None
+        }
+        let boxed = Gio.child(reply, 0)
+        let value = Gio.unwrap(boxed)
+        let n = Gio.number(value)
+        for v in [value, boxed, reply] { Gio.drop_value(v) }
+        .Some(n)
+    }
+}
 
 /// Asks the portal for `method` and waits for its answer. `arguments` are GVariant text up to where the token
 /// goes, and `closing` is what comes after it: a tuple of one ends in a comma. The user may take as long as they like in the dialog; `stopped` gives up.
-fn Desk.ask(mut d: Desk, method: std.ffi.CStr, arguments: str, stop: u64, closing: str = "})") -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: str, stop: u64, closing: str = "})") -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     d.asked += 1
-    let token = "bloodcast${d.asked}"
+    let token = "${d.mark}_${d.asked}"
     provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str("/org/freedesktop/portal/desktop/request/${d.sender}/$token") catch { std.Malformed { .. } => c"" }
         let words = std.ffi.CStr.from_str("$arguments'handle_token': <'$token'>$closing") catch { std.Malformed { .. } => c"" }
@@ -98,7 +144,7 @@ fn Desk.ask(mut d: Desk, method: std.ffi.CStr, arguments: str, stop: u64, closin
         let error: u64 = 0
         let values = Gio.parse(0, words, 0, 0, mut error)
         if values == 0 { fail no_portal(error) }
-        let reply = Gio.call(d.bus, PORTAL, DESKTOP, SCREENCAST, method, values, 0, 0, 30_000, 0, mut error)
+        let reply = Gio.call(d.bus, PORTAL, DESKTOP, interface, method, values, 0, 0, 30_000, 0, mut error)
         if reply == 0 { fail no_portal(error) }
         Gio.drop_value(reply)
         loop {
@@ -106,6 +152,9 @@ fn Desk.ask(mut d: Desk, method: std.ffi.CStr, arguments: str, stop: u64, closin
             if std.ffi.MutPtr.from_raw<Answer>(cell).read().arrived != 0 { break }
             if stop != 0 && Posix.try_wait(stop) == 0 {
                 let _ = Posix.post(stop)
+                // Takes the dialog down.
+                let closed = Gio.call(d.bus, PORTAL, path, c"org.freedesktop.portal.Request", c"Close", 0, 0, 0, 5_000, 0, mut error)
+                if closed != 0 { Gio.drop_value(closed) } else { let _ = error_words(error) }
                 fail bloodcast.Fault { why: "cancelled" }
             }
             nap(10)
@@ -115,8 +164,8 @@ fn Desk.ask(mut d: Desk, method: std.ffi.CStr, arguments: str, stop: u64, closin
         let code = Gio.child(answer, 0)
         let status = Gio.number(code)
         Gio.drop_value(code)
-        if status == 1 { fail bloodcast.Fault { why: "nothing was chosen to record" } }
-        if status != 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }
+        if status == 1 { fail bloodcast.Fault { why: NOTHING_CHOSEN } }
+        if status != 0 { fail bloodcast.Fault { why: "the system gave no answer" } }
         Gio.child(answer, 1)
     }
 }
@@ -159,28 +208,19 @@ pub fn pointer_mode(offered: u32) -> u32 {
 /// Shows the system's dialog for a display or a window and opens what is picked. `stop` is a semaphore that gives up
 /// the wait once it is posted, or 0.
 pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    // The answers arrive on the context that is current as they are subscribed to.
-    let context = Gio.new_context()
-    Gio.push_context(context)
-    defer {
-        Gio.pop_context(context)
-        Gio.drop_context(context)
-    }
-    let error: u64 = 0
-    let session_bus: i32 = 2
-    let bus = Gio.session_bus(session_bus, 0, mut error)
-    if bus == 0 { fail no_portal(error) }
-    let d = Desk { bus, context, sender: sender_part(text_at(Gio.unique_name(bus))) }
+    let d = Desk.open()?
+    defer d.close()
     let pointer = pointer_mode(d.offers("AvailableCursorModes")?)
-    let opened = d.ask(c"CreateSession", "({'session_handle_token': <'bloodcast'>, ", stop, "},)")?
+    let opened = d.ask(SCREENCAST, c"CreateSession", "({'session_handle_token': <'${d.mark}'>, ", stop, "},)")?
     let handle = Gio.lookup(opened, c"session_handle", 0)
     if handle == 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }
     let session = text_at(Gio.text(handle, 0))
     Gio.drop_value(handle)
     Gio.drop_value(opened)
+    errdefer close_session(d.bus, session)
     let types: u32 = if kind is .Window { 2 } else { 1 }
-    Gio.drop_value(d.ask(c"SelectSources", "(objectpath '$session', {'types': <uint32 $types>, 'multiple': <false>, 'cursor_mode': <uint32 $pointer>, ", stop)?)
-    let started = d.ask(c"Start", "(objectpath '$session', '', {", stop)?
+    Gio.drop_value(d.ask(SCREENCAST, c"SelectSources", "(objectpath '$session', {'types': <uint32 $types>, 'multiple': <false>, 'cursor_mode': <uint32 $pointer>, ", stop)?)
+    let started = d.ask(SCREENCAST, c"Start", "(objectpath '$session', '', {", stop)?
     defer Gio.drop_value(started)
     let streams = Gio.lookup(started, c"streams", 0)
     if streams == 0 || Gio.count(streams) == 0 { fail bloodcast.Fault { why: "the system shared nothing" } }
@@ -191,7 +231,13 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { 
     let (x, y) = pair_in(about, c"position")
     let (w, h) = pair_in(about, c"size")
     for v in [id, about, stream, streams] { Gio.drop_value(v) }
-    Granted { node, remote: d.remote_of(session)?, pointer, x, y, w, h, bus, session }
+    let remote = d.remote_of(session)?
+    let cell = block(std.mem.size_of<Answer>())
+    let ends = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(session) catch { std.Malformed { .. } => c"" }
+        Gio.subscribe(d.bus, PORTAL, c"org.freedesktop.portal.Session", c"Closed", path, 0, 0, Callbacks.answer(), cell, 0)
+    }
+    Granted { node, remote, pointer, x, y, w, h, bus: Gio.hold_object(d.bus), session, ends, cell, context: Gio.hold_context(d.context) }
 }
 
 /// The PipeWire connection on which only the shared stream can be seen.
@@ -210,13 +256,29 @@ fn Desk.remote_of(d: Desk, session: str) -> i32 needs { Services, std.Unsafe } f
     }
 }
 
+/// Whether the user has stopped the sharing from outside the app.
+pub fn Granted.over(g: Granted) -> bool needs { Services, std.Unsafe } {
+    while Gio.turn_context(g.context, 0) != 0 {}
+    std.ffi.MutPtr.from_raw<Answer>(g.cell).read().arrived != 0
+}
+
 /// Ends the sharing, which takes down the system's sign of it.
 pub fn Granted.close(g: Granted) needs { Services, std.Unsafe } {
+    Gio.unsubscribe(g.bus, g.ends)
+    while Gio.turn_context(g.context, 0) != 0 {}
+    let said = std.ffi.MutPtr.from_raw<Answer>(g.cell).read()
+    if said.arrived != 0 { Gio.drop_value(said.values) }
+    Posix.free(g.cell)
+    Gio.drop_context(g.context)
+    close_session(g.bus, g.session)
+    Gio.drop_object(g.bus)
+}
+
+fn close_session(bus: u64, session: str) needs { Services, std.Unsafe } {
     provide { std.mem.Arena } {
         let error: u64 = 0
-        let path = std.ffi.CStr.from_str(g.session) catch { std.Malformed { .. } => c"" }
-        let reply = Gio.call(g.bus, PORTAL, path, c"org.freedesktop.portal.Session", c"Close", 0, 0, 0, 5_000, 0, mut error)
+        let path = std.ffi.CStr.from_str(session) catch { std.Malformed { .. } => c"" }
+        let reply = Gio.call(bus, PORTAL, path, c"org.freedesktop.portal.Session", c"Close", 0, 0, 0, 5_000, 0, mut error)
         if reply != 0 { Gio.drop_value(reply) } else { let _ = error_words(error) }
     }
-    Gio.drop_object(g.bus)
 }

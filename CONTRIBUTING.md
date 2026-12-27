@@ -52,6 +52,9 @@ tccutil reset ScreenCapture dev.bloodcast.app
 On Windows it also takes LLVM, PowerShell 7 and Visual Studio's C++ build tools. Then `scripts\windows-app.ps1` leaves the
 app in `dist\windows`.
 
+On Linux it also takes the development files of PipeWire, GStreamer, Pango, gdk-pixbuf and EGL, and `libwgpu_native`. Then
+`scripts/linux-app.sh` installs the app under `~/.local`.
+
 ## Where everything is
 
 It calls ScreenCaptureKit, AVFoundation and Metal directly, and their counterparts on Windows. Windows and text come from
@@ -66,7 +69,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
 | `src/win/` | the same for Windows, with Direct3D and Media Foundation |
-| `src/linux/` | the recorder for Linux on Wayland, with the desktop portal, PipeWire and GStreamer; the app itself does not run there yet |
+| `src/linux/` | the same for Linux on Wayland, with the desktop portal, PipeWire, GStreamer and OpenGL, whose shaders are those of Windows; no sound or camera yet |
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
@@ -75,6 +78,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
 | `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |
 | `scripts/windows-app.ps1` | the app for Windows, in a zip |
+| `scripts/linux-app.sh` | the app for Linux, built and installed for you alone |
 
 ## Making a change
 

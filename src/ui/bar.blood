@@ -14,8 +14,10 @@ const THUMB_W: f32 = 132.0
 const THUMB_H: f32 = 80.0
 const THUMB_GAP: f32 = 12.0
 const STRIP_H: f32 = 153.0
+/// The tab of areas and the room after it.
+const AREA_W: f32 = 48.0
 /// The recording bar, without its meter and its pause button where there are none.
-fn hud_width() -> f32 { 455.0 - (if records_sound() { 0.0 } else { 92.0 }) - (if can_pause() { 0.0 } else { 44.0 }) }
+fn hud_width() -> f32 { 455.0 - (if moves_bar() { 0.0 } else { GRIP_W - 8.0 }) - (if records_sound() { 0.0 } else { 92.0 }) - (if can_pause() { 0.0 } else { 44.0 }) }
 const HUD_H: f32 = 60.0
 
 fn State.warning(s: State) -> str {
@@ -33,10 +35,13 @@ fn State.bar_buttons(s: State) -> f32 {
     (if s.cameras.len() > 0 { 1.0 } else { 0.0 }) + (if records_sound() { 2.0 } else { 0.0 }) + 1.0
 }
 
-pub fn State.bar_width(s: State) -> f32 { 466.0 + s.bar_buttons() * 44.0 + s.pill_extra() }
+/// What the bar is narrower by where it cannot be moved and the system picks what is recorded, which leaves no areas.
+fn bar_less() -> f32 { (if moves_bar() { 0.0 } else { GRIP_W - 8.0 }) + (if system_picks() { AREA_W } else { 0.0 }) }
+
+pub fn State.bar_width(s: State) -> f32 { 466.0 - bar_less() + s.bar_buttons() * 44.0 + s.pill_extra() }
 
 /// The middle of the settings button, the last of them, from the left edge of the bar.
-fn State.gear_middle(s: State) -> f32 { 312.6 + s.bar_buttons() * 44.0 + s.pill_extra() }
+fn State.gear_middle(s: State) -> f32 { 312.6 - bar_less() + s.bar_buttons() * 44.0 + s.pill_extra() }
 
 fn State.strip_width(s: State) -> f32 {
     let n = s.strip_count().to_f32()
@@ -101,8 +106,15 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
     if down { v.spacer("foot", .Fill, .Fixed(12.0)) }
 }
 
+fn draw_grip(mut v: ui.View<Msg>, high: f32, held: bool) {
+    if !moves_bar() { gap(mut v, "grip", 8.0); return }
+    grip_dots(mut v, "grip", high, held)
+    carry_input(mut v, true, held)
+}
+
 /// A left press on the node before this takes hold of the bar. Buttons and tabs hear their own presses first.
 priv fn carry_input(mut v: ui.View<Msg>, grip: bool, held: bool) {
+    if !moves_bar() { return }
     v.on_input { move e =>
         let (x, y) = ((e.rect.x + e.x).to_f64(), (e.rect.y + e.y).to_f64())
         match e.kind {
@@ -141,20 +153,21 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
     v.col("bar", ui.Box { h: .Fill, style: plate }) { v =>
         if !down { draw_more(s, mut v, down) }
         v.row("row", ui.Box { h: .Fixed(BAR_H - 2.0), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
-            grip_dots(mut v, "grip", BAR_H - 2.0, held)
-            carry_input(mut v, true, held)
+            draw_grip(mut v, BAR_H - 2.0, held)
             close_button(mut v, "quit", .Quit)
             gap(mut v, "g1", 6.0)
             rule(mut v, "r1")
             gap(mut v, "g2", 14.0)
             picture(mut v, "mark", S_MARK, 30.0, 30.0)
             gap(mut v, "g3", 18.0)
-            tab(mut v, "screen", "SCREEN", s.pick == .Some(.Display), .Choose(.Display), 40.0)
+            tab(mut v, "screen", "SCREEN", s.picks(.Display), .Choose(.Display), 40.0)
             gap(mut v, "g4", 18.0)
-            tab(mut v, "window", "WINDOW", s.pick == .Some(.Window), .Choose(.Window), 40.0)
+            tab(mut v, "window", "WINDOW", s.picks(.Window), .Choose(.Window), 40.0)
             gap(mut v, "g5", 18.0)
-            tab(mut v, "area", "AREA", s.pick == .Some(.Area), .Choose(.Area), 40.0)
-            gap(mut v, "g6", 18.0)
+            if !system_picks() {
+                tab(mut v, "area", "AREA", s.pick == .Some(.Area), .Choose(.Area), 40.0)
+                gap(mut v, "g6", 18.0)
+            }
             rule(mut v, "r2")
             gap(mut v, "g7", 18.0)
             if s.cameras.len() > 0 { input_button(mut v, "camera", .Camera, s.settings.camera_on, 1.0, .Camera, if s.bubble.trouble is .Some(_) { AMBER } else { RED }) }
@@ -279,8 +292,7 @@ fn draw_hud(s: State, mut v: ui.View<Msg>) {
     let held = s.held
     let carried = s.carry.hand is .Some(_)
     v.row("hud", ui.Box { h: .Fill, align: .Center, style: plate }) { v =>
-        grip_dots(mut v, "grip", HUD_H - 2.0, carried)
-        carry_input(mut v, true, carried)
+        draw_grip(mut v, HUD_H - 2.0, carried)
         gap(mut v, "g0", 10.0)
         let counting = s.screen is .Counting
         // Stepped, so that a beat does not make a new style every frame.
