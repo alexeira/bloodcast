@@ -14,6 +14,9 @@ const S_NEWS_SPLASH: u32 = 60
 /// Its own and not the editor's, over which the page may open.
 const S_NEWS_SWATCH: u32 = 61
 const S_NEWS_PREVIEW: u32 = 68
+const NEWS_COVER_W: f32 = 0.36
+const NEWS_COVER_H: f32 = 0.40
+const NEWS_WORDS: [str; 6] = ["This", "is,", "um,", "the", "good", "part."]
 
 pub fn NewsUi.colour(s: NewsUi) -> ColourPicker {
     let (hue, sat, val) = (s.pick_h, s.pick_s, s.pick_v)
@@ -27,8 +30,18 @@ pub fn NewsUi.colour(s: NewsUi) -> ColourPicker {
 /// Two cards or fewer on every page leave most of the page empty, unless it shows the changelog.
 fn news_height(s: State) -> f32 {
     let sh = if s.screen is .Edit || s.touring { s.win.h } else { s.main_screen.h.to_f32() }
-    let one_row = !s.news.full && s.news_book.card_pages().all { p => s.news_book.docs[p].cards.len() <= 2 }
-    if one_row { return NEWS_HEAD + NEWS_CARD_H + NEWS_PAD + NEWS_FOOT }
+    let most: u64 = 0
+    for p in s.news_book.card_pages() {
+        let n = s.news_book.docs[p].cards.len()
+        if n > most { most = n }
+    }
+    if !s.news.full {
+        if most <= 2 { return NEWS_HEAD + NEWS_CARD_H + NEWS_PAD + NEWS_FOOT }
+        if most <= 4 {
+            let two_rows = NEWS_HEAD + 2.0 * (NEWS_CARD_H + NEWS_GAP) - NEWS_GAP + NEWS_PAD + NEWS_FOOT
+            return std.f32.max(std.f32.min(two_rows, sh - 96.0), 360.0)
+        }
+    }
     std.f32.max(std.f32.min(620.0, sh - 96.0), 360.0)
 }
 
@@ -87,7 +100,7 @@ pub fn State.open_news(mut s: State, auto: bool) needs { std.sys.Fs } {
     let splash_at = if s.calm { -10.0 } else { s.time + 0.18 }
     let current = s.news_book.current.clone()
     let full = s.news_book.card_pages().is_empty()
-    s.news = NewsUi { opened_at: s.time, auto, full, page: 0, dirty: true, splash_kind: .Ring, splash_at, splash_x: 0.5, splash_y: 0.45 }
+    s.news = NewsUi { opened_at: s.time, auto, full, page: 0, dirty: true, splash_kind: .Ring, splash_at, splash_x: 0.5, splash_y: 0.45, mark_at: s.time }
     s.settings.seen_news_version = current.clone()
     s.settings.last_version = current.clone()
     s.keep()
@@ -124,14 +137,18 @@ fn demo_tag<M>(mut v: ui.View<M>, x: f32, y: f32, words: str) {
     }
 }
 
-fn scene_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: u32) {
+fn scene_fill(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
     let a = ui.canvas.Pt.new(x, y)
     let b = ui.canvas.Pt.new(x + w, y)
     let d = ui.canvas.Pt.new(x + w, y + h)
     let e = ui.canvas.Pt.new(x, y + h)
     let flags = ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_BC
-    c.tri_solid(a, b, d, rgb(color), flags)
-    c.tri_solid(a, d, e, rgb(color), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+    c.tri_solid(a, b, d, ink, flags)
+    c.tri_solid(a, d, e, ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+}
+
+fn scene_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    scene_fill(mut c, x, y, w, h, rgb(color))
 }
 
 /// A small stand-in screen for the crop card, drawn here so the card never needs a recording.
@@ -464,6 +481,297 @@ fn draw_ask_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) 
     }
 }
 
+/// The tiny invented account screen of the cover card: a dark window with its dots, without its words.
+fn news_screen(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    scene_box(mut c, 0.0, 0.0, w, h, 0x171514)
+    scene_box(mut c, 0.0, 0.0, w, 12.0, 0x23201e)
+    scene_box(mut c, 8.0, 4.25, 3.5, 3.5, RED)
+    scene_box(mut c, 15.0, 4.25, 3.5, 3.5, 0x8a857f)
+    scene_box(mut c, 22.0, 4.25, 3.5, 3.5, 0x55514d)
+    scene_box(mut c, 0.0, 12.0, w, 1.0, 0x34302e)
+    scene_box(mut c, 0.0, h - 1.0, w, 1.0, 0x34302e)
+    scene_box(mut c, w - 1.0, 0.0, 1.0, h, 0x34302e)
+}
+
+/// Frosted smudges that hide what is under the blur cover, with no letter left to read.
+fn news_blur(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    scene_fill(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(0x272321, 1.0))
+    scene_fill(mut c, 4.0, h * 0.24, w - 8.0, h * 0.15, ui.Color.from_rgb(0x4d4640, 0.82))
+    scene_fill(mut c, 8.0, h * 0.44, w - 16.0, h * 0.16, ui.Color.from_rgb(0x35302d, 0.94))
+    scene_fill(mut c, 4.0, h * 0.64, w - 10.0, h * 0.14, ui.Color.from_rgb(0x5a524b, 0.65))
+    scene_fill(mut c, 10.0, h * 0.82, w - 20.0, h * 0.08, ui.Color.from_rgb(0x3d3733, 0.8))
+}
+
+/// Coarse blocks of what was under the pixels cover, unreadable at any size.
+fn news_pixels(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    scene_box(mut c, 0.0, 0.0, w, h, 0x161413)
+    let tones: [u32; 6] = [0x1c1a19, 0x2a2725, 0x3e3935, 0x5c554e, 0x332f2c, 0x8a837b]
+    let cols: u64 = 7
+    let rows: u64 = 4
+    let cw = (w - 4.0) / cols.to_f32()
+    let ch = (h - 4.0) / rows.to_f32()
+    for row in 0..rows {
+        for col in 0..cols {
+            let n = (row * 3 + col * 5 + row * col) % tones.len()
+            scene_box(mut c, 2.0 + col.to_f32() * cw, 2.0 + row.to_f32() * ch, cw - 1.0, ch - 1.0, tones[n])
+        }
+    }
+}
+
+fn draw_cover_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let sw = w - 88.0
+    let cw = sw * NEWS_COVER_W
+    let ch = h * NEWS_COVER_H
+    let cx = sw * s.news.cover_x
+    let cy = h * s.news.cover_y
+    put(mut v, "cover-demo", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            put(mut v, "screen", 0.0, 0.0, sw, h) { v =>
+                v.stack("s", ui.Box { w: .Fixed(sw), h: .Fixed(h) }) { v =>
+                    v.canvas_static("screen", ui.Size { w: sw, h }) { c => news_screen(mut c, sw, h) }
+                    put(mut v, "email", 12.0, 20.0, 68.0, 12.0) { v => say_in(mut v, "t", "email", 8.0, DIM) }
+                    put(mut v, "email-v", 88.0, 20.0, sw - 100.0, 12.0) { v => say_in(mut v, "t", "ana@example.com", 8.0, SOFT) }
+                    put(mut v, "pass", 12.0, 43.0, 68.0, 12.0) { v => say_in(mut v, "t", "password", 8.0, DIM) }
+                    put(mut v, "pass-v", 88.0, 43.0, sw - 100.0, 12.0) { v => say_in(mut v, "t", "hunter2!", 8.0, WHITE) }
+                    put(mut v, "cover", cx, cy, cw, ch) { v =>
+                        v.stack("c", ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { v =>
+                            match s.news.cover_kind {
+                                .Pixels => v.canvas_static("pixels", ui.Size { w: cw, h: ch }) { c => news_pixels(mut c, cw, ch) }
+                                .Solid => v.canvas_static("solid", ui.Size { w: cw, h: ch }) { c => scene_box(mut c, 0.0, 0.0, cw, ch, 0x09080a) }
+                                _ => v.canvas_static("blur", ui.Size { w: cw, h: ch }) { c => news_blur(mut c, cw, ch) }
+                            }
+                            let edge = v.style(ui.Style {
+                                border_w: if s.news.cover_hand { 1.5 } else { 1.0 }
+                                border: .Some(rgb(if s.news.cover_hand { EMBER } else { SOFT }))
+                                radius: 3.0
+                            })
+                            v.rect("edge", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: edge })
+                        }
+                    }
+                    v.on_input { move e =>
+                        let px = clamp(e.x.to_f64() / sw.to_f64(), 0.0, 1.0).to_f32()
+                        let py = clamp(e.y.to_f64() / h.to_f64(), 0.0, 1.0).to_f32()
+                        match e.kind {
+                            .Down { button: .Left, .. } => .Send(.NewsCover { touch: .Down, x: px, y: py })
+                            .Move => .Send(.NewsCover { touch: .Move, x: px, y: py })
+                            .Up { .. } => .Send(.NewsCover { touch: .Up, x: px, y: py })
+                            .Leave | .Cancel => .Send(.NewsCover { touch: .Leave, x: px, y: py })
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+            let tab_w = w - sw - 14.0
+            put(mut v, "kinds", sw + 10.0, 5.0, tab_w, 56.0) { v =>
+                v.col("k", ui.Box { w: .Fixed(tab_w), gap: 4.0 }) { v =>
+                    tab(mut v, "blur", "BLUR", s.news.cover_kind is .Blur, .NewsCoverKind(.Blur), 0.0, 9.0)
+                    tab(mut v, "pixels", "PIXELS", s.news.cover_kind is .Pixels, .NewsCoverKind(.Pixels), 0.0, 9.0)
+                    tab(mut v, "solid", "SOLID", s.news.cover_kind is .Solid, .NewsCoverKind(.Solid), 0.0, 9.0)
+                }
+            }
+            demo_tag(mut v, w - 68.0, h - 15.0, if s.news.cover_hand { "DRAG" } else { "DRAG IT" })
+        }
+    }
+}
+
+fn draw_words_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let cut = s.news.words_cut
+    let kept_chars: f32 = 0.0
+    let all_chars: f32 = 0.0
+    for i in 0..NEWS_WORDS.len() {
+        let n = NEWS_WORDS[i].len().to_f32()
+        all_chars += n
+        if !cut[i] { kept_chars += n }
+    }
+    let share = if all_chars > 0.0 { kept_chars / all_chars } else { 0.0 }
+    put(mut v, "words-demo", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            put(mut v, "sentence", 8.0, 7.0, w - 16.0, 26.0) { v =>
+                v.row("r", ui.Box { w: .Fixed(w - 16.0), h: .Fixed(26.0), align: .Center, gap: 4.0 }) { v =>
+                    for i in 0..NEWS_WORDS.len() {
+                        let gone = cut[i]
+                        link(mut v, "w$i", NEWS_WORDS[i], 11.0, if gone { FAINT } else { WHITE }, .NewsWord(i))
+                    }
+                }
+            }
+            let tw = w - 16.0
+            let bed = v.style(ui.Style { bg: .Some(rgb(0x242220)), radius: 2.0 })
+            let lit = v.style(ui.Style { bg: .Some(rgb(RED)), radius: 2.0 })
+            put(mut v, "timeline", 8.0, 49.0, tw, 7.0) { v =>
+                v.stack("t", ui.Box { w: .Fixed(tw), h: .Fixed(7.0) }) { v =>
+                    v.rect("bed", ui.Box { w: .Fixed(tw), h: .Fixed(7.0), style: bed })
+                    let rw = tw * share
+                    if rw > 0.5 { v.rect("lit", ui.Box { w: .Fixed(rw), h: .Fixed(7.0), style: lit }) }
+                }
+            }
+            demo_tag(mut v, w - 68.0, h - 15.0, "CLICK A WORD")
+        }
+    }
+}
+
+/// A tiny invented window for the mark card, with a blue button to point at.
+fn news_mark_window(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    scene_box(mut c, 0.0, 0.0, w, h, 0x141312)
+    let ww = 220.0
+    let wh = 58.0
+    let wx = (w - ww) / 2.0
+    let wy = 3.0
+    scene_box(mut c, wx, wy, ww, wh, 0x191817)
+    scene_box(mut c, wx, wy, ww, 1.5, 0x4a4540)
+    scene_box(mut c, wx, wy, 1.5, wh, 0x4a4540)
+    scene_box(mut c, wx + ww - 1.5, wy, 1.5, wh, 0x34302e)
+    scene_box(mut c, wx, wy + wh - 1.5, ww, 1.5, 0x34302e)
+    scene_box(mut c, wx, wy, ww, 11.0, 0x22201f)
+    scene_box(mut c, wx + 7.0, wy + 3.75, 3.5, 3.5, RED)
+    scene_box(mut c, wx + 14.0, wy + 3.75, 3.5, 3.5, 0x8a857f)
+    scene_box(mut c, wx + 21.0, wy + 3.75, 3.5, 3.5, 0x55514d)
+    scene_box(mut c, wx + 12.0, wy + 20.0, 64.0, 4.0, 0x9a948e)
+    scene_box(mut c, wx + 12.0, wy + 29.0, 48.0, 4.0, 0x6d6863)
+    scene_box(mut c, wx + 12.0, wy + 42.0, 40.0, 3.0, 0x4a4540)
+    scene_box(mut c, wx + 140.0, wy + 29.0, 54.0, 15.0, 0x2788e8)
+    scene_box(mut c, wx + 153.0, wy + 34.5, 28.0, 4.0, 0xe8f4ff)
+}
+
+fn draw_mark_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let sh = 64.0
+    let wx = (w - 220.0) / 2.0
+    let wy = 3.0
+    let since = s.time - s.news.mark_at
+    let raw = if s.calm { 1.0f32 } else { clamp(since / MARK_APPEAR, 0.0, 1.0).to_f32() }
+    put(mut v, "mark-demo", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            put(mut v, "stage", 0.0, 0.0, w, sh) { v =>
+                v.stack("s", ui.Box { w: .Fixed(w), h: .Fixed(sh) }) { v =>
+                    v.canvas_static("rec", ui.Size { w, h: sh }) { c => news_mark_window(mut c, w, sh) }
+                    if s.news.mark_kind is .Spotlight {
+                        let hole = ui.Rect.new(wx + 122.0, wy + 17.0, 86.0, 40.0)
+                        around(mut v, w, sh, hole, ui.Color.from_rgb(0x000000, 0.66 * raw))
+                    }
+                    if s.news.mark_kind is .Arrow || s.news.mark_kind is .Box {
+                        v.canvas("ink", ui.Size { w, h: sh }) { mut c, _ =>
+                            let flags = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+                            if s.news.mark_kind is .Arrow {
+                                let (tx, ty) = (wx + 34.0, wy + 47.0)
+                                let (ex, ey) = (wx + 138.0, wy + 37.0)
+                                let dx = (ex - tx).to_f64()
+                                let dy = (ey - ty).to_f64()
+                                let full = std.f64.hypot(dx, dy)
+                                if full > 0.0 {
+                                    let ux = dx / full
+                                    let uy = dy / full
+                                    let inv = 1.0 - raw.to_f64()
+                                    let grow = 1.0 - inv * inv * inv
+                                    let cur = full * grow
+                                    if cur > 0.5 {
+                                        let end_x = (tx.to_f64() + ux * cur).to_f32()
+                                        let end_y = (ty.to_f64() + uy * cur).to_f32()
+                                        let line: f32 = 3.4
+                                        let dark = ui.Color.from_rgb(0x090808, 0.9)
+                                        let red = ui.Color.from_rgb(RED, 1.0)
+                                        let st_d = ui.canvas.StrokeStyle { width: line + 2.0, ink: dark, caps: ui.CAP_ROUND }
+                                        let st_r = ui.canvas.StrokeStyle { width: line, ink: red, caps: ui.CAP_ROUND }
+                                        c.line(ui.canvas.Pt.new(tx, ty), ui.canvas.Pt.new(end_x, end_y), st_d)
+                                        c.line(ui.canvas.Pt.new(tx, ty), ui.canvas.Pt.new(end_x, end_y), st_r)
+                                        if cur > line.to_f64() * 1.5 {
+                                            let head = std.num.min<f64>(std.num.max<f64>(line.to_f64() * 3.2, 6.0), cur * 0.92)
+                                            let bx = tx.to_f64() + ux * (cur - head)
+                                            let by = ty.to_f64() + uy * (cur - head)
+                                            let px = -uy * head * 0.58
+                                            let py = ux * head * 0.58
+                                            let a = ui.canvas.Pt.new(end_x, end_y)
+                                            let b = ui.canvas.Pt.new((bx + px).to_f32(), (by + py).to_f32())
+                                            let d = ui.canvas.Pt.new((bx - px).to_f32(), (by - py).to_f32())
+                                            c.tri_solid(a, b, d, red, flags)
+                                        }
+                                    }
+                                }
+                            } else {
+                                let alpha = raw
+                                if alpha > 0.01 {
+                                    let (l, t) = (wx + 134.0, wy + 23.0)
+                                    let (r, b) = (wx + 200.0, wy + 50.0)
+                                    let dark = ui.Color.from_rgb(0x090808, 0.85 * alpha)
+                                    let red = ui.Color.from_rgb(RED, alpha)
+                                    let st_d = ui.canvas.StrokeStyle { width: 5.0, ink: dark, caps: ui.CAP_ROUND }
+                                    let st_r = ui.canvas.StrokeStyle { width: 2.8, ink: red, caps: ui.CAP_ROUND }
+                                    let corners: [(f32, f32, f32, f32); 4] = [(l, t, r, t), (r, t, r, b), (r, b, l, b), (l, b, l, t)]
+                                    for (ax, ay, bx, by) in corners {
+                                        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st_d)
+                                        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st_r)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            put(mut v, "kinds", 0.0, 66.0, w, 18.0) { v =>
+                v.row("r", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, justify: .Center, gap: 18.0 }) { v =>
+                    tab(mut v, "arrow", "ARROW", s.news.mark_kind is .Arrow, .NewsMark(.Arrow), 0.0, 9.5)
+                    tab(mut v, "box", "BOX", s.news.mark_kind is .Box, .NewsMark(.Box), 0.0, 9.5)
+                    tab(mut v, "spot", "SPOTLIGHT", s.news.mark_kind is .Spotlight, .NewsMark(.Spotlight), 0.0, 9.5)
+                }
+            }
+            demo_tag(mut v, w - 68.0, h - 15.0, "PICK ONE")
+        }
+    }
+}
+
+/// Voice bars in four stretches with three flat silences between them. As `closed` grows the flat
+/// stretches close and what is spoken slides together, all the way to the left.
+fn news_wave(mut c: ui.canvas.Ctx, w: f32, h: f32, closed: f32) {
+    let mid = h / 2.0
+    c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(LINE) })
+    let keep = clamp(closed.to_f64(), 0.0, 1.0)
+    let chunks: [(f64, f64); 4] = [(0.0, 0.14), (0.28, 0.42), (0.56, 0.70), (0.84, 1.0)]
+    let amp: [f64; 10] = [0.35, 0.75, 1.0, 0.55, 0.88, 0.45, 0.70, 0.95, 0.60, 0.32]
+    let bar = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(0x8f3540), caps: ui.CAP_ROUND }
+    let flat = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(0x6a6663), caps: ui.CAP_ROUND }
+    let n: u64 = 0
+    for i in 0..4u64 {
+        let shift = i.to_f64() * 0.14 * keep
+        let x0 = ((chunks[i].0 - shift) * w.to_f64()).to_f32()
+        let x1 = ((chunks[i].1 - shift) * w.to_f64()).to_f32()
+        let count = std.num.max<u64>(((x1 - x0) / 4.0).to_u64(), 1)
+        for j in 0..count {
+            let x = x0 + (j.to_f32() + 0.5) * (x1 - x0) / count.to_f32()
+            let tall = (amp[(n + j) % 10] * h.to_f64() * 0.36).to_f32()
+            c.line(ui.canvas.Pt.new(x, mid - tall), ui.canvas.Pt.new(x, mid + tall), bar)
+        }
+        n += count
+        if i < 3 {
+            let next_shift = (i + 1).to_f64() * 0.14 * keep
+            let gap_end = ((chunks[i + 1].0 - next_shift) * w.to_f64()).to_f32()
+            if gap_end > x1 + 0.5 { c.line(ui.canvas.Pt.new(x1, mid), ui.canvas.Pt.new(gap_end, mid), flat) }
+        }
+    }
+}
+
+fn draw_silences_demo(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
+    let closed = s.news.silence_share(s.time, s.calm)
+    let wh = h - 28.0
+    put(mut v, "silences-demo", x, y, w, h) { v =>
+        v.stack("all", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+            put(mut v, "wave", 0.0, 4.0, w, wh) { v =>
+                v.stack("w", ui.Box { w: .Fixed(w), h: .Fixed(wh) }) { v =>
+                    v.canvas("wave", ui.Size { w, h: wh }) { mut c, _ => news_wave(mut c, w, wh, closed) }
+                }
+            }
+            put(mut v, "controls", 8.0, h - 22.0, w - 16.0, 20.0) { v =>
+                v.row("r", ui.Box { w: .Fixed(w - 16.0), h: .Fixed(20.0), align: .Center, gap: 12.0 }) { v =>
+                    if s.news.silences_out {
+                        link(mut v, "undo", "UNDO", 11.0, RED, .NewsSilences)
+                        say_in(mut v, "gone", "silences out", 9.0, DIM)
+                    } else {
+                        stamp_button(mut v, "remove", "REMOVE SILENCES", 9.0, true, .NewsSilences, 132.0, 20.0)
+                    }
+                }
+            }
+            demo_tag(mut v, w - 68.0, h - 15.0, if s.news.silences_out { "AGAIN" } else { "PRESS" })
+        }
+    }
+}
+
 fn draw_news_card(s: State, mut v: ui.View<Msg>, i: u64, card: NewsCard) {
     if i >= 5 { return }
     let (x, y, w, h) = card_wide(s, i)
@@ -493,6 +801,10 @@ fn draw_news_card(s: State, mut v: ui.View<Msg>, i: u64, card: NewsCard) {
                 "rail" => draw_rail_demo(s, mut v, rx, ry, dw, dh)
                 "connect" => draw_connect_demo(s, mut v, rx, ry, dw, dh)
                 "ask" => draw_ask_demo(s, mut v, rx, ry, dw, dh)
+                "cover" => draw_cover_demo(s, mut v, rx, ry, dw, dh)
+                "words" => draw_words_demo(s, mut v, rx, ry, dw, dh)
+                "mark" => draw_mark_demo(s, mut v, rx, ry, dw, dh)
+                "silences" => draw_silences_demo(s, mut v, rx, ry, dw, dh)
                 _ => {
                     let st = v.style(ui.Style { border_w: 1.0, border: .Some(rgb(LINE)) })
                     put(mut v, "demo", rx, ry, dw, dh) { v =>
@@ -728,5 +1040,62 @@ pub fn State.pick_news_colour(mut s: State, color: u32) {
     s.news.pick_h = p.h
     s.news.pick_s = p.s
     s.news.pick_v = p.v
+    s.news.dirty = true
+}
+
+/// How far the silences demo has closed its flat stretches, from 0 (open) to 1 (gone).
+pub fn NewsUi.silence_share(s: NewsUi, now: f64, calm: bool) -> f32 {
+    let target: f64 = if s.silences_out { 1.0 } else { 0.0 }
+    if calm { return target.to_f32() }
+    let k = clamp((now - s.silences_at) / 0.26, 0.0, 1.0)
+    let inv = 1.0 - k
+    let ease = 1.0 - inv * inv * inv
+    (s.silences_from.to_f64() + (target - s.silences_from.to_f64()) * ease).to_f32()
+}
+
+fn news_cover_place(s: NewsUi, x: f32, y: f32) -> (f32, f32) {
+    let nx = clamp((x - s.cover_grab_x).to_f64(), 0.0, (1.0 - NEWS_COVER_W).to_f64()).to_f32()
+    let ny = clamp((y - s.cover_grab_y).to_f64(), 0.0, (1.0 - NEWS_COVER_H).to_f64()).to_f32()
+    (nx, ny)
+}
+
+/// A touch on the cover card: takes its cover, drags it and lets it go, all inside the tiny screen.
+pub fn State.touch_news_cover(mut s: State, touch: Touch, x: f32, y: f32) {
+    match touch {
+        .Down => {
+            let inside = x >= s.news.cover_x && x <= s.news.cover_x + NEWS_COVER_W
+                && y >= s.news.cover_y && y <= s.news.cover_y + NEWS_COVER_H
+            s.news.cover_hand = inside
+            if inside {
+                s.news.cover_grab_x = x - s.news.cover_x
+                s.news.cover_grab_y = y - s.news.cover_y
+            }
+            s.news.dirty = true
+        }
+        .Move => if s.news.cover_hand {
+            let (nx, ny) = news_cover_place(s.news, x, y)
+            s.news.cover_x = nx
+            s.news.cover_y = ny
+            s.news.dirty = true
+        }
+        .Up => {
+            if s.news.cover_hand {
+                let (nx, ny) = news_cover_place(s.news, x, y)
+                s.news.cover_x = nx
+                s.news.cover_y = ny
+            }
+            s.news.cover_hand = false
+            s.news.dirty = true
+        }
+        .Leave => { s.news.cover_hand = false; s.news.dirty = true }
+    }
+}
+
+/// Takes the silences demo out, or brings them back, from wherever its wave is now.
+pub fn State.toggle_news_silences(mut s: State) {
+    let from = s.news.silence_share(s.time, s.calm)
+    s.news.silences_from = from
+    s.news.silences_out = !s.news.silences_out
+    s.news.silences_at = s.time
     s.news.dirty = true
 }
