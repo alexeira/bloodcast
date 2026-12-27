@@ -16,7 +16,7 @@ export const en = {
     note: "Free and open source. An early alpha, for Apple Silicon with macOS 15 and for Windows 11.",
   },
   stage: {
-    title: "Record yourself, right here",
+    title: "Try it, right here",
     lead: "Press the drop, click around the little window for a few seconds, and stop. The page plays your take back with the camera of the app: its zooms, its pointer, its splashes. It stays in this tab.",
     window: "A little window to click around in",
     pages: ["Today", "Later", "Done"],

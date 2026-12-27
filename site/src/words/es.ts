@@ -18,7 +18,7 @@ export const es: typeof en = {
     note: "Gratis y de código abierto. Es una alfa temprana, para Apple Silicon con macOS 15 y para Windows 11.",
   },
   stage: {
-    title: "Grábate aquí mismo",
+    title: "Pruébalo aquí mismo",
     lead: "Pulsa la gota, haz clics por la ventanita unos segundos y para. La página reproduce tu toma con la cámara de la app: sus zooms, su puntero y sus salpicaduras. No sale de esta pestaña.",
     window: "Una ventanita para hacer clics",
     pages: ["Hoy", "Luego", "Hecho"],
