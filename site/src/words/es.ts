@@ -124,6 +124,7 @@ export const es: typeof en = {
     label: "Pie de página",
     links: { guide: "Guía para agentes (en inglés)", changelog: "Cambios (en inglés)", source: "Código", problem: "Avisar de un problema", licence: "Licencia" },
     made: [", hecho por ", ". El aspecto es un homenaje a ", ". Este proyecto no forma parte de Blood."],
+    sponsor: { why: "Bloodcast es gratis. Los tokens para hacerlo, no.", give: "Hazte sponsor", where: " en GitHub Sponsors" },
   },
   graph: {
     category: "Grabador de pantalla",

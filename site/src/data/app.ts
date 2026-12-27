@@ -2,6 +2,7 @@ import changelog from "../../../CHANGELOG.md?raw";
 
 export const SITE = "https://bloodcast.alexeira.com";
 export const REPO = "https://github.com/alexeira/bloodcast";
+export const SPONSOR = "https://github.com/sponsors/alexeira";
 export const LATEST = `${REPO}/releases/latest/download`;
 export const VERSION = changelog.match(/^## (\S+)/m)![1];
 

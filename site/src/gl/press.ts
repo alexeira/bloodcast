@@ -3,9 +3,10 @@ import artery from "./artery.glsl?raw";
 import backdrop from "./backdrop.glsl?raw";
 import cursor from "./cursor.glsl?raw";
 import drop from "./drop.glsl?raw";
+import heart from "./heart.glsl?raw";
 import splash from "./splash.glsl?raw";
 
-const SOURCES = { artery, backdrop, cursor, drop, splash };
+const SOURCES = { artery, backdrop, cursor, drop, heart, splash };
 export type Plate = keyof typeof SOURCES;
 export type Uniforms = Record<string, number | ArrayLike<number>>;
 
