@@ -17,6 +17,8 @@ pub const GLOW: u32 = 0xff8291
 pub const AMBER: u32 = 0xe8a33d
 pub const WHITE: u32 = 0xf2f2f2
 pub const SOFT: u32 = 0xa2a2a2
+/// Words that act: between SOFT and WHITE, and white under the pointer.
+pub const LINK: u32 = 0xd8d8d8
 pub const DIM: u32 = 0x767676
 /// The word of a control with nothing to do for now.
 pub const FAINT: u32 = 0x474747
@@ -94,27 +96,35 @@ pub fn stamp<M>(mut v: ui.View<M>, key: str, word: str, size: f32) {
     }
 }
 
-/// A stamped word that does something. Without a size of its own it fits its word.
 pub fn stamp_button<M>(mut v: ui.View<M>, key: str, word: str, size: f32, on: bool, move msg: M, wide: f32 = 0.0, high: f32 = 0.0) {
-    let hot = v.is_hovered(v.scope_id().child(key))
     let w = if wide > 0.0 { wide } else { text_w(word, BOLD, size) + size * 2.0 }
     let h = if high > 0.0 { high } else { size * 2.3 }
-    let color = if !on { rgb(0x4b1a26) } else if hot { rgb(EMBER) } else { rgb(RED) }
+    if !on {
+        let st = ink(mut v, BOLD, size, FAINT)
+        v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { v => v.text("t", word, st) }
+        return
+    }
+    let hot = v.is_hovered(v.scope_id().child(key))
+    let color = if hot { rgb(EMBER) } else { rgb(RED) }
     let st = ink(mut v, BOLD, size, VOID)
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
-        if on { v.on_click(move msg) }
+        v.on_click(move msg)
         v.canvas_static("ink", ui.Size { w, h }) { c => press(mut c, w, h, color, word.len() * 17 + 5) }
         v.row("word", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { v => v.text("t", word, st) }
     }
 }
+/// Between two links side by side, which nothing else tells apart.
+pub const LINK_GAP: f32 = 14.0
 
-/// Words that act: red when they matter, grey when they do not, white under the pointer.
-pub fn link<M>(mut v: ui.View<M>, key: str, word: str, size: f32, color: u32, move msg: M) {
+/// Words that act: the link tone at rest, white under the pointer. Without `live` they are faint and do nothing.
+pub fn link<M>(mut v: ui.View<M>, key: str, word: str, size: f32, move msg: M, live: bool = true) {
     let st = v.style(ui.Style {
-        font: face(MONO, size), color: .Some(rgb(color)), hover_color: .Some(rgb(WHITE)), pad: ui.Insets.xy(0.0, 4.0)
+        font: face(MONO, size), color: .Some(rgb(if live { LINK } else { FAINT })), hover_color: .Some(rgb(if live { WHITE } else { FAINT })), pad: ui.Insets.xy(0.0, 4.0)
         bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
     })
-    v.button_box(key, word, .Hug, .Hug, st, move msg)
+    if live { v.button_box(key, word, .Hug, .Hug, st, move msg) } else {
+        v.row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { v => v.text("t", word, st) }
+    }
 }
 
 /// A word to choose among others. `tall` gives the pointer more to hit.
@@ -158,4 +168,88 @@ pub fn dial<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, shown: str, w
         v.col("track", ui.Box { w: .Fixed(w), h: .Fixed(18.0), justify: .Center }) { v => bar(mut v, "bar", w, 11.0, share, hot) }
         v.on_drag { ev => if ev.kind is .End | .Cancel { .Some(let_go.clone()) } else { .Some(send(ev.ratio_x())) } }
     }
+}
+
+/// The same switch as a row: the whole row presses it, and the note is optional.
+pub fn switch<M>(mut v: ui.View<M>, key: str, on: bool, onable: bool, hot: bool, move msg: M) {
+    let track = v.style(ui.Style { bg: .Some(rgb(if on { tone(true, hot) } else { PLATE })), border_w: 1.0, border: .Some(rgb(if on { tone(true, hot) } else if hot && onable { SOFT } else { EDGE })), radius: 2.0 })
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), style: track }) { v =>
+        if onable { v.on_click(move msg) }
+        let knob = v.style(ui.Style { bg: .Some(rgb(if on { VOID } else { tone(false, hot, onable) })), radius: 1.0 })
+        v.row("knob-row", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0) }) { v =>
+            v.rect("k", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: knob })
+        }
+    }
+}
+
+/// On or off, in any width: the switch at the right end, the whole row presses it, and the note is optional.
+pub fn toggle_row<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, note: str, w: f32, on: bool, onable: bool, move msg: M) {
+    let label_w = std.f32.max(w - 48.0, 10.0)
+    let lines = if note.is_empty() { [] } else { wrap_text(note.clone(), (label_w / (11.0 * 0.6)).to_u64().to_f64()) { piece => letters_of(piece) } }
+    let high = if lines.is_empty() { 20.0 } else { 50.0 + (lines.len() - 1).to_f32() * 13.0 }
+    let hot = onable && v.hover_within(v.scope_id().child(key))
+        v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(high), align: .Center, gap: 6.0 }) { v =>
+        if onable { v.on_click(msg.clone()) }
+        v.col("words", ui.Box { w: .Fixed(label_w), gap: 1.0 }) { v =>
+            say_in(mut v, "l", label, 13.0, if !onable { FAINT } else { tone(false, hot) })
+            for i in 0..lines.len() { say_in(mut v, "n$i", lines[i].words.trim(), 11.0, if onable { MUTED } else { FAINT }) }
+        }
+        v.space()
+        switch(mut v, "sw", on, onable, hot, msg)
+    }
+}
+
+/// The one removal word: last, at the right. Where it cannot be undone it asks `Sure?` in the same place.
+pub fn remove_link<M: std.Clone>(mut v: ui.View<M>, key: str, size: f32, live: bool, asking: bool, move ask: M, move yes: M) {
+    if asking { link(mut v, key, "Sure?", size, yes, live) } else { link(mut v, key, "Remove", size, ask, live) }
+}
+
+/// The height of one row in a list of things.
+pub const ITEM_ROW: f32 = 24.0
+
+/// One thing of the recording in a list: its time or number, its name, and what can be done at the right.
+pub fn item_row<M: std.Clone>(mut v: ui.View<M>, key: str, i: u64, w: f32, lead: str, name: str, chosen: bool, move pick: Option<M>, move lead_msg: Option<M>, right: |mut ui.View<M>| -> ()) {
+    let hot = v.hover_within(v.id_at(key, i))
+    v.row_at(key, i, ui.Box { w: .Fixed(w), h: .Fixed(ITEM_ROW), align: .Center, gap: 8.0 }) { v =>
+        if pick is .Some(m) { v.on_click(m) }
+        if lead.len() > 0 {
+            if lead_msg is .Some(m) { link(mut v, "time", lead, 11.0, m) } else { say_in(mut v, "n", lead, 11.0, tone(chosen, hot, true, DIM)) }
+        }
+        say_in(mut v, "k", name, 12.0, tone(chosen, hot, true, WHITE))
+        v.space()
+        right(mut v)
+    }
+}
+
+/// A sentence of the interface: first letter in capital, ending in a full stop.
+pub fn sentence(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = ""
+    let start = true
+    let after_stop = false
+    let after_gap = false
+    for c in s.chars() {
+        if is_letter_scalar(c) {
+            if start || after_stop && after_gap {
+                out.push_scalar(if is_lower_scalar(c) { upper_scalar(c) } else { c })
+            } else {
+                out.push_scalar(c)
+            }
+            start = false
+            after_stop = false
+            after_gap = false
+        } else {
+            out.push_scalar(c)
+            if c == 46 || c == 33 || c == 63 {
+                after_stop = true
+                after_gap = false
+            } else if after_stop && (c == 32 || c == 10 || c == 13 || c == 9) {
+                after_gap = true
+            } else {
+                after_stop = false
+                after_gap = false
+            }
+        }
+    }
+    if out.ends_with(".") || out.ends_with("!") || out.ends_with("?") || out.ends_with("…") { out } else { "$out." }
 }

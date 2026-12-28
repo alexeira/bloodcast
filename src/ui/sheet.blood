@@ -41,6 +41,7 @@ pub fn State.open_settings(mut s: State, tab: SettingsTab, explain: bool) needs 
     s.list_mics()
     s.list_cameras()
     s.news = NewsUi {}
+    s.list = .None
     s.sheet = .Some(tab)
     s.sheet_up = false
     s.no_feed = explain && tab is .Updates && !s.update.can_look()
@@ -50,7 +51,7 @@ pub fn State.open_settings(mut s: State, tab: SettingsTab, explain: bool) needs 
 pub fn State.shut_sheet(mut s: State) {
     if s.sheet is .Some(_) { s.refocus = true }
     if s.sheet is .Some(.News) { s.news = NewsUi {} }
-    s.sheet_list = .None
+    s.list = .None
     s.sheet = .None
     s.no_feed = false
     s.sheet_up = false
@@ -150,82 +151,6 @@ fn sheet_title<M>(mut v: ui.View<M>, title: str) {
     }
 }
 
-fn switch(mut v: ui.View<Msg>, key: str, on: bool, onable: bool, hot: bool, move msg: Msg) {
-    let track = v.style(ui.Style { bg: .Some(rgb(if on { tone(true, hot) } else { PLATE })), border_w: 1.0, border: .Some(rgb(if on { tone(true, hot) } else if hot && onable { SOFT } else { EDGE })), radius: 2.0 })
-    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), style: track }) { v =>
-        if onable { v.on_click(move msg) }
-        let knob = v.style(ui.Style { bg: .Some(rgb(if on { VOID } else { tone(false, hot, onable) })), radius: 1.0 })
-        v.row("knob-row", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0) }) { v =>
-            v.rect("k", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: knob })
-        }
-    }
-}
-
-fn toggle_row(mut v: ui.View<Msg>, key: str, label: str, note: str, on: bool, onable: bool, move msg: Msg) {
-    let hot = onable && v.hover_within(v.scope_id().child(key))
-    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(50.0), align: .Center, gap: 12.0 }) { v =>
-        if onable { v.on_click(msg.clone()) }
-        v.col("words", ui.Box { w: .Fixed(INNER - 64.0), gap: 2.0 }) { v =>
-            say_in(mut v, "l", label, 14.0, if !onable { DIM } else { tone(false, hot) })
-            if note.len() > 0 { say_in(mut v, "n", note, 11.0, MUTED) }
-        }
-        v.space()
-        switch(mut v, "sw", on, onable, hot, move msg)
-    }
-}
-
-/// What is chosen among others, in a row that opens all of them.
-fn drop_row(mut v: ui.View<Msg>, key: str, words: str, of: Menu, open: bool) {
-    let hot = v.hover_within(v.scope_id().child(key))
-    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(36.0), align: .Center, gap: 10.0 }) { v =>
-        say_in(mut v, "v", words, 13.0, tone(open, hot))
-        let (w, h): (f32, f32) = (10.0, 6.0)
-        let color = tone(open, hot)
-        v.canvas_static("down", ui.Size { w, h }) { c =>
-            let st = pen(1.4, color)
-            c.line(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(w / 2.0, h - 1.0), st)
-            c.line(ui.canvas.Pt.new(w / 2.0, h - 1.0), ui.canvas.Pt.new(w - 1.0, 1.0), st)
-        }
-    }
-    v.on_input { move e =>
-        match e.kind {
-            .Down { button, .. } => if button is .Left { .Take } else { .Pass }
-            .Up { .. } => .Send(if open { Msg.SheetListShut } else { Msg.SheetList { of, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h } })
-            _ => .Pass
-        }
-    }
-}
-
-pub struct SheetList { of: Menu, x: f32, y: f32, w: f32, h: f32 }
-
-/// Where the open list goes: under its row, or over it when it does not fit in the sheet, which ends at `foot`.
-fn SheetList.top(l: SheetList, high: f32, head: f32, foot: f32) -> f32 {
-    let under = l.y + l.h
-    if under + high <= foot { return under }
-    std.f32.max(if l.y - high >= head { l.y - high } else { foot - high }, head)
-}
-
-/// The microphones or the cameras, as the menu of the bar has them.
-fn draw_sheet_list(s: State, mut v: ui.View<Msg>, l: SheetList, head: f32, foot: f32) {
-    let (w, h) = s.sheet_box()
-    put(mut v, "list-shade", 0.0, 0.0, w, h) { v =>
-        v.col(SHADE, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => v.on_click(.SheetListShut) }
-    }
-    let names = s.choices(l.of)
-    let chosen = s.chosen(l.of)
-    let high = rows_high(names.len())
-    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: PANEL_ROUND, clip_children: true })
-    put(mut v, "list", l.x, l.top(high, head, foot), l.w, high) { v =>
-        v.col(GROUND, ui.Box { w: .Fixed(l.w), h: .Fixed(high), pad: ui.Insets.all(MENU_PAD), style: ground }) { v =>
-            v.on_click(.Nothing)
-            for i in 0..names.len() {
-                let lit = v.hover_within(v.scope_id().child("row").index(i))
-                menu_row(mut v, i, cut_middle(names[i], name_room(l.w)), "", lit, false, i == chosen, false, if l.of is .Mics { Msg.PickMic(i) } else { Msg.PickCamera(i) })
-            }
-        }
-    }
-}
-
 fn draw_general(s: State, mut v: ui.View<Msg>) {
     sheet_title(mut v, "General")
     v.spacer("s1", .Fill, .Fixed(10.0))
@@ -235,9 +160,9 @@ fn draw_general(s: State, mut v: ui.View<Msg>) {
     v.row("save", ui.Box { w: .Fixed(INNER), h: .Fixed(34.0), align: .Center, gap: 12.0 }) { v =>
         say_in(mut v, "path", cut(folder, 50), 13.0, WHITE)
         v.space()
-        link(mut v, "change", "change…", 13.0, RED, .SheetFolder)
+        link(mut v, "change", "Change…", 13.0, .SheetFolder)
     }
-    if s.folder_lost { say_in(mut v, "lost", "the saved folder cannot be used. recordings go to ${library_words()}.", 11.0, ERROR) }
+    if s.folder_lost { say_in(mut v, "lost", "The saved folder cannot be used. Recordings go to ${library_words()}.", 11.0, ERROR) }
     v.spacer("s3", .Fill, .Fixed(24.0))
     sheet_rule(mut v, "r1", INNER)
     v.spacer("s4", .Fill, .Fixed(22.0))
@@ -251,42 +176,40 @@ fn draw_general(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.spacer("s6", .Fill, .Fixed(12.0))
-    say_in(mut v, "count-note", "seconds before recording starts after the drop is pressed.", 12.0, MUTED)
+    say_in(mut v, "count-note", "Seconds before recording starts after the drop is pressed.", 12.0, MUTED)
 }
 
 fn draw_recording(s: State, mut v: ui.View<Msg>) {
     sheet_title(mut v, "Recording")
     v.spacer("s1", .Fill, .Fixed(4.0))
-    toggle_row(mut v, "sound", "Computer sound", "record what the computer plays", s.settings.sound_on, true, .Sound)
-    toggle_row(mut v, "mic", "Microphone", "record your voice with the screen", s.settings.mic_on, true, .Mic)
-    drop_row(mut v, "mic-dev", cut(s.mic_words(), 46), .Mics, s.sheet_list is .Some(l) && l.of is .Mics)
+    toggle_row(mut v, "sound", "Computer sound", "Record what the computer plays.", INNER, s.settings.sound_on, true, .Sound)
+    toggle_row(mut v, "mic", "Microphone", "Record your voice with the screen.", INNER, s.settings.mic_on, true, .Mic)
+    drop_row(mut v, "mic-dev", "", cut(s.mic_words(), 46), .Mics, s.list is .Some(l) && l.of is .Mics, INNER)
     v.spacer("s2", .Fill, .Fixed(12.0))
     sheet_rule(mut v, "r1", INNER)
     v.spacer("s3", .Fill, .Fixed(12.0))
     let has_cam = s.cameras.len() > 0
-    toggle_row(mut v, "cam", "Camera", if has_cam { "a floating picture of yourself" } else { "no camera found" }, s.settings.camera_on && has_cam, has_cam, .Camera)
-    if has_cam { drop_row(mut v, "cam-dev", cut(s.camera_words(), 46), .Cameras, s.sheet_list is .Some(l) && l.of is .Cameras) }
+    toggle_row(mut v, "cam", "Camera", if has_cam { "A floating picture of yourself." } else { "No camera found." }, INNER, s.settings.camera_on && has_cam, has_cam, .Camera)
+    if has_cam { drop_row(mut v, "cam-dev", "", cut(s.camera_words(), 46), .Cameras, s.list is .Some(l) && l.of is .Cameras, INNER) }
     v.spacer("s4", .Fill, .Fixed(8.0))
     sheet_rule(mut v, "r2", INNER)
     v.spacer("s5", .Fill, .Fixed(6.0))
-    toggle_row(mut v, "shortcuts", "Show shortcuts", "only shortcuts are kept, never what is typed", s.settings.show_shortcuts, true, .SheetShortcuts)
-    if s.settings.show_shortcuts && !s.shortcuts_allowed { say_in(mut v, "keys-warn", "not allowed: allow Input Monitoring in System Settings, then open Bloodcast again.", 11.0, AMBER) }
-    toggle_row(mut v, "show-app", "Show Bloodcast in captures", "its windows are recorded too, and its menu stays open for a screenshot", s.settings.show_app, true, .SheetShowApp)
+    toggle_row(mut v, "shortcuts", "Show shortcuts", "Only shortcuts are kept, never what is typed.", INNER, s.settings.show_shortcuts, true, .SheetShortcuts)
+    if s.settings.show_shortcuts && !s.shortcuts_allowed { say_in(mut v, "keys-warn", "Not allowed: allow Input Monitoring in System Settings, then open Bloodcast again.", 11.0, AMBER) }
+    toggle_row(mut v, "show-app", "Show Bloodcast in captures", "Its windows are recorded too, and its menu stays open for a screenshot.", INNER, s.settings.show_app, true, .SheetShowApp)
     v.spacer("s6", .Fill, .Fixed(6.0))
     say_in(mut v, "captions", "Captions are set in the editor under Text › Captions.", 12.0, MUTED)
 }
 
-/// Words to take away, in a plate that copies them when it is clicked.
+/// Words to take away, in a plate with a Copy link.
 fn copy_plate(mut v: ui.View<Msg>, key: str, words: str, copied: bool, which: u64, tall: f32) {
-    let hot = v.is_hovered(v.scope_id().child(key))
-    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))), radius: PANEL_ROUND })
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(LINE)), radius: PANEL_ROUND })
     v.col(key, ui.Box { w: .Fixed(INNER), h: .Fixed(tall), pad: ui.Insets.xy(14.0, 11.0), style: plate }) { v =>
-        v.on_click(.AgentCopy(which))
         prose(mut v, "t", words, 12.0, WHITE, INNER - 28.0)
         v.space()
-        v.row("say", ui.Box { w: .Fixed(INNER - 28.0) }) { v =>
+        v.row("say", ui.Box { w: .Fixed(INNER - 28.0), align: .Center }) { v =>
             v.space()
-            say_in(mut v, "c", if copied { "COPIED" } else { "CLICK TO COPY" }, 10.0, tone(copied, hot, true, DIM))
+            if copied { say_in(mut v, "c", "Copied", 11.0, EMBER) } else { link(mut v, "c", "Copy", 11.0, .AgentCopy(which)) }
         }
     }
 }
@@ -340,7 +263,7 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
         if s.no_feed {
             say_in(mut v, "h", "This copy was built from source.", 14.0, WHITE)
             say_in(mut v, "p", "It has no feed to look for updates in. Releases are on GitHub.", 12.0, SOFT)
-            link(mut v, "dl", "Get releases on GitHub ↗", 12.0, RED, .Releases)
+            link(mut v, "dl", "Get releases on GitHub ↗", 12.0, .Releases)
             return
         }
         let version = if s.update.release() is .Some(r) { r.version.clone() } else { "" }
@@ -365,8 +288,8 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
                 if s.settings.auto_update { say_in(mut v, "auto", "Automatic updates are on. The download starts by itself.", 12.0, DIM) }
                 v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
                 v.row("acts", ui.Box { align: .Center, gap: 18.0 }) { v =>
-                    stamp_button(mut v, "download", "DOWNLOAD", 12.0, true, .SheetDownload, 122.0, 32.0)
-                    link(mut v, "later", "Later", 12.0, SOFT, .SheetLater)
+                    link(mut v, "download", "Download", 12.0, .SheetDownload)
+                    link(mut v, "later", "Later", 12.0, .SheetLater)
                 }
             }
             .Downloading { got, total } => {
@@ -379,7 +302,7 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
                     say_in(mut v, "pct", "${(ui.clamp01(share) * 100.0).to_u64()}%", 12.0, WHITE)
                 }
                 v.row("acts", ui.Box { align: .Center }) { v =>
-                    link(mut v, "cancel", "Cancel", 12.0, RED, .SheetCancel)
+                    link(mut v, "cancel", "Cancel", 12.0, .SheetCancel)
                 }
             }
             .Ready => {
@@ -394,8 +317,8 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
                 }
                 v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
                 v.row("acts", ui.Box { align: .Center, gap: 18.0 }) { v =>
-                    stamp_button(mut v, "restart", "RESTART", 12.0, free, .SheetRestart, 112.0, 32.0)
-                    link(mut v, "later", "Later", 12.0, SOFT, .SheetLater)
+                    link(mut v, "restart", "Restart", 12.0, .SheetRestart, free)
+                    link(mut v, "later", "Later", 12.0, .SheetLater)
                 }
             }
             .Installing => {
@@ -408,15 +331,15 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
             }
             .Failed(trouble) => {
                 say_in(mut v, "h", "The update did not finish", 14.0, WHITE)
-                say_in(mut v, "p", trouble.words(), 12.0, if trouble is .ReadOnly | .Translocation { AMBER } else { ERROR })
+                say_in(mut v, "p", sentence(trouble.words()), 12.0, if trouble is .ReadOnly | .Translocation { AMBER } else { ERROR })
                 v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
                 v.row("acts", ui.Box { align: .Center, gap: 18.0 }) { v =>
                     if s.update.release() is .Some(_) && s.update.can_look() {
-                        stamp_button(mut v, "retry", "TRY AGAIN", 12.0, true, .SheetDownload, 122.0, 32.0)
+                        link(mut v, "retry", "Try again", 12.0, .SheetDownload)
                     } else if s.update.can_look() {
-                        stamp_button(mut v, "retry", "TRY AGAIN", 12.0, true, .SheetCheck, 122.0, 32.0)
+                        link(mut v, "retry", "Try again", 12.0, .SheetCheck)
                     }
-                    link(mut v, "dl", "Releases on GitHub ↗", 12.0, SOFT, .Releases)
+                    link(mut v, "dl", "Releases on GitHub ↗", 12.0, .Releases)
                 }
             }
         }
@@ -426,7 +349,7 @@ fn update_status(s: State, mut v: ui.View<Msg>) {
 fn draw_updates(s: State, mut v: ui.View<Msg>) {
     sheet_title(mut v, "Updates")
     v.spacer("s1", .Fill, .Fixed(2.0))
-    toggle_row(mut v, "auto", "Install updates automatically", if s.settings.auto_update { "downloads by itself, installs when you quit, never restarts by itself" } else { "checks once a day; downloads and installs only when you ask" }, s.settings.auto_update, true, .SheetAuto)
+    toggle_row(mut v, "auto", "Install updates automatically", if s.settings.auto_update { "Downloads by itself, installs when you quit, never restarts by itself." } else { "Checks once a day; downloads and installs only when you ask." }, INNER, s.settings.auto_update, true, .SheetAuto)
     v.spacer("s2", .Fill, .Fixed(10.0))
     update_status(s, mut v)
     v.space()
@@ -438,12 +361,11 @@ fn draw_updates(s: State, mut v: ui.View<Msg>) {
         } else {
             let st = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 0.0 })
             v.row("check", ui.Box { w: .Fixed(182.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { v =>
-                v.on_click(.SheetCheck)
-                say_in(mut v, "t", "NO FEED", 11.0, DIM)
+                say_in(mut v, "t", "NO FEED", 11.0, FAINT)
             }
         }
         let checked = s.update.checked_at()
-        say_in(mut v, "when", if checked < 0.0 { "not checked yet".clone() } else { "last checked ${ago(s.time - checked)}" }, 11.0, DIM)
+        say_in(mut v, "when", if checked < 0.0 { "Not checked yet".clone() } else { "Last checked ${ago(s.time - checked)}" }, 11.0, DIM)
         v.space()
     }
 }
@@ -464,12 +386,12 @@ fn draw_about(s: State, mut v: ui.View<Msg>) {
     sheet_rule(mut v, "r1", INNER)
     v.spacer("s3", .Fill, .Fixed(20.0))
     v.row("links", ui.Box { w: .Fixed(INNER), align: .Center, gap: 28.0 }) { v =>
-        link(mut v, "gh", "GitHub ↗", 13.0, RED, .Github)
-        link(mut v, "web", "blood-lang.org ↗", 13.0, RED, .Website)
-        link(mut v, "sponsor", "Sponsor ↗", 13.0, RED, .Sponsor)
+        link(mut v, "gh", "GitHub ↗", 13.0, .Github)
+        link(mut v, "web", "blood-lang.org ↗", 13.0, .Website)
+        link(mut v, "sponsor", "Sponsor ↗", 13.0, .Sponsor)
         v.space()
-        link(mut v, "news", "What's new", 13.0, SOFT, .SheetNews)
-        link(mut v, "lic", "Licences", 13.0, SOFT, .SheetLicences)
+        link(mut v, "news", "What's new", 13.0, .SheetNews)
+        link(mut v, "lic", "Licences", 13.0, .SheetLicences)
     }
     v.space()
     say_in(mut v, "made", "A screen recorder that keeps the cuts honest.", 12.0, MUTED)
@@ -478,7 +400,7 @@ fn draw_about(s: State, mut v: ui.View<Msg>) {
 fn draw_licences(mut v: ui.View<Msg>) {
     sheet_title(mut v, "Licences")
     v.spacer("s1", .Fill, .Fixed(12.0))
-    v.row("back", ui.Box { align: .Center }) { v => link(mut v, "b", "‹ About", 12.0, SOFT, .SheetBackAbout) }
+    v.row("back", ui.Box { align: .Center }) { v => link(mut v, "b", "‹ About", 12.0, .SheetBackAbout) }
     v.spacer("s2", .Fill, .Fixed(16.0))
     v.col("list", ui.Box { w: .Fixed(INNER), gap: 14.0 }) { v =>
         v.col("one", ui.Box { gap: 3.0 }) { v =>
@@ -541,6 +463,6 @@ pub fn draw_sheet(s: State, mut v: ui.View<Msg>) {
             close_button(mut v, "x", .SheetClose)
         }
     }
-    if s.sheet_list is .Some(l) { draw_sheet_list(s, mut v, l, y + 8.0, y + SHEET_H - 8.0) }
-    v.key(.Escape, ui.Mods {}, if s.sheet_list is .Some(_) { Msg.SheetListShut } else { Msg.SheetClose })
+    if s.list is .Some(l) { draw_open_list(s, mut v, l, y + 8.0, y + SHEET_H - 8.0, w, h) }
+    v.key(.Escape, ui.Mods {}, if s.list is .Some(_) { Msg.ListShut } else { Msg.SheetClose })
 }
