@@ -1,0 +1,416 @@
+namespace bloodcast.win
+
+/// The side of the high-contrast board the cover tests draw.
+const COVER_SIDE: u64 = 320
+
+/// A project showing the whole board square, with no margin, shadow or splash in the way.
+fn cover_project(w: u64, h: u64) -> bloodcast.Project {
+    let p = bloodcast.Project.blank()
+    p.take.w = w
+    p.take.h = h
+    p.take.duration = 2.0
+    p.to = 2.0
+    p.look.shape = if w == h { .Square } else { .Wide }
+    p.look.padding = 0.0
+    p.look.radius = 0.0
+    p.look.shadow = 0.0
+    p.look.splash = false
+    p
+}
+
+/// A board of four-pixel black and white squares as the recording's own YUV planes.
+fn cover_source(gpu: Gpu, w: u64, h: u64, block_size: u64 = 4) -> (Image, Image, Planes) needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let luma = image(gpu, w, h, R8, false)?
+    let chroma = image(gpu, w / 2, h / 2, RG8, false)?
+    let bytes = block(w * h)
+    defer Kernel.free(bytes)
+    for y in 0..h {
+        for x in 0..w {
+            let on = ((x / block_size) + (y / block_size)) % 2 == 0
+            poke8(bytes + y * w + x, if on { 235u8 } else { 16u8 })
+        }
+    }
+    update(gpu, luma.texture, bytes, w)
+    let cbytes = block(w * h / 2)
+    defer Kernel.free(cbytes)
+    for i in 0..w * h / 2 { poke8(cbytes + i, 128u8) }
+    update(gpu, chroma.texture, cbytes, w)
+    let planes = Planes { texture: 0, luma: luma.read, chroma: chroma.read }
+    (luma, chroma, planes)
+}
+
+/// Reads an RGBA target back as luma per pixel.
+fn cover_read(gpu: Gpu, target: Image, copy: u64) -> Vec<f64> needs { Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let _ = Com.i2(method(gpu.context, 47), gpu.context, copy, target.texture)
+    let mapped = block(16)
+    defer Kernel.free(mapped)
+    let for_reading: u64 = 1
+    check(Com.i5(method(gpu.context, 14), gpu.context, copy, 0, for_reading, 0, mapped), "read the frame")?
+    let rows = peek64(mapped)
+    let pitch = peek32(mapped + 8).to_u64()
+    let out: Vec<f64> = []
+    for y in 0..target.h {
+        for x in 0..target.w {
+            let rgba = peek32(rows + y * pitch + x * 4)
+            let r = (rgba & 255).to_f64()
+            let g = ((rgba >> 8) & 255).to_f64()
+            let b = ((rgba >> 16) & 255).to_f64()
+            out.push(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        }
+    }
+    let _ = Com.i2(method(gpu.context, 15), gpu.context, copy, 0)
+    out
+}
+
+/// Draws the project's frame at `t` over `source` into `target`, with the one renderer the test owns.
+fn cover_draw(mut r: Renderer, gpu: Gpu, source: Planes, p: bloodcast.Project, t: f64, target: Image, copy: u64) -> Vec<f64>
+    needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let poses = p.poses()
+    let moment = p.moment_at(t)
+    let (u, cursor) = p.frame(poses, moment.t, bloodcast.blur_step(1.0 / 60.0, moment.rate), target.w.to_f64(), target.h.to_f64(), moment.since)
+    r.draw(.Some(source), .Rgb { write: target.write }, target.w, target.h, u, cursor)?
+    cover_read(gpu, target, copy)?
+}
+
+/// The rectangle `mark_canvas_rect` gives, in pixels of the board, rounded inward by `inset`.
+fn cover_rect_for(p: bloodcast.Project, m: bloodcast.Mark, t: f64, inset: f64, w: f64 = 320.0, h: f64 = 320.0) -> (u64, u64, u64, u64) {
+    let held = m.held(p.take.duration)
+    let poses = p.poses()
+    let pose = bloodcast.pose_at(poses, t)
+    let stage = p.stage(w, h)
+    let (x, y, wide, high) = bloodcast.mark_canvas_rect(held, p.crop_box(), stage, pose, w, h)
+    let l = std.f64.clamp((x * w).ceil() + inset, 0.0, w).to_u64()
+    let top = std.f64.clamp((y * h).ceil() + inset, 0.0, h).to_u64()
+    let r = std.f64.clamp(((x + wide) * w).floor() - inset, 0.0, w).to_u64()
+    let b = std.f64.clamp(((y + high) * h).floor() - inset, 0.0, h).to_u64()
+    (l, top, r, b)
+}
+
+fn cover_rect_px(p: bloodcast.Project, i: u64, t: f64, inset: f64) -> (u64, u64, u64, u64) {
+    cover_rect_for(p, p.marks[i], t, inset)
+}
+
+/// The average change from one pixel to the next inside a rectangle of a luma image.
+fn cover_rough(px: Vec<f64>, w: u64, l: u64, top: u64, r: u64, b: u64) -> f64 {
+    let sum = 0.0
+    let n: u64 = 0
+    let r = std.num.min<u64>(r, w - 1)
+    let b = std.num.min<u64>(b, px.len() / w - 1)
+    for y in top..b {
+        for x in l..r {
+            let k = y * w + x
+            sum += std.f64.abs(px[k] - px[k + 1]) + std.f64.abs(px[k] - px[k + w])
+            n += 2
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+/// The largest change around a pixel.
+fn cover_spot_diff(a: Vec<f64>, b: Vec<f64>, w: u64, x: u64, y: u64, rad: i64) -> f64 {
+    let worst = 0.0
+    let x0 = std.num.max<i64>(0, x.to_i64() - rad)
+    let x1 = std.num.min<i64>(w.to_i64() - 1, x.to_i64() + rad)
+    let y0 = std.num.max<i64>(0, y.to_i64() - rad)
+    let y1 = std.num.min<i64>(w.to_i64() - 1, y.to_i64() + rad)
+    for yy in y0..y1 + 1 {
+        for xx in x0..x1 + 1 {
+            let k = yy.to_u64() * w + xx.to_u64()
+            worst = std.f64.max(worst, std.f64.abs(a[k] - b[k]))
+        }
+    }
+    worst
+}
+
+fn cover_step_ok(px: Vec<f64>, w: u64, l: u64, top: u64, r: u64, b: u64) {
+    let raw = cover_rough(px, w, l, top, r, b)
+    assert raw > 20.0
+}
+
+fn cover_movie_dir(name: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? "."
+    "$base/$name"
+}
+
+test "solid, blur and pixels hide the high-contrast board, and nothing beyond the cover changes" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let r = Renderer.new(gpu)?
+                defer r.close()
+                let (luma, chroma, source) = cover_source(gpu, COVER_SIDE, COVER_SIDE)?
+                defer { release_image(luma); release_image(chroma) }
+                let target = image(gpu, COVER_SIDE, COVER_SIDE, RGBA8, true)?
+                defer release_image(target)
+                let copy = readable(gpu, COVER_SIDE, COVER_SIDE, RGBA8)?
+                defer release(copy)
+                let bare = cover_project(COVER_SIDE, COVER_SIDE)
+                let base = cover_draw(mut r, gpu, source, bare, 1.0, target, copy)?
+                cover_step_ok(base, COVER_SIDE, 20, 20, 100, 100)
+                for kind in [bloodcast.MarkKind.Solid, .Blur, .Pixels] {
+                    let p = bare.clone()
+                    p.marks = [bloodcast.Mark { kind, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.5, end: 1.5, strength: 0.0 }]
+                    let shown = cover_draw(mut r, gpu, source, p, 1.0, target, copy)?
+                    let (l, top, r2, b) = cover_rect_px(p, 0, 1.0, 6.0)
+                    assert r2 > l + 40 && b > top + 40
+                    let rough = cover_rough(shown, COVER_SIDE, l, top, r2, b)
+                    match kind {
+                        .Solid => assert rough < 0.5
+                        .Blur | .Pixels => assert rough < 5.0
+                        _ => {}
+                    }
+                    let (el, et, er, eb) = cover_rect_px(p, 0, 1.0, -20.0)
+                    for y in 0..COVER_SIDE {
+                        for x in 0..COVER_SIDE {
+                            if x >= el && x < er && y >= et && y < eb { continue }
+                            let k = y * COVER_SIDE + x
+                            assert shown[k] == base[k]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "covers hide the board under three crops, still, zoomed and while the zoom moves" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let r = Renderer.new(gpu)?
+                defer r.close()
+                let (luma, chroma, source) = cover_source(gpu, COVER_SIDE, COVER_SIDE)?
+                defer { release_image(luma); release_image(chroma) }
+                let target = image(gpu, COVER_SIDE, COVER_SIDE, RGBA8, true)?
+                defer release_image(target)
+                let copy = readable(gpu, COVER_SIDE, COVER_SIDE, RGBA8)?
+                defer release(copy)
+                let crops = [
+                    bloodcast.Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }
+                    bloodcast.Crop { x: 0.0, y: 0.0, w: 0.6, h: 0.6 }
+                    bloodcast.Crop { x: 0.4, y: 0.4, w: 0.6, h: 0.6 }
+                ]
+                // 0: still, 1: zoomed at rest, 2: halfway into the zoom, with its movement blur.
+                for crop in crops {
+                    for mode in 0..3u64 {
+                        let t = if mode == 2 { 0.65 } else { 1.0 }
+                        let bare = cover_project(COVER_SIDE, COVER_SIDE)
+                        bare.crop = .Some(crop)
+                        if mode != 0 {
+                            bare.zooms = [bloodcast.Zoom { start: 0.5, end: 2.0, scale: 1.6, manual: true, x: 0.5, y: 0.5 }]
+                            bare.take.samples = [bloodcast.Sample { t: 0.0, x: 0.5, y: 0.5 }, bloodcast.Sample { t: 2.0, x: 0.5, y: 0.5 }]
+                        }
+                        let base = cover_draw(mut r, gpu, source, bare, t, target, copy)?
+                        for kind in [bloodcast.MarkKind.Solid, .Blur, .Pixels] {
+                            let p = bare.clone()
+                            p.marks = [bloodcast.Mark { kind, x: 0.42, y: 0.42, w: 0.14, h: 0.14, start: 0.0, end: 2.0, strength: 0.0 }]
+                            let shown = cover_draw(mut r, gpu, source, p, t, target, copy)?
+                            let (l, top, r2, b) = cover_rect_px(p, 0, t, 6.0)
+                            assert r2 > l + 20 && b > top + 20
+                            let rough = cover_rough(shown, COVER_SIDE, l, top, r2, b)
+                            match kind {
+                                .Solid => assert rough < 0.5
+                                .Blur | .Pixels => assert rough < 5.0
+                                _ => {}
+                            }
+                            if mode != 2 {
+                                let (el, et, er, eb) = cover_rect_px(p, 0, t, -20.0)
+                                for y in 0..COVER_SIDE {
+                                    for x in 0..COVER_SIDE {
+                                        if x >= el && x < er && y >= et && y < eb { continue }
+                                        let k = y * COVER_SIDE + x
+                                        assert shown[k] == base[k]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "an arrow, a box and a spotlight appear where mark_canvas_rect says, and a spotlight never uncovers" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let r = Renderer.new(gpu)?
+                defer r.close()
+                let (luma, chroma, source) = cover_source(gpu, COVER_SIDE, COVER_SIDE)?
+                defer { release_image(luma); release_image(chroma) }
+                let target = image(gpu, COVER_SIDE, COVER_SIDE, RGBA8, true)?
+                defer release_image(target)
+                let copy = readable(gpu, COVER_SIDE, COVER_SIDE, RGBA8)?
+                defer release(copy)
+                let bare = cover_project(COVER_SIDE, COVER_SIDE)
+                let base = cover_draw(mut r, gpu, source, bare, 1.0, target, copy)?
+                // An arrow down the diagonal of its own rectangle.
+                let arrow = bloodcast.Mark {
+                    kind: .Arrow, x: 0.15, y: 0.3, to_x: 0.55, to_y: 0.7, w: 0.4, h: 0.4
+                    start: 0.0, end: 2.0, color: 0xffffff, thickness: 0.01
+                }
+                let pa = bare.clone()
+                pa.marks = [arrow]
+                let ar = cover_draw(mut r, gpu, source, pa, 1.0, target, copy)?
+                let (al, at, ar2, ab) = cover_rect_for(pa, arrow, 1.0, 0.0)
+                assert ar2 > al + 100 && ab > at + 100
+                // Tail, middle and head of the arrow are drawn; a corner away from it is not.
+                for (fx, fy) in [(0.0f64, 0.0f64), (0.5, 0.5), (1.0, 1.0)] {
+                    let x = al + ((ar2 - al).to_f64() * fx).to_u64()
+                    let y = at + ((ab - at).to_f64() * fy).to_u64()
+                    assert cover_spot_diff(base, ar, COVER_SIDE, x, y, 4) > 15.0
+                }
+                let off_x = al + (ar2 - al) / 5
+                let off_y = at + (ab - at) * 4 / 5
+                assert cover_spot_diff(base, ar, COVER_SIDE, off_x, off_y, 4) < 3.0
+                let (ael, aet, aer, aeb) = cover_rect_for(pa, arrow, 1.0, -10.0)
+                for y in 0..COVER_SIDE {
+                    for x in 0..COVER_SIDE {
+                        if x >= ael && x < aer && y >= aet && y < aeb { continue }
+                        let k = y * COVER_SIDE + x
+                        assert ar[k] == base[k]
+                    }
+                }
+                let box = bloodcast.Mark {
+                    kind: .Box, x: 0.2, y: 0.55, w: 0.3, h: 0.25, start: 0.0, end: 2.0, color: 0xffffff, thickness: 0.01
+                }
+                let pb = bare.clone()
+                pb.marks = [box]
+                let bx = cover_draw(mut r, gpu, source, pb, 1.0, target, copy)?
+                let (bl, bt, br, bb) = cover_rect_for(pb, box, 1.0, 0.0)
+                let cx = (bl + br) / 2
+                let cy = (bt + bb) / 2
+                assert cover_spot_diff(base, bx, COVER_SIDE, bl, cy, 4) > 15.0
+                assert cover_spot_diff(base, bx, COVER_SIDE, br, cy, 4) > 15.0
+                assert cover_spot_diff(base, bx, COVER_SIDE, cx, bt, 4) > 15.0
+                assert cover_spot_diff(base, bx, COVER_SIDE, cx, bb, 4) > 15.0
+                assert cover_spot_diff(base, bx, COVER_SIDE, cx, cy, 4) < 3.0
+                let (bel, bet, ber, beb) = cover_rect_for(pb, box, 1.0, -10.0)
+                for y in 0..COVER_SIDE {
+                    for x in 0..COVER_SIDE {
+                        if x >= bel && x < ber && y >= bet && y < beb { continue }
+                        let k = y * COVER_SIDE + x
+                        assert bx[k] == base[k]
+                    }
+                }
+                let spot = bloodcast.Mark {
+                    kind: .Spotlight, x: 0.52, y: 0.1, w: 0.35, h: 0.3, start: 0.0, end: 2.0, strength: 0.5, thickness: 0.01
+                }
+                let ps = bare.clone()
+                ps.marks = [spot]
+                let sp = cover_draw(mut r, gpu, source, ps, 1.0, target, copy)?
+                let (sl, st, sr, sb) = cover_rect_for(ps, spot, 1.0, 0.0)
+                assert cover_spot_diff(base, sp, COVER_SIDE, (sl + sr) / 2, (st + sb) / 2, 4) < 3.0
+                let outside_x = sl - 15
+                let outside_y = (st + sb) / 2
+                let ok = outside_y * COVER_SIDE + outside_x
+                assert sp[ok] < base[ok] * 0.8
+                for k in 0..base.len() { assert sp[k] <= base[k] + 3.0 }
+                // A spotlight over a cover darkens it or leaves it alone, never uncovers it.
+                let cover = bloodcast.Mark { kind: .Solid, x: 0.25, y: 0.25, w: 0.3, h: 0.3, start: 0.0, end: 2.0, strength: 0.0 }
+                let pc = bare.clone()
+                pc.marks = [cover]
+                let only = cover_draw(mut r, gpu, source, pc, 1.0, target, copy)?
+                let then = pc.clone()
+                then.marks.push(bloodcast.Mark { kind: .Spotlight, x: 0.2, y: 0.2, w: 0.4, h: 0.4, start: 0.0, end: 2.0, strength: 0.5, thickness: 0.01 })
+                let both = cover_draw(mut r, gpu, source, then, 1.0, target, copy)?
+                let (cl, ct, cr, cb) = cover_rect_px(pc, 0, 1.0, 6.0)
+                assert cover_rough(both, COVER_SIDE, cl, ct, cr, cb) < 0.5
+                for k in 0..only.len() { assert both[k] <= only[k] + 3.0 }
+            }
+        }
+    }
+}
+
+test "a 640x360 H.264 movie frame keeps the cover where it was drawn" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = cover_movie_dir("bloodcast-cover-movie-test")
+                std.sys.Fs.make_dir_all(dir)?
+                defer { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let r = Renderer.new(gpu)?
+                defer r.close()
+                let (luma, chroma, source) = cover_source(gpu, 640, 360, 16)?
+                defer { release_image(luma); release_image(chroma) }
+                let p = cover_project(640, 360)
+                let cover = bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.0, end: 2.0, strength: 0.0 }
+                p.marks = [cover]
+                let out = "$dir/covered.mp4"
+                let movie = Movie.open(gpu, out, Format { w: 640, h: 360, fps: 60, codec: .H264, bits: 4_000_000, keyframes: 30 })?
+                for i in 0..4u64 {
+                    let .Some(blank) = movie.frame()? else { fail bloodcast.Fault { why: "no frame to write" } }
+                    let poses = p.poses()
+                    let moment = p.moment_at(i.to_f64() / 60.0)
+                    let (u, _) = p.frame(poses, moment.t, 0.0, 640.0, 360.0, moment.since)
+                    r.draw(.Some(source), .Planar { luma: blank.luma, chroma: blank.chroma }, 640, 360, u, 0)?
+                    movie.submit(blank, frame_ticks(i, 60))?
+                }
+                movie.finish(frame_ticks(4, 60))?
+                movie.close()
+                let reader = Reader.open_file(gpu, out, 640, 360, 0.0)?
+                defer reader.close()
+                let (shot, _) = reader.at(0.01)?
+                let .Some(decoded) = shot else { fail bloodcast.Fault { why: "nothing was decoded" } }
+                let target = image(gpu, 640, 360, RGBA8, true)?
+                defer release_image(target)
+                let copy = readable(gpu, 640, 360, RGBA8)?
+                defer release(copy)
+                let plain = cover_project(640, 360)
+                let px = cover_draw(mut r, gpu, decoded, plain, 0.0, target, copy)?
+                let (l, top, rr, b) = cover_rect_for(p, cover, 0.0, 10.0, 640.0, 360.0)
+                assert rr > l + 100 && b > top + 80
+                let hidden = cover_rough(px, 640, l, top, rr, b)
+                let visible = cover_rough(px, 640, 20, 120, 140, 260)
+                assert hidden < 6.0 && visible > 12.0
+            }
+        }
+    }
+}
+
+test "several covers at once each hide their own part, with a mark drawn after them" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let r = Renderer.new(gpu)?
+                defer r.close()
+                let (luma, chroma, source) = cover_source(gpu, COVER_SIDE, COVER_SIDE)?
+                defer { release_image(luma); release_image(chroma) }
+                let target = image(gpu, COVER_SIDE, COVER_SIDE, RGBA8, true)?
+                defer release_image(target)
+                let copy = readable(gpu, COVER_SIDE, COVER_SIDE, RGBA8)?
+                defer release(copy)
+                let bare = cover_project(COVER_SIDE, COVER_SIDE)
+                let base = cover_draw(mut r, gpu, source, bare, 1.0, target, copy)?
+                let p = bare.clone()
+                p.marks = [
+                    bloodcast.Mark { kind: .Solid, x: 0.04, y: 0.04, w: 0.3, h: 0.3, start: 0.0, end: 2.0, strength: 0.0 }
+                    bloodcast.Mark { kind: .Pixels, x: 0.6, y: 0.04, w: 0.35, h: 0.3, start: 0.0, end: 2.0, strength: 0.0 }
+                    bloodcast.Mark { kind: .Blur, x: 0.04, y: 0.6, w: 0.3, h: 0.35, start: 0.0, end: 2.0, strength: 0.5 }
+                    bloodcast.Mark { kind: .Pixels, x: 0.6, y: 0.6, w: 0.35, h: 0.35, start: 0.0, end: 2.0, strength: 1.0 }
+                    bloodcast.Mark { kind: .Box, x: 0.4, y: 0.4, w: 0.15, h: 0.15, start: 0.0, end: 2.0, color: 0xdc1f3a, thickness: 0.01 }
+                ]
+                let shown = cover_draw(mut r, gpu, source, p, 1.0, target, copy)?
+                for i in 0..4u64 {
+                    let (l, top, rr, b) = cover_rect_px(p, i, 1.0, 6.0)
+                    assert rr > l + 40 && b > top + 40
+                    assert cover_rough(base, COVER_SIDE, l, top, rr, b) > 20.0
+                    assert cover_rough(shown, COVER_SIDE, l, top, rr, b) < 5.0
+                }
+                let (l, top, _, _) = cover_rect_px(p, 4, 1.0, 0.0)
+                assert cover_spot_diff(base, shown, COVER_SIDE, l, top + 20, 4) > 15.0
+            }
+        }
+    }
+}
