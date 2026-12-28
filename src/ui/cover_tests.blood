@@ -117,3 +117,47 @@ test "the covers' lane moves a cover and drags its ends, and a seventeenth cover
         assert full.project.marks.len() == 16 && full.notice == COVERS_FULL
     } } }
 }
+
+test "an outlined cover that is not selected is resized by its corner, and the pointer says so" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cover_cast()?
+        cover_mark(mut s, Mark { x: 0.2, y: 0.2, w: 0.2, h: 0.2, start: 0.0, end: 10.0 })
+        s.section = .Cover
+        let (w, h) = s.preview_points()
+        let r = s.cover_rect_at(0, w, h) ?? fail Fault { why: "the cover is not on the picture" }
+        let (ex, ey) = (r.0 + r.2, r.1 + r.3)
+        cover_send(mut s, .Picture { touch: .Move, x: ex, y: ey })
+        assert s.picked_cover() is .None && s.shown(false, false) == .Falling
+        cover_send(mut s, .Picture { touch: .Move, x: r.0 + r.2 / 2.0, y: r.1 + r.3 / 2.0 })
+        assert s.shown(false, false) == .Open
+        cover_send(mut s, .Picture { touch: .Down, x: ex, y: ey })
+        cover_send(mut s, .Picture { touch: .Move, x: ex + 0.05, y: ey + 0.05 })
+        cover_send(mut s, .Picture { touch: .Up, x: ex + 0.05, y: ey + 0.05 })
+        let m = s.project.marks[0]
+        assert s.picked_cover() == .Some(0) && m.w > 0.2 && m.h > 0.2 && std.f64.abs(m.x - 0.2) < 0.0001
+        cover_send(mut s, .Picture { touch: .Leave, x: ex, y: ey })
+        assert s.shown(false, false) == .Arrow
+    } } }
+}
+
+test "a cover's bar answers where it is drawn in a recording with sound and no captions" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cover_cast()?
+        s.project.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+        cover_mark(mut s, Mark { x: 0.2, y: 0.2, w: 0.2, h: 0.2, start: 0.0, end: 3.0 })
+        assert s.caption_lane_h() > 0.0 && !s.has_captions()
+        let w = ui.Scene.open<Msg>(1024u64, 1240.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Main, s, mut v) })
+        let lane = w.rect_of(ui.Id.root().child("window").child("edit").child("times").child("covers-room").child("covers")) ?? fail Fault { why: "the covers' lane is not drawn" }
+        let bar = s.cover_bar_room(0, s.cover_rows()) ?? fail Fault { why: "no bar for the cover" }
+        // Near the top of the bar, where the zooms' lane used to answer.
+        let (x, y) = (lane.x + bar.x + bar.w - 2.0, lane.y + bar.y + 3.0)
+        for e in [ui.Input.Down { x, y }, .Move { x: x + 60.0, y }, .Move { x: x + 120.0, y }, .Up { x: x + 120.0, y }] {
+            w.input_with(mut s, e, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        }
+        let m = s.project.marks[0]
+        assert s.project.zooms.is_empty() && m.start == 0.0 && m.end > 4.0
+    } } }
+}

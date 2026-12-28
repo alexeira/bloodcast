@@ -14,7 +14,12 @@ pub const COVER_MIN: f64 = 0.01
 pub const CELL_FLOOR: f64 = 28.0
 pub const CELLS_W: u64 = 1024
 pub const CELLS_H: u64 = 64
-/// How long a pointer takes to come and to go, in seconds of the recording.
+/// The side of a square of the mosaic, in source pixels at the least and as a share of the recording's short side
+/// at strength 0 and 1. The squares take their colour from the much larger cells, so they show no more than those.
+const TILE_FLOOR: f64 = 12.0
+const TILE_FINE: f64 = 0.010
+const TILE_COARSE: f64 = 0.028
+/// How long a mark takes to come and to go, in seconds of the recording.
 pub const MARK_APPEAR: f64 = 0.2
 pub const MARK_LEAVE: f64 = 0.15
 /// A pointer's colour and line width, as fractions of the canvas's short side.
@@ -85,6 +90,13 @@ pub fn mark_cell_px(m: Mark, src_w: f64, src_h: f64) -> f64 {
     std.num.max<f64>(CELL_FLOOR, short / across)
 }
 
+/// How many squares of the mosaic fit along the side of one of a cover's cells.
+pub fn mark_tiles(m: Mark, src_w: f64, src_h: f64) -> f64 {
+    let share = TILE_FINE + (TILE_COARSE - TILE_FINE) * clamp(m.strength, 0.0, 1.0)
+    let side = std.num.max<f64>(TILE_FLOOR, std.num.min<f64>(src_w, src_h) * share)
+    std.num.max<f64>(1.0, std.f64.round(mark_cell_px(m, src_w, src_h) / side))
+}
+
 /// How many cells of `mark_cell_px` fit across and down a cover.
 pub fn mark_cells(m: Mark, src_w: f64, src_h: f64) -> (u64, u64) {
     let cell = mark_cell_px(m, src_w, src_h)
@@ -134,14 +146,17 @@ pub struct MarkShow { pub mark: Mark, pub alpha: f64 = 1.0, pub grow: f64 = 1.0 
 
 pub fn Project.marks_showing(p: Project, t: f64) -> Vec<MarkShow> { marks_showing(p.marks, t, p.take.duration) }
 
-/// How a mark stands at `t`: covers come and go at once; pointers fade and arrows grow from tail to tip.
+/// How a mark stands at `t`: pointers fade inside their stretch and arrows grow from tail to tip. Covers fade
+/// outside theirs, so that what they hide is hidden whole from its first moment to its last.
 @derive(Copy, Eq, Show)
 pub struct MarkState { pub alpha: f64 = 1.0, pub grow: f64 = 1.0 }
 
 pub fn Mark.state(m: Mark, t: f64) -> MarkState {
     if m.kind.is_cover() {
         if m.covers(t) { return MarkState {} }
-        return MarkState { alpha: 0.0, grow: 0.0 }
+        let near = if t < m.start { 1.0 - (m.start - t) / MARK_APPEAR } else { 1.0 - (t - m.end) / MARK_LEAVE }
+        let alpha = clamp(near, 0.0, 1.0)
+        return MarkState { alpha, grow: alpha }
     }
     let dur = std.num.max<f64>(m.end - m.start, 0.0)
     let ap = std.num.min<f64>(MARK_APPEAR, dur * 0.5)
@@ -187,9 +202,9 @@ pub fn marks_showing(marks: Vec<Mark>, t: f64, duration: f64) -> Vec<MarkShow> {
     let out: Vec<MarkShow> = []
     for m in marks {
         let k = m.held(duration)
-        if !k.covers(t) { continue }
+        if k.kind.is_pointer() && !k.covers(t) { continue }
         let st = k.state(t)
-        if k.kind.is_pointer() && st.alpha <= 0.000001 { continue }
+        if st.alpha <= 0.000001 { continue }
         out.push(MarkShow { mark: k, alpha: st.alpha, grow: st.grow })
     }
     out

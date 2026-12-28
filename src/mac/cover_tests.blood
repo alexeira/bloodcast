@@ -107,14 +107,14 @@ fn cover_rough(px: Vec<f64>, l: u64, t: u64, r: u64, b: u64) -> f64 {
     if n == 0 { 0.0 } else { sum / n.to_f64() }
 }
 
-/// The largest change between pixels that fall in the same cell of cover `index`, in a still.
+/// The largest change between pixels that fall in the same square of the mosaic of cover `index`, in a still.
 fn cover_blocks_steady(p: bloodcast.Project, index: u64, t: f64, px: Vec<f64>, l: u64, top: u64, r: u64, b: u64) -> (f64, u64) {
     let poses = p.poses()
     let pose = bloodcast.pose_at(poses, t)
     let stage = p.stage(COVER_SIDE.to_f64(), COVER_SIDE.to_f64())
     let (src_w, src_h) = bloodcast.Project.source_size(p)
     let m = p.marks[index].held(p.take.duration)
-    let block = bloodcast.mark_cell_px(m, src_w, src_h)
+    let block = bloodcast.mark_cell_px(m, src_w, src_h) / bloodcast.mark_tiles(m, src_w, src_h)
     let origin = (m.x * src_w, m.y * src_h)
     let src = src_w
     let worst = 0.0
@@ -302,7 +302,7 @@ test "the exported movie keeps every cover at its first, middle and last frames,
         let _ = render(p, at, "$at/covered.mp4", bloodcast.Render { short: 320 }) { _ => true }?
         let movie = Reader.of("$at/covered.mp4", "no movie", 0.0, 2.0, 0x34323076)?
         defer movie.close()
-        for t in [0.4f64, 0.5, 1.0, 1.5, 1.6] {
+        for t in [0.25f64, 0.5, 1.0, 1.5, 1.7] {
             let (image, _) = movie.at(t)
             assert image != NONE
             let px = cover_shot_luma(image)
@@ -545,7 +545,7 @@ test "padding grows to two output pixels in the source when the picture is made 
     provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
         let at = std.r#test.TempDir.with_prefix("bloodcast-padding")?.keep()
         let p = uniform_recording(at, 1280, 720, 100)?
-        p.marks = [bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.01, h: 0.2, start: 0.0, end: 0.6, strength: 0.0 }]
+        p.marks = [bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.01, h: 0.2, start: 0.0, end: 0.6, strength: 0.0, color: 0x000000 }]
         let (w, h) = bloodcast.canvas(p.look, p.take, 240, p.crop_box())
         let px = cover_luma_sized(p, at, 0.3, w, h, "pad")?
         let poses = p.poses()
@@ -750,5 +750,23 @@ test "pointers are clipped to the recording's card with its rounded corners unde
             }
         }
         assert spill < 4.0 && drawn > 18.0
+    }
+}
+
+test "a solid cover takes its colour, and a cover fades in before its stretch and out after it" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cover-fade")?.keep()
+        let p = cover_recording(at)?
+        p.marks = [bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.5, end: 1.5, color: 0x808080 }]
+        let (l, top, r, b) = cover_rect_px(p, 1.0, 6.0)
+        for t in [0.5f64, 1.0, 1.5] {
+            let px = cover_luma(p, at, t, "whole")?
+            assert std.f64.abs(px[160 * COVER_SIDE + 160] - 128.0) < 2.0 && cover_rough(px, l, top, r, b) < 0.5
+        }
+        let clear = cover_rough(cover_luma(p, at, 0.25, "clear")?, l, top, r, b)
+        for t in [0.4f64, 1.575] {
+            let half = cover_rough(cover_luma(p, at, t, "half")?, l, top, r, b)
+            assert half > clear * 0.3 && half < clear * 0.7
+        }
     }
 }
