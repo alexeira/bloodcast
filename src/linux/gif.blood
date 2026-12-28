@@ -1,0 +1,82 @@
+/// Renders a project to a GIF, from the pictures that a movie is made of.
+namespace bloodcast.linux
+
+fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
+    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
+    let poses = p.poses()
+    let r = Renderer.new()?
+    defer r.close()
+    r.load_cursors(p.take, dir)
+    let kept = p.kept()
+    let reader = Reader.open(dir, kept.pieces[0].from)?
+    defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
+    let g = bloodcast.GifWriter.create(out, w, h)?
+    defer g.discard(out)
+    let target = image(w, h, RGBA8)?
+    defer release_image(target)
+    let copy = Haul {}
+    defer copy.close()
+    let clock = Stopwatch.new()
+    defer clock.close()
+
+    let step = 1.0 / how.fps.to_f64()
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = bloodcast.Rendered { frames: count }
+    let shortcut_plan = r.shortcut_plan(p)
+    let last = bloodcast.Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let last_marks: Vec<bloodcast.MarkShow> = []
+    let piece: u64 = 0
+    for i in 0..count {
+        if Posix.try_wait(cancel) == 0 { fail bloodcast.Fault { why: "cancelled" } }
+        share.write(i.to_f64() / count.to_f64())
+        let delay = bloodcast.gif_delay(i, how.fps)
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        let joined = moment.piece != piece
+        piece = moment.piece
+        if joined { reader.jump(moment.since)? }
+        let (shot, fresh) = reader.at(t)?
+        let pose = bloodcast.pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
+        let texts = p.texts_at_planned(shortcut_plan, poses, t)
+        let marks = p.marks_showing(t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
+            g.extend(delay)?
+            continue
+        }
+        last_marks = marks
+        last_inset = inset
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        let (u, _) = p.frame(poses, t, bloodcast.blur_step(std.num.min<f64>(step, bloodcast.LONGEST_SHUTTER), moment.rate), w.to_f64(), h.to_f64(), moment.since)
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
+        clock.start()
+        r.draw(shot, .Rgb(target), w, h, u, cursor, overlay(eye, inset), lettering, dir)?
+        clock.stop()
+        copy.send(target)
+        if !copy.arrived(10 * A_SECOND_NS) { fail bloodcast.Fault { why: "the graphics card did not finish a frame" } }
+        let saved = try g.add_pixels(copy.open()?, w * 4, false, delay)
+        copy.shut()
+        saved?
+        made.written += 1
+    }
+    g.finish()?
+    made.gpu = clock.total()
+    made
+}

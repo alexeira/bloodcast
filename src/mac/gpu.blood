@@ -21,6 +21,7 @@ pub extern service Gpu {
     @objc("setTexture:atIndex:") fn use_texture(e: Obj, t: Option<Obj>, i: u64)
     @objc("setBytes:length:atIndex:") fn use_uniforms(e: Obj, u: bloodcast.Uniforms, len: u64, i: u64)
     @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move grid: GridSize, move group: GridSize)
+    @objc("memoryBarrierWithScope:") fn barrier(e: Obj, scope: u64)
     @objc("endEncoding") fn end(e: Obj)
     @objc("commit") fn commit(c: Obj)
     @objc("waitUntilCompleted") fn wait(c: Obj)
@@ -92,6 +93,8 @@ pub struct Renderer {
     priv bgra: Obj
     priv nv12: Obj
     priv paint: Obj
+    priv paint_cells: Obj
+    priv cell_tex: Obj = NONE
     priv backdrop: Obj = NONE
     priv backdrop_key: Backdrop = Backdrop {}
     priv blank: Obj
@@ -121,9 +124,13 @@ pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodca
     defer Mac.release(library)
     let cache: u64 = 0
     if Gpu.cache_new(.None, .None, device, .None, mut cache) != 0 { fail bloodcast.Fault { why: "no texture cache" } }
+    let cd = Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA16F, bloodcast.CELLS_W, bloodcast.CELLS_H, false)
+    Gpu.set_usage(cd, 3)
+    let cell_tex = Gpu.texture(device, cd)
     let r = Renderer {
         device, queue: Gpu.queue(device), cache: Obj { raw: cache }
         bgra: pipeline(device, library, "to_bgra")?, nv12: pipeline(device, library, "to_nv12")?, paint: pipeline(device, library, "paint_backdrop")?
+        paint_cells: pipeline(device, library, "paint_cells")?, cell_tex
         blank: Gpu.texture(device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, 1, 1, false))
     }
     r
@@ -240,6 +247,7 @@ fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8
 /// Lets go of the textures a render keeps between its frames.
 pub fn Renderer.close(r: Renderer) needs { Mac } {
     if r.backdrop != NONE { Mac.release(r.backdrop) }
+    if r.cell_tex != NONE { Mac.release(r.cell_tex) }
     if r.image != NONE { Mac.release(r.image) }
 }
 
@@ -314,8 +322,10 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         Gpu.use_texture(e, .Some(r.backdrop), 0)
         Gpu.use_texture(e, .Some(if image_id != 0 && r.image != NONE { r.image } else { r.blank }), 1)
         run(e, r.paint, shown, w, h)
+        Gpu.barrier(e, 1)
     }
     let holds: [Obj; 8] = [NONE; 8]
+    let covered = video != NONE && shown.mark_meta[0] > 0.5
     if video == NONE {
         shown.has_video = 0.0
         Gpu.use_texture(e, .Some(r.blank), 0)
@@ -324,20 +334,33 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
         holds[4] = Mac.retain(video)
         holds[0] = r.wrap(video, R8, 0, 1, false)?
         holds[1] = r.wrap(video, RG8, 1, 2, false)?
+        if covered {
+            let rows = std.num.max<u64>(shown.mark_meta[2].to_u64(), 1)
+            Gpu.use_pipeline(e, r.paint_cells)
+            Gpu.use_uniforms(e, shown, std.mem.size_of<bloodcast.Uniforms>(), 0)
+            Gpu.use_texture(e, .Some(r.cell_tex), 0)
+            Gpu.use_texture(e, Gpu.wrapped(holds[0]), 1)
+            Gpu.use_texture(e, Gpu.wrapped(holds[1]), 2)
+            Gpu.dispatch(e, GridSize { w: bloodcast.CELLS_W, h: rows, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
+            Gpu.barrier(e, 1)
+        }
         Gpu.use_texture(e, Gpu.wrapped(holds[0]), 0)
         Gpu.use_texture(e, Gpu.wrapped(holds[1]), 1)
     }
     Gpu.use_texture(e, .Some(r.backdrop), 2)
     Gpu.use_texture(e, .Some(if cursor < r.sprites.len() { r.sprites[cursor].texture } else { r.blank }), 3)
+    let cell_tex = if covered { r.cell_tex } else { r.blank }
     if planar {
         holds[2] = r.wrap(target, R8, 0, 1, true)?
         holds[3] = r.wrap(target, RG8, 1, 2, true)?
         Gpu.use_texture(e, Gpu.wrapped(holds[2]), 4)
         Gpu.use_texture(e, Gpu.wrapped(holds[3]), 5)
+        Gpu.use_texture(e, .Some(cell_tex), 40)
         run(e, r.nv12, shown, w / 2, h / 2)
     } else {
         holds[2] = r.wrap(target, BGRA8, 0, 1, true)?
         Gpu.use_texture(e, Gpu.wrapped(holds[2]), 4)
+        Gpu.use_texture(e, .Some(cell_tex), 40)
         run(e, r.bgra, shown, w, h)
     }
     let camera: Option<Glazing> = .None

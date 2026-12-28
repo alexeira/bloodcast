@@ -78,12 +78,21 @@ has to allow it: on a Mac the permission is that of the app that runs Bloodcast,
 
 ## Recipes
 
-**Take out the silences.** `write_captions`, wait for its job, and read `pauses` in `get_transcript`. Cut each one leaving a
-breath of about 0.2 s at both ends, all in one `edit_recording`. Pauses may hold clicks: `get_recording` tells when.
+**Take out the silences.** `{"op": "remove_silences", "min": 0.8, "air": 0.15}` cuts every pause where
+every sound track that is on is quiet, lasting `min` seconds or more, leaving `air` seconds on each side. The
+microphone is quiet by the captions' words when there are any, else by its peaks; the computer's sound always by its
+peaks. The threshold comes from each track's own noise floor and speech level, so quiet or loud recordings work alike.
+Tracks that are off do not count. It refuses when there is no voice, when the sound is too even to tell pauses
+apart, when the computer's sound holds every pause back, or when there are more pauses than the timeline can show.
+`get_transcript` still lists the pauses between words, as one `cut` each:
 
 ```json
 {"recording": "demo", "revision": "…", "edits": [{"op": "cut", "start": 4.4, "end": 6.9}, {"op": "cut", "start": 12.1, "end": 13.0}]}
 ```
+
+**Cut by words.** `get_transcript` with `"words": true` gives every word with its time, each phrase's `first_word`, the `cut_words` already out of the video, and the `fillers` it would offer. Word indices run from 0 through all the caption words in order. `{"op": "cut_words", "from": 7, "to": 9}` cuts those words, reaching at most 0.25 s beyond the first and last word and less when a neighbour is nearer, with air at each end and snapped to the quietest nearby sound when peaks are read, never clipping the words that stay. Silence between words in one selection goes with them. `{"op": "restore_words", "from": 7, "to": 9}` brings back only the stretch of those words, splitting a longer cut and dropping slivers; a cut made for exactly those words goes whole. Neighbouring words in one range are cut as one stretch; the half-second and cut limits hold, and a refusal changes nothing.
+
+**Remove filler words.** `{"op": "remove_fillers"}` cuts clear fillers such as um, uh, eh, ehm, em, mmm and uhm (and er in English) in the language the speech model heard, or one told apart among English, Spanish, Portuguese, French, German and Italian. Only English and Spanish clear fillers are chosen by default; other languages offer fillers unselected. `"optional": true` adds ambiguous words such as like, you know, este and bueno; `"repeats": true` adds a repeated neighbouring word such as the the. Words with an apostrophe such as 'em are never clear. The `fillers` in `get_transcript` list the same candidates first, with their kind and word range; if none are found it says speech models often leave fillers out rather than promising none are there.
 
 **Speed up a wait** instead of cutting it: `{"op": "speed", "start": 20, "end": 41, "rate": 8, "sound": false}`.
 
@@ -123,11 +132,24 @@ The recordings on this computer, newest first.
 
 - `limit` (integer): How many, 20 unless said
 
+### list_styles
+
+*only reads*
+
+The saved looks on this computer: each one's look, zoom amount, caption look and whether it has a backdrop image.
+
+### save_style
+
+Saves how a recording looks as a style of this computer: its look, zoom amount, caption look and its backdrop image. The name is new, is 1 to 32 characters, and names are unique ignoring case. Deleting a style stays with the person.
+
+- `recording` (string, needed): Its name, as list_recordings gives it, or the path of its .cast folder
+- `name` (string, needed): The name of the new style, 1 to 32 characters
+
 ### get_recording
 
 *only reads*
 
-Everything decided about a recording: its length, trim, cuts, zooms, texts, tracks and look, the clicks in it (the first 200), and how the video maps to it. Read it before editing.
+Everything decided about a recording: its length, trim, cuts, zooms, texts, marks, tracks and look, the clicks in it (the first 200), and how the video maps to it. Read it before editing.
 
 - `recording` (string, needed): Its name, as list_recordings gives it, or the path of its .cast folder
 
@@ -135,7 +157,7 @@ Everything decided about a recording: its length, trim, cuts, zooms, texts, trac
 
 *only reads*
 
-The captions of a recording with their times, and the pauses between words, which are good places to cut. Needs write_captions first.
+The captions of a recording with their times and pauses between words, which are good places to cut. With words, each phrase gives its first_word and its words; cut_words lists the ranges already cut out and fillers previews what remove_fillers would cut. Needs write_captions first.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `words` (boolean): Give the times of each word too
@@ -163,7 +185,13 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 - backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
 - crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
+- add_cover {kind? Blur|Pixels|Solid|Arrow|Box|Spotlight, x, y, start, end, width?, height?, strength? 0-1, to_x?, to_y?, color? "#RRGGBB", thickness? 0.002-0.03}: hides part of the picture, or points at it, for a stretch of the recording. Blur, Pixels and Solid use x, y, width and height (0-1 of the whole recording); Arrow runs from x, y to to_x, to_y (0-1, any direction); Box and Spotlight use x, y, width and height. color is brand red unless said and is refused for Spotlight; for Arrow and Box thickness is the line width as a share of the canvas short side; for Spotlight thickness is the softness of its edge and strength is how dark it gets (0.5 unless said). change_cover {index, kind?, x?, y?, width?, height?, start?, end?, strength?, to_x?, to_y?, color?, thickness?}, remove_cover {index}. At most 16 covers and 16 arrows, boxes and spotlights show at once, each counted apart
 - track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
+- remove_silences {min? 0.2-3, air? 0-0.5}: cuts every pause where every sound track that is on is quiet (the microphone by the captions' words when there are any, else by its peaks; the computer's sound always by its peaks) that lasts min seconds or more, leaving air seconds on each side
+- shortcuts {on?, size? 0.025-0.09}: whether the recording's shortcuts show over the video, and their size; shortcut_visible {index, visible}: shows or hides one of them without removing it
+- apply_style {name}: applies one of the saved styles by its name, with its look, zoom amount, caption look and backdrop image
+- cut_words {from, to}, restore_words {from, to}: cuts or restores the words from through to - 1 of all the captions' words, as get_transcript numbers them. A cut reaches at most 0.25 s beyond the first and last selected word, less when a neighbour is nearer, with air at both ends and snapped to the quietest nearby sound when peaks are read, never clipping remaining words. Silence between selected words goes with them. restore_words brings back only the stretch of the selected words, splitting a longer cut and dropping slivers; a cut made for exactly those words goes whole. Both follow the half-second and cut limits
+- remove_fillers {language? "en"|"es"|"pt"|"fr"|"de"|"it", optional? true|false, repeats? true|false}: cuts clear filler words (um, uh, eh and the like) in the caption language the model heard, or one detected among en, es, pt, fr, de and it. Only English and Spanish clear fillers are chosen by default; other languages are offered unselected and need optional. optional adds ambiguous words such as like, you know, este, bueno; repeats adds a repeated neighbouring word. Words with an apostrophe such as 'em are never clear. get_transcript lists the same fillers before any cut
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `edits` (array, needed)
@@ -184,13 +212,13 @@ Writes captions from the voice of a recording, on this computer. Needs a speech 
 
 *starts a job*
 
-Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time.
+Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time. Gif writes a new .gif beside the recording, never over an existing file: size 480, 720 or 1080 and fps 10, 15, 20 or 25; it loops for ever and has no sound.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
-- `size` (integer of 720, 1080, 1440, 2160): The short side in pixels, 1080 unless said
-- `fps` (integer of 30, 60, 120): 60 unless said
-- `codec` (string of Hevc, H264): Hevc unless said. H264 plays in more places
-- `output` (string): A new .mp4 file to write instead
+- `size` (integer of 480, 720, 1080, 1440, 2160): The short side in pixels: 720, 1080, 1440 or 2160 for video, 1080 unless said; 480, 720 or 1080 for Gif, 720 unless said
+- `fps` (integer of 10, 15, 20, 25, 30, 60, 120): Frames a second: 30, 60 or 120 for video, 60 unless said; 10, 15, 20 or 25 for Gif, 15 unless said
+- `codec` (string of Hevc, H264, Gif): Hevc unless said. H264 plays in more places. Gif loops for ever and has no sound
+- `output` (string): A new .mp4, or with Gif a .gif, file to write instead
 
 ### save_subtitles
 

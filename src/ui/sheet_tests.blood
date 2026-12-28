@@ -149,14 +149,14 @@ test "a click on any toggle row or its switch flips it once and only the pointed
     } }
 }
 
-test "the microphone and camera steppers step with one device or none" {
+test "the microphone and the camera are chosen in a list, which closes with a choice or a press beside it" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
         provide { std.sys.MemFs } {
-            for scenario in 0..3u64 {
+            for devices in 0..3u64 {
                 let s = sheet_state()?
                 s.settings_file = "/h/settings.json"
-                s.mics = if scenario == 0 { [] } else if scenario == 1 { [Device { id: "one", name: "Only mic" }] } else { [Device { id: "a", name: "Mic A" }, Device { id: "b", name: "Mic B" }] }
-                s.cameras = if scenario == 0 { [] } else { [Device { id: "cam", name: "Only camera" }] }
+                s.mics = [Device { id: "m$i", name: "Mic $i" } for i in 0..devices]
+                s.cameras = [Device { id: "c$i", name: "Camera $i" } for i in 0..devices]
                 s.sheet = .Some(.Recording)
                 let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
                 w.prefer(.Instant)
@@ -164,44 +164,53 @@ test "the microphone and camera steppers step with one device or none" {
                 let text = ui.OutlineText {}
                 let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
                 let content = ui.Id.root().child("sheet").child("panel").child("body").child("content")
-                let mic_prev = content.child("mic-dev").child("prev")
-                let mic_next = content.child("mic-dev").child("next")
-                let mp = w.rect_of(mic_prev) ?? fail Fault { why: "mic prev is not drawn" }
-                let mn = w.rect_of(mic_next) ?? fail Fault { why: "mic next is not drawn" }
-                // next then prev, twice each: cycles through every choice and comes back.
-                let (sx, sy) = (mn.x + mn.w / 2.0, mn.y + mn.h / 2.0)
-                w.input_with(mut s, .Move { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                w.input_with(mut s, .Down { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                w.input_with(mut s, .Up { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                assert s.settings.mic_on && Settings.load("/h/settings.json").mic_on
-                w.invalidate()
-                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
-                let (px, py) = (mp.x + mp.w / 2.0, mp.y + mp.h / 2.0)
-                w.input_with(mut s, .Move { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                w.input_with(mut s, .Down { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                w.input_with(mut s, .Up { x: px, y: py }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                assert !s.settings.mic_on && !Settings.load("/h/settings.json").mic_on
-                if scenario != 0 {
-                    let cam_prev = content.child("cam-dev").child("prev")
-                    let cam_next = content.child("cam-dev").child("next")
-                    let cp = w.rect_of(cam_prev) ?? fail Fault { why: "camera prev is not drawn" }
-                    let cn = w.rect_of(cam_next) ?? fail Fault { why: "camera next is not drawn" }
-                    let (cx, cy) = (cn.x + cn.w / 2.0, cn.y + cn.h / 2.0)
-                    w.input_with(mut s, .Move { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    w.input_with(mut s, .Down { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    w.input_with(mut s, .Up { x: cx, y: cy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    assert s.settings.camera_on && s.settings.camera == "cam"
+                let list = ui.Id.root().child("list").child("panel").child("row")
+                for of in [Menu.Mics, .Cameras] {
+                    if of is .Cameras && devices == 0 { continue }
+                    let pick_of: PickOf = if of is .Mics { .Mics } else { .Cameras }
+                    let row = content.child(if of is .Mics { "mic-dev" } else { "cam-dev" })
+                    for choice in [s.choices(of).len() - 1, 1, 0] {
+                        let at = w.rect_of(row) ?? fail Fault { why: "that is not drawn" }
+                        let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+                        w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.invalidate()
+                        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                        assert s.list is .Some(l) && l.of == pick_of
+                        let at = w.rect_of(list.index(choice)) ?? fail Fault { why: "that is not drawn" }
+                        let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+                        w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                        w.invalidate()
+                        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                        assert s.list is .None && s.chosen(of) == choice && s.sheet == .Some(.Recording)
+                    }
+                    let at = w.rect_of(row) ?? fail Fault { why: "that is not drawn" }
+                    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+                    w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                    w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
                     w.invalidate()
                     let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
-                    let (dx, dy) = (cp.x + cp.w / 2.0, cp.y + cp.h / 2.0)
-                    w.input_with(mut s, .Move { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    w.input_with(mut s, .Down { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    w.input_with(mut s, .Up { x: dx, y: dy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
-                    assert !s.settings.camera_on
+                    assert s.list is .Some(_)
+                    send(mut s, .ListShut)
+                    assert s.list is .None && s.sheet == .Some(.Recording) && s.chosen(of) == 0
+                    w.invalidate()
+                    let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
                 }
             }
         }
     } }
+}
+
+test "a long list opens over its row when it does not fit under it, and never leaves the sheet" {
+    let l = OpenList { of: .Mics, x: 0.0, y: 300.0, w: 400.0, h: 36.0 }
+    assert list_top(l, 100.0, 8.0, 500.0) == 336.0
+    assert list_top(l, 200.0, 8.0, 500.0) == 100.0
+    assert list_top(l, 400.0, 8.0, 500.0) == 100.0
+    assert list_top(l, 600.0, 8.0, 500.0) == 8.0
 }
 
 test "over the editor the settings are part of it: its keys rest, and a click beside them closes them" {
@@ -230,6 +239,74 @@ test "over the editor the settings are part of it: its keys rest, and a click be
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Main, s, mut v) })
             w.input_with(mut s, .Key { key: .Char { ch: 't' } }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
             assert s.project.texts.len() == texts + 1
+        }
+    } }
+}
+
+test "the pointer is a hand over what can be pressed in the settings, and an arrow over the rest" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.settings_file = "/h/settings.json"
+            s.screen = .Edit
+            s.sheet = .Some(.General)
+            let w = ui.Scene.open<Msg>(2048u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let panel_id = ui.Id.root().child("sheet").child("panel")
+            let panel = w.rect_of(panel_id) ?? fail Fault { why: "the sheet is not drawn" }
+            let three = w.rect_of(panel_id.child("body").child("content").child("counts").child("c3")) ?? fail Fault { why: "the countdown is not drawn" }
+            let places: [(f32, f32, Shown); 3] = [
+                (panel.x + panel.w - 60.0, panel.y + panel.h - 60.0, .Arrow)
+                (panel.x / 2.0, panel.y / 2.0, .Arrow)
+                (three.x + three.w / 2.0, three.y + three.h / 2.0, .Point)
+            ]
+            for (x, y, shape) in places {
+                w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+                let (control, slider) = widget_under(w, false) ?? (false, false)
+                assert s.shown(control, slider) == shape
+            }
+        }
+    } }
+}
+
+test "the Show Bloodcast in recordings row fits the Recording tab with the shortcuts warning and saves" {
+    if panels_are_filmed() || !keeps_shortcuts() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let s = sheet_state()?
+            s.settings_file = "/h/settings.json"
+            s.cameras = [Device { id: "cam", name: "A camera" }]
+            s.settings.show_shortcuts = true
+            s.shortcuts_allowed = false
+            s.sheet = .Some(.Recording)
+            let w = ui.Scene.open<Msg>(4096u64, 1240.0, 800.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+            let sheet = w.rect_of(ui.Id.root().child("sheet")) ?? fail Fault { why: "the sheet is not drawn" }
+            let content = ui.Id.root().child("sheet").child("panel").child("body").child("content")
+            let warn = w.rect_of(content.child("keys-warn")) ?? fail Fault { why: "the shortcuts warning is not drawn" }
+            let row_id = content.child("show-app")
+            let row = w.rect_of(row_id) ?? fail Fault { why: "the show-app row is not drawn" }
+            let sw = w.rect_of(row_id.child("sw")) ?? fail Fault { why: "the show-app switch is not drawn" }
+            let foot = w.rect_of(content.child("captions")) ?? fail Fault { why: "the foot note is not drawn" }
+            assert warn.y + warn.h <= row.y && row.y + row.h <= foot.y
+            assert foot.y + foot.h <= sheet.y + sheet.h - PAD + 0.5
+            let (sx, sy) = (sw.x + sw.w / 2.0, sw.y + sw.h / 2.0)
+            w.input_with(mut s, .Move { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert w.hovered() == row_id.child("sw")
+            w.input_with(mut s, .Down { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            w.input_with(mut s, .Up { x: sx, y: sy }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert s.settings.show_app && Settings.load("/h/settings.json").show_app
+            let (lx, ly) = (row.x + 40.0, row.y + row.h / 2.0)
+            w.input_with(mut s, .Move { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            w.input_with(mut s, .Down { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            w.input_with(mut s, .Up { x: lx, y: ly }, { s, mut v => draw(.Sheet, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            assert !s.settings.show_app && !Settings.load("/h/settings.json").show_app
         }
     } }
 }

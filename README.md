@@ -52,15 +52,24 @@ New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 ## What it does
 
 - **Records** a screen, a window or an area at up to 60 frames a second, with your camera, a microphone and the sound of the
-  computer. Each goes to a file of its own, so all of it can still be changed afterwards.
+  computer. Each goes to a file of its own, so all of it can still be changed afterwards. Every recording waits in the tray,
+  where you can scroll through them, find one by its name or date, rename it in place, or send it to the Trash. If the app
+  closes in the middle of a recording, it offers to recover it, on a Mac for now.
 - **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
-  each click splashes.
-- **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, and write
-  over the video. The recording itself is never touched.
+  each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
+- **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, or select
+  words in the transcript and cut there; filler words are found for you, and nothing goes until you choose it. Write over
+  the video, and turn on shortcuts on screen in the settings when you want them; only shortcuts are kept, never what you
+  type. The recording itself is never touched.
 - **Captions from your voice**, with the word being said in colour, and saved as `.srt` too. The speech model runs on your
-  computer.
-- **Dresses it.** Patterns, colours or an image of yours behind it, cropped as you like, wide, square or vertical.
-- **Renders fast.** 1080p at 4.7 times real time on an M3.
+  computer. Set the volume of the computer and of the microphone, see their waves on the timeline, and take out the silences
+  with one button; when it is not sure, it cuts nothing.
+- **Dresses it.** Patterns, colours or an image of yours behind it, cropped as you like, wide, square or vertical. Cover a
+  part of the picture with a blur, pixels or a solid colour: it stays on what it hides through zoom and cuts, and the
+  original recording still has it. Save how a recording looks as a style, use it on another, or have every new recording
+  start with it.
+- **Renders fast, and shares.** 1080p at 4.7 times real time on an M3. Render a GIF, and copy any finished file to paste it
+  in a chat.
 - **Stays on your computer.** No account and no telemetry. It connects to look for a newer version once a day, and to
   download a speech model when you ask for one.
 
@@ -171,7 +180,14 @@ On Windows, Ctrl takes the place of Cmd.
 | Crop the recording | Backdrop on the rail, crop, and drag the frame or type its numbers. LOCK keeps the ratio, reset clears it |
 | Change the pointer and the click splash | Pointer on the rail |
 | Open what a selection belongs to | click a zoom, a text, a caption, the camera or the pointer, and its section opens |
-| Change settings | the gear: General, Recording, Updates and About |
+| Change settings | the gear: General, Recording, Agents, Updates and About |
+| Hide part of the picture | Cover on the rail: ADD COVER, drag its frame, then BLUR, PIXELS or SOLID |
+| Point at something | Cover on the rail, MARK, then add an arrow, a box or a spotlight |
+| Set volume, or take out silences | Audio on the rail: the volume of each track, and REMOVE PAUSES |
+| Save how a recording looks | Backdrop on the rail: styles, save this look; use one for new recordings |
+| Render a GIF, or copy a result | RENDER, choose GIF; copy the finished file beside it |
+| Find an earlier recording | RECORDINGS on the bar: search, scroll, rename or send it to the Trash |
+| Show shortcuts on screen | the gear, Recording, Show shortcuts; off by default, and only shortcuts are kept |
 
 </details>
 

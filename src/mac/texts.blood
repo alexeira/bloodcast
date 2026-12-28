@@ -59,7 +59,7 @@ fn Renderer.forget_inks(mut r: Renderer) needs { Mac } {
 /// A bitmap is made only for words or a look not seen before.
 pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast.Uniforms, w: u64, h: u64) -> Option<Lettering>
     needs { Mac, Gpu, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
-    if scene.shown.is_empty() && scene.caption is .None { return .None }
+    if scene.shown.is_empty() && scene.caption is .None && scene.shortcut is .None { return .None }
     // A frame still on the GPU holds what it reads, so its bitmaps can be let go of here.
     if r.inks.len() > INKS_KEPT { r.forget_inks() }
     let made = Lettering { sheet: bloodcast.TextSheet {}, textures: [NONE; 32] }
@@ -71,11 +71,19 @@ pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast
         made.textures[0] = texture
         n = 1
     }
-    for shown in scene.shown {
+    for k in 0..scene.shown.len() {
         if n >= 32 { break }
+        let shown = scene.shown[k].clone()
         let i = r.ink(bloodcast.ink_key(shown, scene.page_w, w.to_f64(), h.to_f64()), shown.text)?
         let seat = bloodcast.text_seat(shown.text, w.to_f64(), h.to_f64(), card, scene.rest)
         made.sheet.quads[n] = bloodcast.text_quad(shown, r.inks[i].layout, r.inks[i].shape, seat)
+        made.textures[n] = r.inks[i].texture
+        n += 1
+    }
+    if scene.shortcut is .Some(short) && n < 32 {
+        let i = r.ink(bloodcast.ink_key(short, scene.page_w, w.to_f64(), h.to_f64()), short.text)?
+        let seat = bloodcast.text_seat(short.text, w.to_f64(), h.to_f64(), card, scene.rest)
+        made.sheet.quads[n] = bloodcast.text_quad(short, r.inks[i].layout, r.inks[i].shape, seat)
         made.textures[n] = r.inks[i].texture
         n += 1
     }
@@ -92,6 +100,14 @@ pub fn Renderer.text_places(mut r: Renderer, scene: bloodcast.TextScene, card: b
         layouts.push(bloodcast.lay_out(shown.text, scene.page_w) { said => face.width(shown.text.font, said) })
     }
     scene.places(layouts, card, w, h)
+}
+
+/// Lays out the shortcut plates with the real faces, measuring every title and caption they must keep clear of.
+pub fn Renderer.shortcut_plan(mut r: Renderer, p: bloodcast.Project) -> bloodcast.ShortcutPlan needs { Mac, Glyphs, std.Unsafe } {
+    bloodcast.Project.shortcut_plan_with(p, { font, em, words => {
+        let face = r.face(font, em) catch { bloodcast.Fault { .. } => return 0.0 }
+        face.width(font, words)
+    }}, .None)
 }
 
 fn Renderer.build_texts(mut r: Renderer) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
@@ -192,11 +208,12 @@ kernel void texts_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> ch
                        texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
                        texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
                        array<texture2d<float>, 32> inks [[texture(8)]],
+                       texture2d<float, access::read> cells [[texture(40)]],
                        constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], constant Sheet &t [[buffer(2)]],
                        constant uint2 &corner [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
     uint2 at = id + corner;
     float2 px = float2(at) + 0.5;
-    float3 rgb = inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c);
+    float3 rgb = inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c, cells);
     out.write(float4(lettered(rgb, px, t, inks), 1.0), at);
 }
 
@@ -205,6 +222,7 @@ kernel void texts_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> ch
                        texture2d<float, access::write> out_c [[texture(5)]],
                        texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
                        array<texture2d<float>, 32> inks [[texture(8)]],
+                       texture2d<float, access::read> cells [[texture(40)]],
                        constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], constant Sheet &t [[buffer(2)]],
                        constant uint2 &corner [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
     uint2 block = id + corner;
@@ -212,7 +230,7 @@ kernel void texts_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> ch
     for (uint i = 0; i < 4; i++) {
         uint2 at = block * 2 + uint2(i & 1, i >> 1);
         float2 px = float2(at) + 0.5;
-        float3 rgb = lettered(inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c), px, t, inks);
+        float3 rgb = lettered(inset_over(px, f, k, luma, chroma, back, cursor, eye_y, eye_c, cells), px, t, inks);
         sum += rgb;
         out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
     }

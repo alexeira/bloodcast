@@ -157,13 +157,14 @@ static float inset_edge(float2 px, constant Inset &k, float2 shift, float grow) 
 }
 
 static float3 inset_over(float2 px, constant Frame &f, constant Inset &k, texture2d<float> luma, texture2d<float> chroma,
-                         texture2d<float> back, texture2d<float> cursor, texture2d<float> eye_y, texture2d<float> eye_c) {
+                         texture2d<float> back, texture2d<float> cursor, texture2d<float> eye_y, texture2d<float> eye_c,
+                         texture2d<float, access::read> cells) {
     float edge = inset_edge(px, k, 0.0, 0.0);
     float inside = saturate(0.5 - edge);
     float cover = inside * k.opacity;
     float3 rgb = 0.0;
     if (cover < 1.0) {
-        rgb = compose(px, f, luma, chroma, back, cursor);
+        rgb = compose(px, f, luma, chroma, back, cursor, cells);
         if (k.shadow > 0.0 && inside < 1.0) {
             float reach = k.size * 0.09;
             float far = inset_edge(px, k, float2(0, reach * 0.42), reach * 0.2);
@@ -180,21 +181,23 @@ static float3 inset_over(float2 px, constant Frame &f, constant Inset &k, textur
 kernel void inset_bgra(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
                        texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out [[texture(4)]],
                        texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       texture2d<float, access::read> cells [[texture(40)]],
                        constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
     uint2 at = id + uint2(k.left, k.top);
-    out.write(float4(inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c), 1.0), at);
+    out.write(float4(inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c, cells), 1.0), at);
 }
 
 kernel void inset_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]], texture2d<float> back [[texture(2)]],
                        texture2d<float> cursor [[texture(3)]], texture2d<float, access::write> out_y [[texture(4)]],
                        texture2d<float, access::write> out_c [[texture(5)]],
                        texture2d<float> eye_y [[texture(6)]], texture2d<float> eye_c [[texture(7)]],
+                       texture2d<float, access::read> cells [[texture(40)]],
                        constant Frame &f [[buffer(0)]], constant Inset &k [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {
     uint2 block = id + uint2(k.left, k.top) / 2;
     float3 sum = 0.0;
     for (uint i = 0; i < 4; i++) {
         uint2 at = block * 2 + uint2(i & 1, i >> 1);
-        float3 rgb = inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c);
+        float3 rgb = inset_over(float2(at) + 0.5, f, k, luma, chroma, back, cursor, eye_y, eye_c, cells);
         sum += rgb;
         out_y.write(float4((16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0), at);
     }

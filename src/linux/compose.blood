@@ -30,6 +30,9 @@ pub struct Renderer {
     priv rgba: u32
     priv nv12: u32
     priv paint: u32
+    /// The colours of the covers, worked out before the frame that shows them.
+    priv cells: u32
+    priv cell_image: Image
     priv constants: u32
     priv bilinear: u32
     priv sprite: u32
@@ -63,6 +66,7 @@ pub fn Renderer.new() -> Renderer needs { Services, std.Unsafe } fails { bloodca
     Renderer {
         rgba: shader(bloodcast.win.SHADER, "to_bgra")?, nv12: shader(bloodcast.win.SHADER, "to_nv12")?
         paint: shader(bloodcast.win.SHADER, "paint_backdrop")?
+        cells: shader(bloodcast.win.SHADER, "paint_cells")?, cell_image: image(bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F)?
         constants: new_buffer(), bilinear: sampler(false), sprite: sampler(true)
         blank: mipmapped(zero, 1, 1)?
     }
@@ -110,8 +114,8 @@ fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8
 pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
     r.release_sprites()
     r.close_texts()
-    for i in [r.blank, r.backdrop, r.image] { release_image(i) }
-    for p in [r.rgba, r.nv12, r.paint, r.inset_rgba, r.inset_nv12, r.inset_alone] { if p != 0 { Gl.end_program(p) } }
+    for i in [r.blank, r.backdrop, r.image, r.cell_image] { release_image(i) }
+    for p in [r.rgba, r.nv12, r.paint, r.cells, r.inset_rgba, r.inset_nv12, r.inset_alone] { if p != 0 { Gl.end_program(p) } }
     for b in [r.constants, r.glazing] { release_buffer(b) }
     let samplers = block(8)
     poke32(samplers, r.bilinear)
@@ -190,6 +194,12 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Plates>, target: Target, w: 
     }
     r.read(0, luma, r.bilinear)
     r.read(1, chroma, r.bilinear)
+    let covered = video is .Some(_) && shown.mark_meta[0] > 0.5
+    if covered {
+        write_to(4, r.cell_image.texture, RGBA16F)
+        run(r.cells, bloodcast.CELLS_W, std.num.max<u64>(shown.mark_meta[2].to_u64(), 1))
+    }
+    r.read(5, if covered { r.cell_image } else { r.blank }, r.bilinear)
     r.read(2, r.backdrop, r.bilinear)
     r.read(3, if cursor < r.sprites.len() { r.sprites[cursor].image } else { r.blank }, r.sprite)
     write_target(target)

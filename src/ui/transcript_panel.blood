@@ -1,0 +1,606 @@
+/// The transcript of the captions' words in the CAPTIONS panel, selecting and cutting words, and the preview
+/// of filler words before any of them are cut.
+namespace bloodcast
+
+pub const TRANSCRIPT_SIZE: f32 = 12.0
+pub const TRANSCRIPT_ROW: f32 = 19.0
+pub const TRANSCRIPT_SPACE: f32 = 4.0
+pub const FILLER_ROW: f32 = 42.0
+
+@derive(Eq, Show)
+pub struct FillerContext { pub before: Vec<str>, pub filler: str, pub after: Vec<str> }
+
+/// Up to two words on each side of a filler, for judging it before cutting.
+pub fn filler_context(words: Vec<TranscriptWord>, from: u64, to: u64) -> FillerContext {
+    if words.is_empty() || from >= words.len() { return FillerContext { before: [], filler: "", after: [] } }
+    let end = std.num.max<u64>(std.num.min<u64>(to, words.len()), from + 1)
+    let before_from = if from >= 2 { from - 2 } else { 0 }
+    let after_to = std.num.min<u64>(end + 2, words.len())
+    let before: Vec<str> = [words[i].text.clone() for i in before_from..from]
+    let filler = joined_words([words[i].text.clone() for i in from..end])
+    let after: Vec<str> = [words[i].text.clone() for i in end..after_to]
+    FillerContext { before, filler, after }
+}
+
+@derive(Eq, Show)
+pub struct TranscriptWord { pub index: u64, pub text: str, pub cut: bool, pub start: f64, pub end: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct TranscriptPiece { pub index: u64, pub x: f32, pub w: f32, pub slot: f32 }
+
+@derive(Eq, Show)
+pub struct TranscriptRow { pub pieces: Vec<TranscriptPiece> }
+
+@derive(Eq, Show)
+pub struct TranscriptLayout { pub words: Vec<TranscriptWord> = [], pub rows: Vec<TranscriptRow> = [], pub word_row: Vec<u64> = [] }
+
+/// The visible transcript of `words`, wrapped into `width` points, with a blank row where a long pause
+/// starts a paragraph. Only the layout is worked out here; drawing uses the rows in view.
+pub fn transcript_layout(words: Vec<Word>, kept: Kept, width: f32) -> TranscriptLayout {
+    let rows: Vec<TranscriptRow> = []
+    let out_words: Vec<TranscriptWord> = []
+    let word_row: Vec<u64> = []
+    let current: Vec<TranscriptPiece> = []
+    let x: f32 = 0.0
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        let gap_before = i > 0 && w.start - words[i - 1].end >= TRANSCRIPT_PAUSE
+        let word_w = text_w(w.text.clone(), MONO, TRANSCRIPT_SIZE)
+        let slot = word_w + TRANSCRIPT_SPACE
+        if gap_before {
+            if !current.is_empty() {
+                rows.push(TranscriptRow { pieces: current.clone() })
+                current.clear()
+                x = 0.0
+            }
+            if !rows.is_empty() { rows.push(TranscriptRow { pieces: [] }) }
+        } else if !current.is_empty() && x + word_w > width {
+            rows.push(TranscriptRow { pieces: current.clone() })
+            current.clear()
+            x = 0.0
+        }
+        let cut = !word_mostly_kept(kept, w.clone())
+        out_words.push(TranscriptWord { index: i, text: w.text.clone(), cut, start: w.start, end: w.end })
+        word_row.push(rows.len())
+        current.push(TranscriptPiece { index: i, x, w: word_w, slot })
+        x += slot
+    }
+    if !current.is_empty() { rows.push(TranscriptRow { pieces: current }) }
+    TranscriptLayout { words: out_words, rows, word_row }
+}
+
+/// The word being said at `t`, by its place among all the words. A cut word is never said.
+pub fn transcript_lit(layout: TranscriptLayout, t: f64) -> Option<u64> {
+    let n = layout.words.len()
+    let at: u64 = 0
+    let high = n
+    while at < high {
+        let mid = (at + high) / 2
+        let w = layout.words[mid]
+        if w.start <= t + 0.000001 { at = mid + 1 } else { high = mid }
+    }
+    if at == 0 { return .None }
+    let w = layout.words[at - 1]
+    if !w.cut && t < w.end { .Some(at - 1) } else { .None }
+}
+
+/// The word under `x`, `y` in a transcript whose first visible row is `first` and which shows `rows` rows.
+pub fn transcript_word_at(layout: TranscriptLayout, first: u64, rows: u64, x: f32, y: f32) -> Option<u64> {
+    if layout.rows.is_empty() || rows == 0 { return .None }
+    let down = if y <= 0.0 { 0 } else { (y / TRANSCRIPT_ROW).to_u64() }
+    let row = std.num.min<u64>(first + std.num.min<u64>(down, rows - 1), layout.rows.len() - 1)
+    let pieces = layout.rows[row].pieces
+    if pieces.is_empty() { return .None }
+    let near = pieces[0].index
+    for p in pieces {
+        if x < p.x - 2.0 { break }
+        if x <= p.x + p.w + 1.0 { return .Some(p.index) }
+        near = p.index
+    }
+    .Some(near)
+}
+
+/// The rows the transcript has room for in the panel.
+pub fn State.transcript_rows(s: State) -> u64 {
+    let room = s.win.h - TOP - s.foot() - s.lane_h()
+    let used: f32 = 222.0
+    std.num.clamp<u64>(((room - used) / TRANSCRIPT_ROW).to_u64(), 4, 40)
+}
+
+/// Rebuilds the transcript rows when the captions, cuts or window changed.
+pub fn State.turn_transcript(mut s: State) {
+    if !s.caps.tx_stale { return }
+    s.caps.tx_stale = false
+    let words = if s.project.captions is .Some(c) { caption_words_flat(c.phrases) } else { [] }
+    s.caps.tx_layout = transcript_layout(words, s.project.kept(), SIDE - 44.0)
+}
+
+/// Turns the transcript to the word being said, and keeps it within what there is.
+pub fn State.follow_words(mut s: State) {
+    s.turn_transcript()
+    let rows = s.transcript_rows()
+    let total = s.caps.tx_layout.rows.len()
+    let lit = transcript_lit(s.caps.tx_layout, s.moment().t)
+    if lit != s.caps.tx_followed {
+        s.caps.tx_followed = lit
+        if lit is .Some(i) && i < s.caps.tx_layout.word_row.len() {
+            let row = s.caps.tx_layout.word_row[i]
+            if row < s.caps.tx_first { s.caps.tx_first = row } else if row >= s.caps.tx_first + rows { s.caps.tx_first = row + 1 - rows }
+        }
+    }
+    let last = if total > rows { total - rows } else { 0 }
+    s.caps.tx_first = std.num.min<u64>(s.caps.tx_first, last)
+}
+
+/// The selected words, if they are still there.
+pub fn State.picked_word_range(s: State) -> Option<WordRange> {
+    let .Some(r) = s.caps.tx_pick else { return .None }
+    let count = s.caps.tx_layout.words.len()
+    if count == 0 { return .None }
+    let from = std.num.min<u64>(r.from, count)
+    let to = std.num.min<u64>(r.to, count)
+    if to > from { .Some(WordRange { from, to }) } else { .None }
+}
+
+fn State.go_to_word(mut s: State, i: u64) needs { Native } {
+    if i >= s.caps.tx_layout.words.len() { return }
+    let w = s.caps.tx_layout.words[i]
+    if w.cut { return }
+    s.play(false)
+    s.seek(s.project.kept().shown(w.start))
+}
+
+/// Whether the transcript has a selection for Backspace and Delete.
+pub fn State.at_caption_words(s: State) -> bool {
+    s.section is .Text && s.text_page is .Captions && s.caption_pane() is .Done && !s.caps.look && !s.caps.fix && !s.caps.filler_open
+}
+
+pub fn State.words_selected(s: State) -> bool { s.at_caption_words() && s.caps.tx_pick is .Some(_) }
+
+fn State.after_word_cut(mut s: State, move cuts: Vec<Cut>) needs { std.sys.Fs } {
+    s.project.cuts = move cuts
+    s.caps.saved = ""
+    s.cuts_made = []
+    s.piece = .None
+    s.over = .None
+    s.audio_changed()
+    s.dirty = true
+    s.save()
+}
+
+/// A pointer event on the transcript, in the transcript's own points, extending when shift is held.
+pub fn State.touch_words(mut s: State, touch: Touch, x: f32, y: f32, shift: bool) needs { Native } {
+    s.turn_transcript()
+    let rows = s.transcript_rows()
+    let word = transcript_word_at(s.caps.tx_layout, s.caps.tx_first, rows, x, y)
+    match touch {
+        .Down => {
+            if s.job is .Some(_) { return }
+            s.caps.tx_shift = shift
+            s.caps.tx_press = false
+            if word is .Some(i) {
+                if shift && s.caps.tx_anchor is .Some(anchor) {
+                    let a = std.num.min<u64>(anchor, i)
+                    let b = std.num.max<u64>(anchor, i)
+                    s.caps.tx_pick = .Some(WordRange { from: a, to: b + 1 })
+                } else {
+                    s.caps.tx_anchor = .Some(i)
+                    s.caps.tx_pick = .Some(WordRange { from: i, to: i + 1 })
+                    s.caps.tx_press = true
+                }
+            } else if !shift {
+                s.caps.tx_anchor = .None
+                s.caps.tx_pick = .None
+            }
+            s.dirty = true
+        }
+        .Move => {
+            if !s.caps.tx_press { return }
+            if word is .Some(i) {
+                let anchor = s.caps.tx_anchor ?? i
+                let a = std.num.min<u64>(anchor, i)
+                let b = std.num.max<u64>(anchor, i)
+                s.caps.tx_pick = .Some(WordRange { from: a, to: b + 1 })
+                s.dirty = true
+            }
+        }
+        .Up => {
+            if !s.caps.tx_press { return }
+            s.caps.tx_press = false
+            let picked = s.picked_word_range()
+            if !shift && picked is .Some(r) && r.to == r.from + 1 { s.go_to_word(r.from) }
+            s.dirty = true
+        }
+        .Leave => {}
+    }
+}
+
+/// Cuts the selected words, as one change.
+pub fn State.cut_picked_words(mut s: State) needs { Native, std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.turn_transcript()
+    let .Some(range) = s.picked_word_range() else { s.notice = NO_WORDS_PICKED.clone(); s.dirty = true; return }
+    let .Some(c) = s.project.captions else { return }
+    let words = caption_words_flat(c.phrases.clone())
+    let peaks = sounding_peaks(s.project, s.peaks.clone())
+    let plan = word_cut_plan(s.project, words, [range], peaks)
+    if !plan.why.is_empty() {
+        s.notice = plan.why.clone()
+        s.dirty = true
+        return
+    }
+    s.forgive()
+    s.notice = ""
+    s.after_word_cut(plan.cuts.clone())
+}
+
+/// Brings back the cut that took the selected words.
+pub fn State.restore_picked_words(mut s: State) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.turn_transcript()
+    let .Some(range) = s.picked_word_range() else { s.notice = NO_WORDS_PICKED.clone(); s.dirty = true; return }
+    let .Some(c) = s.project.captions else { return }
+    let words = caption_words_flat(c.phrases.clone())
+    let plan = word_restore_plan(s.project, words, [range])
+    if !plan.why.is_empty() {
+        s.notice = plan.why.clone()
+        s.dirty = true
+        return
+    }
+    s.forgive()
+    s.notice = ""
+    s.after_word_cut(plan.cuts.clone())
+}
+
+/// Delete and Backspace: cut the selected words, or bring them back when they are all cut.
+pub fn State.remove_picked_words(mut s: State) needs { Native, std.sys.Fs } {
+    s.turn_transcript()
+    let .Some(range) = s.picked_word_range() else { return }
+    let .Some(c) = s.project.captions else { return }
+    let words = caption_words_flat(c.phrases.clone())
+    let kept = s.project.kept()
+    if word_ranges_kept(words, kept, [range]) { s.cut_picked_words() } else { s.restore_picked_words() }
+}
+
+/// Finds the filler words and opens their preview, changing nothing in the recording.
+pub fn State.find_fillers(mut s: State) {
+    let .Some(c) = s.project.captions else { return }
+    let phrases = c.phrases.clone()
+    let lang = filler_language(c.language.clone(), phrases.clone())
+    let items = filler_items(phrases, lang.clone())
+    let choices: Vec<FillerChoice> = []
+    for item in items {
+        choices.push(FillerChoice {
+            from: item.from, to: item.to, text: item.text.clone(), kind: item.kind, on: item.kind is .Clear
+        })
+    }
+    s.caps.filler_note = if choices.is_empty() { NO_FILLERS_FOUND.clone() } else { "" }
+    s.caps.filler = move choices
+    s.caps.filler_language = lang
+    s.caps.filler_first = 0
+    s.caps.filler_open = true
+    s.caps.tx_wheel = 0.0
+    s.caps.tx_pick = .None
+    s.caps.tx_anchor = .None
+    s.caps.look = false
+    s.caps.fix = false
+    s.dirty = true
+}
+
+pub fn State.close_fillers(mut s: State) {
+    s.caps.filler_open = false
+    s.caps.filler = []
+    s.caps.filler_note = ""
+    s.caps.filler_first = 0
+    s.dirty = true
+}
+
+pub fn State.toggle_filler(mut s: State, i: u64) {
+    if i >= s.caps.filler.len() { return }
+    let choice = s.caps.filler[i].clone()
+    choice.on = !choice.on
+    s.caps.filler[i] = choice
+    s.caps.filler_note = ""
+    s.dirty = true
+}
+
+/// Moves the playhead to the time of the filler word at `i`, keeping the preview open.
+pub fn State.seek_filler(mut s: State, i: u64) needs { Native } {
+    if i >= s.caps.filler.len() { return }
+    s.turn_transcript()
+    let from = s.caps.filler[i].from
+    if from >= s.caps.tx_layout.words.len() { return }
+    let at = s.caps.tx_layout.words[from].start
+    s.play(false)
+    s.seek(s.project.kept().shown(at))
+    s.dirty = true
+}
+
+/// Cuts the chosen filler words, as one change.
+pub fn State.remove_fillers(mut s: State) needs { Native, std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    let .Some(c) = s.project.captions else { return }
+    let phrases = c.phrases.clone()
+    let items: Vec<FillerItem> = []
+    let chosen: Vec<bool> = []
+    for ch in s.caps.filler {
+        items.push(FillerItem { from: ch.from, to: ch.to, text: ch.text.clone(), kind: ch.kind })
+        chosen.push(ch.on)
+    }
+    if !chosen.contains(true) {
+        s.caps.filler_note = NO_FILLER_PICKED.clone()
+        s.dirty = true
+        return
+    }
+    let plan = filler_cut_plan(s.project, phrases, items, chosen, sounding_peaks(s.project, s.peaks.clone()))
+    if !plan.why.is_empty() {
+        s.caps.filler_note = plan.why.clone()
+        s.dirty = true
+        return
+    }
+    s.forgive()
+    s.notice = ""
+    s.caps.filler_open = false
+    s.caps.filler = []
+    s.caps.filler_note = ""
+    s.caps.tx_pick = .None
+    s.caps.tx_anchor = .None
+    s.after_word_cut(plan.cuts.clone())
+}
+
+fn tx_wheel(mut v: ui.View<Msg>) {
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => .Send(.Captions(.Wheel(dx + dy)))
+            _ => .Pass
+        }
+    }
+}
+
+fn tx_prose(mut v: ui.View<Msg>, key: str, words: str, size: f32, color: u32, w: f32) {
+    let columns = (w / (size * 0.6)).to_u64().to_f64()
+    let lines = wrap_text(words, columns) { piece => letters_of(piece) }
+    v.col(key, ui.Box { w: .Fixed(w), gap: 2.0 }) { v =>
+        for i in 0..lines.len() {
+            v.row_at("l", i, ui.Box { w: .Fixed(w) }) { v => say_in(mut v, "t", lines[i].words.trim(), size, color) }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct FillerChoice { pub from: u64, pub to: u64, pub text: str, pub kind: FillerKind, pub on: bool }
+
+fn filler_kind_name(k: FillerKind) -> str {
+    match k { .Clear => "Clear", .Optional => "Maybe", .Repeated => "Repeat" }
+}
+
+fn draw_transcript_rows(s: State, transcript: TranscriptLayout, mut v: ui.View<Msg>, w: f32) {
+    let rows = s.transcript_rows()
+    let first = std.num.min<u64>(s.caps.tx_first, if rows < transcript.rows.len() { transcript.rows.len() - rows } else { 0 })
+    let count = transcript.words.len()
+    let picked: Option<WordRange> = match s.caps.tx_pick {
+        .Some(r) if count > 0 => {
+            let a = std.num.min<u64>(r.from, count)
+            let b = std.num.min<u64>(r.to, count)
+            if b > a { .Some(WordRange { from: a, to: b }) } else { .None }
+        }
+        _ => .None
+    }
+    let lit = transcript_lit(transcript, s.moment().t)
+    let heard_total: u64 = 0
+    let cut_total: u64 = 0
+    let secs = 0.0
+    let pause = 0.0
+    if picked is .Some(r) {
+        for i in r.from..r.to {
+            if i < transcript.words.len() {
+                if transcript.words[i].cut { cut_total += 1 } else { heard_total += 1 }
+            }
+        }
+        if r.from < transcript.words.len() && r.to > r.from {
+            let first = transcript.words[r.from]
+            let last = transcript.words[r.to - 1]
+            let prev: Option<f64> = if r.from > 0 { .Some(transcript.words[r.from - 1].end) } else { .None }
+            let next: Option<f64> = if r.to < transcript.words.len() { .Some(transcript.words[r.to].start) } else { .None }
+            let stretch = word_stretch_of(s.project, first.start, last.end, prev, next) ?? Piece { start: 0.0, end: 0.0 }
+            secs = std.num.max<f64>(stretch.end - stretch.start, 0.0)
+        }
+        for i in r.from + 1..r.to {
+            if i < transcript.words.len() {
+                let gap = transcript.words[i].start - transcript.words[i - 1].end
+                if gap > TRANSCRIPT_PAUSE { pause += gap }
+            }
+        }
+    }
+    v.col("transcript", ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+        v.col("pick-area", ui.Box { w: .Fixed(w), h: .Fixed(40.0), gap: 0.0 }) { v =>
+            v.row("pick", ui.Box { w: .Fixed(w), h: .Fixed(21.0), align: .Center, gap: 8.0 }) { v =>
+                match picked {
+                    .Some(r) => {
+                        say_in(mut v, "n", "${r.to - r.from} ${if r.to - r.from == 1 { "word" } else { "words" }} · ${tenth(secs)} s", 11.0, WHITE)
+                        v.space()
+                        if heard_total > 0 { link(mut v, "cut", "Cut", 12.0, .Captions(.CutWords)) }
+                        if cut_total > 0 { link(mut v, "restore", "Restore", 12.0, .Captions(.RestoreWords)) }
+                    }
+                    .None => say_in(mut v, "hint", "Cutting words cuts the video.", 11.0, DIM)
+                }
+            }
+            v.row("pick2", ui.Box { w: .Fixed(w), h: .Fixed(19.0), align: .Center }) { v =>
+                match picked {
+                    .Some(_) => {
+                        if pause > 0.0 && heard_total > 0 { say_in(mut v, "pause", "${tenth(pause)} s of silence goes too.", 11.0, AMBER) } else if heard_total == 0 && cut_total > 0 {
+                            say_in(mut v, "hint2", "Restore brings these words back.", 11.0, DIM)
+                        }
+                    }
+                    .None => say_in(mut v, "hint2", "Click or drag; shift adds.", 11.0, DIM)
+                }
+            }
+        }
+        v.col("tx", ui.Box { w: .Fixed(w), h: .Fixed(rows.to_f32() * TRANSCRIPT_ROW) }) { v =>
+            for k in 0..rows {
+                let ri = first + k
+                if ri >= transcript.rows.len() { break }
+                let row = transcript.rows[ri]
+                if row.pieces.is_empty() {
+                    v.row_at("gap", ri, ui.Box { w: .Fixed(w), h: .Fixed(TRANSCRIPT_ROW) }) { v => }
+                    continue
+                }
+                v.row_at("row", ri, ui.Box { w: .Fixed(w), h: .Fixed(TRANSCRIPT_ROW), align: .Center }) { v =>
+                    for piece in row.pieces {
+                        let i = piece.index
+                        let word = transcript.words[i]
+                        let selected = picked is .Some(r) && i >= r.from && i < r.to
+                        let hot = v.is_hovered(v.id_at("word", i))
+                        let color: u32 = if selected { if hot { GLOW } else { EMBER } } else if lit == .Some(i) { if hot { WHITE } else { WHITE } } else if word.cut { if hot { SOFT } else { DIM } } else if hot { WHITE } else { SOFT }
+                        let st = ink(mut v, MONO, TRANSCRIPT_SIZE, color)
+                        let px = piece.x
+                        let shift_row = (ri - first).to_f32() * TRANSCRIPT_ROW
+                        let pressing = s.caps.tx_press
+                        v.row_at("word", i, ui.Box { w: .Fixed(piece.slot), h: .Fixed(TRANSCRIPT_ROW), align: .Center }) { v =>
+                            v.text("t", word.text.clone(), st)
+                            v.on_input { move e =>
+                                let vx = px + e.x
+                                let vy = shift_row + e.y
+                                match e.kind {
+                                    .Down { button, .. } => if button is .Left { .Send(.Captions(.WordTouch { touch: .Down, x: vx, y: vy, shift: e.mods.shift })) } else { .Pass }
+                                    .Move => if pressing { .Send(.Captions(.WordTouch { touch: .Move, x: vx, y: vy, shift: e.mods.shift })) } else { .Pass }
+                                    .Up { .. } => .Send(.Captions(.WordTouch { touch: .Up, x: vx, y: vy, shift: e.mods.shift }))
+                                    .Wheel { dx, dy, .. } => .Send(.Captions(.Wheel(dx + dy)))
+                                    _ => .Pass
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let pressing = s.caps.tx_press
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { button, .. } => if button is .Left { .Send(.Captions(.WordTouch { touch: .Down, x: e.x, y: e.y, shift: e.mods.shift })) } else { .Pass }
+                    .Move => if pressing { .Send(.Captions(.WordTouch { touch: .Move, x: e.x, y: e.y, shift: e.mods.shift })) } else { .Pass }
+                    .Up { .. } => .Send(.Captions(.WordTouch { touch: .Up, x: e.x, y: e.y, shift: e.mods.shift }))
+                    .Wheel { dx, dy, .. } => .Send(.Captions(.Wheel(dx + dy)))
+                    _ => .Pass
+                }
+            }
+        }
+        v.row("tx-foot", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, gap: 8.0 }) { v =>
+            say_in(mut v, "n", if count == 1 { "1 word" } else { "$count words" }, 11.0, DIM)
+            v.space()
+            link(mut v, "fillers", "Filler words", 12.0, .Captions(.FindFillers))
+        }
+    }
+}
+
+/// The transcript of every caption word in the panel, with the cut and restore actions.
+pub fn draw_caption_transcript(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.caps.tx_stale {
+        let words = if s.project.captions is .Some(c) { caption_words_flat(c.phrases) } else { [] }
+        let transcript = transcript_layout(words, s.project.kept(), w)
+        draw_transcript_rows(s, transcript, mut v, w)
+    } else {
+        draw_transcript_rows(s, s.caps.tx_layout, mut v, w)
+    }
+}
+
+/// The filler words found, each one chosen or not, before any of them are cut.
+fn filler_ctx_width(before: Vec<str>, filler: str, after: Vec<str>) -> f32 {
+    let count = before.len() + 1 + after.len()
+    let width = text_w(filler, MONO, 11.0)
+    for t in before { width += text_w(t, MONO, 11.0) }
+    for t in after { width += text_w(t, MONO, 11.0) }
+    width + if count > 1 { (count - 1).to_f32() * 3.0 } else { 0.0 }
+}
+
+/// The number of filler rows the panel has room for, less when a note wraps above them.
+pub fn State.filler_rows(s: State, w: f32) -> u64 {
+    let n = s.caps.filler.len()
+    if n == 0 { return 0 }
+    let columns = (w / (12.0 * 0.6)).to_u64().to_f64()
+    let note_lines = if s.caps.filler_note.is_empty() { 0 } else { wrap_text(sentence(s.caps.filler_note), columns) { piece => letters_of(piece) }.len() }
+    let budget = std.f32.max(s.transcript_rows().to_f32() * TRANSCRIPT_ROW - note_lines.to_f32() * 17.0 - if note_lines > 0 { 4.0 } else { 0.0 }, FILLER_ROW)
+    std.num.max<u64>((budget / FILLER_ROW).to_u64(), 1)
+}
+
+/// The filler words found, each one chosen or not, before any of them are cut.
+pub fn draw_filler_preview(s: State, mut v: ui.View<Msg>, w: f32) {
+    let n = s.caps.filler.len()
+    let rows = s.filler_rows(w)
+    let chosen: u64 = 0
+    for c in s.caps.filler { if c.on { chosen += 1 } }
+    let max_first = if n > rows { n - rows } else { 0 }
+    let first = std.num.min<u64>(s.caps.filler_first, max_first)
+    let avail = w - 49.0
+    v.col("fillers", ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+        v.row("fhead", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center }) { v =>
+            say_in(mut v, "title", if n == 0 { "NO CLEAR FILLERS" } else { "FILLER WORDS" }, 13.0, WHITE)
+            v.space()
+            if n > 0 { say_in(mut v, "count", "$chosen of $n chosen.", 11.0, DIM) }
+        }
+        if !s.caps.filler_note.is_empty() { tx_prose(mut v, "note", sentence(s.caps.filler_note), 12.0, AMBER, w) }
+        v.col("flist", ui.Box { w: .Fixed(w), h: .Fixed(rows.to_f32() * FILLER_ROW) }) { v =>
+            if n == 0 {
+                v.row_at("empty", 0, ui.Box { w: .Fixed(w), h: .Fixed(FILLER_ROW) }) { v => }
+            }
+            for k in 0..rows {
+                let i = first + k
+                if i >= n { break }
+                let c = s.caps.filler[i].clone()
+                let hot = v.is_hovered(v.id_at("f", i))
+                let words = s.caps.tx_layout.words
+                let ctx = filler_context(words.clone(), c.from, c.to)
+                let before = ctx.before.clone()
+                let after = ctx.after.clone()
+                let filler_text = ctx.filler.clone()
+                while filler_ctx_width(before.clone(), filler_text.clone(), after.clone()) > avail && (!after.is_empty() || !before.is_empty()) {
+                    if !after.is_empty() { let _ = try after.pop() } else { let _ = try before.remove(0) }
+                }
+                let shown_filler = if filler_ctx_width(before.clone(), filler_text.clone(), after.clone()) > avail {
+                    let max_chars = std.num.max<u64>((avail / 6.6).to_u64(), 2)
+                    cut(filler_text.clone(), max_chars - 1)
+                } else { filler_text }
+                let pieces: Vec<(str, bool)> = []
+                for t in before { pieces.push((t.clone(), false)) }
+                pieces.push((shown_filler, true))
+                for t in after { pieces.push((t.clone(), false)) }
+                let t_at = if c.from < words.len() { words[c.from].start } else { 0.0 }
+                let when = clock(s.place(s.project.kept().shown(t_at)))
+                v.col_at("f", i, ui.Box { w: .Fixed(w), h: .Fixed(FILLER_ROW), gap: 1.0 }) { v =>
+                    v.on_click(.Captions(.ToggleFiller(i)))
+                    v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, gap: 4.0 }) { v =>
+                        let st = v.style(ui.Style {
+                            font: face(MONO, 11.0), color: .Some(rgb(SOFT)), hover_color: .Some(rgb(WHITE)), pad: ui.Insets.zero()
+                            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+                        })
+                        v.button_box("time", when, .Fixed(45.0), .Fixed(18.0), st, .Captions(.FillerSeek(i)))
+                        v.row("ctx", ui.Box { w: .Fixed(avail), h: .Fixed(18.0), align: .Center, gap: 3.0 }) { v =>
+                            for k2 in 0..pieces.len() {
+                                let piece = pieces[k2]
+                                v.row_at("c", k2, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center }) { v =>
+                                    say_in(mut v, "t", piece.0.clone(), 11.0, if piece.1 { EMBER } else { SOFT })
+                                }
+                            }
+                        }
+                    }
+                    v.row("bot", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, gap: 6.0 }) { v =>
+                        say_in(mut v, "k", filler_kind_name(c.kind), 10.0, DIM)
+                        v.space()
+                        let sh = hot || v.hover_within(v.scope_id().child("sw"))
+                        switch(mut v, "sw", c.on, true, sh, .Captions(.ToggleFiller(i)))
+                    }
+                    tx_wheel(mut v)
+                }
+            }
+        }
+        let at_last = first + rows < n
+        let at_top = first > 0
+        if at_top || at_last { say_in(mut v, "scroll", "Scroll for more.", 11.0, DIM) } else { say_in(mut v, "hint", "Click a time to go there.", 11.0, DIM) }
+        let lang_name = filler_language_name(s.caps.filler_language.clone())
+        tx_prose(mut v, "language", if lang_name == "unclear" { "Language unclear." } else { sentence("$lang_name words") }, 11.0, DIM, w)
+        v.row("factions", ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, gap: 12.0 }) { v =>
+            link(mut v, "close", "Close", 13.0, .Captions(.CloseFillers))
+            v.space()
+            remove_link(mut v, "remove", 13.0, chosen > 0, false, .Captions(.RemoveFillers), .Captions(.RemoveFillers))
+        }
+    }
+}

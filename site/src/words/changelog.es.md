@@ -1,5 +1,21 @@
 # Cambios
 
+## 0.8.0-alpha
+
+- **Recupera una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla, con su imagen, sonido, puntero y clics. De momento, solo en Mac.
+- **Todas tus grabaciones en la bandeja.** Recórrelas todas, busca una por nombre o fecha, cámbiale el nombre ahí mismo o envíala a la papelera.
+- **Tapa lo que otros no deben ver.** Cubre una parte de la imagen con desenfoque, píxeles o un color liso. Se queda sobre lo que oculta aunque haya zoom o cortes, y no se puede leer ningún texto a través de ella. La grabación original lo conserva.
+- **Señala lo importante.** Flechas, recuadros y focos, por un momento o durante toda la grabación.
+- **Corta el video por sus palabras.** Selecciona palabras en la transcripción y el video se corta ahí. También busca las muletillas, y no quita nada hasta que tú lo eliges.
+- **El sonido a mano.** Ajusta el volumen del equipo y del micrófono, mira sus ondas en la línea de tiempo y quita los silencios con un botón. Si no está segura, no corta nada.
+- **Atajos en pantalla.** Apagados hasta que los actives en los ajustes. Solo se guardan los atajos, nunca lo que escribes.
+- **Estilos.** Guarda el aspecto de una grabación, úsalo en otra o haz que todas las nuevas empiecen con él.
+- **GIF y copiar.** Exporta un GIF, y copia cualquier archivo terminado para pegarlo en un chat.
+- **Un mismo aspecto para todos los controles.** Lo que está activo se pone rojo, y los ajustes se abren en una ventana a su medida.
+- **Más para tu agente.** Zonas tapadas, marcas, palabras, silencios, atajos, estilos y GIF, con los mismos límites que tú. No puede borrar grabaciones ni estilos.
+- **Bloodcast en las capturas.** Su barra y sus menús no salen en tus grabaciones. Activa «Show Bloodcast in captures» en los ajustes si quieres que salgan, o si necesitas una captura de su menú.
+- Si una grabación con zonas tapadas se abre en una versión anterior, se ve lo que ocultaban, y se pierden si la cambias ahí.
+
 ## 0.7.0-alpha
 
 - **Tu agente puede editar por ti.** Conecta Claude, Codex o cualquiera que hable MCP desde los ajustes, en Agents, y pídeselo: quita los silencios, haz zoom aquí, pon subtítulos, pásalo a vertical, expórtalo. El agente ve fotogramas de lo que va haciendo.

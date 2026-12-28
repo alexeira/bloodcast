@@ -49,7 +49,8 @@ fn Belt.pass(mut b: Belt, mut movie: Movie) needs { Services, std.Unsafe } fails
 }
 
 fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
-    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    if how.codec is .Gif { return render_gif(p, dir, out, how, cancel, share)? }
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -96,6 +97,8 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
     let last_at: u64 = 0
     let last_inset: Option<bloodcast.CameraInset> = .None
     let last_texts = bloodcast.TextScene {}
+    let last_marks: Vec<bloodcast.MarkShow> = []
+    let shortcut_plan = r.shortcut_plan(p)
     let piece: u64 = 0
     for i in 0..count {
         let moment = kept.moment(i.to_f64() * step)
@@ -111,8 +114,10 @@ fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         let (eye, seen) = roll.frame(t)?
         let inset: Option<bloodcast.CameraInset> = if eye is .None { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
         let changed = seen && !(inset is .None) || !bloodcast.camera_unmoved(inset, last_inset)
-        let texts = p.texts_at(poses, t)
-        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
+        let texts = p.texts_at_planned(shortcut_plan, poses, t)
+        let marks = p.marks_showing(t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks { continue }
+        last_marks = marks
         last_inset = inset
         last = pose
         last_cursor = cursor
@@ -163,7 +168,7 @@ fn still_now(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -
     defer release_image(target)
     let clock = Stopwatch.new()
     defer clock.close()
-    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
+    let lettering = r.letter(p.texts_at_planned(r.shortcut_plan(p), poses, t), u, w, h)?
     clock.start()
     r.draw(shot, .Rgb(target), w, h, u, cursor, overlay(eye, inset), lettering, dir)?
     clock.stop()
@@ -212,8 +217,9 @@ fn render_thread(at: u64) -> u64 {
                             fail bloodcast.Fault { why: why.clone() }
                         }
                     }
-                    if !e.project.sounds().is_empty() && !declare_lead(e.out, voicing()?.lead) { say_error("bloodcast: the sound may be heard late\n") }
-                    if bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
+                    let movie = !(e.how.codec is .Gif)
+                    if movie && !e.project.sounds().is_empty() && !declare_lead(e.out, voicing()?.lead) { say_error("bloodcast: the sound may be heard late\n") }
+                    if movie && bloodcast.mistaken_for_slow_motion(e.how.fps) && !declare_full_rate(e.out) { say_error("bloodcast: Macs may play it slowly\n") }
                     Report { frames: made.frames, written: made.written, gpu: made.gpu }
                 }
             } catch {
@@ -301,6 +307,7 @@ fn on_thread(e: Errand, tick: f64 -> bool) -> Report needs { Services, std.Unsaf
 /// `tick` gets the share done and answers whether to carry on.
 pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
     needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
     let report = on_thread(Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how }, tick)?
     let _ = tick(1.0)
     bloodcast.Rendered { frames: report.frames, written: report.written, gpu: report.gpu }
@@ -308,6 +315,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
 
 /// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the card's seconds.
 pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
     let errand = Errand { project: p.clone(), dir: dir.clone(), out: out.clone(), how: bloodcast.Render {}, still: true, t, w, h }
     on_thread(errand, { _ => true })?.gpu
 }

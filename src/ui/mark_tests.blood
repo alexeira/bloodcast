@@ -1,0 +1,200 @@
+namespace bloodcast
+
+const MARK_CAST: str = "/marks-ui.cast"
+
+fn mark_cast() -> State needs { Native, std.sys.Host, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(MARK_CAST)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: MARK_CAST.clone(), touring: true }
+    s.project.take.w = 2000
+    s.project.take.h = 1000
+    s.project.take.scale = 2.0
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.poses = s.project.poses()
+    s.camera_path = s.project.filmed_path(s.poses)
+    s.save()
+    s.begin_history()
+    s
+}
+
+fn mark_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+test "an arrow is added, its tip dragged, coloured, thickened, made whole, deleted and undone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.head = 4.0
+        mark_send(mut s, .AddMark(.Arrow))
+        assert s.project.marks.len() == 1 && s.picked_pointer() == .Some(0) && s.section is .Cover && s.cover.page is .Marks
+        let m = s.project.marks[0]
+        assert m.kind is .Arrow && m.start == 4.0 && m.end == 7.0 && m.color == MARK_COLOUR && m.thickness == MARK_THICKNESS
+        assert m.to_x > m.x && m.to_y < m.y && s.history.done.len() == 1 && Project.load(MARK_CAST)?.marks == s.project.marks
+        let (w, h) = s.preview_points()
+        let tip = s.arrow_points_at(0, w, h) ?? fail Fault { why: "no arrow" }
+        let (ex, ey) = tip.1
+        let before = s.history.done.len()
+        mark_send(mut s, .Picture { touch: .Down, x: ex, y: ey })
+        let .Some(hand) = s.cover.hand else { assert false; return }
+        assert hand.grip is .Tip
+        mark_send(mut s, .Picture { touch: .Move, x: ex - 0.1, y: ey + 0.1 })
+        mark_send(mut s, .Picture { touch: .Up, x: ex - 0.1, y: ey + 0.1 })
+        let moved = s.project.marks[0]
+        assert moved.to_x < m.to_x && moved.to_y > m.to_y && moved.x == m.x && moved.y == m.y && s.history.done.len() == before + 1
+        mark_send(mut s, .MarkColour(0xffffff))
+        assert s.project.marks[0].color == 0xffffff
+        mark_send(mut s, .FieldFocus(.MarkColour))
+        mark_send(mut s, .Typed { field: .MarkColour, text: "#00ff80" })
+        assert s.project.marks[0].color == 0x00ff80 && s.field_value(.MarkColour) == "#00ff80"
+        mark_send(mut s, .FieldBlur(.MarkColour))
+        assert !s.desk.typing && s.field_value(.MarkColour) == "#00FF80"
+        mark_send(mut s, .Turn { knob: .Thickness, share: 0.75 })
+        mark_send(mut s, .LetGo)
+        assert s.project.marks[0].thickness > MARK_THICKNESS
+        mark_send(mut s, .MarkWhole)
+        assert s.project.marks[0].start == 0.0 && s.project.marks[0].end == 20.0
+        let steps = s.history.done.len()
+        mark_send(mut s, .Remove)
+        assert s.project.marks.len() == 0 && s.picked_mark() is .None
+        mark_send(mut s, .Undo)
+        assert s.project.marks.len() == 1 && s.project.marks[0].color == 0x00ff80 && s.project.marks[0].end == 20.0
+        mark_send(mut s, .Redo)
+        assert s.project.marks.len() == 0 && steps > 1
+    } } }
+}
+
+test "covers and pointers have separate limits in the editor, and a box never refuses a render" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.project.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+        s.head = 5.0
+        s.begin_history()
+        mark_send(mut s, .AddCover)
+        assert s.project.marks.len() == 16 && s.notice == COVERS_FULL
+        mark_send(mut s, .AddMark(.Box))
+        assert s.project.marks.len() == 17 && s.notice == "" && s.picked_pointer() == .Some(16)
+        assert s.project.cover_problem() is .None && s.project.mark_problem() is .None
+        for _ in 0..15u64 { mark_send(mut s, .AddMark(.Arrow)) }
+        assert s.project.marks.len() == 32
+        mark_send(mut s, .AddMark(.Spotlight))
+        assert s.project.marks.len() == 32 && s.notice == POINTERS_FULL
+        let boxes = s.project.marks.find { m => m.kind is .Spotlight }
+        assert boxes is .None
+    } } }
+}
+
+test "a very short arrow still drags its nearest end, and a box resizes from its corner" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.project.marks = [Mark { kind: .Arrow, x: 0.5, y: 0.5, to_x: 0.505, to_y: 0.505, w: 0.0, h: 0.0, start: 1.0, end: 5.0 }]
+        s.head = 2.0
+        s.begin_history()
+        s.pick_cover(0)
+        let (w, h) = s.preview_points()
+        let p = s.arrow_points_at(0, w, h) ?? fail Fault { why: "no arrow" }
+        mark_send(mut s, .Picture { touch: .Down, x: p.1.0, y: p.1.1 })
+        let .Some(hand) = s.cover.hand else { assert false; return }
+        assert hand.grip is .Tip
+        mark_send(mut s, .Picture { touch: .Move, x: p.1.0 + 0.1, y: p.1.1 + 0.1 })
+        mark_send(mut s, .Picture { touch: .Up, x: p.1.0 + 0.1, y: p.1.1 + 0.1 })
+        assert s.project.marks[0].to_x > 0.505 && s.project.marks[0].x == 0.5
+        mark_send(mut s, .AddMark(.Box))
+        let rect = s.cover_rect_at(1, w, h) ?? fail Fault { why: "no box" }
+        let (ex, ey) = (rect.0 + rect.2, rect.1 + rect.3)
+        let before_w = s.project.marks[1].w
+        mark_send(mut s, .Picture { touch: .Down, x: ex, y: ey })
+        mark_send(mut s, .Picture { touch: .Move, x: ex - 0.05, y: ey - 0.05 })
+        mark_send(mut s, .Picture { touch: .Up, x: ex - 0.05, y: ey - 0.05 })
+        let resized = s.project.marks[1]
+        assert resized.w < before_w && resized.h < 0.25
+        mark_send(mut s, .CoverKind(.Spotlight))
+        assert s.project.marks[1].kind is .Spotlight && s.project.marks[1].w == resized.w
+    } } }
+}
+
+test "an arrow's tail drags on the picture, and its bar moves and stretches in the lane" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.project.marks = [Mark { kind: .Arrow, x: 0.3, y: 0.6, to_x: 0.7, to_y: 0.3, w: 0.0, h: 0.0, start: 2.0, end: 5.0 }]
+        s.head = 3.0
+        s.begin_history()
+        s.pick_cover(0)
+        let (w, h) = s.preview_points()
+        let p = s.arrow_points_at(0, w, h) ?? fail Fault { why: "no arrow" }
+        mark_send(mut s, .Picture { touch: .Down, x: p.0.0, y: p.0.1 })
+        let .Some(hand) = s.cover.hand else { assert false; return }
+        assert hand.grip is .Tail
+        mark_send(mut s, .Picture { touch: .Move, x: p.0.0 + 0.05, y: p.0.1 - 0.05 })
+        mark_send(mut s, .Picture { touch: .Up, x: p.0.0 + 0.05, y: p.0.1 - 0.05 })
+        let moved = s.project.marks[0]
+        assert moved.x > 0.3 && moved.y < 0.6 && moved.to_x == 0.7 && moved.to_y == 0.3
+        let top = s.cover_lane_top()
+        let .Some(r) = s.cover_bar_room(0, s.cover_rows()) else { fail Fault { why: "no bar" } }
+        let y = top + r.y + r.h / 2.0
+        let steps = s.history.done.len()
+        mark_send(mut s, .Vein { touch: .Down, x: s.vein_x(3.5), y })
+        assert s.picked_pointer() == .Some(0) && s.cover.bar is .Some(_)
+        mark_send(mut s, .Vein { touch: .Move, x: s.vein_x(4.0), y })
+        mark_send(mut s, .Vein { touch: .Up, x: s.vein_x(4.0), y })
+        assert s.project.marks[0].start > 2.5 && s.project.marks.len() == 1 && s.history.done.len() == steps + 1
+    } } }
+}
+
+test "selection frames and handles outside the preview take no clicks, and visible parts still move" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.project.zooms = [Zoom { start: 0.0, end: 20.0, scale: 2.0, manual: true, x: 0.2, y: 0.5 }]
+        s.poses = s.project.poses()
+        s.camera_path = s.project.filmed_path(s.poses)
+        s.head = 1.0
+        let (w, h) = s.preview_points()
+        for kind in [MarkKind.Blur, .Spotlight] {
+            s.project.marks = [Mark { kind, x: 0.4, y: 0.3, w: 0.4, h: 0.3, start: 0.0, end: 20.0 }]
+            s.cover.picked = .None
+            s.begin_history()
+            s.pick_cover(0)
+            let r = s.cover_rect_at(0, w, h) ?? fail Fault { why: "the mark is not on the picture" }
+            assert r.0 + r.2 > 1.0 && r.0 < 0.95
+            assert !s.touch_cover(.Down, 1.05, 0.5) && s.cover.hand is .None
+            let cy = clamp((r.1 + r.3) / 2.0, 0.1, 0.9)
+            // The right-hand handles are outside the preview, so the visible part takes a Move.
+            assert s.touch_cover(.Down, 0.995, cy)
+            let .Some(hand) = s.cover.hand else { assert false; return }
+            assert hand.grip is .Move
+            let _ = s.touch_cover(.Up, 0.995, cy)
+            let before = s.project.marks[0]
+            assert s.touch_cover(.Down, 0.85, cy) && s.touch_cover(.Move, 0.82, cy) && s.touch_cover(.Up, 0.82, cy)
+            assert s.project.marks[0].x < before.x
+        }
+        s.project.marks = [Mark { kind: .Arrow, x: 0.2, y: 0.5, to_x: 0.53, to_y: 0.5, w: 0.0, h: 0.0, start: 0.0, end: 20.0 }]
+        s.cover.picked = .None
+        s.pick_cover(0)
+        let ((ax, ay), (bx, by)) = s.arrow_points_at(0, w, h) ?? fail Fault { why: "no arrow" }
+        assert ax < 1.0 && bx > 1.0
+        assert !s.touch_cover(.Down, bx + 0.05, by) && s.cover.hand is .None
+        // Even just inside the edge, the outside tip is not a handle; the visible shaft moves the arrow.
+        assert s.touch_cover(.Down, 1.0 - 2.0 / w, by)
+        let .Some(hand) = s.cover.hand else { assert false; return }
+        assert hand.grip is .Move
+        let was = s.project.marks[0]
+        assert s.touch_cover(.Move, 0.9, by) && s.touch_cover(.Up, 0.9, by)
+        assert s.project.marks[0].x < was.x && s.project.marks[0].to_x < was.to_x
+    } } }
+}
+
+test "a spotlight's strength turns its darkness and its thickness its edge softness" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = mark_cast()?
+        s.head = 2.0
+        mark_send(mut s, .AddMark(.Spotlight))
+        assert s.picked_pointer() == .Some(0) && s.project.marks[0].kind is .Spotlight && s.project.marks[0].strength == 0.5
+        mark_send(mut s, .Turn { knob: .Cover, share: 0.8 })
+        mark_send(mut s, .LetGo)
+        assert std.f64.abs(s.project.marks[0].strength - 0.8) < 0.0001
+        mark_send(mut s, .Turn { knob: .Thickness, share: 0.9 })
+        mark_send(mut s, .LetGo)
+        assert s.project.marks[0].thickness > MARK_THICKNESS
+    } } }
+}

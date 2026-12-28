@@ -7,7 +7,7 @@ const INKS_KEPT: u64 = 64
 /// Where the texts' bitmaps are bound, after what the frame and the camera read.
 const FIRST_INK: u64 = 8
 /// How many the shader has room for: see `PHRASES`.
-const INKS_AT_ONCE: u64 = 26
+const INKS_AT_ONCE: u64 = 24
 
 /// A text's bitmap on the graphics card, kept while its words and look stay.
 struct Ink {
@@ -53,7 +53,7 @@ fn Renderer.forget_inks(mut r: Renderer) needs { Services, std.Unsafe } {
 /// A bitmap is made only for words or a look not seen before.
 pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast.Uniforms, w: u64, h: u64) -> Option<Lettering>
     needs { Services, std.Unsafe } fails { bloodcast.Fault } {
-    if scene.shown.is_empty() && scene.caption is .None { return .None }
+    if scene.shown.is_empty() && scene.caption is .None && scene.shortcut is .None { return .None }
     if r.inks.len() > INKS_KEPT { r.forget_inks() }
     let made = Lettering { sheet: bloodcast.TextSheet {}, textures: [Image {}; 32] }
     let card = u.card()
@@ -64,7 +64,9 @@ pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast
         made.textures[0] = picture
         n = 1
     }
-    for shown in scene.shown {
+    let all = [t.clone() for t in scene.shown]
+    if scene.shortcut is .Some(plate) { all.push(plate.clone()) }
+    for shown in all {
         if n >= INKS_AT_ONCE { break }
         let i = r.ink(bloodcast.ink_key(shown, scene.page_w, w.to_f64(), h.to_f64()), shown.text)?
         let seat = bloodcast.text_seat(shown.text, w.to_f64(), h.to_f64(), card, scene.rest)
@@ -85,6 +87,14 @@ pub fn Renderer.text_places(mut r: Renderer, scene: bloodcast.TextScene, card: b
         layouts.push(bloodcast.lay_out(shown.text, scene.page_w) { said => r.scribe.width(face, said) })
     }
     scene.places(layouts, card, w, h)
+}
+
+/// Lays out the shortcut plates with the real faces, measuring every title and caption they must keep clear of.
+pub fn Renderer.shortcut_plan(mut r: Renderer, p: bloodcast.Project) -> bloodcast.ShortcutPlan needs { Services, std.Unsafe } {
+    bloodcast.Project.shortcut_plan_with(p, { font, em, words =>
+        let face = r.scribe.face(font, em) catch { bloodcast.Fault { .. } => return 0.0 }
+        r.scribe.width(face, words)
+    }, .None)
 }
 
 fn Renderer.build_texts(mut r: Renderer) needs { Services, std.Unsafe } fails { bloodcast.Fault } {

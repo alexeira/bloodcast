@@ -43,7 +43,8 @@ fn History.step_to(mut h: History, now: str) {
 /// Whether a gesture is under way, so that what it has changed so far is not a step yet.
 fn State.holding(s: State) -> bool {
     !(s.grip is .None) || !(s.hold is .None) || s.framing.hand is .Some(_) || s.turning
-        || s.desk.typing || s.desk.hand is .Some(_) || s.desk.bar is .Some(_) || s.caps.hand is .Some(_) || s.colour_gesture() || s.crop_hand is .Some(_)
+        || s.desk.typing || s.desk.hand is .Some(_) || s.desk.bar is .Some(_) || s.caps.hand is .Some(_) || s.caps.tx_press || s.colour_gesture() || s.crop_hand is .Some(_)
+        || s.cover.hand is .Some(_) || s.cover.bar is .Some(_)
 }
 
 /// Makes a step of what changed since the last one. `arrow` says that a press of an arrow did it.
@@ -87,12 +88,14 @@ fn State.take_step(mut s: State, move step: str) needs { std.sys.Fs } {
 }
 
 /// Puts the project as `step` has it, and everything that follows from it.
-fn State.put_back(mut s: State, move step: str) {
+fn State.put_back(mut s: State, move step: str) needs { std.sys.Fs } {
     let next = try { std.json.decode<Project>(step)? } catch { std.json.Bad { .. } => return }
     let picked: Option<Zoom> = if s.zoom is .Some(i) && i < s.project.zooms.len() { .Some(s.project.zooms[i]) } else { .None }
     let count = s.project.zooms.len()
     let chosen: Option<Text> = if s.picked_text() is .Some(i) { .Some(s.project.texts[i].clone()) } else { .None }
     let worded = s.project.texts.len()
+    let chosen_cover: Option<Mark> = if s.picked_mark() is .Some(i) { .Some(s.project.marks[i]) } else { .None }
+    let marked = s.project.marks.len()
     let held = s.selected_piece()
     let phrase = s.picked_phrase()
     std.mem.swap(mut next.take, mut s.project.take)
@@ -106,6 +109,10 @@ fn State.put_back(mut s: State, move step: str) {
         s.desk.picked = .None
         if chosen is .Some(t) { s.desk.picked = s.project.texts.find_index { other => other == t } }
     }
+    if s.project.marks.len() != marked {
+        s.cover.picked = .None
+        if chosen_cover is .Some(m) { s.cover.picked = s.project.marks.find_index { other => other == m } }
+    }
     // A piece that is no longer there is let go: its moment now lies in a longer one, a key away from removal.
     if s.selected_piece() != held { s.piece = .None }
     if s.picked_phrase() != phrase { s.caps.picked = .None }
@@ -115,7 +122,9 @@ fn State.put_back(mut s: State, move step: str) {
     s.swatches = false
     s.history.seen = move step
     s.history.arrowed_at = .None
+    s.audio_changed()
     s.over = .None
     s.over_frame = .None
     s.rebake()
+    s.style_refresh_match()
 }

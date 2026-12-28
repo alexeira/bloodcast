@@ -31,7 +31,13 @@ const EDITS_ABOUT: str = r##"Changes the edits of a recording: all of the list, 
 - backdrop_image {file}: an image of this computer, by its whole path, as the background; it is copied into the recording
 - crop {x, y, width, height}: the part of the picture that shows, 0-1 of the recording, given back as x, y, w, h; crop {} shows all of it. Zooms and clicks keep their places in the whole recording
 - camera {on?, x? 0-1, y? 0-1, size? 0.12-0.6, round? 0-1, mirror?, in_zoom? 0.4-1, near? Aside|Fade|Stay, shadow? 0-1}: the picture of the person
-- track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}"##
+- add_cover {kind? Blur|Pixels|Solid|Arrow|Box|Spotlight, x, y, start, end, width?, height?, strength? 0-1, to_x?, to_y?, color? "#RRGGBB", thickness? 0.002-0.03}: hides part of the picture, or points at it, for a stretch of the recording. Blur, Pixels and Solid use x, y, width and height (0-1 of the whole recording); Arrow runs from x, y to to_x, to_y (0-1, any direction); Box and Spotlight use x, y, width and height. color is brand red unless said and is refused for Spotlight; for Arrow and Box thickness is the line width as a share of the canvas short side; for Spotlight thickness is the softness of its edge and strength is how dark it gets (0.5 unless said). change_cover {index, kind?, x?, y?, width?, height?, start?, end?, strength?, to_x?, to_y?, color?, thickness?}, remove_cover {index}. At most 16 covers and 16 arrows, boxes and spotlights show at once, each counted apart
+- track {kind Microphone|SystemAudio|Camera, enabled?, gain? 0-4}
+- remove_silences {min? 0.2-3, air? 0-0.5}: cuts every pause where every sound track that is on is quiet (the microphone by the captions' words when there are any, else by its peaks; the computer's sound always by its peaks) that lasts min seconds or more, leaving air seconds on each side
+- shortcuts {on?, size? 0.025-0.09}: whether the recording's shortcuts show over the video, and their size; shortcut_visible {index, visible}: shows or hides one of them without removing it
+- apply_style {name}: applies one of the saved styles by its name, with its look, zoom amount, caption look and backdrop image
+- cut_words {from, to}, restore_words {from, to}: cuts or restores the words from through to - 1 of all the captions' words, as get_transcript numbers them. A cut reaches at most 0.25 s beyond the first and last selected word, less when a neighbour is nearer, with air at both ends and snapped to the quietest nearby sound when peaks are read, never clipping remaining words. Silence between selected words goes with them. restore_words brings back only the stretch of the selected words, splitting a longer cut and dropping slivers; a cut made for exactly those words goes whole. Both follow the half-second and cut limits
+- remove_fillers {language? "en"|"es"|"pt"|"fr"|"de"|"it", optional? true|false, repeats? true|false}: cuts clear filler words (um, uh, eh and the like) in the caption language the model heard, or one detected among en, es, pt, fr, de and it. Only English and Spanish clear fillers are chosen by default; other languages are offered unselected and need optional. optional adds ambiguous words such as like, you know, este, bueno; repeats adds a repeated neighbouring word. Words with an apostrophe such as 'em are never clear. get_transcript lists the same fillers before any cut"##
 
 const RECORDING_ONLY: str = r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name, as list_recordings gives it, or the path of its .cast folder"}},"required":["recording"],"additionalProperties":false}"#
 const NOTHING_TAKEN: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
@@ -49,12 +55,21 @@ pub fn agent_tools(films: bool) -> Vec<AgentTool> {
             takes: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"description":"How many, 20 unless said"}},"additionalProperties":false}"#
         },
         AgentTool {
+            name: "list_styles", title: "List styles", reads: true, takes: NOTHING_TAKEN
+            about: "The saved looks on this computer: each one's look, zoom amount, caption look and whether it has a backdrop image."
+        }
+        AgentTool {
+            name: "save_style", title: "Save a style"
+            about: "Saves how a recording looks as a style of this computer: its look, zoom amount, caption look and its backdrop image. The name is new, is 1 to 32 characters, and names are unique ignoring case. Deleting a style stays with the person."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name, as list_recordings gives it, or the path of its .cast folder"},"name":{"type":"string","description":"The name of the new style, 1 to 32 characters"}},"required":["recording","name"],"additionalProperties":false}"#
+        }
+        AgentTool {
             name: "get_recording", title: "Read a recording", reads: true, takes: RECORDING_ONLY
-            about: "Everything decided about a recording: its length, trim, cuts, zooms, texts, tracks and look, the clicks in it (the first 200), and how the video maps to it. Read it before editing."
+            about: "Everything decided about a recording: its length, trim, cuts, zooms, texts, marks, tracks and look, the clicks in it (the first 200), and how the video maps to it. Read it before editing."
         },
         AgentTool {
             name: "get_transcript", title: "Read what is said", reads: true
-            about: "The captions of a recording with their times, and the pauses between words, which are good places to cut. Needs write_captions first."
+            about: "The captions of a recording with their times and pauses between words, which are good places to cut. With words, each phrase gives its first_word and its words; cut_words lists the ranges already cut out and fillers previews what remove_fillers would cut. Needs write_captions first."
             takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"words":{"type":"boolean","description":"Give the times of each word too"}},"required":["recording"],"additionalProperties":false}"#
         },
         AgentTool {
@@ -64,7 +79,7 @@ pub fn agent_tools(films: bool) -> Vec<AgentTool> {
         },
         AgentTool {
             name: "edit_recording", title: "Edit a recording", destroys: true, about: EDITS_ABOUT
-            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["trim","cut","restore","speed","add_zoom","change_zoom","remove_zoom","auto_zooms","zoom_amount","add_text","change_text","remove_text","caption_words","remove_caption","caption_style","look","camera","track","crop","backdrop_image"]}},"required":["op"]}},"revision":{"type":"string","description":"The revision the edits were decided on. If the recording has changed since, nothing is done"}},"required":["recording","edits"],"additionalProperties":false}"#
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["trim","cut","restore","speed","add_zoom","change_zoom","remove_zoom","auto_zooms","zoom_amount","add_text","change_text","remove_text","caption_words","remove_caption","caption_style","look","camera","track","remove_silences","cut_words","restore_words","remove_fillers","crop","backdrop_image","add_cover","change_cover","remove_cover","shortcuts","shortcut_visible","apply_style"]}},"required":["op"]}},"revision":{"type":"string","description":"The revision the edits were decided on. If the recording has changed since, nothing is done"}},"required":["recording","edits"],"additionalProperties":false}"#
         },
         AgentTool {
             name: "write_captions", title: "Write captions", destroys: true, starts_job: true
@@ -73,8 +88,8 @@ pub fn agent_tools(films: bool) -> Vec<AgentTool> {
         },
         AgentTool {
             name: "render_video", title: "Render the video", destroys: true, starts_job: true
-            about: "Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time."
-            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"size":{"type":"integer","enum":[720,1080,1440,2160],"description":"The short side in pixels, 1080 unless said"},"fps":{"type":"integer","enum":[30,60,120],"description":"60 unless said"},"codec":{"type":"string","enum":["Hevc","H264"],"description":"Hevc unless said. H264 plays in more places"},"output":{"type":"string","description":"A new .mp4 file to write instead"}},"required":["recording"],"additionalProperties":false}"#
+            about: "Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time. Gif writes a new .gif beside the recording, never over an existing file: size 480, 720 or 1080 and fps 10, 15, 20 or 25; it loops for ever and has no sound."
+            takes: r#"{"type":"object","properties":{"recording":{"type":"string","description":"Its name or the path of its .cast folder"},"size":{"type":"integer","enum":[480,720,1080,1440,2160],"description":"The short side in pixels: 720, 1080, 1440 or 2160 for video, 1080 unless said; 480, 720 or 1080 for Gif, 720 unless said"},"fps":{"type":"integer","enum":[10,15,20,25,30,60,120],"description":"Frames a second: 30, 60 or 120 for video, 60 unless said; 10, 15, 20 or 25 for Gif, 15 unless said"},"codec":{"type":"string","enum":["Hevc","H264","Gif"],"description":"Hevc unless said. H264 plays in more places. Gif loops for ever and has no sound"},"output":{"type":"string","description":"A new .mp4, or with Gif a .gif, file to write instead"}},"required":["recording"],"additionalProperties":false}"#
         },
         AgentTool {
             name: "save_subtitles", title: "Save subtitles", destroys: true

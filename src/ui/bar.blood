@@ -30,9 +30,20 @@ fn State.warning(s: State) -> str {
 pub fn State.offers_recovery(s: State) -> bool { s.allowed && !s.tray && s.warning().is_empty() && s.cut_short.len() > 0 }
 
 pub fn State.bar_height(s: State) -> f32 {
-    let rows = ((s.thumb_count() + 2) / 3).to_f32()
-    let more = if !s.allowed { ASK_H } else if s.tray { if rows == 0.0 { 46.0 } else { 18.0 + rows * ROW_H } } else if s.warning().len() > 0 || s.offers_recovery() { NOTICE_H } else { 0.0 }
+    let more = if !s.allowed { ASK_H } else if s.tray { s.tray_more_height() } else if s.warning().len() > 0 || s.offers_recovery() { NOTICE_H } else { 0.0 }
     BAR_H + more
+}
+
+/// How much the bar grows for the open tray: search, notice, up to two rows of recordings and its mark.
+pub fn State.tray_more_height(s: State) -> f32 {
+    let down = s.bar_grows_down()
+    let top: f32 = if down { 6.0 } else { 18.0 }
+    let bottom: f32 = if down { 12.0 } else { 0.0 }
+    let notice: f32 = if s.lib.notice.is_empty() { 0.0 } else { 20.0 }
+    let rows = s.tray_visible_rows()
+    let mark: f32 = if s.tray_scrolls() { 8.0 } else { 0.0 }
+    let list: f32 = if rows == 0 { 46.0 } else { rows.to_f32() * ROW_H + mark }
+    top + 30.0 + 7.0 + notice + list + bottom
 }
 
 /// The 44 point buttons between the two separators: what can be recorded here beside the screen, then the settings.
@@ -78,37 +89,106 @@ fn choosing_keys(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// `2026-12-24 16.50.12 Safari` as its app and its day and time.
+/// `2026-12-24 16.50.12 Safari` as its app and its day and time, with any name after the date.
 fn cast_words(name: str) -> (str, str) {
-    if name.len() < 21 || !name.is_ascii() { return (name.clone(), "") }
-    ("${name[20..]}", "${name[5..10]} ${name[11..13]}:${name[14..16]}")
+    let (prefix, tail) = cast_parts(name)
+    if prefix.is_empty() { return (name.clone(), "") }
+    (tail, "${name[5..10]} ${name[11..13]}:${name[14..16]}")
+}
+
+fn tray_wheel(mut v: ui.View<Msg>) {
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => .Send(.TrayScroll(dx + dy)),
+            _ => .Pass
+        }
+    }
 }
 
 fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
-    if s.casts.len() == 0 {
-        v.row("empty", ui.Box { h: .Fixed(46.0), align: .Center }) { v => say_in(mut v, "none", "nothing recorded yet.", 13.0, DIM) }
-        return
+    let top: f32 = if down { 6.0 } else { 18.0 }
+    let bottom: f32 = if down { 12.0 } else { 0.0 }
+    v.spacer("top", .Fill, .Fixed(top))
+    v.row("find", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { v =>
+        say_in(mut v, "lbl", "Search", 12.0, DIM)
+        draw_field(s, mut v, "search", .TraySearch, TRAY_FIND_W)
     }
-    v.spacer("top", .Fill, .Fixed(if down { 6.0 } else { 18.0 }))
-    for row in 0..(s.thumb_count() + 2) / 3 {
-        v.row_at("r", row, ui.Box { h: .Fixed(ROW_H), gap: 11.0 }) { v =>
-            for i in row * 3..std.num.min<u64>(row * 3 + 3, s.thumb_count()) {
-                let hot = v.is_hovered(v.id_at("t", i))
-                let edge = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) })
-                let (name, day) = cast_words(s.casts[i].name)
-                v.col_at("t", i, ui.Box { w: .Fixed(CAST_W), gap: 4.0 }) { v =>
-                    v.on_click(.Open(i))
-                    v.stack("p", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H) }) { v =>
-                        if i < s.thumbs { picture(mut v, "i", S_THUMB + i.to_u32(), CAST_W, CAST_H) }
-                        v.rect("e", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H), style: if i < s.thumbs { v.style(ui.Style { border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) }) } else { edge } })
+    tray_wheel(mut v)
+    v.spacer("under", .Fill, .Fixed(7.0))
+    if !s.lib.notice.is_empty() {
+        v.row("note", ui.Box { h: .Fixed(20.0), align: .Center }) { v =>
+            say_in(mut v, "t", cut(sentence(s.lib.notice), 76), 12.0, ERROR)
+        }
+    }
+    let hits = s.tray_hits()
+    let first = s.tray_first_row()
+    let rows = s.tray_visible_rows()
+    if s.casts.len() == 0 {
+        v.row("empty", ui.Box { h: .Fixed(46.0), align: .Center }) { v => say_in(mut v, "t", "Nothing recorded yet.", 13.0, DIM) }
+    } else if hits.len() == 0 {
+        v.row("none", ui.Box { h: .Fixed(46.0), align: .Center }) { v =>
+            say_in(mut v, "t", "No recording matches \"${cut(s.lib.query.trim(), 32)}\".", 13.0, DIM)
+        }
+    } else {
+        for row in 0..rows {
+            v.row_at("r", row, ui.Box { h: .Fixed(ROW_H), gap: 11.0 }) { v =>
+                for col in 0..TRAY_COLS {
+                    let slot = row * TRAY_COLS + col
+                    let pos = first * TRAY_COLS + slot
+                    if pos >= hits.len() { break }
+                    let idx = hits[pos]
+                    let cast = s.casts[idx].clone()
+                    let hot = v.hover_within(v.id_at("t", slot))
+                    let thumb = pos % TRAY
+                    let edge = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) })
+                    let painted = s.lib.thumbs[thumb] == cast.dir
+                    let (name, day) = cast_words(cast.name)
+                    let renaming = s.lib.rename == .Some(cast.dir.clone())
+                    let asking = s.lib.trash == .Some(cast.dir.clone())
+                    v.col_at("t", slot, ui.Box { w: .Fixed(CAST_W), gap: 4.0 }) { v =>
+                        if !(renaming || asking) { v.on_click(.Open(idx)) }
+                        v.stack("p", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H) }) { v =>
+                            if painted { picture(mut v, "i", S_THUMB + thumb.to_u32(), CAST_W, CAST_H) }
+                            v.rect("e", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H), style: if painted { v.style(ui.Style { border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) }) } else { edge } })
+                        }
+                        if renaming {
+                            draw_field(s, mut v, "rename", .TrayName, CAST_W)
+                        } else {
+                            say_in(mut v, "n", cut(name, 24), 11.0, tone(false, hot))
+                            if asking {
+                                v.row("ask", ui.Box { h: .Fixed(20.0), align: .Center, gap: LINK_GAP }) { v =>
+                                    say_in(mut v, "q", "Trash it?", 11.0, WHITE)
+                                    link(mut v, "no", "Cancel", 11.0, .TrayTrashNo)
+                                    link(mut v, "yes", "Trash", 11.0, .TrayTrashYes)
+                                }
+                            } else if hot {
+                                v.row("act", ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { v =>
+                                    link(mut v, "rename", "Rename", 11.0, .TrayRename(cast.dir.clone()))
+                                    link(mut v, "trash", "Trash", 11.0, .TrayTrashAsk(cast.dir.clone()))
+                                }
+                            } else {
+                                say_in(mut v, "d", day.clone(), 11.0, tone(false, hot, true, DIM))
+                            }
+                        }
                     }
-                    say_in(mut v, "n", cut(name, 24), 11.0, tone(false, hot))
-                    say_in(mut v, "d", if hot { "open" } else { day.clone() }, 11.0, tone(false, hot, true, DIM))
+                    // A card takes the pointer, so the wheel over it has to be heard by the card and its row.
+                    tray_wheel(mut v)
                 }
+            }
+            tray_wheel(mut v)
+        }
+        if s.tray_scrolls() {
+            let total = s.tray_rows()
+            let each = TRAY_W / total.to_f32()
+            v.spacer("gy", .Fill, .Fixed(6.0))
+            v.row("more", ui.Box { h: .Fixed(2.0) }) { v =>
+                gap(mut v, "before", each * first.to_f32())
+                let st = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
+                v.rect("here", ui.Box { w: .Fixed(each * rows.to_f32()), h: .Fixed(2.0), style: st })
             }
         }
     }
-    if down { v.spacer("foot", .Fill, .Fixed(12.0)) }
+    if down { v.spacer("foot", .Fill, .Fixed(bottom)) }
 }
 
 fn draw_grip(s: State, mut v: ui.View<Msg>, high: f32, held: bool) {
@@ -137,23 +217,29 @@ fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
     let side = ui.Insets.xy(19.0, 0.0)
     if !s.allowed {
         v.col("ask", ui.Box { h: .Fixed(ASK_H), justify: if down { .Start } else { .End }, gap: 6.0, pad: side }) { v =>
-            say_in(mut v, "why", "macOS has not let bloodcast see the screen.", 13.0, WHITE)
+            say_in(mut v, "why", "macOS has not let Bloodcast see the screen.", 13.0, WHITE)
             v.row("how", ui.Box { align: .Center, gap: 10.0 }) { v =>
-                say_in(mut v, "how", "allow it, then open the app again.", 13.0, DIM)
-                link(mut v, "go", "System Settings ↗", 13.0, RED, .Allow)
+                say_in(mut v, "how", "Allow it, then open the app again.", 13.0, DIM)
+                link(mut v, "go", "System Settings ↗", 13.0, .Allow)
             }
         }
     } else if s.tray {
         v.col("tray", ui.Box { pad: side }) { v => draw_tray(s, mut v, down) }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dx, dy, .. } => .Send(.TrayScroll(dx + dy)),
+                _ => .Pass
+            }
+        }
     } else if s.warning().len() > 0 {
-        v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: if down { .Start } else { .End }, pad: side }) { v => say_in(mut v, "n", cut(s.warning(), 68), 13.0, ERROR) }
+        v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: if down { .Start } else { .End }, pad: side }) { v => say_in(mut v, "n", cut(sentence(s.warning()), 68), 13.0, ERROR) }
     } else if s.offers_recovery() {
         let (name, day) = cast_words(s.cut_short[0].name)
         v.row("cut-short", ui.Box { h: .Fixed(NOTICE_H), align: .Center, gap: 16.0, pad: ui.Insets { left: 19.0, top: if down { 0.0 } else { 10.0 }, right: 19.0, bottom: if down { 10.0 } else { 0.0 } } }) { v =>
             say_in(mut v, "n", "${cut(name, 20)}${if day.is_empty() { "" } else { ", $day," }} was cut short.", 13.0, SOFT)
             v.space()
-            link(mut v, "later", "not now", 13.0, DIM, .LeaveCutShort)
-            link(mut v, "go", "recover", 13.0, RED, .Recover)
+            link(mut v, "later", "Not now", 13.0, .LeaveCutShort)
+            link(mut v, "go", "Recover", 13.0, .Recover)
         }
     }
 }

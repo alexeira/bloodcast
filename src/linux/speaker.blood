@@ -17,6 +17,8 @@ struct Cue {
     /// The cuts to play without, which may not be on disk yet.
     cuts: Vec<bloodcast.Cut>
     paces: Vec<bloodcast.Pace>
+    /// As the editor has them now.
+    tracks: Vec<bloodcast.Track>
 }
 
 /// Shared with the sound thread.
@@ -31,7 +33,7 @@ struct Deskside {
 
 fn play_until_stopped(c: Cue, desk: std.ffi.MutPtr<Deskside>) needs { Services, std.Unsafe } fails { bloodcast.Fault, std.json.Bad } {
     let project = std.json.decode<bloodcast.Project>(text_of_file("${c.dir}/${bloodcast.PROJECT}") ?? return)?
-    let tracks = project.sounds()
+    let tracks = [t.clone() for t in c.tracks if t.enabled]
     if tracks.is_empty() { return }
     let mixer = Mixer.open(c.dir, tracks, bloodcast.kept_pieces(0.0, project.take.duration, c.cuts, c.paces))?
     defer mixer.close()
@@ -89,9 +91,9 @@ fn speaker_thread(at: u64) -> u64 {
 @derive(Copy)
 pub struct Speaker { priv desk: u64, priv thread: u64 }
 
-/// Plays the tracks of the recording in `dir`, as `cast.json` there has them now, without `cuts` and at `paces`.
-pub fn Speaker.start(dir: str, since_ns: i64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace>) -> Speaker needs { Services, std.Unsafe } {
-    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), cuts: cuts.clone(), paces: paces.clone() }))
+/// Plays `tracks` of the recording in `dir`, those that are turned on, without `cuts` and at `paces`.
+pub fn Speaker.start(dir: str, since_ns: i64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace>, tracks: Vec<bloodcast.Track>) -> Speaker needs { Services, std.Unsafe } {
+    let (cue, cue_len) = keep(std.json.encode(Cue { dir: dir.clone(), cuts: cuts.clone(), paces: paces.clone(), tracks: tracks.clone() }))
     let desk = block(std.mem.size_of<Deskside>())
     let stop = block(SEMAPHORE)
     let _ = Posix.new_semaphore(stop, 0, 0)

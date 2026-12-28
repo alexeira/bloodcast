@@ -33,6 +33,10 @@ pub struct Player {
     priv kept: bloodcast.Kept
     priv cuts: Vec<bloodcast.Cut> = []
     priv paces: Vec<bloodcast.Pace> = []
+    /// The sound tracks as they are to be heard, and when the sound was last started. A change that came soon after waits.
+    priv sounds: Vec<bloodcast.Track> = []
+    priv sound_at_ns: i64 = 0
+    priv sound_waits: bool = false
     /// The stretches of `kept` that the video joins, and the one the picture is in, while playing.
     priv stretches: Vec<bloodcast.KeptPiece> = []
     priv piece: u64 = 0
@@ -41,15 +45,13 @@ pub struct Player {
     priv there: bool = false
 }
 
-/// The camera's track as `cast.json` in `dir` lists it.
-fn camera_track(dir: str) -> Option<bloodcast.Track> needs { Services, std.Unsafe } {
-    let text = text_of_file("$dir/${bloodcast.PROJECT}") ?? return .None
-    try {
-        for t in std.json.decode<bloodcast.Project>(text)?.tracks {
-            if t.kind is .Camera { return .Some(t.clone()) }
-        }
-        .None
-    } catch { std.json.Bad { .. } => .None }
+/// How long the sound is left as it is while a volume is dragged: starting it anew is heard.
+const SOUND_STAYS: i64 = 250_000_000
+
+/// The tracks that `cast.json` in `dir` lists.
+fn tracks_of(dir: str) -> Vec<bloodcast.Track> needs { Services, std.Unsafe } {
+    let text = text_of_file("$dir/${bloodcast.PROJECT}") ?? return []
+    try { [t.clone() for t in std.json.decode<bloodcast.Project>(text)?.tracks] } catch { std.json.Bad { .. } => [] }
 }
 
 pub fn Player.open(gpu: Gpu, dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [], paces: Vec<bloodcast.Pace> = []) -> Player needs { Services, std.Unsafe } {
@@ -60,13 +62,16 @@ pub fn Player.open(gpu: Gpu, dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.
     } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
     // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
     // A camera that cannot be read leaves the preview without it.
-    let roll = try { Roll.open(dir, camera_track(dir))? } catch { bloodcast.Fault { why } => {
+    let camera: Option<bloodcast.Track> = .None
+    let sounds: Vec<bloodcast.Track> = []
+    for t in tracks_of(dir) { if t.kind is .Camera { camera = .Some(t.clone()) } else { sounds.push(t.clone()) } }
+    let roll = try { Roll.open(dir, camera)? } catch { bloodcast.Fault { why } => {
         say_error("bloodcast: $why\n")
         Roll.none()
     } }
     let kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
     let stretches = kept.stretches()
-    let p = Player { gpu, reader, roll: move roll, dir: dir.clone(), kept, cuts: cuts.clone(), paces: paces.clone(), stretches }
+    let p = Player { gpu, reader, roll: move roll, dir: dir.clone(), kept, cuts: cuts.clone(), paces: paces.clone(), sounds, stretches }
     p.stock()
     p
 }
@@ -115,7 +120,7 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe 
         let place = p.kept.place_of(p.at)
         p.since_ns = ns_ago(place)
         p.piece = p.kept.moment(place).piece
-        p.speaker = .Some(Speaker.start(p.dir, p.since_ns, p.cuts, p.paces))
+        p.start_sound()
     } else {
         p.at = p.time()
         if p.speaker is .Some(s) { s.stop() }
@@ -123,6 +128,23 @@ pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe 
     }
     p.playing = on
 }
+
+fn Player.start_sound(mut p: Player) needs { Services, std.Unsafe } {
+    if p.speaker is .Some(s) { s.stop() }
+    p.speaker = .Some(Speaker.start(p.dir, p.since_ns, p.cuts, p.paces, p.sounds))
+    p.sound_at_ns = now_ns()
+    p.sound_waits = false
+}
+
+/// Plays the sound as `tracks` have it from now on, without moving the picture.
+pub fn Player.sounds(mut p: Player, tracks: Vec<bloodcast.Track>) needs { Services, std.Unsafe } {
+    p.sounds = [t.clone() for t in tracks if !(t.kind is .Camera)]
+    p.sound_waits = p.playing
+    if now_ns() - p.sound_at_ns >= SOUND_STAYS { p.flush_sounds() }
+}
+
+/// Has a change that waits heard at once.
+pub fn Player.flush_sounds(mut p: Player) needs { Services, std.Unsafe } { if p.sound_waits && p.playing { p.start_sound() } }
 
 /// How many seconds of the recording pass in one of playing, where the player is.
 pub fn Player.rate(p: Player) -> f64 needs { Services, std.Unsafe } { p.kept.rate_at(p.time()) }
@@ -138,6 +160,7 @@ pub fn Player.time(p: Player) -> f64 needs { Services, std.Unsafe } {
 pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe } {
     if p.reader.len() == 0 { return (false, false) }
     p.gpu.enter()
+    if p.sound_waits && now_ns() - p.sound_at_ns >= SOUND_STAYS { p.flush_sounds() }
     let fresh = false
     try {
         if p.wanted is .Some(t) {

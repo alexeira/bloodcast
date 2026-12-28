@@ -1,0 +1,150 @@
+namespace bloodcast
+
+fn aw_say(line: str, from: f64, each: f64, hold: f64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        out.push(Word { start, end: start + hold, text: parts[i].clone() })
+    }
+    out
+}
+
+fn aw_talk(line: str, language: str) -> Project {
+    let p = Project.blank()
+    p.take.duration = 20.0
+    p.to = 20.0
+    p.tracks = [Track { kind: .Microphone, file: "mic.m4a" }]
+    p.captions = .Some(Captions { phrases: [Caption { words: aw_say(line, 1.0, 0.5, 0.4) }], language: language.clone() })
+    p
+}
+
+fn aw_phrases(p: Project) -> Vec<Caption> {
+    match p.captions {
+        .Some(c) => c.phrases.clone()
+        _ => []
+    }
+}
+
+fn aw_edits(json: str) -> Vec<Edit> fails { std.json.Bad } { std.json.decode<Vec<Edit>>(json)? }
+
+fn aw_why(p: Project, json: str) -> str {
+    try {
+        let _ = p.edited_by(aw_edits(json)?)?
+        "it was made"
+    } catch {
+        Fault { why } => why.clone()
+        std.json.Bad { .. } => "not an edit"
+    }
+}
+
+test "an agent cuts and restores words by range with the editor's rules" {
+    let p = aw_talk("one two three four", "en".clone())
+    let q = p.edited_by(aw_edits(r#"[{"op":"cut_words","from":1,"to":2}]"#)?)?
+    assert q.cuts.len() == 1
+    let cut = q.cuts[0]
+    assert cut.start >= 1.4 && cut.start <= 1.5 && cut.end >= 1.9 && cut.end <= 2.0
+    let kept = q.kept()
+    let words = caption_words_flat(aw_phrases(q))
+    assert word_mostly_kept(kept, words[0]) && !word_mostly_kept(kept, words[1]) && word_mostly_kept(kept, words[2])
+    // Captions keep their words in the recording, and the captions shown omit the cut one.
+    let qp = q.captions ?? Captions {}
+    assert qp.phrases[0].text() == "one two three four"
+    let shown = q.caption_at(1.1) ?? CaptionShown { index: 99, words: [], word: 99, style: CaptionStyle {} }
+    assert shown.words == ["one", "three", "four"]
+    let back = q.edited_by(aw_edits(r#"[{"op":"restore_words","from":1,"to":2}]"#)?)?
+    assert back.cuts.is_empty()
+    // A range touching words is cut in one stretch without a sliver.
+    let two = p.edited_by(aw_edits(r#"[{"op":"cut_words","from":1,"to":3}]"#)?)?
+    assert two.cuts.len() == 1 && two.cuts[0].start >= 1.4 && two.cuts[0].end <= 2.5
+    assert !awake(two, words, 1) && !awake(two, words, 2)
+    assert aw_why(p, r#"[{"op":"cut_words","from":2,"to":2}]"#).contains(NO_WORDS_PICKED)
+    assert aw_why(p, r#"[{"op":"cut_words","from":0,"to":9}]"#).contains("there are no words")
+    let tight = aw_talk("one", "en".clone())
+    tight.take.duration = 1.0
+    tight.to = 1.0
+    tight.captions = .Some(Captions { phrases: [Caption { words: [Word { start: 0.1, end: 0.4, text: "one".clone() }] }], language: "en".clone() })
+    assert aw_why(tight, r#"[{"op":"cut_words","from":0,"to":1}]"#).contains(KEEP_SOME)
+    assert aw_why(p, r#"[{"op":"restore_words","from":1,"to":2}]"#).contains(WORDS_NOT_CUT)
+    p.captions = .None
+    assert aw_why(p, r#"[{"op":"cut_words","from":0,"to":1}]"#).contains(NO_CAPTIONS)
+}
+
+fn awake(p: Project, words: Vec<Word>, i: u64) -> bool { word_mostly_kept(p.kept(), words[i]) }
+
+test "word cuts by an agent snap to peaks passed in" {
+    let p = aw_talk("one two three", "en".clone())
+    let levels: Vec<f32> = []
+    for _ in 0..1000u64 { levels.push(0.5f32) }
+    for t in 0..1000u64 {
+        let sec = t.to_f64() / PEAKS_A_SECOND
+        if sec >= 1.45 && sec <= 1.48 || sec >= 1.95 && sec <= 1.98 { levels[t] = 0.0f32 }
+    }
+    let peaks: Vec<TrackPeaks> = [TrackPeaks { file: "mic.m4a".clone(), offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }]
+    let q = p.edited_by(aw_edits(r#"[{"op":"cut_words","from":1,"to":2}]"#)?, [], peaks)?
+    assert std.f64.abs(q.cuts[0].start - 1.46) < 0.05 && std.f64.abs(q.cuts[0].end - 1.96) < 0.05
+}
+
+test "an agent removes only clear fillers unless optional or repeated ones are asked for" {
+    let p = aw_talk("one um two like the the three", "en".clone())
+    let words = caption_words_flat(aw_phrases(p))
+    let q = p.edited_by(aw_edits(r#"[{"op":"remove_fillers"}]"#)?)?
+    let kept = q.kept()
+    assert !word_mostly_kept(kept, words[1]) && word_mostly_kept(kept, words[3]) && word_mostly_kept(kept, words[5])
+    let both = p.edited_by(aw_edits(r#"[{"op":"remove_fillers","optional":true}]"#)?)?
+    assert both.cuts.len() == 2 && !word_mostly_kept(both.kept(), words[1]) && !word_mostly_kept(both.kept(), words[3])
+    let repeats = p.edited_by(aw_edits(r#"[{"op":"remove_fillers","repeats":true}]"#)?)?
+    let rk = repeats.kept()
+    assert !word_mostly_kept(rk, words[1]) && !word_mostly_kept(rk, words[5]) && word_mostly_kept(rk, words[4])
+    let none = aw_talk("hello there", "en".clone())
+    let why = aw_why(none, r#"[{"op":"remove_fillers"}]"#)
+    assert why.contains(NO_FILLERS_FOUND) && why.contains("speech models")
+    let es = aw_talk("hola este bueno eh", "es".clone())
+    let e = es.edited_by(aw_edits(r#"[{"op":"remove_fillers"}]"#)?)?
+    let ew = caption_words_flat(aw_phrases(es))
+    assert !word_mostly_kept(e.kept(), ew[3]) && word_mostly_kept(e.kept(), ew[1])
+    assert aw_why(es, r#"[{"op":"remove_fillers","language":"fr"}]"#).contains(NO_FILLERS_FOUND)
+    es.captions = .None
+    assert aw_why(es, r#"[{"op":"remove_fillers"}]"#).contains(NO_CAPTIONS)
+}
+
+test "the transcript an agent reads numbers words, tells what is cut, and previews fillers" {
+    let p = Project.blank()
+    p.take.duration = 20.0
+    p.to = 20.0
+    p.captions = .Some(Captions { phrases: [
+        Caption { words: aw_say("hello um there", 1.0, 0.5, 0.4) }
+        Caption { words: aw_say("good like bye", 5.0, 0.5, 0.4) }
+    ], language: "en".clone() })
+    let q = p.edited_by(aw_edits(r#"[{"op":"cut_words","from":1,"to":2}]"#)?)?
+    let view = q.transcript("/demo.cast", "rev", true)?
+    assert view.phrases.len() == 2 && view.phrases[0].first_word == 0 && view.phrases[1].first_word == 3
+    assert view.phrases[0].words.len() == 3 && view.phrases[1].words[0].text == "good"
+    assert view.cut_words.contains(WordRange { from: 1, to: 2 })
+    assert view.language == "en"
+    assert view.fillers.contains(FillerItem { from: 1, to: 2, text: "um".clone(), kind: .Clear })
+    assert view.fillers.contains(FillerItem { from: 4, to: 5, text: "like".clone(), kind: .Optional })
+    let brief = q.transcript("/demo.cast", "rev", false)?
+    assert brief.phrases[0].words.is_empty() && brief.cut_words.contains(WordRange { from: 1, to: 2 })
+}
+
+test "the tools list word cuts, restores and fillers" {
+    let tools = agent_tools(true)
+    let i = tool_named(tools, "edit-recording") ?? 0
+    for op in ["cut_words", "restore_words", "remove_fillers"] {
+        assert tools[i].takes.contains("\"$op\"")
+        assert tools[i].about.contains(op)
+    }
+    assert tools[tool_named(tools, "get-transcript") ?? 0].about.contains("first_word")
+}
+
+test "an agent refuses fillers for Portuguese or German, and restores only a word inside a long cut" {
+    let pt = aw_talk("Isto é um teste de gravação do ecrã para ver o que fica no vídeo depois de editar", "auto".clone())
+    assert aw_why(pt, r#"[{"op":"remove_fillers"}]"#).contains(NO_FILLERS_FOUND)
+    let de = aw_talk("Das ist ein Test und wir wollen um den Tisch gehen er hat das gemacht", "auto".clone())
+    assert aw_why(de, r#"[{"op":"remove_fillers"}]"#).contains(NO_FILLERS_FOUND)
+    let p = aw_talk("one two three", "en".clone())
+    p.cuts = [Cut { start: 0.0, end: 20.0 }]
+    let q = p.edited_by(aw_edits(r#"[{"op":"restore_words","from":1,"to":2}]"#)?)?
+    assert q.cuts.len() == 2 && std.f64.abs(q.cuts[0].end - 1.4) < 0.03 && std.f64.abs(q.cuts[1].start - 2.0) < 0.03
+}

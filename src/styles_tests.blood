@@ -1,0 +1,314 @@
+namespace bloodcast
+
+fn every_look() -> Look {
+    Look {
+        background: 4, shape: .Tall, padding: 0.11, radius: 0.022, shadow: 0.3, cursor: 2.4, blur: 1.5, splash: false
+        camera: Camera { on: false, x: 0.2, y: 0.8, size: 0.4, round: 0.3, mirror: false, in_zoom: 0.8, near: .Fade, shadow: 0.4 }
+        camera_speed: 1.6, pointer_smoothing: 2.0, soft_start: true, image: 3, ground: 0x112233, ink: 0x445566
+        colours: true, splash_kind: .Splatter, splash_colour: 0x778899
+    }
+}
+
+fn every_captions() -> CaptionStyle {
+    CaptionStyle {
+        font: .MonoBold, size: 0.09, color: 0x123456, highlight: .Some(0x654321)
+        backing: .Some(TextBacking { color: 0x111111, opacity: 0.5, round: 0.2, padding: 0.4 }), shadow: 0.4, group: .Few, y: 0.6
+    }
+}
+
+fn add_plain(styles_file: str, book: Styles, name: str) -> StyleDone needs { std.sys.Fs } {
+    book.rewrite(styles_file, .Add {
+        name: name.clone(), look: Look { background: 2 }, zoom_amount: 2.4, captions: CaptionStyle { size: 0.09 }, image: [], image_on: false
+    })
+}
+
+test "every field of the look, the zoom amount and the caption look survive a styles file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let st = Style { name: "Todo", look: every_look(), zoom_amount: 2.73, captions: every_captions(), image: "style-image-4" }
+        let doc = StylesDoc { styles: [st.clone()], default: "Todo" }
+        std.sys.Fs.write_atomic("/h/styles.json", std.bytes.of_str(std.json.encode(doc)))?
+        let shown = Styles.load("/h/styles.json")
+        assert shown.items.len() == 1 && !shown.locked
+        let back = shown.items[0]
+        // The whole Look compares field by field, so one added later and not saved fails here.
+        assert back.look == every_look() && back.look.camera == every_look().camera
+        assert std.json.encode(back.look) == std.json.encode(every_look())
+        assert back.zoom_amount == 2.73 && back.captions == every_captions() && back.image == "style-image-4"
+        assert shown.default_name() == "Todo"
+        // An older file with fewer fields takes today's defaults for the rest.
+        std.sys.write_text("/h/old.json", r#"{"styles":[{"name":"Old","look":{"background":2}}]}"#)?
+        let old = Styles.load("/h/old.json")
+        assert old.items.len() == 1 && old.items[0].look.background == 2
+        assert old.items[0].look.padding == Look {}.padding && old.items[0].look.camera == Camera {}
+        assert old.items[0].zoom_amount == 2.0 && old.items[0].captions == CaptionStyle {} && old.items[0].image.is_empty()
+    }
+}
+
+test "applying a style leaves cuts, zooms, texts, crop, tracks and times exactly as they were" {
+    provide { std.sys.MemFs } {
+        let p = Project.blank()
+        p.take.name = "Talk"
+        p.take.w = 1600
+        p.take.h = 900
+        p.take.duration = 20.0
+        p.take.clicks = [Sample { t: 3.0, x: 0.2, y: 0.3 }]
+        p.from = 1.0
+        p.to = 18.0
+        p.cuts = [Cut { start: 4.0, end: 5.0 }]
+        p.splits = [8.0]
+        p.paces = [Pace { start: 10.0, end: 12.0, rate: 2.0, sound: false }]
+        p.zooms = [Zoom { start: 2.0, end: 4.0, scale: 3.0, manual: true, x: 0.3, y: 0.6 }]
+        p.texts = [Text.new("hello", 3.0)]
+        p.tracks = [Track { kind: .Microphone, file: "mic.m4a", offset: 0.2, gain: 1.5 }]
+        p.crop = .Some(Crop { x: 0.1, y: 0.2, w: 0.6, h: 0.7 })
+        p.captions = .Some(Captions {
+            phrases: [Caption { words: [Word { start: 1.0, end: 1.5, text: "hi" }] }]
+            style: CaptionStyle { size: 0.05 }
+            hidden: false
+            edited: true
+        })
+        let before = std.text.join([std.json.encode(p.cuts), std.json.encode(p.splits), std.json.encode(p.paces), std.json.encode(p.zooms), std.json.encode(p.texts), std.json.encode(p.tracks), std.json.encode(p.crop), std.json.encode(p.take), "${p.from}/${p.to}"], "|")
+        let st = Style { name: "Tall", look: Look { shape: .Tall, background: 3 }, zoom_amount: 2.9, captions: every_captions(), image: "" }
+        let note = p.use_style(StyleUse { style: st.clone() })
+        assert note.is_empty()
+        let after = std.text.join([std.json.encode(p.cuts), std.json.encode(p.splits), std.json.encode(p.paces), std.json.encode(p.zooms), std.json.encode(p.texts), std.json.encode(p.tracks), std.json.encode(p.crop), std.json.encode(p.take), "${p.from}/${p.to}"], "|")
+        assert after == before
+        assert p.look == st.look && p.zoom_amount == 2.9
+        let .Some(cap) = p.captions else { assert false; return }
+        assert cap.style == every_captions() && cap.phrases.len() == 1 && cap.edited && !cap.hidden
+        // A recording without captions keeps the look for when they are written later.
+        let quiet = Project.blank()
+        quiet.use_style(StyleUse { style: st.clone() })
+        assert quiet.captions is .None && quiet.caption_look == .Some(every_captions())
+        assert quiet.take_words([Word { start: 1.0, end: 2.0, text: "later" }])
+        let .Some(qc) = quiet.captions else { assert false; return }
+        assert qc.style == every_captions()
+    }
+}
+
+test "a style image is copied beside the settings, shared by two styles, and removed when none uses it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.make_dir_all("/r/a.cast")?
+        std.sys.Fs.write("/r/a.cast/backdrop-2", [1, 2, 3])?
+        let p = Project.blank()
+        p.look.background = 7
+        p.look.image = 2
+        let first = style_save_from_project("/h/styles.json", Styles {}, "/r/a.cast", p, "Dunes")
+        assert first.why.is_empty() && first.styles.items.len() == 1
+        assert first.styles.items[0].image == "style-image-1" && std.sys.Fs.read("/h/style-image-1")? == [1, 2, 3]
+        // The same picture under another name shares the one copy beside the settings.
+        let second = style_save_from_project("/h/styles.json", Styles {}, "/r/a.cast", p, "Sands")
+        assert second.why.is_empty() && second.styles.items.len() == 2
+        assert second.styles.items[0].image == "style-image-1" && second.styles.items[1].image == "style-image-1"
+        let files: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/h") ?? [] if e.name.starts_with("style-image-")]
+        assert files == ["style-image-1"]
+        // Updating the first without its picture leaves the second's copy alone.
+        let plain = Project.blank()
+        let updated = second.styles.rewrite("/h/styles.json", .Update {
+            name: "Dunes", look: plain.look, zoom_amount: 2.0, captions: CaptionStyle {}, image: [], image_on: false
+        })
+        assert updated.why.is_empty() && updated.styles.items[0].image.is_empty() && updated.styles.items[1].image == "style-image-1"
+        assert std.sys.Fs.exists("/h/style-image-1")?
+        // Removing the last style using it removes the copy.
+        let removed = updated.styles.rewrite("/h/styles.json", .Remove { name: "Sands" })
+        assert removed.why.is_empty() && !std.sys.Fs.exists("/h/style-image-1")?
+        // A new picture gets a fresh file, and replacing it sweeps the old one.
+        std.sys.Fs.write("/r/a.cast/backdrop-3", [9, 8, 7])?
+        p.look.image = 3
+        let fresh = style_save_from_project("/h/styles.json", Styles {}, "/r/a.cast", p, "New")
+        let ni = fresh.styles.find("New") ?? 0
+        assert fresh.why.is_empty() && fresh.styles.items[ni].image == "style-image-1" && std.sys.Fs.read("/h/style-image-1")? == [9, 8, 7]
+        let gone = fresh.styles.rewrite("/h/styles.json", .Remove { name: "New" })
+        assert gone.why.is_empty() && !std.sys.Fs.exists("/h/style-image-1")?
+    }
+}
+
+test "a style's image is copied into a recording, and a missing one applies the rest and says so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.make_dir_all("/r/a.cast")?
+        let st = Style { name: "Dunes", look: Look { background: 7, shape: .Square, image: 99 }, zoom_amount: 2.5, captions: every_captions(), image: "style-image-1" }
+        let p = Project.blank()
+        p.look.background = 2
+        let missing = st.copy_into("/r/a.cast", "/h/styles.json", p.look.image)
+        assert !missing.note.is_empty() && missing.note.contains("missing")
+        let note = p.use_style(missing)
+        assert note.contains("missing") && p.look.background == 2 && p.look.image == 0
+        assert p.look.shape == .Square && p.zoom_amount == 2.5 && p.caption_look == .Some(every_captions())
+        // With the copy there, it comes into the recording as a new backdrop.
+        std.sys.Fs.write_atomic("/h/style-image-1", [4, 5, 6])?
+        let there = st.copy_into("/r/a.cast", "/h/styles.json", p.look.image)
+        assert there.note.is_empty() && there.image == 1
+        let none = p.use_style(there)
+        assert none.is_empty() && p.look.background == 7 && p.look.image == 1
+        assert std.sys.Fs.read("/r/a.cast/backdrop-1")? == [4, 5, 6]
+    }
+}
+
+test "a style matches by its values, and a change stops it matching" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.make_dir_all("/r/a.cast")?
+        let p = Project.blank()
+        p.take.w = 1600
+        p.take.h = 900
+        p.look = Look { background: 3, shape: .Square, padding: 0.1 }
+        p.zoom_amount = 2.6
+        p.caption_look = .Some(every_captions())
+        let st = Style { name: "Squared", look: p.look, zoom_amount: 2.6, captions: every_captions(), image: "" }
+        let book = Styles { items: [st.clone()], default: "" }
+        assert book.matching(p, "/r/a.cast", "/h/styles.json") == .Some(0)
+        p.look.padding = 0.12
+        assert book.matching(p, "/r/a.cast", "/h/styles.json") is .None
+        p.look.padding = 0.1
+        p.zoom_amount = 2.7
+        assert book.matching(p, "/r/a.cast", "/h/styles.json") is .None
+        p.zoom_amount = 2.6
+        p.caption_look = .Some(CaptionStyle { size: 0.05 })
+        assert book.matching(p, "/r/a.cast", "/h/styles.json") is .None
+        // A style with a picture matches the recording that received a copy, and not another picture.
+        p.look = Look { background: 7, shape: .Wide, image: 5 }
+        p.caption_look = .Some(every_captions())
+        let with_image = Style { name: "Picture", look: Look { background: 7, shape: .Wide, image: 99 }, zoom_amount: 2.6, captions: every_captions(), image: "style-image-1" }
+        let book2 = Styles { items: [with_image.clone()], default: "" }
+        std.sys.Fs.write_atomic("/h/style-image-1", [7, 7])?
+        std.sys.Fs.write_atomic("/r/a.cast/backdrop-5", [7, 7])?
+        assert book2.matching(p, "/r/a.cast", "/h/styles.json") == .Some(0)
+        std.sys.Fs.write_atomic("/r/a.cast/backdrop-5", [8, 8])?
+        assert book2.matching(p, "/r/a.cast", "/h/styles.json") is .None
+    }
+}
+
+test "style names are unique ignoring case, 1 to 32 characters in any language, up to twenty styles" {
+    provide { std.sys.MemFs } {
+        let book = Styles {}
+        assert book.name_problem("", .None) == "a style needs a name"
+        assert book.name_problem("   ", .None) == "a style needs a name"
+        let long = ""
+        for _ in 0..33u64 { long.push("a") }
+        assert book.name_problem(long, .None).contains("32")
+        let at_most = ""
+        for _ in 0..32u64 { at_most.push("é") }
+        assert book.name_problem(at_most, .None).is_empty()
+        // Two names that differ only by case are one style.
+        let first = add_plain("/h/styles.json", book, "Holiday")
+        assert first.why.is_empty() && first.styles.items.len() == 1
+        let clash = add_plain("/h/styles.json", first.styles, "hOlIdAy")
+        assert clash.why.contains("already") && clash.styles.items.len() == 1
+        let accented = add_plain("/h/styles.json", clash.styles, "Été")
+        assert accented.why.is_empty() && accented.styles.items.len() == 2
+        let accent_clash = add_plain("/h/styles.json", accented.styles, "été")
+        assert accent_clash.why.contains("already")
+        let japanese = add_plain("/h/styles.json", accent_clash.styles, "夏の休み")
+        assert japanese.why.is_empty() && japanese.styles.items.len() == 3
+        // A rename uses the same rules, and follows a default.
+        let marked = japanese.styles.rewrite("/h/styles.json", .Default { name: "Holiday", on: true })
+        assert marked.why.is_empty() && marked.styles.default_name() == "Holiday"
+        let bad_rename = marked.styles.rewrite("/h/styles.json", .Rename { from: "Holiday", to: "ÉTÉ" })
+        assert bad_rename.why.contains("already") && bad_rename.styles.default_name() == "Holiday"
+        let renamed = marked.styles.rewrite("/h/styles.json", .Rename { from: "Holiday", to: "Summer" })
+        assert renamed.why.is_empty() && renamed.styles.default_name() == "Summer"
+        // Deleting clears the default; there are at most twenty styles.
+        let removed = renamed.styles.rewrite("/h/styles.json", .Remove { name: "Summer" })
+        assert removed.styles.default.is_empty() && removed.styles.items.len() == 2
+        let full = removed.styles
+        let n = 2
+        while n < STYLE_LIMIT {
+            let done = add_plain("/h/styles.json", full, "Style $n")
+            assert done.why.is_empty()
+            full = done.styles
+            n += 1
+        }
+        assert full.items.len() == STYLE_LIMIT
+        let over = add_plain("/h/styles.json", full, "One too many")
+        assert over.why == "there are already $STYLE_LIMIT styles: delete one first" && over.styles.items.len() == STYLE_LIMIT
+    }
+}
+
+test "a damaged or newer styles file is left as it was, starts with none, and says why" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let broken = "{\"styles\": ["
+        std.sys.write_text("/h/styles.json", broken)?
+        let loaded = Styles.load("/h/styles.json")
+        assert loaded.locked && loaded.items.is_empty() && loaded.problem.contains("damaged")
+        let add = add_plain("/h/styles.json", loaded, "New")
+        assert !add.why.is_empty() && std.sys.Fs.read_text("/h/styles.json")? == broken
+        // A newer format is not understood and is not written over either.
+        let newer = "{\"version\":9,\"styles\":[{\"name\":\"Future\"}]}"
+        std.sys.write_text("/h/newer.json", newer)?
+        let future = Styles.load("/h/newer.json")
+        assert future.locked && future.items.is_empty() && future.problem.contains("newer")
+        let saved = add_plain("/h/newer.json", future, "Another")
+        assert !saved.why.is_empty() && std.sys.Fs.read_text("/h/newer.json")? == newer
+        // A missing file is simply no styles.
+        let none = Styles.load("/h/missing.json")
+        assert !none.locked && none.items.is_empty() && none.problem.is_empty()
+    }
+}
+
+test "two writers re-read the styles file under its lock and keep both styles" {
+    provide { std.sys.MemFs } {
+        let first = Styles.load("/h/styles.json")
+        let second = Styles.load("/h/styles.json")
+        let a = add_plain("/h/styles.json", first, "One")
+        assert a.why.is_empty() && a.styles.items.len() == 1
+        let b = add_plain("/h/styles.json", second, "Two")
+        assert b.why.is_empty() && b.styles.items.len() == 2
+        let shown = Styles.load("/h/styles.json")
+        assert [s.name.clone() for s in shown.items] == ["One", "Two"]
+        // A rename from a stale view still sees the other writer's default and changes it.
+        let set = shown.rewrite("/h/styles.json", .Default { name: "One", on: true })
+        assert set.styles.default_name() == "One"
+        let renamed = a.styles.rewrite("/h/styles.json", .Rename { from: "One", to: "Uno" })
+        assert renamed.why.is_empty() && renamed.styles.default_name() == "Uno"
+        assert [s.name.clone() for s in Styles.load("/h/styles.json").items] == ["Uno", "Two"]
+    }
+}
+
+test "new recordings take the default style's look, camera and caption look, while old ones do not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.make_dir_all("/r/new.cast")?
+        std.sys.Fs.write_atomic("/h/style-image-1", [1, 1])?
+        let st = Style {
+            name: "House", look: Look { background: 7, shape: .Tall, padding: 0.12, image: 4, camera: Camera { size: 0.5, mirror: false } }
+            zoom_amount: 2.7, captions: every_captions(), image: "style-image-1"
+        }
+        let book = Styles { items: [st.clone()], default: "House" }
+        let take = Project.blank().take
+        let first = Project.new(take.clone())
+        let (p, note) = first.style_for_new(book.clone(), "/r/new.cast", "/h/styles.json", Camera { size: 0.2 })
+        assert note.is_empty()
+        assert p.look == Look { background: 7, shape: .Tall, padding: 0.12, image: 1, camera: Camera { size: 0.5, mirror: false } }
+        assert p.look.camera == st.look.camera && p.zoom_amount == 2.7 && p.caption_look == .Some(every_captions())
+        assert std.sys.Fs.read("/r/new.cast/backdrop-1")? == [1, 1]
+        // Without a default style the kept camera look is used as before.
+        let second = Project.new(take)
+        let (plain, none) = second.style_for_new(Styles {}, "/r/new.cast", "/h/styles.json", Camera { size: 0.2 })
+        assert none.is_empty() && plain.look == Look { camera: Camera { size: 0.2 } }
+        // A default whose stored image is gone still applies the rest and says so.
+        std.sys.Fs.remove("/h/style-image-1")?
+        std.sys.Fs.make_dir_all("/r/second.cast")?
+        let third = Project.new(Project.blank().take.clone())
+        let (rest, said) = third.style_for_new(book, "/r/second.cast", "/h/styles.json", Camera {})
+        assert said.contains("missing") && rest.look.shape == .Tall && rest.look.background == 0 && rest.look.image == 0
+        assert rest.zoom_amount == 2.7
+    }
+}
+
+test "the zooms made for a new recording take the amount of the default style" {
+    provide { std.sys.MemFs } {
+        let take = Project.blank().take.clone()
+        take.duration = 10.0
+        take.clicks = [Sample { t: 3.0, x: 0.5, y: 0.5 }, Sample { t: 3.5, x: 0.5, y: 0.5 }]
+        let plain = Project.new(take.clone())
+        assert !plain.zooms.is_empty()
+        let styles = Styles { items: [Style { name: "Close", zoom_amount: 3.0 }], default: "Close" }
+        let (p, _) = new_recording_project(move take, [], styles, "/cast", "/styles.json", Camera {})
+        assert p.zooms.len() == plain.zooms.len()
+        for z in p.zooms { assert z.scale == 3.0 }
+    }
+}

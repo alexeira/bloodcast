@@ -73,6 +73,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
+| `docs/design.md` | the rules for controls and words in the interface |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |

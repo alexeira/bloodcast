@@ -1,8 +1,42 @@
 /// The recordings on disk, and the tray that shows them.
 namespace bloodcast
 
-/// How many recordings the tray shows.
+/// How many recordings the tray shows at once: two rows of three.
 const TRAY: u64 = 6
+const TRAY_ROWS: u64 = 2
+const TRAY_COLS: u64 = 3
+/// Points of wheel travel that scroll the tray by one row.
+const TRAY_NOTCH: f32 = 48.0
+/// The width of the three columns and the room between them.
+pub const TRAY_W: f32 = 538.0
+/// The width of the search field, after its label.
+pub const TRAY_FIND_W: f32 = 502.0
+/// How long an unfinished render beside a recording is taken as still running.
+pub const PART_LIVE_NS: i64 = 120_000_000_000
+
+fn empty_thumbs() -> [str; 6] { ["", "", "", "", "", ""] }
+
+/// What the tray remembers between frames: the search, how far it has scrolled, what is being renamed
+/// or sent to the Trash, the last notice, and which visible thumbnails are painted.
+pub struct LibraryUi {
+    pub query: str = ""
+    pub first_row: u64 = 0
+    pub wheel: f32 = 0.0
+    /// The cast folder painted into each visible thumbnail slot.
+    pub thumbs: [str; 6] = ["", "", "", "", "", ""]
+    /// The cast folder being renamed, and the words in its field.
+    pub rename: Option<str> = .None
+    pub rename_text: str = ""
+    /// The cast folder asked about, in place.
+    pub trash: Option<str> = .None
+    pub notice: str = ""
+    /// Makes a tour's invented recordings stay when the tray opens.
+    pub pretend: bool = false
+    /// Wall clock in nanoseconds, updated each turn of the loop for judging recent files.
+    pub now_ns: i64 = 0
+    /// Where a tour or test moves something sent to the Trash. Empty uses the system's Trash.
+    pub trash_dir: str = ""
+}
 
 /// When the recording in `dir` was filmed, by its movie, which no edit touches.
 fn filmed_ns(dir: str) -> i64 needs { std.sys.Fs } {
@@ -32,26 +66,56 @@ fn casts_in(roots: Vec<str>) -> Vec<Cast> needs { std.sys.Fs } {
 }
 
 fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.lib.pretend { return }
     s.check_folder()
     // The folder of a recording that has not begun is not one yet.
     s.casts = [Cast { name: c.name.clone(), dir: c.dir.clone() } for c in casts(s.settings.folder) if s.asking is .None || c.dir != s.taking]
-    s.thumbs = 0
+    s.lib.thumbs = empty_thumbs()
+    if s.lib.rename is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.tray_rename_cancel_quiet() }
+    if s.lib.trash is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.lib.trash = .None }
+    s.lib.first_row = s.tray_first_row()
 }
 
-pub fn State.thumb_count(s: State) -> u64 { std.num.min<u64>(s.casts.len(), TRAY) }
+pub fn State.thumb_count(s: State) -> u64 { s.tray_shown() }
+
+/// Keeps what is typed into a tray field into the tray, without making a second field.
+pub fn State.tray_keep(mut s: State, field: Field, move value: str) {
+    if field is .TraySearch {
+        s.lib.query = move value
+        s.tray_query_changed()
+    } else if field is .TrayName {
+        s.lib.rename_text = move value
+    }
+}
 
 fn State.toggle_tray(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.pick = .None
     s.menu = .Shut
     s.notice = ""
     s.tray = !s.tray
-    if s.tray { s.list_casts() }
+    if s.tray {
+        s.lib.query = ""
+        s.lib.first_row = 0
+        s.lib.wheel = 0.0
+        s.lib.thumbs = empty_thumbs()
+        s.lib.rename = .None
+        s.lib.rename_text = ""
+        s.lib.trash = .None
+        s.lib.notice = ""
+        s.list_casts()
+        s.lib.first_row = 0
+    } else {
+        s.lib.trash = .None
+        s.lib.notice = ""
+    }
 }
 
-/// Opens recording `i` of the tray in the editor.
+/// Opens recording `i` of the list in the editor.
 fn State.open(mut s: State, i: u64) needs { Native, std.sys.Fs } {
     if i >= s.casts.len() { return }
     let dir = s.casts[i].dir.clone()
+    // A card being renamed or asked about takes no click on the rest of it.
+    if s.lib.rename == .Some(dir.clone()) || s.lib.trash == .Some(dir.clone()) { return }
     if (s.cut_short.find_index { c => c.dir == dir }) is .Some(_) {
         s.recover(dir)
         return
@@ -59,4 +123,484 @@ fn State.open(mut s: State, i: u64) needs { Native, std.sys.Fs } {
     try { s.edit(Project.load(dir)?, dir.clone()) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.notice = "that recording could not be opened" }
     }
+}
+
+fn digit_at(s: str, at: u64) -> bool { let b = s.byte(at); b >= 48 && b <= 57 }
+
+/// Whether `name` starts with the `2026-12-24 16.50.12 ` a recording gets when it is made.
+fn dated_name(name: str) -> bool {
+    if name.len() < 21 { return false }
+    for at in [0u64, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !digit_at(name, at) { return false }
+    }
+    name.byte(4) == 45 && name.byte(7) == 45 && name.byte(10) == 32 && name.byte(13) == 46 && name.byte(16) == 46 && name.byte(19) == 32
+}
+
+/// The fixed date at the front of a recording's name, and the part that can be renamed.
+pub fn cast_parts(name: str) -> (str, str) {
+    if dated_name(name) { ("${name[0..20]}", "${name[20..]}") } else { ("", name.clone()) }
+}
+
+/// Why `tail` cannot be the last part of a recording's name, or empty when it can.
+pub fn cast_name_problem(tail: str) -> str {
+    if tail.is_empty() { return "a name cannot be empty" }
+    for c in tail.chars() {
+        if c < 32 || c == 127 { return "a name cannot hold control characters" }
+        if c == '/' || c == '\\' { return "a name cannot hold path separators" }
+        if c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return "a name cannot hold : * ? \" < > |" }
+    }
+    if tail.ends_with(".") || tail.ends_with(" ") { return "a name cannot end with a dot or a space" }
+    ""
+}
+
+/// Folds ASCII and Latin letters to lowercase without accents, and drops combining marks.
+fn fold_into(mut out: str, c: u32) {
+    if c >= 65 && c <= 90 { out.push_scalar(c + 32); return }
+    if c >= 97 && c <= 122 { out.push_scalar(c); return }
+    if c >= 0x300 && c <= 0x36F { return }
+    if (c >= 0xC0 && c <= 0xC5) || (c >= 0xE0 && c <= 0xE5) { out.push("a"); return }
+    if c == 0xC6 || c == 0xE6 { out.push("ae"); return }
+    if c == 0xC7 || c == 0xE7 { out.push("c"); return }
+    if (c >= 0xC8 && c <= 0xCB) || (c >= 0xE8 && c <= 0xEB) { out.push("e"); return }
+    if (c >= 0xCC && c <= 0xCF) || (c >= 0xEC && c <= 0xEF) { out.push("i"); return }
+    if c == 0xD0 || c == 0xF0 { out.push("d"); return }
+    if c == 0xD1 || c == 0xF1 { out.push("n"); return }
+    if (c >= 0xD2 && c <= 0xD6) || (c >= 0xF2 && c <= 0xF6) || c == 0xD8 || c == 0xF8 { out.push("o"); return }
+    if (c >= 0xD9 && c <= 0xDC) || (c >= 0xF9 && c <= 0xFC) { out.push("u"); return }
+    if c == 0xDD || c == 0xFD || c == 0xFF { out.push("y"); return }
+    if c == 0xDE || c == 0xFE { out.push("th"); return }
+    if c == 0xDF { out.push("ss"); return }
+    if c >= 0x100 && c <= 0x105 { out.push("a"); return }
+    if c >= 0x106 && c <= 0x10D { out.push("c"); return }
+    if c >= 0x10E && c <= 0x111 { out.push("d"); return }
+    if c >= 0x112 && c <= 0x11B { out.push("e"); return }
+    if c >= 0x11C && c <= 0x123 { out.push("g"); return }
+    if c >= 0x124 && c <= 0x127 { out.push("h"); return }
+    if c >= 0x128 && c <= 0x131 { out.push("i"); return }
+    if c == 0x132 || c == 0x133 { out.push("ij"); return }
+    if c >= 0x134 && c <= 0x135 { out.push("j"); return }
+    if c >= 0x136 && c <= 0x138 { out.push("k"); return }
+    if c >= 0x139 && c <= 0x142 { out.push("l"); return }
+    if c >= 0x143 && c <= 0x14D { out.push("n"); return }
+    if c >= 0x14E && c <= 0x151 { out.push("o"); return }
+    if c == 0x152 || c == 0x153 { out.push("oe"); return }
+    if c >= 0x154 && c <= 0x159 { out.push("r"); return }
+    if c >= 0x15A && c <= 0x161 { out.push("s"); return }
+    if c >= 0x162 && c <= 0x167 { out.push("t"); return }
+    if c >= 0x168 && c <= 0x173 { out.push("u"); return }
+    if c >= 0x174 && c <= 0x175 { out.push("w"); return }
+    if c >= 0x176 && c <= 0x178 { out.push("y"); return }
+    if c >= 0x179 && c <= 0x17E { out.push("z"); return }
+    if c == 0x17F { out.push("s"); return }
+    out.push_scalar(c)
+}
+
+/// `s` without accents or case, so "reunion" finds "Reunión" and its decomposed form.
+pub fn fold_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() { fold_into(mut out, c) }
+    out
+}
+
+/// Whether a recording matches the search words: every word is in its name, its date or its app, ignoring case and accents.
+pub fn tray_match(cast: Cast, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    let (name, day) = cast_words(cast.name)
+    let hay = fold_text("${cast.name} $name $day")
+    for raw in q.split(" ") {
+        let term = fold_text(raw.trim())
+        if term.is_empty() { continue }
+        if !hay.contains(term) { return false }
+    }
+    true
+}
+
+/// The casts that match the search, as indexes into `casts`, newest first.
+pub fn State.tray_hits(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.casts.len() {
+        if tray_match(s.casts[i], s.lib.query) { out.push(i) }
+    }
+    out
+}
+
+/// How many recordings match, without making a list.
+pub fn State.tray_match_count(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.casts { if tray_match(c, s.lib.query) { n += 1 } }
+    n
+}
+
+pub fn State.tray_rows(s: State) -> u64 { (s.tray_match_count() + TRAY_COLS - 1) / TRAY_COLS }
+
+/// The first row shown, held inside what the matching recordings have.
+pub fn State.tray_first_row(s: State) -> u64 {
+    let rows = s.tray_rows()
+    let most = if rows > TRAY_ROWS { rows - TRAY_ROWS } else { 0 }
+    std.num.min<u64>(s.lib.first_row, most)
+}
+
+pub fn State.tray_visible_rows(s: State) -> u64 { std.num.min<u64>(s.tray_rows(), TRAY_ROWS) }
+
+pub fn State.tray_scrolls(s: State) -> bool { s.tray_rows() > TRAY_ROWS }
+
+/// How many matching recordings the visible rows show, at most six.
+pub fn State.tray_shown(s: State) -> u64 {
+    let n = s.tray_match_count()
+    let first = s.tray_first_row()
+    let rows = s.tray_visible_rows()
+    let before = std.num.min<u64>(first * TRAY_COLS, n)
+    std.num.min<u64>(n - before, rows * TRAY_COLS)
+}
+
+/// The index in `casts` of visible slot `slot` from the top left.
+pub fn State.tray_cast_index(s: State, slot: u64) -> Option<u64> {
+    if slot >= s.tray_shown() { return .None }
+    let want = s.tray_first_row() * TRAY_COLS + slot
+    let seen: u64 = 0
+    for i in 0..s.casts.len() {
+        if !tray_match(s.casts[i], s.lib.query) { continue }
+        if seen == want { return .Some(i) }
+        seen += 1
+    }
+    .None
+}
+
+/// The first visible position whose image slot holds another recording, as `(slot, cast index)`.
+pub fn State.tray_next_thumb(s: State) -> Option<(u64, u64)> {
+    let first = s.tray_first_row()
+    let shown = s.tray_shown()
+    for k in 0..shown {
+        let slot = (first * TRAY_COLS + k) % TRAY
+        let .Some(idx) = s.tray_cast_index(k) else { continue }
+        if s.lib.thumbs[slot] != s.casts[idx].dir { return .Some((slot, idx)) }
+    }
+    .None
+}
+
+/// The visible slot of the cast in `dir`, if it is on screen.
+pub fn State.tray_slot_of(s: State, dir: str) -> Option<u64> {
+    for slot in 0..s.tray_shown() {
+        let .Some(i) = s.tray_cast_index(slot) else { continue }
+        if s.casts[i].dir == dir { return .Some(slot) }
+    }
+    .None
+}
+
+/// Where the rename field of the cast in `dir` sits, for giving it the keyboard.
+pub fn State.rename_field_id(s: State, dir: str) -> Option<ui.Id> {
+    let .Some(slot) = s.tray_slot_of(dir) else { return .None }
+    let row = slot / TRAY_COLS
+    .Some(ui.key("bar").child("tray").child("r").index(row).child("t").index(slot).child("rename"))
+}
+
+/// Forgets painted thumbnails, so that the visible ones are made again.
+fn State.tray_forget_thumbs(mut s: State) { s.lib.thumbs = empty_thumbs() }
+
+fn State.clear_tray_search(mut s: State) {
+    s.lib.query = ""
+    s.lib.first_row = 0
+    s.lib.wheel = 0.0
+    s.lib.notice = ""
+    s.tray_forget_thumbs()
+    if s.desk.typing && s.desk.entry.field is .TraySearch { s.desk.entry.place(0, false) }
+}
+
+/// Keeps the search as it is typed: the words of the field are the query.
+pub fn State.tray_query_changed(mut s: State) {
+    s.lib.first_row = 0
+    s.lib.wheel = 0.0
+    s.lib.notice = ""
+    s.tray_forget_thumbs()
+}
+
+/// A wheel turn over the tray: whole rows, never past the first or the last.
+pub fn State.scroll_tray(mut s: State, by: f32) {
+    if s.lib.rename is .Some(_) && s.desk.typing && s.desk.entry.field is .TrayName {
+        s.lib.rename = .None
+        s.lib.rename_text = ""
+        s.end_entry()
+    }
+    let rows = s.tray_rows()
+    if rows <= TRAY_ROWS {
+        s.lib.first_row = 0
+        s.lib.wheel = 0.0
+        return
+    }
+    s.lib.wheel += by
+    let first = s.tray_first_row()
+    let most = rows - TRAY_ROWS
+    while s.lib.wheel >= TRAY_NOTCH {
+        s.lib.wheel -= TRAY_NOTCH
+        if first < most { first += 1 }
+    }
+    while s.lib.wheel <= -TRAY_NOTCH {
+        s.lib.wheel += TRAY_NOTCH
+        if first > 0 { first -= 1 }
+    }
+    s.lib.first_row = first
+}
+
+pub fn State.close_tray(mut s: State) {
+    if s.desk.typing && s.desk.entry.field.is_tray() { s.end_entry() }
+    s.lib.rename = .None
+    s.lib.rename_text = ""
+    s.lib.trash = .None
+    s.lib.notice = ""
+    s.lib.thumbs = empty_thumbs()
+    s.tray = false
+}
+
+/// Escape in the search field clears it first, and closes the tray when there is nothing to clear.
+pub fn State.search_escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.lib.query.is_empty() {
+        s.clear_tray_search()
+        return
+    }
+    if s.desk.typing && s.desk.entry.field is .TraySearch { s.end_entry() }
+    cmds.focus(ui.Id.none())
+    s.close_tray()
+}
+
+/// Escape anywhere in the tray: the question, then the search, then the tray.
+pub fn State.tray_back(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.lib.trash is .Some(_) {
+        s.lib.trash = .None
+        return
+    }
+    if !s.lib.query.is_empty() {
+        s.clear_tray_search()
+        return
+    }
+    if s.lib.rename is .Some(_) {
+        s.tray_rename_cancel(mut cmds)
+        return
+    }
+    cmds.focus(ui.Id.none())
+    s.close_tray()
+}
+
+fn base_name(path: str) -> str {
+    let p = std.path.normalize(path)
+    let at = p.rfind("/") ?? return p.clone()
+    "${p[at + 1..]}"
+}
+
+/// Whether a part file written at `modified_ns` was touched recently enough to be a running render.
+pub fn part_is_live(modified_ns: i64, now_ns: i64) -> bool { now_ns - modified_ns <= PART_LIVE_NS }
+
+/// Whether `tail`, what follows a recording's name, is how a video or a GIF is called while it is rendered:
+/// `1080p.mp4.part`, or `720p 2.gif.part` when there was one already.
+pub fn is_render_part(tail: str) -> bool {
+    if !tail.ends_with(".mp4.part") && !tail.ends_with(".gif.part") { return false }
+    let at: u64 = 0
+    while at < tail.len() && digit_at(tail, at) { at += 1 }
+    if at == 0 || at >= tail.len() || tail.byte(at) != 'p' { return false }
+    let rest = tail[at + 1..tail.len() - 9]
+    if rest.is_empty() { return true }
+    if rest.len() < 2 || rest.byte(0) != ' ' { return false }
+    for i in 1..rest.len() { if !digit_at(rest, i) { return false } }
+    true
+}
+
+/// Whether a render is writing beside the recording in `dir`, as of `now_ns`.
+pub fn render_beside_at(dir: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(dir) ?? "."
+    let folder = base_name(dir)
+    let stem = if folder.ends_with(".cast") { "${folder[0..folder.len() - 5]}" } else { folder.clone() }
+    let lead = "$stem "
+    for e in std.sys.Fs.list(parent) ?? [] {
+        if !e.name.starts_with(lead) || !is_render_part("${e.name[lead.len()..]}") { continue }
+        let s = std.sys.Fs.stat(std.path.join(parent, e.name)) catch { std.sys.IoError { .. } => continue }
+        if part_is_live(s.modified.ns, now_ns) { return true }
+    }
+    false
+}
+
+/// Whether another Bloodcast holds the recording's lock to change it.
+fn locked_by_another(dir: str) -> bool needs { std.sys.Fs } {
+    let sentinel = "$dir/.lock"
+    if !(std.sys.Fs.exists(sentinel) ?? false) { return false }
+    let taken = try { std.sys.Fs.try_lock_path(sentinel, .Exclusive)? }
+        catch { std.sys.IoError { .. } => return false }
+    match taken {
+        .Some(lock) => { lock.release(); false }
+        .None => true
+    }
+}
+
+/// Why the cast in `dir` cannot be renamed or sent to the Trash right now, or empty when it can.
+pub fn State.cast_in_use(s: State, dir: str) -> str needs { std.sys.Fs } { s.cast_in_use_at(dir, s.lib.now_ns) }
+
+/// `cast_in_use`, judged at `now_ns`.
+pub fn State.cast_in_use_at(s: State, dir: str, now_ns: i64) -> str needs { std.sys.Fs } {
+    if (s.screen is .Recording || s.screen is .Counting) && s.taking == dir { return "it is being recorded" }
+    if s.job is .Some(_) && s.dir == dir { return "it is being rendered" }
+    if (s.cut_short.find_index { c => c.dir == dir }) is .Some(_) { return "it was cut short: recover it first" }
+    if (std.sys.Fs.exists("$dir/$JOURNAL") ?? false) && !(std.sys.Fs.exists("$dir/$PROJECT") ?? false) {
+        return "it is being recorded or waits to be recovered"
+    }
+    if render_beside_at(dir, now_ns) { return "it is being rendered" }
+    if locked_by_another(dir) { return "an agent is editing it" }
+    ""
+}
+
+/// Starts renaming the cast in `dir` in place, with its last part selected.
+pub fn State.tray_rename_begin(mut s: State, dir: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.lib.notice = ""
+    s.lib.trash = .None
+    let .Some(idx) = s.casts.find_index { c => c.dir == dir } else { return }
+    let why = s.cast_in_use(dir)
+    if !why.is_empty() {
+        s.lib.notice = "cannot rename it: $why"
+        return
+    }
+    let (_, tail) = cast_parts(s.casts[idx].name)
+    let .Some(id) = s.rename_field_id(dir) else { return }
+    s.lib.rename = .Some(dir.clone())
+    s.lib.rename_text = tail.clone()
+    s.begin_entry(.TrayName)
+    s.desk.entry.select_all(tail)
+    cmds.focus(id)
+}
+
+/// Leaves the rename of `dir` without changing any folder.
+pub fn State.tray_rename_cancel(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.desk.typing && s.desk.entry.field is .TrayName { s.end_entry() }
+    s.lib.rename = .None
+    s.lib.rename_text = ""
+    cmds.focus(ui.Id.none())
+}
+
+fn State.tray_rename_cancel_quiet(mut s: State) {
+    if s.desk.typing && s.desk.entry.field is .TrayName {
+        s.desk.typing = false
+        s.desk.pressing = false
+        s.desk.entry.composing = ""
+    }
+    s.lib.rename = .None
+    s.lib.rename_text = ""
+}
+
+/// Enter in the rename field: checks the new last part, renames only the `.cast` folder, or says why not.
+pub fn State.tray_rename_commit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = s.lib.rename.clone() else { return }
+    let .Some(idx) = s.casts.find_index { c => c.dir == dir } else {
+        s.tray_rename_cancel(mut cmds)
+        return
+    }
+    let why = s.cast_in_use(dir)
+    if !why.is_empty() {
+        s.lib.notice = "cannot rename it: $why"
+        return
+    }
+    let tail = s.lib.rename_text.clone()
+    let problem = cast_name_problem(tail)
+    if !problem.is_empty() {
+        s.lib.notice = problem
+        return
+    }
+    let (prefix, _) = cast_parts(s.casts[idx].name)
+    let name = "${prefix}$tail"
+    let parent = std.path.parent(dir) ?? "."
+    let target = std.path.join(parent, "${name}.cast")
+    if target == dir {
+        s.lib.rename = .None
+        s.lib.rename_text = ""
+        s.lib.notice = ""
+        s.end_entry()
+        cmds.focus(ui.Id.none())
+        return
+    }
+    if std.sys.Fs.exists(target) ?? false {
+        s.lib.notice = "a recording called \"$name\" is already there"
+        return
+    }
+    let here = std.path.normalize(parent)
+    let taken = s.casts.find_index { c => c.dir != dir && std.text.eq_ignore_ascii_case(c.name, name) && std.path.normalize(std.path.parent(c.dir) ?? "") == here }
+    if taken is .Some(_) {
+        s.lib.notice = "a recording called \"$name\" is already there"
+        return
+    }
+    let moved = try { std.sys.Fs.rename(dir, target)?; true } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        s.lib.notice = "could not rename it to \"$name\""
+        return
+    }
+    s.lib.rename = .None
+    s.lib.rename_text = ""
+    s.lib.notice = ""
+    s.end_entry()
+    cmds.focus(ui.Id.none())
+    s.list_casts()
+}
+
+/// Asks in place whether the cast in `dir` should go to the Trash.
+pub fn State.tray_ask_trash(mut s: State, dir: str) needs { std.sys.Fs } {
+    s.lib.notice = ""
+    let why = s.cast_in_use(dir)
+    if !why.is_empty() {
+        s.lib.trash = .None
+        s.lib.notice = "cannot move it to the trash: $why"
+        return
+    }
+    s.lib.trash = .Some(dir.clone())
+}
+
+/// Moves a folder into the test's folder, where no system Trash is touched. Never overwrites.
+fn bin_move(dir: str, bin: str) needs { std.sys.Fs } fails { Fault } {
+    let base = base_name(dir)
+    if !(std.sys.Fs.exists(bin) ?? false) { fail Fault { why: "there is no trash folder" } }
+    let target = std.path.join(bin, base)
+    let n: u64 = 2
+    while std.sys.Fs.exists(target) ?? false {
+        target = std.path.join(bin, "${base} $n")
+        n += 1
+    }
+    try { std.sys.Fs.rename(dir, target)? } catch { std.sys.IoError { .. } => fail Fault { why: "the folder could not be moved" } }
+}
+
+/// Yes to the question: only the `.cast` folder goes, and the recording stays when that fails.
+pub fn State.tray_trash_yes(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = s.lib.trash.clone() else { return }
+    s.lib.trash = .None
+    if !dir.ends_with(".cast") {
+        s.lib.notice = "only a recording can be moved to the trash"
+        return
+    }
+    let why = s.cast_in_use(dir)
+    if !why.is_empty() {
+        s.lib.notice = "cannot move it to the trash: $why"
+        return
+    }
+    let failed: Option<str> = if s.lib.trash_dir.is_empty() {
+        try { move_to_trash(dir)?; .None } catch { Fault { why } => .Some(why) }
+    } else {
+        try { bin_move(dir, s.lib.trash_dir.clone())?; .None } catch { Fault { why } => .Some(why) }
+    }
+    if failed is .Some(why) {
+        s.lib.notice = "could not move it to the trash: $why"
+        return
+    }
+    s.lib.notice = ""
+    s.lib.rename = .None
+    s.lib.rename_text = ""
+    s.list_casts()
+}
+
+fn tray_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A tour's invented recordings, newest first, with the names recordings get.
+pub fn pretend_casts(n: u64) -> Vec<Cast> {
+    let apps = ["Safari", "Reunión de diseño", "Terminal", "Diseño", "Notas", "Figma", "Mail", "Música", "Xcode", "Calendar"]
+    let out: Vec<Cast> = []
+    for i in 0..n {
+        let step = (i * 137) % 86400
+        let t = (60612 + 86400 - step) % 86400
+        let day = 24 - (i / 40) % 24
+        let name = "2026-12-${tray_two(day)} ${tray_two(t / 3600)}.${tray_two(t / 60 % 60)}.${tray_two(t % 60)} ${apps[i % apps.len()]}"
+        out.push(Cast { name: name.clone(), dir: "/pretend/${name}.cast" })
+    }
+    out
 }

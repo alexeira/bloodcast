@@ -1,0 +1,218 @@
+namespace bloodcast
+
+fn close_enough(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+test "a cover is held inside the recording and shows on its first and last moments" {
+    let m = Mark { x: -0.2, y: 0.9, w: 0.05, h: 2.0, start: -1.0, end: 99.0, strength: 2.0 }
+    let k = m.held(10.0)
+    assert k.x == 0.0 && k.y == 0.0 && close_enough(k.w, 0.05) && k.h == 1.0
+    assert k.start == 0.0 && k.end == 10.0 && k.strength == 1.0
+    let span = Mark { start: 2.0, end: 3.0 }
+    assert span.covers(2.0) && span.covers(3.0) && !span.covers(1.999) && !span.covers(3.001)
+    assert span.inside(0.05, 0.05) && !span.inside(-0.01, 0.05)
+    let moved = mark_moved(Mark { x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 1.0, end: 2.0 }, .Edge { across: 1, down: 0 }, 0.9, 0.0)
+    assert close_enough(moved.x, 0.1) && close_enough(moved.w, 0.9)
+    assert moved.x + moved.w <= 1.0
+    let shrank = mark_moved(Mark { x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 1.0, end: 2.0 }, .Corner { across: -1, down: -1 }, 0.5, 0.5)
+    assert close_enough(shrank.x, 0.3 - COVER_MIN) && close_enough(shrank.w, COVER_MIN)
+    assert close_enough(shrank.y, 0.3 - COVER_MIN) && close_enough(shrank.h, COVER_MIN)
+}
+
+test "sixteen covers may show at once and one more is refused with the moment it would" {
+    let marks: Vec<Mark> = [Mark { start: 0.0, end: 5.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    assert too_many_marks(marks, 10.0) is .None
+    marks.push(Mark { start: 2.0, end: 4.0, x: 0.2, y: 0.2, w: 0.05, h: 0.05 })
+    assert too_many_marks(marks, 10.0) == .Some(2.0)
+    let spaced: Vec<Mark> = [Mark { start: i.to_f64(), end: i.to_f64() + 0.5, x: 0.0, y: 0.0, w: 0.05, h: 0.05 } for i in 0..20u64]
+    assert too_many_marks(spaced, 30.0) is .None
+    assert marks_at(marks, 3.0, 10.0).len() == 17 && marks_at(marks, 6.0, 10.0).len() == 0
+}
+
+test "a cover follows its content under crop and zoom, and the mapping goes both ways" {
+    let m = Mark { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }
+    let c = Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }
+    assert m.in_crop(.None) == (0.25, 0.25, 0.5, 0.5)
+    assert m.in_crop(.Some(c)) == (0.0, 0.0, 1.0, 1.0)
+    let look = Look {}
+    let stage = Stage.new(look, 1000.0, 1000.0, 1000.0 * c.w, 1000.0 * c.h)
+    let pose = Pose { zoom: 2.0, focus_x: 0.5, focus_y: 0.5 }
+    let (cx, cy, cw, ch) = stage.card(pose)
+    let (x, y, w, h) = mark_canvas_rect(m, .Some(c), stage, pose, 1000.0, 1000.0)
+    assert close_enough(x, cx / 1000.0) && close_enough(y, cy / 1000.0) && close_enough(w, cw / 1000.0) && close_enough(h, ch / 1000.0)
+    let (bx, by) = whole_from_canvas(.Some(c), stage, pose, 1000.0, 1000.0, x, y)
+    assert close_enough(bx, 0.25) && close_enough(by, 0.25)
+    let (ex, ey) = whole_from_canvas(.Some(c), stage, pose, 1000.0, 1000.0, x + w, y + h)
+    assert close_enough(ex, 0.75) && close_enough(ey, 0.75)
+    let rest = Pose {}
+    let (rx, ry, rw, rh) = mark_canvas_rect(m, .Some(c), stage, rest, 1000.0, 1000.0)
+    let (x2, y2, w2, h2) = mark_canvas_rect(m, .None, Stage.new(look, 1000.0, 1000.0, 1000.0, 1000.0), rest, 1000.0, 1000.0)
+    assert x2 > rx && y2 > ry && w2 < rw && h2 < rh && close_enough(w2 * 2.0, rw)
+}
+
+test "covers are timed in the recording across cuts and speeds" {
+    let p = Project.blank()
+    p.take.w = 1000
+    p.take.h = 1000
+    p.take.duration = 20.0
+    p.to = 20.0
+    p.marks = [Mark { kind: .Pixels, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 5.0, end: 6.0, strength: 0.2 }]
+    let poses = p.poses()
+    let (before, _) = p.frame(poses, 4.9, 0.0, 1000.0, 1000.0)
+    let (first, _) = p.frame(poses, 5.0, 0.0, 1000.0, 1000.0)
+    let (last, _) = p.frame(poses, 6.0, 0.0, 1000.0, 1000.0)
+    let (after, _) = p.frame(poses, 6.1, 0.0, 1000.0, 1000.0)
+    assert before.mark_meta[0] == 0.0 && after.mark_meta[0] == 0.0
+    assert first.mark_meta[0] == 1.0 && last.mark_meta[0] == 1.0 && last.mark_meta[1] == 6.0
+    assert first.marks[0][0] == 1.0 && close_enough(first.marks[0][1].to_f64(), 0.1) && close_enough(first.marks[1][0].to_f64(), 0.2) && close_enough(first.marks[1][3].to_f64(), 0.2)
+    p.cuts = [Cut { start: 2.0, end: 4.0 }]
+    let kept = p.kept()
+    assert close_enough(kept.moment(4.0).t, 6.0)
+    let (cut_first, _) = p.frame(poses, kept.moment(3.0).t, 0.0, 1000.0, 1000.0)
+    assert cut_first.mark_meta[0] == 1.0
+    p.cuts = []
+    p.paces = [Pace { start: 2.0, end: 8.0, rate: 2.0 }]
+    let paced = p.kept()
+    let m = paced.moment(4.0)
+    assert close_enough(m.t, 6.0) && close_enough(m.rate, 2.0)
+    let (sped, _) = p.frame(poses, paced.moment(3.5).t, 0.0, 1000.0, 1000.0)
+    assert close_enough(paced.moment(3.5).t, 5.0) && sped.mark_meta[0] == 1.0
+    let still = p.still_frame(1000.0, 1000.0, 5.5)
+    assert still.mark_meta[0] == 1.0
+}
+
+test "covers come back from disk and a cast written before them loads with none" {
+    provide { std.sys.MemFs } {
+        let old = r##"{"take":{"name":"","w":1000,"h":1000,"scale":1.0,"duration":20.0,"frames":0,"dropped":0,"samples":[],"clicks":[],"cursors":[],"looks":[]},"zooms":[],"to":20.0}"##
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.write_text("/a.cast/cast.json", old)?
+        let p = Project.load("/a.cast")?
+        assert p.marks.len() == 0 && std.json.encode(p).contains("\"marks\":[]")
+        p.marks = [Mark { kind: .Solid, x: 0.1, y: 0.2, w: 0.3, h: 0.4, start: 1.0, end: 4.0, strength: 0.75 }]
+        p.save("/a.cast")?
+        let q = Project.load("/a.cast")?
+        assert q.marks == p.marks
+    }
+}
+
+test "covers at the start and end of an hour-long recording are still covered" {
+    let p = Project.blank()
+    p.take.w = 1280
+    p.take.h = 720
+    p.take.duration = 36001.0
+    p.to = 36001.0
+    p.marks = [
+        Mark { x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 36000.125, end: 36000.375 }
+        Mark { x: 0.5, y: 0.5, w: 0.2, h: 0.2, start: 35555.25, end: 35555.5 }
+    ]
+    assert p.marks_at(36000.125).len() == 1 && p.marks_at(36000.375).len() == 1
+    assert p.marks_at(35555.25).len() == 1 && p.marks_at(35555.5).len() == 1
+    assert p.marks_at(36000.1249).len() == 0 && p.marks_at(36000.3751).len() == 0
+    let (u, _) = p.frame(p.poses(), 36000.125, 0.0, 1280.0, 720.0)
+    assert u.mark_meta[0] == 1.0 && u.marks[0][1] > 0.09 && u.marks[0][1] < 0.11
+}
+
+test "cover cells are bounded by the shorter side and grow coarser with strength" {
+    let m = Mark { x: 0.0, y: 0.0, w: 0.5, h: 0.5, strength: 0.0 }
+    assert close_enough(mark_cell_px(m, 1280.0, 720.0), 240.0)
+    assert mark_cells(m, 1280.0, 720.0) == (3u64, 2u64)
+    let small = Mark { x: 0.1, y: 0.1, w: 0.2, h: 24.0 / 720.0, strength: 0.0 }
+    assert close_enough(mark_cell_px(small, 1280.0, 720.0), CELL_FLOOR)
+    let half = Mark { x: 0.0, y: 0.0, w: 0.5, h: 0.5, strength: 0.5 }
+    assert close_enough(mark_cell_px(half, 1280.0, 720.0), 288.0)
+    let coarse = Mark { x: 0.0, y: 0.0, w: 0.5, h: 0.5, strength: 1.0 }
+    assert close_enough(mark_cell_px(coarse, 1280.0, 720.0), 360.0)
+    assert mark_cells(coarse, 1280.0, 720.0) == (2u64, 1u64)
+}
+
+test "more than sixteen covers at once stops rendering and stills with a clear reason" {
+    let p = Project.blank()
+    p.take.w = 1280
+    p.take.h = 720
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.marks = [Mark { start: 0.0, end: 10.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..17u64]
+    let .Some(why) = p.cover_problem() else { assert false; return }
+    assert why.contains("17 covers") && why.contains("16") && why.contains("remove")
+    p.marks = [Mark { start: 0.0, end: 10.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    assert p.cover_problem() is .None
+}
+
+test "an arrow points any way, its ends move and stay inside, and old casts load with defaults" {
+    let a = Mark { kind: .Arrow, x: 0.8, y: 0.2, to_x: 0.1, to_y: 0.9, w: 0.0, h: 0.0, start: 1.0, end: 3.0 }
+    assert Mark.pointer(.Spotlight, 1.0, 10.0).strength == 0.5 && Mark.pointer(.Spotlight, 1.0, 10.0).color == MARK_COLOUR
+    let k = a.held(10.0)
+    assert k.x == 0.8 && k.y == 0.2 && k.to_x == 0.1 && k.to_y == 0.9 && k.w == 0.0 && k.color == MARK_COLOUR && k.thickness == MARK_THICKNESS
+    let down = Mark { kind: .Arrow, x: 0.2, y: 0.1, to_x: 0.7, to_y: 0.8, start: 0.0, end: 2.0 }
+    let tip = mark_moved(down, .Tip, -2.0, 0.2)
+    assert tip.to_x == 0.0 && close_enough(tip.to_y, 1.0) && tip.x == 0.2 && tip.y == 0.1
+    let tail = mark_moved(down, .Tail, 0.1, -0.5)
+    assert close_enough(tail.x, 0.3) && tail.y == 0.0 && tail.to_x == 0.7
+    let whole = mark_moved(down, .Move, 0.5, 0.5)
+    assert close_enough(whole.x, 0.5) && close_enough(whole.y, 0.3) && close_enough(whole.to_x, 1.0) && close_enough(whole.to_y, 1.0)
+    let dot = Mark { kind: .Arrow, x: 0.4, y: 0.4, to_x: 0.4, to_y: 0.4, w: 0.0, h: 0.0, start: 0.5, end: 1.5 }.held(10.0)
+    assert dot.covers(1.0) && close_enough(dot.w, 0.0)
+    provide { std.sys.MemFs } {
+        let old = r##"{"take":{"name":"","w":1000,"h":1000,"scale":1.0,"duration":20.0,"frames":0,"dropped":0,"samples":[],"clicks":[],"cursors":[],"looks":[]},"zooms":[],"to":20.0,"marks":[{"kind":"Blur","x":0.1,"y":0.2,"w":0.3,"h":0.4,"start":1.0,"end":4.0,"strength":0.75}]}"##
+        std.sys.Fs.make_dir_all("/old.cast")?
+        std.sys.write_text("/old.cast/cast.json", old)?
+        let p = Project.load("/old.cast")?
+        assert p.marks.len() == 1 && p.marks[0].kind is .Blur && p.marks[0].color == MARK_COLOUR && p.marks[0].thickness == MARK_THICKNESS && p.marks[0].to_x == 0.0
+    }
+}
+
+test "a box never pushes a cover out, pointers have their own limit, and spotlights take no cover cells" {
+    let p = Project.blank()
+    p.take.w = 1280
+    p.take.h = 720
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.marks = [Mark { start: 0.0, end: 10.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    p.marks.push(Mark { kind: .Spotlight, x: 0.2, y: 0.2, w: 0.4, h: 0.4, start: 0.0, end: 10.0 })
+    assert too_many_marks(p.marks, 10.0) is .None && too_many_pointers(p.marks, 10.0) is .None
+    assert p.cover_problem() is .None && p.mark_problem() is .None
+    let (u, _) = p.frame(p.poses(), 1.0, 0.0, 1280.0, 720.0)
+    assert u.mark_meta[0] == 16.0 && u.pointer_meta[0] == 1.0 && u.pointers[0][0] == mark_kind_code(.Spotlight) && close_enough(u.pointers[2][3].to_f64(), 0.5)
+    let before = p.marks.len()
+    p.marks.push(Mark { kind: .Box, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 0.0, end: 10.0 })
+    assert too_many_marks(p.marks, 10.0) is .None && p.cover_problem() is .None && p.marks_at(1.0).len() == before + 1
+    for i in 0..14u64 { p.marks.push(Mark { kind: .Arrow, x: 0.1, y: 0.1, to_x: 0.2, to_y: 0.2, start: 0.0, end: 10.0, w: 0.0, h: 0.0 }) }
+    assert too_many_pointers(p.marks, 10.0) is .None && p.mark_problem() is .None
+    p.marks.push(Mark { kind: .Spotlight, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 0.0, end: 10.0 })
+    let .Some(why) = p.mark_problem() else { assert false; return }
+    assert why.contains("17 marks") && why.contains("16")
+}
+
+test "pointers come in about 0.2 s and leave in about 0.15 s, arrows grow tail to tip, covers do not fade" {
+    let a = Mark { kind: .Arrow, x: 0.2, y: 0.8, to_x: 0.8, to_y: 0.2, start: 2.0, end: 4.0 }
+    assert a.state(2.0).alpha == 0.0 && a.state(2.0).grow == 0.0
+    assert close_enough(a.state(2.1).alpha, 0.5) && a.state(2.1).grow > 0.5 && a.state(2.1).grow < 1.0
+    assert close_enough(a.state(2.2).alpha, 1.0) && close_enough(a.state(2.2).grow, 1.0)
+    assert close_enough(a.state(3.0).alpha, 1.0) && close_enough(a.state(3.0).grow, 1.0)
+    assert close_enough(a.state(3.85).alpha, 1.0) && close_enough(a.state(3.85).grow, 1.0)
+    assert close_enough(a.state(3.925).alpha, 0.5)
+    assert a.state(4.0).alpha == 0.0
+    let short = Mark { kind: .Box, x: 0.2, y: 0.2, w: 0.3, h: 0.3, start: 1.0, end: 1.2 }
+    assert close_enough(short.state(1.1).alpha, 1.0)
+    let cover = Mark { kind: .Blur, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 2.0, end: 4.0 }
+    assert cover.state(2.0).alpha == 1.0 && cover.state(3.99).alpha == 1.0
+    assert marks_showing([a, cover], 2.0, 10.0).len() == 1 && marks_showing([a, cover], 2.0, 10.0)[0].mark.kind is .Blur
+    assert marks_showing([a, cover], 2.1, 10.0).len() == 2
+    assert marks_showing([a, cover], 2.3, 10.0) == marks_showing([a, cover], 2.5, 10.0)
+    assert marks_showing([a, cover], 2.1, 10.0) != marks_showing([a, cover], 2.15, 10.0)
+    assert marks_showing([a, cover], 4.0, 10.0).len() == 1 && marks_showing([a, cover], 4.0, 10.0)[0].mark.kind is .Blur
+    assert marks_showing([a, cover], 4.001, 10.0).len() == 0
+}
+
+test "a mark on a box or arrow follows its content through crop and zoom" {
+    let a = Mark { kind: .Arrow, x: 0.8, y: 0.2, to_x: 0.1, to_y: 0.9, start: 0.0, end: 2.0 }
+    let c = Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }
+    let look = Look {}
+    let stage = Stage.new(look, 1000.0, 1000.0, 500.0, 500.0)
+    let pose = Pose { zoom: 1.5, focus_x: 0.4, focus_y: 0.6 }
+    let ((ax, ay), (bx, by)) = mark_arrow_canvas(a, .Some(c), stage, pose, 1000.0, 1000.0)
+    let (cx, cy, cw, ch) = stage.card(pose)
+    let (tx, ty) = mark_point_canvas(0.8, 0.2, .Some(c), stage, pose, 1000.0, 1000.0)
+    assert close_enough(ax, tx) && close_enough(ay, ty) && close_enough(bx, (cx + ((0.1 - 0.25) / 0.5) * cw) / 1000.0) && close_enough(by, (cy + ((0.9 - 0.25) / 0.5) * ch) / 1000.0)
+    let (wx, wy) = whole_from_canvas(.Some(c), stage, pose, 1000.0, 1000.0, bx, by)
+    assert close_enough(wx, 0.1) && close_enough(wy, 0.9)
+}

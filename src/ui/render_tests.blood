@@ -1,0 +1,71 @@
+namespace bloodcast
+
+/// An editor with no recording yet, for what the render popover remembers and does.
+fn render_state() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/render.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/render.cast".clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+fn render_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+test "the GIF choices and the video choices are remembered apart when the format changes" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = render_state()?
+        render_send(mut s, .Short(1440))
+        render_send(mut s, .Fps(120))
+        render_send(mut s, .Kind(.H264))
+        assert s.chosen_render().codec == .H264 && s.chosen_render().short == 1440 && s.chosen_render().fps == 120
+        render_send(mut s, .Kind(.Gif))
+        assert s.chosen_render().codec == .Gif && s.chosen_render().short == 720 && s.chosen_render().fps == 15
+        render_send(mut s, .Short(480))
+        render_send(mut s, .Fps(20))
+        assert s.chosen_render().short == 480 && s.chosen_render().fps == 20
+        render_send(mut s, .Kind(.H264))
+        assert s.chosen_render().codec == .H264 && s.chosen_render().short == 1440 && s.chosen_render().fps == 120
+        render_send(mut s, .Kind(.Gif))
+        assert s.chosen_render().short == 480 && s.chosen_render().fps == 20
+    } } }
+}
+
+test "copying a finished file that is gone says so and touches no clipboard" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = render_state()?
+        s.job_out = "/render 720p.gif"
+        s.time = 5.0
+        render_send(mut s, .Copy)
+        assert s.job_copied_at < 0.0 && s.job_note == "the file is gone"
+    } } }
+}
+
+test "a tour confirms a copy in place without touching the clipboard, and the word fades" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = render_state()?
+        std.sys.Fs.write("/render 720p.gif", [1, 2, 3])?
+        s.job_out = "/render 720p.gif"
+        s.time = 5.0
+        render_send(mut s, .Copy)
+        assert s.job_copied_at == 5.0 && s.job_note.is_empty()
+        s.time = 6.0
+        s.watch_job()
+        assert s.job_copied_at == 5.0
+        s.time = 8.0
+        s.watch_job()
+        assert s.job_copied_at < 0.0
+    } } }
+}
+
+test "a copy that fails tells a missing file from a refusal" {
+    assert copy_failure_note(false) == "the file is gone"
+    assert copy_failure_note(true) == "could not copy the file"
+}

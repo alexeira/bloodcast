@@ -1,0 +1,624 @@
+/// Editing a recording through the words of its captions: what the video still has of each word, cutting and
+/// restoring word ranges without clipping their neighbours, and finding filler words to offer before cutting.
+/// Pure: the interface and the agent tools both call what is here.
+namespace bloodcast
+
+/// Air left between a remaining word and the cut beside it.
+pub const WORD_AIR: f64 = 0.08
+/// How far a cut or a restore reaches past the first and last word of a selection.
+pub const WORD_REACH: f64 = 0.25
+/// How far an edge may move to find the quietest moment beside a word.
+pub const WORD_SNAP: f64 = 0.12
+const WORD_MIN_AIR: f64 = 0.025
+/// A silence this long between two words starts a new paragraph in the transcript.
+pub const TRANSCRIPT_PAUSE: f64 = 1.2
+
+pub const NO_WORDS_PICKED: str = "select some words first."
+pub const WORDS_ALREADY_CUT: str = "those words are already cut."
+pub const WORDS_NOT_CUT: str = "those words are not cut."
+pub const WORDS_TOO_CLOSE: str = "those words are too close together to cut."
+pub const NO_FILLERS_FOUND: str = "no clear filler words were found. speech models often leave fillers out, so some may still be in the recording."
+pub const NO_FILLER_PICKED: str = "choose at least one filler word to remove."
+
+/// A stretch of the captions' words, by their place in all of them: `from` through `to - 1`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WordRange { pub from: u64, pub to: u64 }
+
+/// Every word of the captions, in order, across their phrases.
+pub fn caption_words_flat(phrases: Vec<Caption>) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for p in phrases { for w in p.words { out.push(w.clone()) } }
+    out
+}
+
+/// How many words each phrase starts at, in order across all of them.
+pub fn caption_word_starts(phrases: Vec<Caption>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for p in phrases {
+        out.push(at)
+        at += p.words.len()
+    }
+    out
+}
+
+/// Whether the video has most of `w`: the stretch of it in kept pieces is at least half its time.
+pub fn word_mostly_kept(kept: Kept, w: Word) -> bool {
+    let span = w.end - w.start
+    if !(span > 0.000001) || w.end <= w.start { return !kept.edited(w.start).1 }
+    let inside = 0.0
+    for piece in kept.pieces {
+        let a = std.num.max<f64>(w.start, piece.from)
+        let b = std.num.min<f64>(w.end, piece.to)
+        if b > a { inside += b - a }
+    }
+    inside * 2.0 >= span
+}
+
+/// The words of `phrases` that the video has, each with its index among all the captions' words.
+pub fn words_with_state(phrases: Vec<Caption>, kept: Kept) -> Vec<(u64, Word, bool)> {
+    let out: Vec<(u64, Word, bool)> = []
+    let at: u64 = 0
+    for p in phrases {
+        for w in p.words {
+            out.push((at, w.clone(), word_mostly_kept(kept, w)))
+            at += 1
+        }
+    }
+    out
+}
+
+/// The peaks of the sound tracks of `p` that are on and have been read, for the mix the cuts sit in.
+pub fn sounding_peaks(p: Project, peaks: Vec<TrackPeaks>) -> Vec<TrackPeaks> {
+    let out: Vec<TrackPeaks> = []
+    for t in p.tracks {
+        if t.kind is .Camera || !t.enabled || t.file.is_empty() { continue }
+        for k in peaks {
+            if k.file == t.file { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+fn quiet_level(peaks: Vec<TrackPeaks>, t: f64) -> Option<f32> {
+    let score: Option<f32> = .None
+    for k in peaks {
+        let rate = if k.peaks.rate > 0.0 && k.peaks.rate == k.peaks.rate { k.peaks.rate } else { PEAKS_A_SECOND }
+        let at = (t - k.offset) * rate
+        if at < -0.5 { continue }
+        let idx = if at <= 0.0 { 0 } else { std.f64.round(at).to_u64() }
+        if idx >= k.peaks.levels.len() { continue }
+        let level = k.peaks.levels[idx]
+        score = .Some(match score {
+            .None => level
+            .Some(now) => std.num.max<f32>(now, level)
+        })
+    }
+    score
+}
+
+/// The moment from `from` to `to`, closest to `near` among the quietest, by the peaks that are read. `near`
+/// when no peaks hold that stretch.
+pub fn quietest_moment(peaks: Vec<TrackPeaks>, from: f64, to: f64, near: f64) -> f64 {
+    let lo = std.num.min<f64>(from, to)
+    let hi = std.num.max<f64>(from, to)
+    let wanted = clamp(near, lo, hi)
+    if peaks.is_empty() || hi - lo <= 0.000001 { return wanted }
+    let step = 0.01
+    let best_level: Option<f32> = .None
+    let best = wanted
+    let at = lo
+    while at <= hi + 0.000001 {
+        if quiet_level(peaks, at) is .Some(level) {
+            let closer = std.f64.abs(at - wanted) < std.f64.abs(best - wanted)
+            if best_level is .None || level < (best_level ?? level) - 0.000001 || std.f32.abs(level - (best_level ?? level)) <= 0.000001 && closer {
+                best_level = .Some(level)
+                best = at
+            }
+        }
+        at += step
+    }
+    best
+}
+
+/// `ranges` sorted, empty ones gone, touching or overlapping ones made one stretch.
+pub fn tidy_word_ranges(ranges: Vec<WordRange>, count: u64) -> Vec<WordRange> {
+    let found: Vec<WordRange> = []
+    for r in ranges {
+        let from = std.num.min<u64>(r.from, count)
+        let to = std.num.min<u64>(r.to, count)
+        if to > from { found.push(WordRange { from, to }) }
+    }
+    found.sort_by { a, b => if a.from < b.from { .Less } else if a.from > b.from { .Greater } else if a.to < b.to { .Less } else if a.to > b.to { .Greater } else { .Equal } }
+    let out: Vec<WordRange> = []
+    for r in found {
+        if out.is_empty() || r.from > out[out.len() - 1].to {
+            out.push(r)
+        } else { out[out.len() - 1].to = std.num.max<u64>(out[out.len() - 1].to, r.to) }
+    }
+    out
+}
+
+fn grid_up(t: f64) -> f64 { std.f64.ceil(t * CUT_HZ - 0.000001) / CUT_HZ }
+fn grid_down(t: f64) -> f64 { std.f64.floor(t * CUT_HZ + 0.000001) / CUT_HZ }
+
+struct WordEdges { pub from: f64, pub to: f64 }
+
+struct WordReach {
+    pub from_allowed: f64, pub to_allowed: f64
+    pub from_target: f64, pub to_target: f64
+    pub from_lo: f64, pub from_hi: f64
+    pub to_lo: f64, pub to_hi: f64
+    pub first_start: f64, pub last_end: f64
+}
+
+fn word_reach(words: Vec<Word>, r: WordRange, p: Project) -> Option<WordReach> {
+    if r.from >= r.to || r.to > words.len() { return .None }
+    let first = words[r.from].clone()
+    let last = words[r.to - 1].clone()
+    let has_prev = r.from > 0
+    let has_next = r.to < words.len()
+    let prev_end = clamp(if has_prev { words[r.from - 1].end } else { p.from }, p.from, p.to)
+    let next_start = clamp(if has_next { words[r.to].start } else { p.to }, p.from, p.to)
+    let first_start = clamp(first.start, p.from, p.to)
+    let last_end = clamp(last.end, p.from, p.to)
+    if last_end < first_start || has_prev && prev_end > first_start || has_next && next_start < last_end { return .None }
+    let reach_start = std.num.max<f64>(p.from, first_start - WORD_REACH)
+    let from_allowed = if has_prev { std.num.max<f64>(reach_start, prev_end) } else { reach_start }
+    let from_air = if has_prev { std.num.min<f64>(WORD_MIN_AIR, std.num.max<f64>(first_start - prev_end, 0.0) / 2.0) } else { 0.0 }
+    let from_target = if has_prev && prev_end > reach_start {
+        std.num.min<f64>(first_start, prev_end + from_air)
+    } else { std.num.min<f64>(first_start, reach_start) }
+    let reach_end = std.num.min<f64>(p.to, last_end + WORD_REACH)
+    let to_allowed = if has_next { std.num.min<f64>(reach_end, next_start) } else { reach_end }
+    let to_air = if has_next { std.num.min<f64>(WORD_MIN_AIR, std.num.max<f64>(next_start - last_end, 0.0) / 2.0) } else { 0.0 }
+    let to_target = if has_next && next_start < reach_end {
+        std.num.max<f64>(last_end, next_start - to_air)
+    } else { std.num.max<f64>(last_end, reach_end) }
+    let from_lo0 = std.num.max<f64>(from_allowed, from_target - WORD_SNAP)
+    let from_lo = if has_prev { std.num.max<f64>(from_lo0, prev_end + from_air) } else { from_lo0 }
+    let from_hi0 = std.num.min<f64>(first_start, from_target + WORD_SNAP)
+    let (from_lo, from_hi) = if from_lo > from_hi0 { (from_target, from_target) } else { (from_lo, from_hi0) }
+    let to_lo0 = std.num.max<f64>(last_end, to_target - WORD_SNAP)
+    let to_hi0 = std.num.min<f64>(to_allowed, to_target + WORD_SNAP)
+    let to_hi = if has_next { std.num.min<f64>(to_hi0, next_start - to_air) } else { to_hi0 }
+    let (to_lo, to_hi) = if to_lo0 > to_hi { (to_target, to_target) } else { (to_lo0, to_hi) }
+    .Some(WordReach {
+        from_allowed, to_allowed, from_target, to_target, from_lo, from_hi, to_lo, to_hi, first_start, last_end
+    })
+}
+
+/// The stretch of `r` around its first and last word, before snapping to sound, for showing how long it is.
+pub fn word_cut_stretch(p: Project, words: Vec<Word>, r: WordRange) -> Option<Piece> {
+    let .Some(reach) = word_reach(words, r, p) else { return .None }
+    if reach.to_target <= reach.from_target { return .None }
+    .Some(Piece { start: reach.from_target, end: reach.to_target })
+}
+/// The target stretch around a word range from the times of its first and last word and its neighbours.
+pub fn word_stretch_of(p: Project, first_start: f64, last_end: f64, prev_end: Option<f64>, next_start: Option<f64>) -> Option<Piece> {
+    let first = clamp(first_start, p.from, p.to)
+    let last = clamp(last_end, p.from, p.to)
+    if last < first { return .None }
+    let has_prev = prev_end is .Some(_)
+    let has_next = next_start is .Some(_)
+    let prev = prev_end ?? p.from
+    let next = next_start ?? p.to
+    let reach_start = std.num.max<f64>(p.from, first - WORD_REACH)
+    let from_target = if has_prev && prev > reach_start {
+        let air = std.num.min<f64>(WORD_MIN_AIR, std.num.max<f64>(first - prev, 0.0) / 2.0)
+        std.num.min<f64>(first, prev + air)
+    } else { std.num.min<f64>(first, reach_start) }
+    let reach_end = std.num.min<f64>(p.to, last + WORD_REACH)
+    let to_target = if has_next && next < reach_end {
+        let air = std.num.min<f64>(WORD_MIN_AIR, std.num.max<f64>(next - last, 0.0) / 2.0)
+        std.num.max<f64>(last, next - air)
+    } else { std.num.max<f64>(last, reach_end) }
+    if to_target <= from_target { return .None }
+    .Some(Piece { start: from_target, end: to_target })
+}
+
+
+/// The seconds of silence longer than a paragraph that lie between the selected words and would go with them.
+pub fn word_long_pause(words: Vec<Word>, r: WordRange) -> f64 {
+    let out = 0.0
+    for span in tidy_word_ranges([r], words.len()) {
+        for i in span.from + 1..span.to {
+            let gap = words[i].start - words[i - 1].end
+            if gap > TRANSCRIPT_PAUSE { out += gap }
+        }
+    }
+    out
+}
+
+fn word_edges(words: Vec<Word>, r: WordRange, p: Project, peaks: Vec<TrackPeaks>) -> Option<WordEdges> {
+    let .Some(reach) = word_reach(words, r, p) else { return .None }
+    let from = grid_up(clamp(quietest_moment(peaks.clone(), reach.from_lo, reach.from_hi, reach.from_target), reach.from_allowed, reach.from_hi))
+    let to = grid_down(clamp(quietest_moment(peaks, reach.to_lo, reach.to_hi, reach.to_target), reach.to_lo, reach.to_allowed))
+    if to - from > 0.000001 { return .Some(WordEdges { from, to }) }
+    let fallback_from = grid_up(clamp(reach.from_target, reach.from_allowed, reach.first_start))
+    let fallback_to = grid_down(clamp(reach.to_target, reach.last_end, reach.to_allowed))
+    if fallback_to - fallback_from <= 0.000001 { return .None }
+    .Some(WordEdges { from: fallback_from, to: fallback_to })
+}
+
+/// What cutting `ranges` of the captions' words would do, with the same rules as every other cut.
+pub struct WordCutPlan {
+    pub cuts: Vec<Cut> = []
+    pub added: u64 = 0
+    pub seconds: f64 = 0.0
+    pub why: str = ""
+}
+
+fn same_cuts(a: Vec<Cut>, b: Vec<Cut>) -> bool { a.len() == b.len() && a == b }
+
+/// `p` with the stretches of `ranges` of `words` cut out, or why not and `p.cuts` untouched. `peaks` are the
+/// already-read peaks of the sound tracks that are on, to snap the edges to the quietest nearby moments.
+pub fn word_cut_plan(p: Project, words: Vec<Word>, ranges: Vec<WordRange>, peaks: Vec<TrackPeaks>) -> WordCutPlan {
+    let wanted = tidy_word_ranges(ranges, words.len())
+    if wanted.is_empty() { return WordCutPlan { cuts: p.cuts.clone(), why: NO_WORDS_PICKED.clone() } }
+    let original = tidy_cuts(p.cuts)
+    let present = kept_pieces(p.from, p.to, original.clone(), p.paces)
+    let todo: Vec<WordRange> = []
+    for r in wanted {
+        let has_kept = false
+        for i in r.from..r.to { if word_mostly_kept(present, words[i]) { has_kept = true } }
+        if has_kept { todo.push(r) }
+    }
+    if todo.is_empty() { return WordCutPlan { cuts: original, added: 0, seconds: 0.0, why: WORDS_ALREADY_CUT.clone() } }
+    let cuts = original.clone()
+    let added: u64 = 0
+    let original_length = present.length()
+    for r in todo {
+        let .Some(edge) = word_edges(words.clone(), r, p, peaks.clone()) else { return WordCutPlan { cuts: original, added: 0, seconds: 0.0, why: WORDS_TOO_CLOSE.clone() } }
+        match removal(p.from, p.to, cuts.clone(), Piece { start: edge.from, end: edge.to }, MAX_CUTS, p.paces) {
+            .TooShort => return WordCutPlan { cuts: original, added: 0, seconds: 0.0, why: KEEP_SOME.clone() }
+            .Full => return WordCutPlan { cuts: original, added: 0, seconds: 0.0, why: CUTS_FULL.clone() }
+            .Made(next) => {
+                if !same_cuts(next, cuts) { added += 1 }
+                cuts = next
+            }
+        }
+    }
+    if added == 0 { return WordCutPlan { cuts: original, added: 0, seconds: 0.0, why: WORDS_ALREADY_CUT.clone() } }
+    let now = kept_pieces(p.from, p.to, cuts.clone(), p.paces).length()
+    WordCutPlan { cuts, added, seconds: std.num.max<f64>(original_length - now, 0.0), why: "" }
+}
+
+/// What restoring `ranges` of the captions' words would do.
+pub struct WordRestorePlan {
+    pub cuts: Vec<Cut> = []
+    pub changed: u64 = 0
+    pub why: str = ""
+}
+
+/// `p` with the cuts over `ranges` of `words` brought back, or why not. Neighbouring words bound what is
+/// brought back, so a cut made for those words goes whole.
+pub fn word_restore_plan(p: Project, words: Vec<Word>, ranges: Vec<WordRange>) -> WordRestorePlan {
+    let wanted = tidy_word_ranges(ranges, words.len())
+    if wanted.is_empty() { return WordRestorePlan { cuts: p.cuts.clone(), why: NO_WORDS_PICKED.clone() } }
+    let cuts = tidy_cuts(p.cuts)
+    let changed: u64 = 0
+    let sliver = 1.5 / CUT_HZ
+    let near = 1.0 / CUT_HZ
+    for r in wanted {
+        let .Some(reach) = word_reach(words.clone(), r, p) else { continue }
+        let lo = clamp(reach.from_allowed, p.from, p.to)
+        let hi = clamp(reach.to_allowed, p.from, p.to)
+        if !(hi > lo) { continue }
+        let next = restored(cuts.clone(), lo, hi)
+        let kept: Vec<Cut> = []
+        for c in next {
+            let left = std.f64.abs(c.end - lo) < near
+            let right = std.f64.abs(c.start - hi) < near
+            if c.end - c.start < sliver - 0.000001 && (left || right) { continue }
+            kept.push(c)
+        }
+        let cleaned = tidy_cuts(kept)
+        if !same_cuts(cleaned, cuts) { changed += 1 }
+        cuts = cleaned
+    }
+    if changed == 0 { return WordRestorePlan { cuts: tidy_cuts(p.cuts), why: WORDS_NOT_CUT.clone() } }
+    WordRestorePlan { cuts: tidy_cuts(cuts), changed, why: "" }
+}
+
+
+/// Whether every word of `ranges` is cut out of the video.
+pub fn word_ranges_cut(words: Vec<Word>, kept: Kept, ranges: Vec<WordRange>) -> bool {
+    let wanted = tidy_word_ranges(ranges, words.len())
+    if wanted.is_empty() { return false }
+    for r in wanted {
+        for i in r.from..r.to { if word_mostly_kept(kept, words[i]) { return false } }
+    }
+    true
+}
+
+/// Whether any word of `ranges` is still in the video.
+pub fn word_ranges_kept(words: Vec<Word>, kept: Kept, ranges: Vec<WordRange>) -> bool {
+    let wanted = tidy_word_ranges(ranges, words.len())
+    for r in wanted {
+        for i in r.from..r.to { if word_mostly_kept(kept, words[i]) { return true } }
+    }
+    false
+}
+
+/// Which filler words there are to offer, and how sure each one is.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FillerKind { Clear, Optional, Repeated }
+
+@derive(Eq, Show, std.Json)
+pub struct FillerItem {
+    pub from: u64
+    pub to: u64
+    pub text: str
+    pub kind: FillerKind
+}
+
+const CLEAR_EN: [str; 14] = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "uhmm", "eh", "ehm", "em", "er", "erm", "hmm"]
+const CLEAR_ES: [str; 12] = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "uhmm", "eh", "ehm", "em", "mmm"]
+const CLEAR_PT: [str; 4] = ["eh", "ehm", "mmm", "uhm"]
+const CLEAR_FR: [str; 4] = ["euh", "heu", "ehm", "hmm"]
+const CLEAR_DE: [str; 6] = ["äh", "ähm", "hm", "hmm", "öh", "öhm"]
+const CLEAR_IT: [str; 5] = ["eh", "ehm", "mmm", "uhm", "boh"]
+
+const OPTIONAL_EN: [str; 10] = ["like", "you know", "so", "well", "actually", "basically", "right", "i mean", "kind of", "sort of"]
+const OPTIONAL_ES: [str; 10] = ["este", "esto", "bueno", "o sea", "pues", "digamos", "tipo", "verdad", "como", "sabes"]
+const OPTIONAL_PT: [str; 9] = ["tipo", "né", "ne", "sabe", "assim", "então", "entao", "bem", "olha"]
+const OPTIONAL_FR: [str; 8] = ["ben", "genre", "quoi", "tu sais", "enfin", "bref", "voilà", "voila"]
+const OPTIONAL_DE: [str; 8] = ["halt", "eben", "irgendwie", "sozusagen", "weißt du", "also", "naja", "quasi"]
+const OPTIONAL_IT: [str; 8] = ["tipo", "cioè", "cioe", "insomma", "come dire", "sai", "praticamente", "diciamo"]
+
+const EN_COMMON: [str; 40] = [
+    "the", "a", "an", "and", "to", "of", "is", "it", "you", "that", "was", "for", "on", "are", "with", "this", "have", "from",
+    "not", "what", "we", "they", "at", "be", "as", "or", "by", "can", "will", "all", "but", "so", "if", "do", "my", "me", "he", "she", "his", "her"
+]
+const EN_STRONG: [str; 36] = [
+    "your", "there", "here", "which", "who", "how", "why", "then", "than", "into", "out", "about", "because", "just", "very", "also", "well", "like",
+    "right", "actually", "should", "would", "could", "does", "did", "been", "were", "their", "where", "after", "before", "through", "between", "under",
+    "again", "still"
+]
+const ES_COMMON: [str; 48] = [
+    "el", "la", "de", "que", "y", "en", "un", "una", "es", "por", "con", "para", "no", "se", "del", "los", "las", "pero", "lo", "al", "como", "más", "mas",
+    "sus", "le", "ya", "este", "esta", "estos", "estas", "son", "muy", "hay", "sin", "sobre", "entre", "todo", "todos", "toda", "todas", "hace", "hasta", "desde",
+    "cada", "otro", "otra", "mismo", "misma"
+]
+const ES_STRONG: [str; 40] = [
+    "solo", "puede", "tienen", "tiene", "hacer", "decir", "aquí", "ahora", "nunca", "siempre", "nada", "alguien", "algo", "porque", "aunque", "mientras",
+    "cuando", "donde", "también", "tambien", "bien", "bueno", "pues", "verdad", "esto", "sea", "tipo", "nosotros", "ustedes", "usted", "ellos", "ellas",
+    "dice", "dijo", "allí", "grabación", "grabacion", "pantalla", "vídeo", "video"
+]
+const PT_COMMON: [str; 59] = [
+    "o", "a", "os", "as", "de", "do", "da", "dos", "das", "que", "e", "em", "no", "na", "nos", "nas", "um", "uma", "para", "por", "com", "não", "nao", "se",
+    "ao", "à", "aos", "às", "seu", "sua", "seus", "suas", "ele", "ela", "eles", "elas", "isso", "isto", "este", "esta", "estes", "estas", "esse", "essa", "esses",
+    "essas", "mas", "muito", "muita", "muitos", "muitas", "já", "ja", "só", "so", "também", "tambem", "então", "entao"
+]
+const PT_STRONG: [str; 46] = [
+    "depois", "antes", "agora", "aqui", "onde", "quando", "porque", "como", "mais", "sem", "sobre", "entre", "tudo", "todos", "toda", "todas", "fazer", "faz",
+    "fica", "ver", "tem", "têm", "são", "sao", "está", "esta", "ser", "ter", "foi", "era", "vai", "vamos", "pode", "podem", "você", "voce", "vocês", "voces",
+    "aquilo", "pelo", "pela", "pelos", "pelas", "obrigado", "obrigada", "gravação"
+]
+const FR_COMMON: [str; 52] = [
+    "le", "la", "les", "un", "une", "des", "du", "de", "et", "est", "en", "que", "qui", "dans", "pour", "pas", "sur", "au", "aux", "avec", "ce", "cette", "ces",
+    "il", "elle", "on", "nous", "vous", "ils", "elles", "sont", "mais", "ou", "donc", "car", "très", "tres", "plus", "moins", "bien", "tout", "tous", "toute",
+    "toutes", "comme", "quand", "parce", "être", "etre", "avoir", "fait", "faire"
+]
+const FR_STRONG: [str; 46] = [
+    "je", "tu", "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses", "leur", "leurs", "ici", "là", "oui", "non", "peu", "beaucoup", "encore", "aussi",
+    "alors", "c'est", "j'ai", "n'est", "qu'il", "d'un", "l'on", "toujours", "jamais", "rien", "quelque", "chaque", "autre", "autres", "même", "meme", "entre",
+    "sans", "sous", "vers", "chez", "depuis", "pendant", "avant", "après"
+]
+const DE_COMMON: [str; 56] = [
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "und", "oder", "aber", "ist", "sind", "war", "waren", "nicht", "kein",
+    "keine", "mit", "zu", "zum", "zur", "von", "vom", "wir", "ich", "du", "er", "sie", "es", "auf", "für", "fur", "im", "in", "an", "am", "aus", "bei", "beim",
+    "nach", "vor", "über", "uber", "unter", "durch", "gegen", "ohne", "um", "wie", "was", "wer", "wo"
+]
+const DE_STRONG: [str; 45] = [
+    "wann", "warum", "weil", "dass", "wenn", "noch", "nur", "schon", "sehr", "mehr", "mal", "so", "auch", "kann", "können", "konnen", "haben", "hat", "hatte",
+    "wird", "werden", "wollen", "will", "möchte", "mochte", "gehen", "geht", "gemacht", "machen", "sagen", "sagt", "sehen", "sieht", "jetzt", "hier", "da", "dort",
+    "dann", "also", "doch", "eben", "halt", "naja", "quasi", "computer"
+]
+const IT_COMMON: [str; 58] = [
+    "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "di", "del", "dello", "della", "dei", "degli", "delle", "e", "ed", "è", "sono", "che", "chi", "cui",
+    "non", "per", "con", "su", "tra", "fra", "nel", "nello", "nella", "nei", "negli", "nelle", "al", "allo", "alla", "ai", "agli", "alle", "dal", "dallo", "dalla",
+    "dai", "dagli", "dalle", "questo", "questa", "questi", "queste", "quello", "quella", "quelli", "quelle", "io", "tu", "lui"
+]
+const IT_STRONG: [str; 52] = [
+    "lei", "noi", "voi", "loro", "ma", "o", "se", "come", "quando", "dove", "perché", "perche", "anche", "più", "piu", "molto", "poco", "tutto", "tutti", "tutta",
+    "tutte", "essere", "avere", "fare", "fatto", "detto", "qui", "qua", "cosa", "bene", "ora", "poi", "già", "gia", "solo", "sempre", "mai", "niente", "qualcosa",
+    "ogni", "altro", "altra", "altri", "altre", "senza", "sopra", "sotto", "verso", "durante", "prima", "dopo", "però"
+]
+
+fn lower_char(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    if c >= 0xC0 && c <= 0xD6 || c >= 0xD8 && c <= 0xDE { return c + 32 }
+    if c == 0x152 { return 0x153 }
+    if c == 0x178 { return 0xFF }
+    if c == 0x1E9E { return 0xDF }
+    c
+}
+
+/// A word as fillers are compared: lower case letters, digits and apostrophes, without other punctuation.
+fn filler_key(word: str) -> str {
+    let out = ""
+    for c in word.chars() {
+        let low = lower_char(c)
+        if low >= 97 && low <= 122 || low >= 48 && low <= 57 || low == 39 || low == 0x2019 || low >= 128 { out.push_scalar(low) }
+    }
+    out
+}
+
+fn in_list(key: str, words: Vec<str>) -> bool {
+    for w in words { if w == key { return true } }
+    false
+}
+
+/// How sure each language is of a paragraph, by its common and telling words.
+@derive(Copy)
+struct LangTally { pub en: f64 = 0.0, pub es: f64 = 0.0, pub pt: f64 = 0.0, pub fr: f64 = 0.0, pub de: f64 = 0.0, pub it: f64 = 0.0 }
+
+struct LangGuess { pub code: str, pub clear: bool }
+
+fn note_lang(mut table: Map<str, LangTally>, words: Vec<str>, which: str, weight: f64) {
+    for word in words {
+        let tally = table.lookup(word.clone()) ?? LangTally {}
+        if which == "en" { tally.en += weight } else if which == "es" { tally.es += weight }
+        else if which == "pt" { tally.pt += weight } else if which == "fr" { tally.fr += weight }
+        else if which == "de" { tally.de += weight } else if which == "it" { tally.it += weight }
+        table.insert(word.clone(), tally)
+    }
+}
+
+fn lang_table() -> Map<str, LangTally> {
+    let table = Map.new<str, LangTally>()
+    note_lang(mut table, [s.clone() for s in EN_COMMON], "en", 1.0)
+    note_lang(mut table, [s.clone() for s in EN_STRONG], "en", 2.0)
+    note_lang(mut table, [s.clone() for s in ES_COMMON], "es", 1.0)
+    note_lang(mut table, [s.clone() for s in ES_STRONG], "es", 2.0)
+    note_lang(mut table, [s.clone() for s in PT_COMMON], "pt", 1.0)
+    note_lang(mut table, [s.clone() for s in PT_STRONG], "pt", 2.0)
+    note_lang(mut table, [s.clone() for s in FR_COMMON], "fr", 1.0)
+    note_lang(mut table, [s.clone() for s in FR_STRONG], "fr", 2.0)
+    note_lang(mut table, [s.clone() for s in DE_COMMON], "de", 1.0)
+    note_lang(mut table, [s.clone() for s in DE_STRONG], "de", 2.0)
+    note_lang(mut table, [s.clone() for s in IT_COMMON], "it", 1.0)
+    note_lang(mut table, [s.clone() for s in IT_STRONG], "it", 2.0)
+    table
+}
+
+fn score_lang_patterns(mut tally: LangTally, key: str) {
+    if key.ends_with("ção") || key.ends_with("ções") || key.ends_with("ão") || key.ends_with("ões") { tally.pt += 2.5 }
+    if key.ends_with("ción") || key.ends_with("ciones") { tally.es += 2.5 }
+    if key.contains("nh") || key.contains("lh") { tally.pt += 1.0 }
+    for c in key.chars() {
+        if c == 0xE3 || c == 0xF5 { tally.pt += 1.0 }
+        if c == 0xF1 { tally.es += 1.0 }
+        if c == 0xE4 || c == 0xF6 || c == 0xFC || c == 0xDF || c == 0x1E9E { tally.de += 1.0 }
+        if c == 0x153 { tally.fr += 1.0 }
+    }
+}
+
+fn guess_language(requested: str, phrases: Vec<Caption>) -> LangGuess {
+    let code = filler_key(requested)
+    if !code.is_empty() && code != "auto" {
+        if code.starts_with("es") { return LangGuess { code: "es".clone(), clear: true } }
+        if code.starts_with("en") { return LangGuess { code: "en".clone(), clear: true } }
+        return LangGuess { code, clear: false }
+    }
+    let table = lang_table()
+    let tally = LangTally {}
+    for p in phrases {
+        for w in p.words {
+            let key = filler_key(w.text)
+            if key.is_empty() { continue }
+            if table.lookup(key.clone()) is .Some(hit) {
+                tally.en += hit.en
+                tally.es += hit.es
+                tally.pt += hit.pt
+                tally.fr += hit.fr
+                tally.de += hit.de
+                tally.it += hit.it
+            }
+            score_lang_patterns(mut tally, key)
+        }
+    }
+    let all: Vec<(str, f64)> = [("en".clone(), tally.en), ("es".clone(), tally.es), ("pt".clone(), tally.pt), ("fr".clone(), tally.fr), ("de".clone(), tally.de), ("it".clone(), tally.it)]
+    all.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    let top_code = all[0].0.clone()
+    let top_score = all[0].1
+    let next = all[1].1
+    if top_score < 0.8 || top_score < next + 0.5 { return LangGuess { code: "unknown".clone(), clear: false } }
+    LangGuess { code: top_code.clone(), clear: top_score >= 2.0 && (top_code == "en" || top_code == "es") }
+}
+
+/// The language the filler lists use for `phrases`: the caption language when it is one of ours, else from them.
+pub fn filler_language(requested: str, phrases: Vec<Caption>) -> str { guess_language(requested, phrases).code }
+
+/// How a language is named in the panel.
+pub fn filler_language_name(code: str) -> str {
+    if code == "en" { return "english" }
+    if code == "es" { return "spanish" }
+    if code == "pt" { return "portuguese" }
+    if code == "fr" { return "french" }
+    if code == "de" { return "german" }
+    if code == "it" { return "italian" }
+    "unclear"
+}
+
+fn clear_list_for(lang: str) -> Vec<str> {
+    if lang == "en" { return [s.clone() for s in CLEAR_EN] }
+    if lang == "es" { return [s.clone() for s in CLEAR_ES] }
+    if lang == "pt" { return [s.clone() for s in CLEAR_PT] }
+    if lang == "fr" { return [s.clone() for s in CLEAR_FR] }
+    if lang == "de" { return [s.clone() for s in CLEAR_DE] }
+    if lang == "it" { return [s.clone() for s in CLEAR_IT] }
+    []
+}
+
+fn optional_list_for(lang: str) -> Vec<Vec<str>> {
+    if lang == "en" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_EN] }
+    if lang == "es" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_ES] }
+    if lang == "pt" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_PT] }
+    if lang == "fr" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_FR] }
+    if lang == "de" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_DE] }
+    if lang == "it" { return [[w.clone() for w in p.split(" ")] for p in OPTIONAL_IT] }
+    []
+}
+
+/// The filler words to offer for `phrases`, in word order. Only clear fillers in English or Spanish are chosen by
+/// default; other languages offer their fillers unselected until the person chooses them.
+pub fn filler_items(phrases: Vec<Caption>, language: str) -> Vec<FillerItem> {
+    let words = caption_words_flat(phrases.clone())
+    let guess = guess_language(language, phrases)
+    let lang = guess.code.clone()
+    let clear_list = clear_list_for(lang.clone())
+    let optional_list = optional_list_for(lang)
+    let safe = guess.clear && (lang == "en" || lang == "es")
+    let keys: Vec<str> = [filler_key(w.text) for w in words]
+    let out: Vec<FillerItem> = []
+    let used: Vec<bool> = [false for _ in words]
+    for i in 0..words.len() {
+        if !keys[i].is_empty() && in_list(keys[i].clone(), clear_list.clone()) {
+            let kind: FillerKind = if safe { .Clear } else { .Optional }
+            out.push(FillerItem { from: i, to: i + 1, text: words[i].text.clone(), kind })
+            used[i] = true
+        }
+    }
+    let i: u64 = 0
+    while i < words.len() {
+        let matched: u64 = 0
+        let best = -1i64
+        for k in 0..optional_list.len() {
+            let phrase = optional_list[k].clone()
+            if i + phrase.len() > words.len() { continue }
+            let fits = true
+            for j in 0..phrase.len() {
+                if used[i + j] || keys[i + j] != phrase[j] { fits = false }
+            }
+            if fits && phrase.len().to_i64() > best { best = phrase.len().to_i64() }
+        }
+        if best > 0 {
+            matched = best.to_u64()
+            let text = joined_words([words[j].text.clone() for j in i..i + matched])
+            out.push(FillerItem { from: i, to: i + matched, text, kind: .Optional })
+            for j in i..i + matched { used[j] = true }
+            i += matched
+            continue
+        }
+        if i > 0 && keys[i].len() > 0 && !used[i] && !used[i - 1] && keys[i] == keys[i - 1] {
+            out.push(FillerItem { from: i, to: i + 1, text: "${words[i - 1].text} ${words[i].text}", kind: .Repeated })
+            used[i] = true
+        }
+        i += 1
+    }
+    out.sort_by { a, b => if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal } }
+    out
+}
+
+/// The ranges of `items` the chosen ones cover, as one cut plan.
+pub fn filler_cut_plan(p: Project, phrases: Vec<Caption>, items: Vec<FillerItem>, chosen: Vec<bool>, peaks: Vec<TrackPeaks>) -> WordCutPlan {
+    let ranges: Vec<WordRange> = []
+    for i in 0..items.len() {
+        if i < chosen.len() && chosen[i] { ranges.push(WordRange { from: items[i].from, to: items[i].to }) }
+    }
+    word_cut_plan(p, caption_words_flat(phrases), ranges, peaks)
+}

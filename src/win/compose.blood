@@ -19,6 +19,8 @@ pub struct Renderer {
     priv bgra: u64
     priv nv12: u64
     priv paint: u64
+    priv cells: u64 = 0
+    priv cell_image: Image = Image {}
     priv constants: u64
     priv bilinear: u64
     priv sprite: u64
@@ -54,6 +56,8 @@ pub fn Renderer.new(gpu: Gpu) -> Renderer needs { Dx, Com, Kernel, std.Unsafe } 
         gpu
         bgra: shader(gpu, SHADER, c"to_bgra")?, nv12: shader(gpu, SHADER, c"to_nv12")?
         paint: shader(gpu, SHADER, c"paint_backdrop")?
+        cells: shader(gpu, SHADER, c"paint_cells")?
+        cell_image: image(gpu, bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F, true)?
         constants: constants(gpu, std.mem.size_of<bloodcast.Uniforms>())?
         bilinear: sampler(gpu, false)?, sprite: sampler(gpu, true)?
         blank
@@ -109,7 +113,8 @@ pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
     release_image(r.blank)
     release_image(r.backdrop)
     release_image(r.image)
-    for s in [r.bgra, r.nv12, r.paint, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
+    release_image(r.cell_image)
+    for s in [r.bgra, r.nv12, r.paint, r.cells, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
 }
 
 /// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
@@ -137,7 +142,9 @@ fn constant_values(gpu: Gpu, buffer: u64, u: bloodcast.Uniforms) needs { Com, Ke
 /// Unbinds everything, or a picture written by one pass could not be read by the next.
 fn Renderer.unbind(r: Renderer) needs { Com, Kernel, std.Unsafe } {
     bind(r.gpu.context, 68, 0, [0; 4], 4)
+    bind(r.gpu.context, 68, 4, [0; 4], 1)
     bind(r.gpu.context, 67, 0, [0; 4], 4)
+    bind(r.gpu.context, 67, 4, [0; 4], 2)
 }
 
 /// Draws `u` into `target`, `w` by `h`. `video` is the recording's frame, or `.None` for the backdrop alone,
@@ -188,7 +195,18 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: 
         r.unbind()
     }
     let sprite = if cursor < r.sprites.len() { r.sprites[cursor].image.read } else { r.blank.read }
+    let covered = video is .Some(_) && shown.mark_meta[0] > 0.5
+    if covered {
+        let rows = std.num.max<u64>(shown.mark_meta[2].to_u64(), 1)
+        let .Some(p) = video else { return }
+        bind(context, 67, 0, [p.luma, p.chroma, 0, 0], 2)
+        bind(context, 68, 4, [r.cell_image.write, 0, 0, 0], 1)
+        dispatch(context, r.cells, bloodcast.CELLS_W, rows)
+        r.unbind()
+    }
+    let cell_read = if covered { r.cell_image.read } else { r.blank.read }
     bind(context, 67, 0, [luma, chroma, r.backdrop.read, sprite], 4)
+    bind(context, 67, 5, [cell_read, 0, 0, 0], 1)
     match target {
         .Rgb { write } => {
             bind(context, 68, 0, [write, 0, 0, 0], 1)

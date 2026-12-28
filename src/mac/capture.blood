@@ -75,6 +75,7 @@ pub struct Recorder {
     priv trail: std.ffi.MutPtr<Trail>
     priv booth: Booth
     priv lens: Option<Lens> = .None
+    priv keys: Option<Keys> = .None
     /// How much of the trail is in the journal, and how much there was when it was last looked at.
     priv told: Trodden = Trodden {}
     priv seen: Trodden = Trodden {}
@@ -420,17 +421,33 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     let crop: Option<objc.CgRect> = .None
     match source.kind {
         .Display | .Area => {
-            // Our own windows never appear in the movie, including ones opened later.
-            let mine = Mac.array_new(Mac.NSMutableArray())
-            let apps = Mac.applications(content)
-            for i in 0..Mac.count(apps) {
-                if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(mine, Mac.at(apps, i)) }
+            let excluded = Mac.array_new(Mac.NSMutableArray())
+            if inputs.show_app {
+                // Our windows show, even ones opened later, but not the camera picture that is recorded apart.
+                let windows = Mac.windows(content)
+                for i in 0..Mac.count(windows) {
+                    let win = Mac.at(windows, i)
+                    let owner = Mac.owner(win) ?? continue
+                    if Mac.process_id(owner) != Mac.getpid() { continue }
+                    let title = if Mac.title(win) is .Some(t) { string_of(t) } else { "" }
+                    if title == "Bloodcast camera" { Mac.array_add(excluded, win) }
+                }
+            } else {
+                // Our own windows never appear in the movie, including ones opened later.
+                let apps = Mac.applications(content)
+                for i in 0..Mac.count(apps) {
+                    if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(excluded, Mac.at(apps, i)) }
+                }
             }
             let list = Mac.displays(content)
             for i in 0..Mac.count(list) {
                 let d = Mac.at(list, i)
                 if Mac.display_id(d) != source.id { continue }
-                filter = Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, mine, Mac.array_new(Mac.NSMutableArray()))
+                filter = if inputs.show_app {
+                    Mac.filter_display_windows(Mac.alloc(Mac.SCContentFilter()), d, excluded)
+                } else {
+                    Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, excluded, Mac.array_new(Mac.NSMutableArray()))
+                }
                 bounds = Mac.display_bounds(source.id)
                 size = display_pixels(source.id, bounds)
                 if source.kind is .Area {
@@ -516,9 +533,10 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     Mac.source_timer(timer, Mac.time_after(0, 0), 1_000_000_000 / POINTER_HZ, 500_000)
 
     stream_call("could not start recording", stream, true)?
+    let keys = if inputs.shortcuts { Keys.start(booth.gate()) } else { Keys.none() }
     Mac.source_resume(timer)
     Recorder {
-        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, dir: dir.clone(), name: source.name.clone(), w, h
+        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, keys: if Keys.on(keys) { .Some(keys) } else { .None }, dir: dir.clone(), name: source.name.clone(), w, h
         scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
     }
 }
@@ -582,12 +600,16 @@ pub fn Recorder.news(mut r: Recorder) -> bloodcast.Jotted needs { Mac, std.Unsaf
     pooled() { for i in from.shapes..to.shapes { cursors.push(save_cursor(shapes.read_at(i), r.dir, i)) } }
     let tracks = r.booth.so_far(zero)
     if r.lens is .Some(l) && l.so_far(zero) is .Some(track) { tracks.push(track) }
+    let shortcuts = if r.keys is .Some(k) { Keys.take(k, zero) } else { [] }
     bloodcast.Jotted {
         samples: marks(trail.points, from.points, to.points, zero, std.f64.MAX)
         clicks: marks(trail.clicks, from.clicks, to.clicks, zero, std.f64.MAX)
-        cursors, looks: changes(trail.looks, from.looks, to.looks, zero), tracks
+        cursors, looks: changes(trail.looks, from.looks, to.looks, zero), shortcuts, tracks
     }
 }
+
+/// Whether the system let the recording listen for shortcuts.
+pub fn Recorder.keys_on(r: Recorder) -> bool { if r.keys is .Some(k) { Keys.on(k) } else { false } }
 
 /// Seconds recorded so far: held time does not count.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth.holds().place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0 }
@@ -596,6 +618,7 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth
 pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodcast.Track>) needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
+    defer { if r.keys is .Some(k) { Keys.stop(k) } }
     let now = now_ns()
     if r.lens is .Some(l) { l.cut() }
     Mac.source_cancel(r.timer)
@@ -637,6 +660,7 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
     finish(writer)?
     let duration = (last - film.first_ns).to_f64() / 1_000_000_000.0
     let (cursors, looks) = save_cursors(trail, r.dir, film.first_ns)
+    let shortcuts = if r.keys is .Some(k) { Keys.every(k, film.first_ns) } else { [] }
     let stop = if film.pace.stop_ns == 0 { bloodcast.Stop {} } else {
         bloodcast.Stop { at: (film.pace.stop_at - film.first_ns).to_f64() / 1_000_000_000.0, lasts: film.pace.stop_ns.to_f64() / 1_000_000_000.0 }
     }
@@ -645,7 +669,7 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
         frames: film.frames, dropped: film.dropped
         samples: marks(trail.points, 0, trail.count, film.first_ns, duration)
         clicks: marks(trail.clicks, 0, trail.click_count, film.first_ns, duration)
-        cursors, looks
+        cursors, looks, shortcuts, mac: true
     }, stop, tracks)
 }
 

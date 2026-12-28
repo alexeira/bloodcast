@@ -66,7 +66,9 @@ fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj, mut mix: Mix) -> f64
 /// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
 /// `tick` gets the share done and answers whether to carry on.
 pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
-    needs { Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    needs { Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, std.Unsafe, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
+    if how.codec is .Gif { return render_gif(p, dir, out, how, tick)? }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -110,8 +112,10 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
     let last_at: u64 = 0
     let last_inset: Option<bloodcast.CameraInset> = .None
     let last_texts = bloodcast.TextScene {}
+    let last_marks: Vec<bloodcast.MarkShow> = []
     let piece: u64 = 0
     let last_t = kept.pieces[0].from
+    let shortcut_plan = r.shortcut_plan(p)
     for i in 0..count {
         let inner = Mac.pool_push()
         defer Mac.pool_pop(inner)
@@ -132,8 +136,10 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         let (eye, seen) = roll.frame(t)?
         let inset: Option<bloodcast.CameraInset> = if eye == NONE { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
         let changed = seen && inset is .Some(_) || !bloodcast.camera_unmoved(inset, last_inset)
-        let texts = p.texts_at(poses, t)
-        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts { continue }
+        let texts = p.texts_at_planned(shortcut_plan, poses, t)
+        let marks = p.marks_showing(t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks { continue }
+        last_marks = marks
         last = pose
         last_cursor = cursor
         last_at = i
@@ -177,6 +183,7 @@ pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
 /// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
 pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: str) -> f64
     needs { Mac, Gpu, Glyphs, Cinema, std.Unsafe } fails { bloodcast.Fault } {
+    if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
     let r = Renderer.new()?
     r.load_cursors(p.take, dir)
     defer r.close()
@@ -192,8 +199,95 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
     let (eye, _) = roll.frame(t)?
     let over: Option<Overlay> = if eye != NONE && p.inset(p.filmed_path(poses), t, w.to_f64(), h.to_f64()) is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
     let target = surface(w, h)?
-    let lettering = r.letter(p.texts_at(poses, t), u, w, h)?
+    let shortcut_plan = r.shortcut_plan(p)
+    let lettering = r.letter(p.texts_at_planned(shortcut_plan, poses, t), u, w, h)?
     let took = r.draw(image, target, u, cursor, false, over, lettering, dir)?.done()
     save_png(target, out)?
     took
+}
+
+/// Renders the kept part of `p` as a GIF, frame by frame, from the same composed picture the movie uses.
+fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
+    needs { Mac, Gpu, Glyphs, Cinema, Depot, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
+    let poses = p.poses()
+    let r = Renderer.new()?
+    r.load_cursors(p.take, dir)
+    defer r.close()
+    defer r.close_insets()
+    defer r.close_texts()
+    let kept = p.kept()
+    let reader = Reader.open(dir, kept.pieces[0].from, kept.end())?
+    defer reader.close()
+    let path = p.filmed_path(poses)
+    let roll = Roll.open(dir, p.filmed())?
+    defer roll.close()
+    let g = bloodcast.GifWriter.create(out, w, h)?
+    defer g.discard(out)
+    let target = surface(w, h)?
+    defer Mac.release(target)
+
+    let count = std.num.max<u64>(1, std.f64.round(kept.length() * how.fps.to_f64()).to_u64())
+    let step = 1.0 / how.fps.to_f64()
+    let hold = (LONGEST_HOLD * how.fps.to_f64()).to_u64()
+    let made = bloodcast.Rendered { frames: count }
+    let last = bloodcast.Pose {}
+    let last_cursor: u64 = 0
+    let last_at: u64 = 0
+    let last_inset: Option<bloodcast.CameraInset> = .None
+    let last_texts = bloodcast.TextScene {}
+    let last_marks: Vec<bloodcast.MarkShow> = []
+    let shortcut_plan = r.shortcut_plan(p)
+    let piece: u64 = 0
+    let last_t = kept.pieces[0].from
+    for i in 0..count {
+        let inner = Mac.pool_push()
+        defer Mac.pool_pop(inner)
+        let moment = kept.moment(i.to_f64() * step)
+        let t = moment.t
+        let joined = moment.piece != piece
+        if joined && moment.since - last_t > DECODE_THROUGH {
+            reader.close()
+            reader = Reader { reader: NONE, output: NONE }
+            reader = Reader.open(dir, moment.since, kept.end())?
+        }
+        piece = moment.piece
+        last_t = t
+        let (image, fresh) = reader.at(t)
+        let pose = bloodcast.pose_at(poses, t)
+        let cursor = p.take.cursor_at(t)
+        let (eye, seen) = roll.frame(t)?
+        let inset: Option<bloodcast.CameraInset> = if eye == NONE { .None } else { p.inset(path, t, w.to_f64(), h.to_f64()) }
+        let changed = seen && inset is .Some(_) || !bloodcast.camera_unmoved(inset, last_inset)
+        let texts = p.texts_at_planned(shortcut_plan, poses, t)
+        let marks = p.marks_showing(t)
+        if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
+            g.extend(bloodcast.gif_delay(i, how.fps))?
+            if !tick(i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
+            continue
+        }
+        last_marks = marks
+        last = pose
+        last_cursor = cursor
+        last_at = i
+        last_inset = inset
+        let (u, _) = p.frame(poses, t, bloodcast.blur_step(std.num.min<f64>(step, bloodcast.LONGEST_SHUTTER), moment.rate), w.to_f64(), h.to_f64(), moment.since)
+        let over: Option<Overlay> = if inset is .Some(c) { .Some(Overlay { image: eye, inset: c }) } else { .None }
+        let lettering = r.letter(texts, u, w, h)?
+        last_texts = move texts
+        made.gpu += r.draw(image, target, u, cursor, false, over, lettering, dir)?.done()
+        let _ = Gpu.lock(target, 1)
+        let base = Gpu.base(target).raw()
+        let row = Gpu.row_bytes(target)
+        let saved = try g.add_pixels(base, row, true, bloodcast.gif_delay(i, how.fps))
+        let _ = Gpu.unlock(target, 1)
+        saved?
+        made.written += 1
+        if !tick(i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
+    }
+    g.finish()?
+    let _ = tick(1.0)
+    made
 }
