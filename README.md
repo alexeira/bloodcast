@@ -2,7 +2,7 @@
 
 # Bloodcast
 
-A native screen recorder for macOS and Windows that moves the camera for you, written in [Blood](https://blood-lang.org).
+A native screen recorder for macOS, Windows and Linux that moves the camera for you, written in [Blood](https://blood-lang.org).
 Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
@@ -12,7 +12,7 @@ yourself, or [ask your agent](#let-your-agent-edit).
 
 > [!WARNING]
 > **Early alpha.** Blood itself is pre-alpha and changes without notice, and so will this. It has only been
-> tried on a couple of Macs and one Windows PC. Keep the original of anything you cannot record twice.
+> tried on a couple of Macs, one Windows PC and one Linux laptop. Keep the original of anything you cannot record twice.
 
 ## Get it
 
@@ -28,6 +28,55 @@ asks for the screen recording permission the first time. Allow it, then open the
 On 64-bit Windows 11, download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
 extract all of it to a folder of yours, as Documents, and open `Bloodcast.exe`. It is not signed: More info → Run anyway.
 
+### Linux
+
+On a 64-bit PC with Wayland, the same line as on a Mac installs it for you alone, under `~/.local`, and checks its signature:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexeira/bloodcast/main/install.sh | sh
+```
+
+On Debian 12, Ubuntu 24.04 and later there is a package too, [bloodcast_amd64.deb](https://github.com/alexeira/bloodcast/releases/latest/download/bloodcast_amd64.deb),
+which brings what it needs: `sudo apt install ./bloodcast_amd64.deb`. It does not look for updates by itself.
+
+It has been tried on GNOME, KDE Plasma, niri, sway and Hyprland, on a laptop with Intel graphics. X11 is not supported.
+
+<details>
+<summary>What it needs, your clicks, and a key to stop</summary>
+
+It takes PipeWire, GStreamer with its plugins, and the desktop portal of your desktop. Most desktops have nearly all of it:
+
+```sh
+# Arch
+sudo pacman -S --needed gst-plugins-{base,good,bad,ugly} gst-libav gst-plugin-{pipewire,va} libsoup3 libglvnd wl-clipboard
+# Fedora
+sudo dnf install gstreamer1-plugins-{good,bad-free} gstreamer1-plugin-{libav,openh264} pipewire-gstreamer libsoup3 wl-clipboard
+```
+
+Fedora leaves H.265 out: render in H.264 there, or add the codecs of RPM Fusion.
+
+**Clicks.** Wayland tells no app of a click outside its own windows, so the zooms that follow yours take a rule for the mouse and
+the touchpad. The `.deb` brings it. Otherwise:
+
+```sh
+sudo cp ~/.local/share/bloodcast/app/linux/70-bloodcast.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger -s input
+```
+
+**A key to stop.** On GNOME, KDE and Hyprland turn on Stop from any app in the settings, under Recording, and your desktop gives
+it one. Anywhere else, bind a key of your desktop to `bloodcast stop`.
+
+**Shortcuts on screen** take one more rule, `71-bloodcast-shortcuts.rules`, installed the same way. Think before you do: with it
+**any program you run can read everything you type**, passwords too. Bloodcast keeps only the shortcuts, but it cannot answer for the
+rest. Delete the file from `/etc/udev/rules.d` and restart to close the keyboard again.
+
+What Wayland does not let an app do: the bar and the camera are in a recording of the whole screen, as nothing can leave them out, and
+the system asks what to record every time. On GNOME the bar opens in the middle and is moved as any window.
+
+To take it away: `~/.local/share/bloodcast/app/install.sh --remove`.
+
+</details>
+
 <details>
 <summary>A disk image for the Mac, and updates</summary>
 
@@ -37,7 +86,7 @@ Security → Open Anyway.
 
 When there is a newer version the bar shows UPDATE. One click downloads it, and RESTART or quitting installs it. Every
 update is checked against a key inside the app before anything is replaced. The settings can install them on their own,
-and this stops looking for them, on a Mac and on Windows:
+and this stops looking for them, on a Mac, on Windows and on Linux:
 
 ```sh
 defaults write dev.bloodcast.app SkipUpdateCheck -bool true
@@ -47,6 +96,10 @@ defaults write dev.bloodcast.app SkipUpdateCheck -bool true
 New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 ```
 
+```sh
+touch ~/.config/bloodcast/skip-update-check
+```
+
 </details>
 
 ## What it does
@@ -54,7 +107,7 @@ New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
 - **Records** a screen, a window or an area at up to 60 frames a second, with your camera, a microphone and the sound of the
   computer. Each goes to a file of its own, so all of it can still be changed afterwards. Every recording waits in the tray,
   where you can scroll through them, find one by its name or date, rename it in place, or send it to the Trash. If the app
-  closes in the middle of a recording, it offers to recover it, on a Mac for now.
+  closes in the middle of a recording, it offers to recover it, on a Mac and on Linux.
 - **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
   each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
 - **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, or select
@@ -106,7 +159,7 @@ Cursor, Claude Desktop and most others take it in their settings:
 { "mcpServers": { "bloodcast": { "command": "/Applications/Bloodcast.app/Contents/MacOS/Bloodcast", "args": ["mcp"] } } }
 ```
 
-On Windows the command is the `Bloodcast.exe` of its folder. The app has all of these ready to copy, with its own path, in the
+On Windows the command is the `Bloodcast.exe` of its folder, and on Linux it is `bloodcast`. The app has all of these ready to copy, with its own path, in the
 settings, under Agents.
 
 </details>
@@ -121,7 +174,7 @@ put sunset.png behind it and give the clicks a yellow splatter.
 It looks at frames of its own work and corrects them. With the recording open in the editor you watch it happen, and undo what you do not like.
 
 The same tools are commands, for you or a script. On a Mac this gives them their name; on Windows they are those of
-`bloodcast-cli.exe`:
+`bloodcast-cli.exe`, and on Linux `bloodcast` is already there:
 
 ```sh
 printf '#!/bin/sh\nexec /Applications/Bloodcast.app/Contents/MacOS/Bloodcast "$@"\n' | sudo tee /usr/local/bin/bloodcast >/dev/null
@@ -146,12 +199,12 @@ connect, recipes, and every tool.
 
 ## Use it
 
-On Windows, Ctrl takes the place of Cmd.
+On Windows and Linux, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
-| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return |
-| Stop | Shift Cmd 2 anywhere, or STOP |
+| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return. On Linux the system asks what |
+| Stop | Shift Cmd 2 anywhere, or STOP. On Linux, the key you [gave it](#linux) |
 | Play, step a frame, step a second | Space, arrows, Shift arrows |
 | Add a zoom, and aim it | Z at the playhead, or click the empty lane under the artery. Select it, MANUAL, and drag the frame |
 | Cut a stretch out | the scissors, click where it starts and where it ends, and Backspace. Click the pin on the join to bring it back |
@@ -191,7 +244,7 @@ On Windows, Ctrl takes the place of Cmd.
 
 </details>
 
-Recordings live in `~/Movies/Bloodcast`, one folder each, with the finished videos beside them.
+Recordings live in `~/Movies/Bloodcast`, or `Videos/Bloodcast` on Windows and Linux, one folder each, with the finished videos beside them.
 
 ## How fast
 
@@ -209,7 +262,7 @@ motion. When a screen or an area stops for a tenth of a second or more while it 
 
 ## Not there yet
 
-An app notarized by Apple, a signed one for Windows, and Linux.
+An app notarized by Apple, a signed one for Windows, and Linux on ARM.
 
 ## Contributing
 

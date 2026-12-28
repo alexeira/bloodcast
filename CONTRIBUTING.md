@@ -52,8 +52,10 @@ tccutil reset ScreenCapture dev.bloodcast.app
 On Windows it also takes LLVM, PowerShell 7 and Visual Studio's C++ build tools. Then `scripts\windows-app.ps1` leaves the
 app in `dist\windows`.
 
-On Linux it also takes the development files of PipeWire, GStreamer, Pango, gdk-pixbuf and EGL, GStreamer's good, bad
-and libav plugins, and `libwgpu_native`. Then `scripts/linux-app.sh` installs the app under `~/.local`.
+On Linux it also takes Clang 19 or later, CMake, patchelf and the development files that `scripts/linux.Dockerfile` lists, and
+`sudo scripts/wgpu.sh`, which puts `libwgpu_native` where Blood looks for it. Then `scripts/linux-app.sh` leaves the app in
+`dist/linux`, and `dist/linux/Bloodcast/install.sh` installs it for you alone. `scripts/linux-release.sh` does it in a container,
+on an old Ubuntu, which is how what is published is built.
 
 ## Where everything is
 
@@ -69,7 +71,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/platform.blood` | everything the app asks of the system, and the entry point |
 | `src/mac/` | the macOS side of it: capture, compositor, export, playback, updates |
 | `src/win/` | the same for Windows, with Direct3D and Media Foundation |
-| `src/linux/` | the same for Linux on Wayland, with the desktop portal, PipeWire, GStreamer and OpenGL, whose shaders are those of Windows; no captions yet |
+| `src/linux/` | the same for Linux on Wayland, with the desktop portal, PipeWire, GStreamer and OpenGL, whose shaders are those of Windows |
 | `src/camera.blood` | where the picture of the camera goes, and when it moves aside |
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
@@ -77,9 +79,10 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
-| `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |
+| `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac; the first is for Linux too |
 | `scripts/windows-app.ps1` | the app for Windows, in a zip |
-| `scripts/linux-app.sh` | the app for Linux, built and installed for you alone |
+| `scripts/linux-app.sh`, `assets/linux/` | the app for Linux, as a folder, a tar.gz and a deb, and what goes with it |
+| `scripts/update-test-windows.ps1`, `scripts/update-test-linux.sh` | the updater, tried from end to end with a key and a feed of its own |
 
 ## Making a change
 
