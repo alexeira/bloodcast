@@ -1227,4 +1227,47 @@ void capture_to_nv12(uint3 id : SV_DispatchThreadID) {
     }
     write_block(id.xy, rgb);
 }
+float4 shot_picture(float2 local) {
+    float2 src = float2(src_w, src_h);
+    float2 size = float2(card_w, card_h);
+    float k = size.x / max(src.x, 1.0);
+    if (k > 0.999 && k < 1.001 && abs(size.y / max(src.y, 1.0) - k) < 0.002) {
+        float2 texel = clamp(floor(local * src / size), float2(0.0, 0.0), src - 1.0);
+        return picture.Load(int3(int2(texel), 0));
+    }
+    float2 uv = local / size;
+    float lod = max(-log2(clamp(k, 0.0001, 1.0)), 0.0);
+    return picture.SampleLevel(bilinear, uv, lod);
+}
+
+float3 compose_shot(float2 px) {
+    float2 half_size = 0.5 * float2(card_w, card_h);
+    float2 center = float2(card_x, card_y) + half_size;
+    float edge = rounded(px, center, half_size, radius);
+    float cover = saturate(0.5 - edge);
+    float2 size = float2(card_w, card_h);
+    float2 local = px - float2(card_x, card_y);
+    float3 rgb = back.Load(int3(int2(px), 0)).rgb;
+    float4 pic = float4(0.0, 0.0, 0.0, 0.0);
+    if (cover > 0.0) { pic = shot_picture(local); }
+    if (cover < 1.0 && shadow > 0.0) {
+        float shape = 1.0;
+        if (cover > 0.0) { shape = pic.a; }
+        else { shape = shot_picture(clamp(local, float2(0.5, 0.5), size - 0.5)).a; }
+        float reach = min(out_w, out_h) * 0.055;
+        float wide_edge = rounded(px, center + float2(0, reach * 0.42), half_size, radius + reach * 0.2);
+        float close_edge = rounded(px, center + float2(0, reach * 0.06), half_size, radius);
+        float k = 0.52 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(close_edge, 0.0) / (reach * 0.10));
+        rgb *= 1.0 - saturate(k * shadow * shape);
+    }
+    if (cover > 0.0) {
+        rgb = rgb * (1.0 - cover * pic.a) + pic.rgb * cover;
+    }
+    return saturate(rgb);
+}
+
+[numthreads(16, 16, 1)]
+void to_bgra_shot(uint3 id : SV_DispatchThreadID) {
+    out_rgb[id.xy] = float4(compose_shot(float2(id.xy) + 0.5), 1.0);
+}
 "##

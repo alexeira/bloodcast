@@ -11,6 +11,9 @@ pub shareable extern service Board {
     fn global_free(at: u64) -> u64 = "GlobalFree";
     fn global_lock(at: u64) -> u64 = "GlobalLock";
     fn global_unlock(at: u64) -> i32 = "GlobalUnlock";
+    fn register_format(name: u64) -> u32 = "RegisterClipboardFormatW";
+    fn is_format_available(format: u32) -> i32 = "IsClipboardFormatAvailable";
+    fn get_clipboard_data(format: u32) -> u64 = "GetClipboardData";
 }
 
 /// UTF-16 units for a dropped path: its characters and the two ending zero characters.
@@ -59,4 +62,111 @@ pub fn copy_file(path: str) -> bool needs { Services, std.Unsafe, std.sys.Fs } {
     // The clipboard owns the memory only when it took it.
     if taken == 0 { let _ = Board.global_free(memory) }
     taken != 0
+}
+
+/// The header of a DIB of a `w` by `h` picture with 32 bits a pixel: BITMAPV5HEADER when `v5`,
+/// else BITMAPINFOHEADER. The rows that follow it are bottom-up BGRA.
+pub fn dib_header(w: u64, h: u64, v5: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(if v5 { 124 } else { 40 })
+    out.push_u32_le(if v5 { 124 } else { 40 })
+    out.push_u32_le(w.to_u32())
+    out.push_u32_le(h.to_u32())
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(if v5 { 3 } else { 0 })
+    out.push_u32_le((w * h * 4).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    if v5 {
+        out.push_u32_le(0x00FF_0000)
+        out.push_u32_le(0x0000_FF00)
+        out.push_u32_le(0x0000_00FF)
+        out.push_u32_le(0xFF00_0000)
+        out.push_u32_le(0x7352_4742)
+        for _ in 0..9u64 { out.push_u32_le(0) }
+        for _ in 0..3u64 { out.push_u32_le(0) }
+        for _ in 0..4u64 { out.push_u32_le(0) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn release_pieces(png: u64, v5: u64, dib: u64) needs { Board } {
+    if png != 0 { let _ = Board.global_free(png) }
+    if v5 != 0 { let _ = Board.global_free(v5) }
+    if dib != 0 { let _ = Board.global_free(dib) }
+}
+
+/// Puts the PNG at `path` on the clipboard as the registered `PNG` format, CF_DIBV5 and CF_DIB.
+pub fn copy_image(path: str) needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail bloodcast.Fault { why: "the picture $path is gone" } }
+    let png = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail bloodcast.Fault { why: "cannot read $path" } }
+    let (pixels, w, h) = read_png_bgra(path)?
+    defer Kernel.free(pixels)
+    if w == 0 || h == 0 { fail bloodcast.Fault { why: "$path has no pixels" } }
+    let v5 = dib_header(w, h, true)
+    let dib = dib_header(w, h, false)
+    let bytes = w * h * 4
+    let png_mem = Board.global_alloc(0x0042, png.len())
+    let v5_mem = Board.global_alloc(0x0042, v5.len() + bytes)
+    let dib_mem = Board.global_alloc(0x0042, dib.len() + bytes)
+    if png_mem == 0 || v5_mem == 0 || dib_mem == 0 {
+        release_pieces(png_mem, v5_mem, dib_mem)
+        fail bloodcast.Fault { why: "no memory for the clipboard picture" }
+    }
+    let png_at = Board.global_lock(png_mem)
+    let v5_at = Board.global_lock(v5_mem)
+    let dib_at = Board.global_lock(dib_mem)
+    if png_at == 0 || v5_at == 0 || dib_at == 0 {
+        if png_at != 0 { let _ = Board.global_unlock(png_mem) }
+        if v5_at != 0 { let _ = Board.global_unlock(v5_mem) }
+        if dib_at != 0 { let _ = Board.global_unlock(dib_mem) }
+        release_pieces(png_mem, v5_mem, dib_mem)
+        fail bloodcast.Fault { why: "no memory for the clipboard picture" }
+    }
+    for i in 0..png.len() { poke8(png_at + i, png[i]) }
+    for i in 0..v5.len() { poke8(v5_at + i, v5[i]) }
+    for i in 0..dib.len() { poke8(dib_at + i, dib[i]) }
+    for y in 0..h {
+        let row = (h - 1 - y) * w * 4
+        Kernel.move_memory(v5_at + v5.len() + row, pixels + y * w * 4, w * 4)
+        Kernel.move_memory(dib_at + dib.len() + row, pixels + y * w * 4, w * 4)
+    }
+    let _ = Board.global_unlock(png_mem)
+    let _ = Board.global_unlock(v5_mem)
+    let _ = Board.global_unlock(dib_mem)
+    let windows = own_windows(.None)
+    if windows.len() == 0 {
+        release_pieces(png_mem, v5_mem, dib_mem)
+        fail bloodcast.Fault { why: "no Bloodcast window can own the clipboard" }
+    }
+    let name = wide("PNG")
+    let format = Board.register_format(name)
+    Kernel.free(name)
+    if format == 0 {
+        release_pieces(png_mem, v5_mem, dib_mem)
+        fail bloodcast.Fault { why: "Windows has no PNG clipboard format" }
+    }
+    let opened = false
+    for _ in 0..10u64 {
+        if Board.open_clipboard(windows[0]) != 0 {
+            opened = true
+            break
+        }
+        Kernel.sleep(10)
+    }
+    if !opened {
+        release_pieces(png_mem, v5_mem, dib_mem)
+        fail bloodcast.Fault { why: "the clipboard is busy" }
+    }
+    let _ = Board.empty_clipboard()
+    let png_ok = Board.set_clipboard_data(format, png_mem) != 0
+    let v5_ok = Board.set_clipboard_data(17, v5_mem) != 0
+    let dib_ok = Board.set_clipboard_data(8, dib_mem) != 0
+    let _ = Board.close_clipboard()
+    if !png_ok { let _ = Board.global_free(png_mem) }
+    if !v5_ok { let _ = Board.global_free(v5_mem) }
+    if !dib_ok { let _ = Board.global_free(dib_mem) }
+    if !png_ok || !(v5_ok || dib_ok) { fail bloodcast.Fault { why: "could not put $path on the clipboard as an image" } }
 }

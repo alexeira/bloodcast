@@ -49,6 +49,8 @@ pub extern service Gpu {
     fn image_width(i: Obj) -> u64 = "CGImageGetWidth"
     fn image_height(i: Obj) -> u64 = "CGImageGetHeight"
     fn rgb_space() -> Obj = "CGColorSpaceCreateDeviceRGB"
+    fn data_new(alloc: Option<Obj>, capacity: u64) -> Option<Obj> = "CFDataCreateMutable"
+    fn dest_data(data: Obj, kind: Obj, count: u64, options: Option<Obj>) -> Option<Obj> = "CGImageDestinationCreateWithData"
     fn bitmap(data: std.ffi.Ptr<u8>, w: u64, h: u64, bits: u64, row: u64, space: Obj, info: u32) -> Option<Obj> = "CGBitmapContextCreate"
     fn draw_image(c: Obj, move r: objc.CgRect, i: Obj) = "CGContextDrawImage"
     fn snapshot(c: Obj) -> Option<Obj> = "CGBitmapContextCreateImage"
@@ -94,6 +96,7 @@ pub struct Renderer {
     priv nv12: Obj
     priv paint: Obj
     priv paint_cells: Obj
+    priv shot: Obj
     priv cell_tex: Obj = NONE
     priv backdrop: Obj = NONE
     priv backdrop_key: Backdrop = Backdrop {}
@@ -130,7 +133,8 @@ pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodca
     let r = Renderer {
         device, queue: Gpu.queue(device), cache: Obj { raw: cache }
         bgra: pipeline(device, library, "to_bgra")?, nv12: pipeline(device, library, "to_nv12")?, paint: pipeline(device, library, "paint_backdrop")?
-        paint_cells: pipeline(device, library, "paint_cells")?, cell_tex
+        paint_cells: pipeline(device, library, "paint_cells")?,
+        shot: pipeline(device, library, "to_bgra_shot")?, cell_tex
         blank: Gpu.texture(device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, 1, 1, false))
     }
     r
@@ -239,6 +243,37 @@ fn Renderer.use_image(mut r: Renderer, dir: str, id: u64) -> bool needs { Mac, G
     r.image_w = p.w
     r.image_h = p.h
     true
+}
+
+pub struct ShotTexture { pub texture: Obj, pub w: u64, pub h: u64 }
+
+/// Reads the PNG at `path` at its own size into a texture, with its smaller copies. Fails when a side is over `allowed`.
+pub fn Renderer.load_shot(r: Renderer, path: str, allowed: u64) -> ShotTexture needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let source = Gpu.image_source(file_url(path), .None) ?? fail bloodcast.Fault { why: "cannot read $path" }
+    defer Mac.release(source)
+    let image = Gpu.image_at(source, 0, .None) ?? fail bloodcast.Fault { why: "cannot read $path" }
+    defer Mac.release(image)
+    let w = Gpu.image_width(image)
+    let h = Gpu.image_height(image)
+    if w == 0 || h == 0 { fail bloodcast.Fault { why: "$path has no pixels" } }
+    if bloodcast.shot_texture_problem(w, h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+    let pixels = Mac.calloc(w * h, 4)
+    if pixels == 0 { fail bloodcast.Fault { why: "no memory for a ${w}×${h} picture" } }
+    defer Mac.free(pixels)
+    let space = Gpu.rgb_space()
+    defer Mac.release(space)
+    let data = std.ffi.Ptr.from_raw<u8>(pixels)
+    let ctx = Gpu.bitmap(data, w, h, 8, w * 4, space, 1) ?? fail bloodcast.Fault { why: "cannot draw $path" }
+    Gpu.draw_image(ctx, objc.CgRect.new(0.0, 0.0, w.to_f64(), h.to_f64()), image)
+    Mac.release(ctx)
+    let t = Gpu.texture(r.device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, w, h, true))
+    Gpu.upload(t, Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, data, w * 4)
+    let c = Gpu.commands(r.queue)
+    let b = Gpu.blitter(c)
+    Gpu.mipmaps(b, t)
+    Gpu.end(b)
+    Gpu.commit(c)
+    ShotTexture { texture: t, w, h }
 }
 
 fn channel(v: f32) -> u32 { std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u32() }
@@ -377,6 +412,60 @@ pub fn Renderer.draw(mut r: Renderer, video: Obj, target: Obj, u: bloodcast.Unif
     Drawing { commands, target, holds }
 }
 
+/// Draws a shot alone: backdrop, shadow, rounded corners and `picture` at its own pixels, with no pointer, camera,
+/// captions or marks. The backdrop is the one the look asks for, as in `draw`.
+pub fn Renderer.draw_shot(mut r: Renderer, picture: Obj, target: Obj, u: bloodcast.Uniforms, dir: str = "") -> Drawing
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let w = Gpu.buffer_width(target)
+    let h = Gpu.buffer_height(target)
+    let commands = Mac.retain(Gpu.commands(r.queue))
+    let e = Gpu.encoder(commands)
+    let holds: [Obj; 8] = [NONE; 8]
+    let shown = u
+    let image_id: u64 = 0
+    let epoch: u64 = 0
+    if u.img_on > 0.5 {
+        let id = u.img_id.to_u64()
+        if r.use_image(dir, id) {
+            shown.img_w = r.image_w.to_f32()
+            shown.img_h = r.image_h.to_f32()
+            image_id = id
+        } else {
+            shown.img_on = 0.0
+            shown.img_id = 0.0
+            shown.background = 6.0
+        }
+        epoch = r.image_epoch
+    } else {
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let key = Backdrop { kind: shown.background.to_u64(), w, h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
+    if r.backdrop_key != key {
+        if r.backdrop != NONE { Mac.release(r.backdrop) }
+        let d = Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA16F, w, h, false)
+        Gpu.set_usage(d, 3)
+        r.backdrop = Gpu.texture(r.device, d)
+        r.backdrop_key = key
+        Gpu.use_texture(e, .Some(r.backdrop), 0)
+        Gpu.use_texture(e, .Some(if image_id != 0 && r.image != NONE { r.image } else { r.blank }), 1)
+        run(e, r.paint, shown, w, h)
+        Gpu.barrier(e, 1)
+    }
+    holds[2] = r.wrap(target, BGRA8, 0, 1, true)?
+    Gpu.use_pipeline(e, r.shot)
+    Gpu.use_uniforms(e, u, std.mem.size_of<bloodcast.Uniforms>(), 0)
+    Gpu.use_texture(e, .Some(r.backdrop), 0)
+    Gpu.use_texture(e, .Some(picture), 1)
+    Gpu.use_texture(e, Gpu.wrapped(holds[2]), 2)
+    Gpu.dispatch(e, GridSize { w, h, d: 1 }, GridSize { w: 16, h: 16, d: 1 })
+    Gpu.end(e)
+    Gpu.commit(commands)
+    Drawing { commands, target, holds }
+}
+
 /// Waits for the GPU and lets go of what the frame was reading. Returns the seconds it took.
 pub fn Drawing.done(d: Drawing) -> f64 needs { Mac, Gpu } {
     Gpu.wait(d.commands)
@@ -410,7 +499,7 @@ pub fn save_png(b: Obj, path: str) needs { Mac, Gpu, std.Unsafe } fails { bloodc
     defer { let _ = Gpu.unlock(b, 1) }
     let space = Gpu.rgb_space()
     defer Mac.release(space)
-    let ctx = Gpu.bitmap(Gpu.base(b), Gpu.buffer_width(b), Gpu.buffer_height(b), 8, Gpu.row_bytes(b), space, 8198) ?? fail bloodcast.Fault { why: "cannot read the frame" }
+    let ctx = Gpu.bitmap(Gpu.base(b), Gpu.buffer_width(b), Gpu.buffer_height(b), 8, Gpu.row_bytes(b), space, 8194) ?? fail bloodcast.Fault { why: "cannot read the frame" }
     defer Mac.release(ctx)
     let image = Gpu.snapshot(ctx) ?? fail bloodcast.Fault { why: "cannot read the frame" }
     defer Mac.release(image)

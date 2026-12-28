@@ -1,0 +1,302 @@
+namespace bloodcast.mac
+
+/// A flat picture with a one-pixel black line through `x = 50` and `y = 50`, written as BGRA.
+fn lined_png(path: str, w: u64, h: u64) -> () needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let b = surface(w, h)?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 0)
+    let pixels = std.ffi.MutPtr.from_raw<u32>(Gpu.base(b).raw())
+    let stride = Gpu.row_bytes(b) / 4
+    for y in 0..h {
+        for x in 0..w {
+            let value: u32 = if x == 50 || y == 50 { 0xFF00_0000 } else { 0xFF28_78C8 }
+            pixels.write_at(y * stride + x, value)
+        }
+    }
+    let _ = Gpu.unlock(b, 0)
+    save_png(b, path)?
+}
+
+/// A solid picture in one colour, BGRA packed as the surface holds it.
+fn solid_png(path: str, w: u64, h: u64, bgra: u32) -> () needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let b = surface(w, h)?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 0)
+    let pixels = std.ffi.MutPtr.from_raw<u32>(Gpu.base(b).raw())
+    let stride = Gpu.row_bytes(b) / 4
+    for y in 0..h {
+        for x in 0..w { pixels.write_at(y * stride + x, bgra) }
+    }
+    let _ = Gpu.unlock(b, 0)
+    save_png(b, path)?
+}
+
+/// The red, green and blue of a pixel of a BGRA surface.
+fn rgb_of(b: Obj, x: u64, y: u64) -> (i64, i64, i64) needs { Mac, Gpu, std.Unsafe } {
+    let _ = Gpu.lock(b, 1)
+    let pixels = std.ffi.MutPtr.from_raw<u8>(Gpu.base(b).raw())
+    let row = Gpu.row_bytes(b)
+    let k = y * row + x * 4
+    let out = (pixels.read_at(k + 2).to_i64(), pixels.read_at(k + 1).to_i64(), pixels.read_at(k).to_i64())
+    let _ = Gpu.unlock(b, 1)
+    out
+}
+
+fn shot_close_to(c: (i64, i64, i64), r: i64, g: i64, b: i64) -> bool {
+    std.i64.abs(c.0 - r) <= 2 && std.i64.abs(c.1 - g) <= 2 && std.i64.abs(c.2 - b) <= 2
+}
+
+fn wait_preview(p: bloodcast.ShotPreview) -> bloodcast.ShotPreviewState needs { bloodcast.Native } {
+    for _ in 0..1000u64 {
+        let state = p.state()
+        if state is .Ready { .. } { return state }
+        if state is .Failed(_) { return state }
+        let _ = Mac.usleep(5_000)
+    }
+    p.state()
+}
+
+test "display, window and area sizes and crops are in the screen's real pixels" {
+    assert display_size(.Some((3024, 1964)), bloodcast.Spot { w: 1512.0, h: 982.0 }) == (3024, 1964)
+    assert display_size(.None, bloodcast.Spot { w: 1512.4, h: 982.2 }) == (1512, 982)
+    assert window_size(800.0, 600.0, 2.0) == (1600, 1200)
+    assert window_size(100.3, 50.2, 2.0) == (201, 100)
+    let bounds = bloodcast.Spot { x: 0.0, y: 0.0, w: 1512.0, h: 982.0 }
+    let area = area_rect(bloodcast.Spot { x: 100.0, y: 50.0, w: 300.0, h: 200.0 }, bounds, 3024, 1964)
+    assert area.w == 600 && area.h == 400 && area.scale == 2.0
+    assert area.crop_x == 100.0 && area.crop_y == 50.0 && area.crop_w == 300.0 && area.crop_h == 200.0
+    // An area past the right and bottom of the display is held inside it.
+    let held = area_rect(bloodcast.Spot { x: 1400.0, y: 900.0, w: 500.0, h: 500.0 }, bounds, 3024, 1964)
+    assert held.w == 224 && held.h == 164
+    // An area outside the display on the other side takes nothing.
+    let gone = area_rect(bloodcast.Spot { x: -500.0, y: -500.0, w: 100.0, h: 100.0 }, bounds, 3024, 1964)
+    assert gone.w == 0 && gone.h == 0
+}
+
+test "a composed shot keeps its picture's exact colours, straight edges and sharp one-pixel lines" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-colour")?.keep()
+        let pic = "$dir/pic.png"
+        lined_png(pic, 200, 100)?
+        let look = bloodcast.Look { background: 0, padding: 0.1, radius: 0.0, shadow: 0.0 }
+        let shot = bloodcast.Shot { file: pic.clone(), w: 200, h: 100, scale: 2.0, name: "test" }
+        let out = "$dir/out.png"
+        let (w, h) = compose_shot(shot.clone(), look, out, .None)?
+        let b = bloodcast.shot_box(200, 100, look, .None)
+        assert w == b.w && h == b.h && w == 226 && h == 126
+        let png = read_png(out)?
+        defer Mac.release(png)
+        assert Gpu.buffer_width(png) == 226 && Gpu.buffer_height(png) == 126
+        let cx = b.card_x.to_u64()
+        let cy = b.card_y.to_u64()
+        // The card starts on a whole pixel: the pixel before it is backdrop, the first is the picture.
+        assert shot_close_to(rgb_of(png, cx, cy + 10), 40, 120, 200)
+        assert !shot_close_to(rgb_of(png, cx - 1, cy + 10), 40, 120, 200)
+        // A flat colour keeps its value, and a one-pixel line is black with its neighbours unchanged.
+        assert shot_close_to(rgb_of(png, cx + 10, cy + 10), 40, 120, 200)
+        assert shot_close_to(rgb_of(png, cx + 50, cy + 20), 0, 0, 0)
+        assert shot_close_to(rgb_of(png, cx + 49, cy + 20), 40, 120, 200)
+        assert shot_close_to(rgb_of(png, cx + 51, cy + 20), 40, 120, 200)
+        assert shot_close_to(rgb_of(png, cx + 20, cy + 50), 0, 0, 0)
+        assert shot_close_to(rgb_of(png, cx + 20, cy + 49), 40, 120, 200)
+        assert shot_close_to(rgb_of(png, cx + 20, cy + 51), 40, 120, 200)
+    }
+}
+
+test "the look's rounded corners and shadow surround the picture" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-look")?.keep()
+        let pic = "$dir/red.png"
+        solid_png(pic, 100, 60, 0xFFFF_0000)?
+        let look = bloodcast.Look { background: 3, padding: 0.1, radius: 0.2, shadow: 0.8 }
+        let out = "$dir/look.png"
+        let (w, h) = compose_shot(bloodcast.Shot { file: pic.clone(), w: 100, h: 60, scale: 1.0, name: "test" }, look, out, .None)?
+        let b = bloodcast.shot_box(100, 60, look, .None)
+        assert w == b.w && h == b.h
+        let png = read_png(out)?
+        defer Mac.release(png)
+        let cx = b.card_x.to_u64()
+        let cy = b.card_y.to_u64()
+        // The middle is the picture; a corner is the backdrop, rounded away.
+        assert shot_close_to(rgb_of(png, cx + 50, cy + 30), 255, 0, 0)
+        assert !shot_close_to(rgb_of(png, cx, cy), 255, 0, 0)
+        // Below the picture the shadow darkens the bone backdrop more than the far corner.
+        let under = rgb_of(png, cx + 50, cy + 61)
+        let far = rgb_of(png, 1, 1)
+        assert under.0 < far.0 - 10 && under.1 < far.1 - 10 && under.2 < far.2 - 10
+    }
+}
+
+test "most limits a preview's long side and an oversized picture is refused clearly" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-size")?.keep()
+        let pic = "$dir/pic.png"
+        lined_png(pic, 200, 100)?
+        let look = bloodcast.Look { background: 0, padding: 0.1, radius: 0.0, shadow: 0.0 }
+        let shot = bloodcast.Shot { file: pic.clone(), w: 200, h: 100, scale: 2.0, name: "test" }
+        let (mw, mh) = compose_shot(shot.clone(), look, "$dir/small.png", .Some(113))?
+        assert mw == 113 && mh == 63
+        let small = read_png("$dir/small.png")?
+        assert Gpu.buffer_width(small) == 113 && Gpu.buffer_height(small) == 63
+        Mac.release(small)
+        let why = try {
+            let _ = compose_shot(bloodcast.Shot { file: pic, w: 20000, h: 100, scale: 1.0, name: "big" }, look, "$dir/big.png", .None)?
+            "it was composed"
+        } catch {
+            bloodcast.Fault { why } => why.clone()
+        }
+        assert why.contains("texture") && why.contains("16384")
+    }
+}
+
+test "copying an image puts PNG and TIFF on a private pasteboard, and a missing file is refused" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-copy-image")?.keep()
+        let path = "$dir/pic.png"
+        solid_png(path, 20, 10, 0xFF28_78C8)?
+        let disk = std.sys.Fs.read(path)?
+        let board = Mac.unique_pasteboard(Mac.NSPasteboard())
+        defer Mac.pasteboard_release(board)
+        assert copy_image_to(board, path)
+        let .Some(png) = Mac.pasteboard_data(board, text("public.png")) else { assert false; return }
+        assert Mac.data_len(png) == disk.len()
+        let png_at = std.ffi.MutPtr.from_raw<u8>(Mac.data_bytes(png))
+        assert png_at.read_at(0) == 0x89 && png_at.read_at(1) == 0x50 && png_at.read_at(2) == 0x4E && png_at.read_at(3) == 0x47
+        let .Some(tiff) = Mac.pasteboard_data(board, text("public.tiff")) else { assert false; return }
+        assert Mac.data_len(tiff) > 100
+        let tiff_at = std.ffi.MutPtr.from_raw<u8>(Mac.data_bytes(tiff))
+        let (b0, b1) = (tiff_at.read_at(0), tiff_at.read_at(1))
+        assert (b0 == 0x49 && b1 == 0x49) || (b0 == 0x4D && b1 == 0x4D)
+        assert !copy_image_to(board, "$dir/gone.png")
+    }
+}
+
+test "a newer preview ask replaces an older one and its picture lands last" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, bloodcast.mac.Services } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-preview")?.keep()
+        let pic = "$dir/pic.png"
+        lined_png(pic, 100, 60)?
+        let out = "$dir/preview.png"
+        let p = bloodcast.ShotPreview.open(bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" }, out.clone())?
+        p.ask(bloodcast.Look { padding: 0.0, radius: 0.0, shadow: 0.0 }, .None)
+        p.ask(bloodcast.Look { padding: 0.1, radius: 0.0, shadow: 0.0 }, .None)
+        let state = wait_preview(p)
+        match state {
+            .Ready { w, h, version } => assert w == 116 && h == 76 && version == 2
+            .Failed(why) => { dbg(why); assert false }
+            _ => assert false
+        }
+        p.close()
+        assert std.sys.Fs.exists(out) ?? false
+    }
+    }
+}
+
+test "a compose job writes the picture off the interface thread" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, bloodcast.mac.Services } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-job")?.keep()
+        let pic = "$dir/pic.png"
+        lined_png(pic, 100, 60)?
+        let out = "$dir/job.png"
+        let j = bloodcast.ShotJob.compose(bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" },
+            bloodcast.Look { padding: 0.05, radius: 0.0, shadow: 0.0 }, out.clone(), .Some(100))?
+        let done = false
+        for _ in 0..1000u64 {
+            match j.state() {
+                .Done { preview, full, copied, .. } => {
+                    assert preview == (0, 0) && full == (100, 62) && !copied
+                    done = true
+                    break
+                }
+                .Failed(why) => { dbg(why); assert false; break }
+                .Running { .. } => {}
+            }
+            let _ = Mac.usleep(5_000)
+        }
+        assert done
+        j.close()
+        assert std.sys.Fs.exists(out) ?? false
+    }
+    }
+}
+
+/// A red picture whose four corners are cut off transparent, as a window's rounded corners are.
+fn cut_corners_png(path: str, w: u64, h: u64) -> () needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let b = surface(w, h)?
+    defer Mac.release(b)
+    let _ = Gpu.lock(b, 0)
+    let pixels = std.ffi.MutPtr.from_raw<u32>(Gpu.base(b).raw())
+    let stride = Gpu.row_bytes(b) / 4
+    for y in 0..h {
+        for x in 0..w {
+            let corner = (x < 10 || x >= w - 10) && (y < 10 || y >= h - 10)
+            pixels.write_at(y * stride + x, if corner { 0u32 } else { 0xFFFF_0000 })
+        }
+    }
+    let _ = Gpu.unlock(b, 0)
+    save_png(b, path)?
+}
+
+fn shot_alpha(b: Obj, x: u64, y: u64) -> u8 needs { Mac, Gpu, std.Unsafe } {
+    let _ = Gpu.lock(b, 1)
+    let pixels = std.ffi.MutPtr.from_raw<u8>(Gpu.base(b).raw())
+    let a = pixels.read_at(y * Gpu.row_bytes(b) + x * 4 + 3)
+    let _ = Gpu.unlock(b, 1)
+    a
+}
+
+fn shot_red(c: (i64, i64, i64)) -> bool { c.0 >= 253 && c.1 <= 2 && c.2 <= 2 }
+
+test "a zero-padding look fills every edge with the picture, full and scaled" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-zero-pad")?.keep()
+        let pic = "$dir/red.png"
+        solid_png(pic, 100, 60, 0xFFFF_0000)?
+        let look = bloodcast.Look { background: 3, padding: 0.0, radius: 0.0, shadow: 0.8 }
+        let shot = bloodcast.Shot { file: pic.clone(), w: 100, h: 60, scale: 1.0, name: "test" }
+        let cases: Vec<(str, Option<u64>, u64, u64)> = [("$dir/full.png", Option.None, 100u64, 60u64), ("$dir/small.png", Option.Some(50u64), 50u64, 30u64)]
+        for (out, most, w, h) in cases {
+            let (made_w, made_h) = compose_shot(shot.clone(), look, out, most)?
+            assert made_w == w && made_h == h
+            let png = read_png(out)?
+            defer Mac.release(png)
+            for x in 0..w {
+                assert shot_red(rgb_of(png, x, 0)) && shot_red(rgb_of(png, x, h - 1))
+            }
+            for y in 0..h {
+                assert shot_red(rgb_of(png, 0, y)) && shot_red(rgb_of(png, w - 1, y))
+            }
+        }
+    }
+}
+
+test "transparent corners show the backdrop, and the shadow follows the visible shape" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-alpha")?.keep()
+        let pic = "$dir/cut.png"
+        cut_corners_png(pic, 60, 40)?
+        let raw = read_png(pic)?
+        assert shot_alpha(raw, 2, 2) == 0 && shot_alpha(raw, 30, 20) == 255
+        Mac.release(raw)
+        let shot = bloodcast.Shot { file: pic.clone(), w: 60, h: 40, scale: 1.0, name: "test" }
+        let flat = bloodcast.Look { background: 3, padding: 0.2, radius: 0.0, shadow: 0.0 }
+        let b = bloodcast.shot_box(60, 40, flat, .None)
+        assert compose_shot(shot.clone(), flat, "$dir/flat.png", .None)? == (b.w, b.h)
+        let png = read_png("$dir/flat.png")?
+        defer Mac.release(png)
+        let cx = b.card_x.to_u64()
+        let cy = b.card_y.to_u64()
+        assert shot_close_to(rgb_of(png, cx + 30, cy + 20), 255, 0, 0)
+        let corner = rgb_of(png, cx + 2, cy + 2)
+        assert corner.0 > 180 && corner.1 > 180 && corner.2 > 180
+        let shaded = bloodcast.Look { background: 3, padding: 0.2, radius: 0.0, shadow: 0.8 }
+        assert compose_shot(shot, shaded, "$dir/shaded.png", .None)? == (b.w, b.h)
+        let dark = read_png("$dir/shaded.png")?
+        defer Mac.release(dark)
+        let under_corner = rgb_of(dark, cx + 2, cy + 40)
+        let under_edge = rgb_of(dark, cx + 30, cy + 40)
+        assert under_corner.0 > under_edge.0 + 10 && under_corner.1 > under_edge.1 + 10 && under_corner.2 > under_edge.2 + 10
+    }
+}
