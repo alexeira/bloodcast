@@ -257,6 +257,9 @@ A 16 s window recording at 60 fps, on an M3 with 16 GB. The Mac's video encoder 
 | 1080p H.264 | 4.7 s | 3.4× |
 | 4K H.265 | 11.4 s | 1.4× |
 
+On Linux, a laptop with Iris Xe graphics renders 1080p H.265 at 1.3 to 2.3 times real time, the more there is moving the slower. It
+records a 1080p screen at 60 fps without losing a frame, and loses about one in five of a 4K one in constant motion.
+
 It limits recording too: an M3 keeps up with a 4K screen at 60 fps, but loses about one frame in ten of a 5K one in constant
 motion. When a screen or an area stops for a tenth of a second or more while it moves, the editor says when.
 
