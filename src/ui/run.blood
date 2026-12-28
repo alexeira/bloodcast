@@ -421,28 +421,44 @@ fn State.ring_spot(s: State) -> Spot {
     Spot { x: s.area.x - room, y: s.area.y - room, w: s.area.w + 2.0 * room, h: s.area.h + 2.0 * room }
 }
 
+/// The keys of what hears a press without being a control: the ground of a panel, and what is around one.
+const GROUND: str = "panel"
+const SHADE: str = "hit"
+
+/// What the pointer has under it in one window: nothing, or whether it is a control and whether that is one to
+/// drag. What only keeps a press from going through, and the shade around a sheet, are no controls.
+fn widget_under(scene: ui.Scene<Msg>, bar: bool) -> Option<(bool, bool)> {
+    let id = scene.hovered()
+    if id.is_none() { return .None }
+    let .Some(node) = scene.slab.v.decl.find(id) else { return .Some((true, false)) }
+    let d = node.to_u64()
+    let around = scene.slab.v.decl.parent[d].to_u64()
+    let control = true
+    if around < scene.slab.v.decl.id.len() {
+        let inside = scene.slab.v.decl.id[around]
+        control = id != inside.child(GROUND) && id != inside.child(SHADE)
+    }
+    for m in scene.slab.v.decl.marks {
+        if m.node != node { continue }
+        if m.draggable { return .Some((true, true)) }
+        // An empty part of a bar takes the hand that moves it, and is no button.
+        if m.input_handler && bar { control = false }
+    }
+    .Some((control, false))
+}
+
 /// Whether the pointer is over a control, and whether that is one to drag.
 fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
-    let found = (false, false)
+    let found: Option<(bool, bool)> = .None
     for i in 0..r.open_count() {
         let bar = r.slot_id(i) is .Bar | .Hud
         let leased = r.take_slot(i)
         if move leased is .Some(lw) {
-            let id = lw.session.scene.hovered()
-            if !found.0 && !id.is_none() {
-                found = (true, false)
-                if lw.session.scene.slab.v.decl.find(id) is .Some(node) {
-                    for m in lw.session.scene.slab.v.decl.marks {
-                        if m.node == node && m.draggable { found = (true, true) }
-                        // An empty part of a bar takes the hand that moves it, and is no button.
-                        if m.node == node && m.input_handler && bar { found = (false, false) }
-                    }
-                }
-            }
+            if found is .None { found = widget_under(lw.session.scene, bar) }
             r.restore_slot(i, move lw)
         }
     }
-    found
+    found ?? (false, false)
 }
 
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.

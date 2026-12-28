@@ -50,6 +50,7 @@ pub fn State.open_settings(mut s: State, tab: SettingsTab, explain: bool) needs 
 pub fn State.shut_sheet(mut s: State) {
     if s.sheet is .Some(_) { s.refocus = true }
     if s.sheet is .Some(.News) { s.news = NewsUi {} }
+    s.sheet_list = .None
     s.sheet = .None
     s.no_feed = false
     s.sheet_up = false
@@ -173,13 +174,54 @@ fn toggle_row(mut v: ui.View<Msg>, key: str, label: str, note: str, on: bool, on
     }
 }
 
-fn stepper(mut v: ui.View<Msg>, key: str, words: str, move prev: Msg, move next: Msg, onable: bool) {
-    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(36.0), align: .Center, gap: 8.0 }) { v =>
-        say_in(mut v, "v", words, 13.0, if onable { SOFT } else { FAINT })
-        v.space()
-        if onable {
-            link(mut v, "prev", "‹", 15.0, SOFT, move prev)
-            link(mut v, "next", "›", 15.0, SOFT, move next)
+/// What is chosen among others, in a row that opens all of them.
+fn drop_row(mut v: ui.View<Msg>, key: str, words: str, of: Menu, open: bool) {
+    let hot = v.hover_within(v.scope_id().child(key))
+    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(36.0), align: .Center, gap: 10.0 }) { v =>
+        say_in(mut v, "v", words, 13.0, tone(open, hot))
+        let (w, h): (f32, f32) = (10.0, 6.0)
+        let color = tone(open, hot)
+        v.canvas_static("down", ui.Size { w, h }) { c =>
+            let st = pen(1.4, color)
+            c.line(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(w / 2.0, h - 1.0), st)
+            c.line(ui.canvas.Pt.new(w / 2.0, h - 1.0), ui.canvas.Pt.new(w - 1.0, 1.0), st)
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Take } else { .Pass }
+            .Up { .. } => .Send(if open { Msg.SheetListShut } else { Msg.SheetList { of, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h } })
+            _ => .Pass
+        }
+    }
+}
+
+pub struct SheetList { of: Menu, x: f32, y: f32, w: f32, h: f32 }
+
+/// Where the open list goes: under its row, or over it when it does not fit in the sheet, which ends at `foot`.
+fn SheetList.top(l: SheetList, high: f32, head: f32, foot: f32) -> f32 {
+    let under = l.y + l.h
+    if under + high <= foot { return under }
+    std.f32.max(if l.y - high >= head { l.y - high } else { foot - high }, head)
+}
+
+/// The microphones or the cameras, as the menu of the bar has them.
+fn draw_sheet_list(s: State, mut v: ui.View<Msg>, l: SheetList, head: f32, foot: f32) {
+    let (w, h) = s.sheet_box()
+    put(mut v, "list-shade", 0.0, 0.0, w, h) { v =>
+        v.col(SHADE, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => v.on_click(.SheetListShut) }
+    }
+    let names = s.choices(l.of)
+    let chosen = s.chosen(l.of)
+    let high = rows_high(names.len())
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: PANEL_ROUND, clip_children: true })
+    put(mut v, "list", l.x, l.top(high, head, foot), l.w, high) { v =>
+        v.col(GROUND, ui.Box { w: .Fixed(l.w), h: .Fixed(high), pad: ui.Insets.all(MENU_PAD), style: ground }) { v =>
+            v.on_click(.Nothing)
+            for i in 0..names.len() {
+                let lit = v.hover_within(v.scope_id().child("row").index(i))
+                menu_row(mut v, i, cut_middle(names[i], name_room(l.w)), "", lit, false, i == chosen, false, if l.of is .Mics { Msg.PickMic(i) } else { Msg.PickCamera(i) })
+            }
         }
     }
 }
@@ -217,23 +259,13 @@ fn draw_recording(s: State, mut v: ui.View<Msg>) {
     v.spacer("s1", .Fill, .Fixed(4.0))
     toggle_row(mut v, "sound", "Computer sound", "record what the computer plays", s.settings.sound_on, true, .Sound)
     toggle_row(mut v, "mic", "Microphone", "record your voice with the screen", s.settings.mic_on, true, .Mic)
-    let mics = s.choices(.Mics)
-    let mi = s.chosen(.Mics)
-    let mn = mics.len()
-    let mprev = if mi == 0 { mn - 1 } else { mi - 1 }
-    let mnext = if mi + 1 >= mn { 0 } else { mi + 1 }
-    stepper(mut v, "mic-dev", cut(mics[mi], 46), .PickMic(mprev), .PickMic(mnext), true)
+    drop_row(mut v, "mic-dev", cut(s.mic_words(), 46), .Mics, s.sheet_list is .Some(l) && l.of is .Mics)
     v.spacer("s2", .Fill, .Fixed(12.0))
     sheet_rule(mut v, "r1", INNER)
     v.spacer("s3", .Fill, .Fixed(12.0))
-    let cams = s.choices(.Cameras)
-    let ci = s.chosen(.Cameras)
-    let cn = cams.len()
-    let cprev = if ci == 0 { cn - 1 } else { ci - 1 }
-    let cnext = if ci + 1 >= cn { 0 } else { ci + 1 }
     let has_cam = s.cameras.len() > 0
     toggle_row(mut v, "cam", "Camera", if has_cam { "a floating picture of yourself" } else { "no camera found" }, s.settings.camera_on && has_cam, has_cam, .Camera)
-    if has_cam { stepper(mut v, "cam-dev", cut(cams[ci], 46), .PickCamera(cprev), .PickCamera(cnext), true) }
+    if has_cam { drop_row(mut v, "cam-dev", cut(s.camera_words(), 46), .Cameras, s.sheet_list is .Some(l) && l.of is .Cameras) }
     v.spacer("s4", .Fill, .Fixed(10.0))
     sheet_rule(mut v, "r2", INNER)
     v.spacer("s5", .Fill, .Fixed(8.0))
@@ -419,7 +451,7 @@ fn draw_about(s: State, mut v: ui.View<Msg>) {
     sheet_title(mut v, "About")
     v.spacer("s1", .Fill, .Fixed(12.0))
     v.row("who", ui.Box { w: .Fixed(INNER), align: .Center, gap: 18.0 }) { v =>
-        stamp(mut v, "mark", "B", 34.0)
+        picture(mut v, "mark", S_MARK, 52.0, 52.0)
         v.col("words", ui.Box { gap: 3.0 }) { v =>
             let st = v.style(ui.Style { font: face(POSTER, 30.0), color: .Some(rgb(RED)), pad: ui.Insets.zero(), text_trim: .Cap })
             v.text("name", "BLOODCAST", st)
@@ -508,5 +540,6 @@ pub fn draw_sheet(s: State, mut v: ui.View<Msg>) {
             close_button(mut v, "x", .SheetClose)
         }
     }
-    v.key(.Escape, ui.Mods {}, .SheetClose)
+    if s.sheet_list is .Some(l) { draw_sheet_list(s, mut v, l, y + 8.0, y + SHEET_H - 8.0) }
+    v.key(.Escape, ui.Mods {}, if s.sheet_list is .Some(_) { Msg.SheetListShut } else { Msg.SheetClose })
 }
