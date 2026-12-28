@@ -1,0 +1,217 @@
+/// PNG pictures read into pixels for the interface, and written for a tour's invented shot.
+namespace bloodcast
+
+fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+fn chunk_kind(b: [u8], at: u64, k: [u8; 4]) -> bool {
+    b[at + 4] == k[0] && b[at + 5] == k[1] && b[at + 6] == k[2] && b[at + 7] == k[3]
+}
+
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = std.f64.abs((p - a.to_i64()).to_f64())
+    let pb = std.f64.abs((p - b.to_i64()).to_f64())
+    let pc = std.f64.abs((p - c.to_i64()).to_f64())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Reads the 8-bit RGB or RGBA PNG at `path` as straight RGBA pixels. `.None` for anything else.
+pub fn png_decode(path: str) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    png_decode_bytes(bytes.view_of())
+}
+
+pub fn png_decode_bytes(b: [u8]) -> Option<(Vec<u8>, u64, u64)> {
+    if b.len() < 33 { return .None }
+    if b[0] != 137 || b[1] != 80 || b[2] != 78 || b[3] != 71 || b[4] != 13 || b[5] != 10 || b[6] != 26 || b[7] != 10 { return .None }
+    let w: u64 = 0
+    let h: u64 = 0
+    let depth: u8 = 0
+    let colour: u8 = 0
+    let seen_ihdr = false
+    let idat = std.bytes.Bytes.new()
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let len = be32(b, at).to_u64()
+        if at + 12 + len > b.len() { return .None }
+        if chunk_kind(b, at, [73u8, 72u8, 68u8, 82u8]) {
+            if len < 13 { return .None }
+            w = be32(b, at + 8).to_u64()
+            h = be32(b, at + 12).to_u64()
+            depth = b[at + 16]
+            colour = b[at + 17]
+            if b[at + 18] != 0 || b[at + 19] != 0 || b[at + 20] != 0 { return .None }
+            seen_ihdr = true
+        } else if chunk_kind(b, at, [73u8, 68u8, 65u8, 84u8]) {
+            for i in at + 8..at + 8 + len { idat.push_byte(b[i]) }
+        } else if chunk_kind(b, at, [73u8, 69u8, 78u8, 68u8]) {
+            break ()
+        }
+        at += 12 + len
+    }
+    if !seen_ihdr || w == 0 || h == 0 || depth != 8 { return .None }
+    if w > 16384 || h > 16384 || w * h > 40_000_000 { return .None }
+    let bpp: u64 = match colour { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return .None }
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    } catch { _ => return .None }
+    let stride = w * bpp
+    if raw.len() < h * (stride + 1) { return .None }
+    let out = Vec.filled<u8>(w * h * 4, 0u8)
+    let prev = Vec.filled<u8>(stride, 0u8)
+    let cur = Vec.filled<u8>(stride, 0u8)
+    for y in 0..h {
+        let row = y * (stride + 1)
+        let kind = raw[row]
+        for x in 0..stride {
+            let a: u32 = if x >= bpp { cur[x - bpp].to_u32() } else { 0u32 }
+            let up: u32 = prev[x].to_u32()
+            let c: u32 = if x >= bpp { prev[x - bpp].to_u32() } else { 0u32 }
+            let got: u32 = raw[row + 1 + x].to_u32()
+            let value = match kind {
+                0 => got
+                1 => got + a
+                2 => got + up
+                3 => got + ((a + up) / 2)
+                4 => got + paeth(a, up, c)
+                _ => return .None
+            }
+            cur[x] = (value & 255u32).to_u8()
+        }
+        let dst = y * w * 4
+        for x in 0..w {
+            let s = x * bpp
+            let d = dst + x * 4
+            if bpp >= 3 {
+                out[d] = cur[s]
+                out[d + 1] = cur[s + 1]
+                out[d + 2] = cur[s + 2]
+                out[d + 3] = if bpp == 4 { cur[s + 3] } else { 255u8 }
+            } else {
+                out[d] = cur[s]
+                out[d + 1] = cur[s]
+                out[d + 2] = cur[s]
+                out[d + 3] = if bpp == 2 { cur[s + 1] } else { 255u8 }
+            }
+        }
+        std.mem.swap(mut prev, mut cur)
+    }
+    .Some((out, w, h))
+}
+
+fn put_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+fn png_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    put_be32(mut out, data.len().to_u32())
+    let body = std.bytes.Bytes.new()
+    for k in kind { body.push_byte(k) }
+    body.push_bytes(data)
+    let sum = std.hash.crc32(body.view_of())
+    out.push_bytes(body.view_of())
+    put_be32(mut out, sum)
+}
+
+/// Writes `pixels` as an 8-bit RGBA PNG.
+pub fn png_encode_file(path: str, pixels: [u8], w: u64, h: u64) -> bool needs { std.sys.Fs } {
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 { return false }
+    let raw = std.bytes.Bytes.with_capacity(h * (w * 4 + 1))
+    for y in 0..h {
+        raw.push_byte(0u8)
+        raw.push_bytes(pixels[y * w * 4..(y + 1) * w * 4])
+    }
+    let packed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let out = Vec.with_capacity<u8>(packed.len() + 64)
+    for b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { out.push(b) }
+    let header = Vec.with_capacity<u8>(13)
+    put_be32(mut header, w.to_u32())
+    put_be32(mut header, h.to_u32())
+    header.push(8u8)
+    header.push(6u8)
+    header.push(0u8)
+    header.push(0u8)
+    header.push(0u8)
+    png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], header.view_of())
+    png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], packed.view_of())
+    png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], [])
+    std.sys.Fs.write_atomic(path, out) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// A made-up screen picture for a tour: ruled panels, bands and a little colour, all in `w` by `h` pixels.
+pub fn synthetic_shot_png(path: str, w: u64, h: u64) -> bool needs { std.sys.Fs } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return false }
+    let px = Vec.filled<u8>(w * h * 4, 0u8)
+    let seed: u32 = 0x9e3779b9u32
+    for y in 0..h {
+        let fy = y.to_f32() / std.num.max<u64>(h, 1).to_f32()
+        for x in 0..w {
+            let fx = x.to_f32() / std.num.max<u64>(w, 1).to_f32()
+            let r: f32 = 0.11 + 0.10 * fx
+            let g: f32 = 0.13 + 0.08 * fy
+            let b: f32 = 0.19 + 0.12 * (1.0 - fx)
+            // A lighter window with a title band.
+            if fx > 0.08 && fx < 0.62 && fy > 0.12 && fy < 0.82 {
+                r = 0.19 + 0.05 * fy
+                g = 0.21 + 0.05 * fy
+                b = 0.27 + 0.05 * fy
+                if fy < 0.19 {
+                    r = 0.86
+                    g = 0.86
+                    b = 0.84
+                } else if fy > 0.24 && fy < 0.26 {
+                    r = 0.84
+                    g = 0.22
+                    b = 0.27
+                }
+                // Rows of short words.
+                let row = ((fy - 0.28) * 16.0).to_u64()
+                if fy > 0.28 && row < 9 && fx > 0.12 && fx < 0.12 + 0.06 + 0.34 * (((row * 37u64 + 11) % 9).to_f32() / 9.0) {
+                    r = 0.62
+                    g = 0.64
+                    b = 0.68
+                }
+            }
+            // A darker side panel with three tiles.
+            if fx > 0.68 && fx < 0.93 && fy > 0.12 && fy < 0.82 {
+                r = 0.085
+                g = 0.09
+                b = 0.105
+                let cell = ((fy - 0.16) * 8.0).to_u64()
+                if fy > 0.16 && cell < 4 {
+                    let left = 0.71 + 0.05 * (cell % 2).to_f32()
+                    if fx > left && fx < left + 0.05 {
+                        r = if cell == 0 { 0.86 } else if cell == 1 { 0.22 } else if cell == 2 { 0.50 } else { 0.90 }
+                        g = if cell == 0 { 0.22 } else if cell == 1 { 0.74 } else if cell == 2 { 0.42 } else { 0.72 }
+                        b = if cell == 0 { 0.27 } else if cell == 1 { 0.40 } else if cell == 2 { 0.26 } else { 0.35 }
+                    }
+                }
+            }
+            // A dock along the foot.
+            if fy > 0.88 && fy < 0.95 && fx > 0.22 && fx < 0.78 {
+                let on = ((fx - 0.22) * 18.0).to_u64() % 2 == 0
+                if on { r = 0.55; g = 0.57; b = 0.62 } else { r = 0.26; g = 0.27; b = 0.31 }
+            }
+            // Fine marker lines, so blur is easy to see.
+            if (x % 97) == 0 || (y % 89) == 0 {
+                r += 0.05
+                g += 0.04
+                b += 0.03
+            }
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let noise = ((seed >> 24) & 7u32).to_f32() / 255.0
+            let d = (y * w + x) * 4
+            px[d] = (std.f32.clamp(r + noise, 0.0, 1.0).to_f64() * 255.0).to_u64().to_u8()
+            px[d + 1] = (std.f32.clamp(g + noise, 0.0, 1.0).to_f64() * 255.0).to_u64().to_u8()
+            px[d + 2] = (std.f32.clamp(b + noise, 0.0, 1.0).to_f64() * 255.0).to_u64().to_u8()
+            px[d + 3] = 255u8
+        }
+    }
+    png_encode_file(path, px.view_of(), w, h)
+}

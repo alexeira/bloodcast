@@ -14,6 +14,10 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         if style_name { let _ = s.style_name_commit() }
         s.note_edit()
     }
+    if s.shot.waiting && !(msg is .ShotKey { .. } | .ShotKeyEdit | .ShotKeyCancel | .Tick | .Size(_) | .Nothing) {
+        s.shot.waiting = false
+        cmds.focus(ui.Id.none())
+    }
     match msg {
         .Split => if !s.cropping { s.split() }
         .Tool => if !s.cropping { s.toggle_tool() }
@@ -38,7 +42,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Screened => if !s.cropping { if s.desk.picked is .Some(_) || s.cover.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() } }
         .Undo => { let _ = s.close_colour(); s.forgive(); s.undo() }
         .Redo => { let _ = s.close_colour(); s.forgive(); s.redo() }
-        .LetGo => { s.player.flush_sounds(); s.save() }
+        .LetGo => if s.screen is .ShotEdit { s.shot_let_go() } else { s.player.flush_sounds(); s.save() }
         .Tick | .Nothing => {}
         .Size(info) => { s.win = info; s.audio_changed(); s.dirty = true }
         .Choose(kind) => {
@@ -48,6 +52,18 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.check_folder()
             if !s.allowed { cmds.send(.Allow) }
         }
+        .Mode(mode) => { s.shot.mode = mode; s.menu = .Shut; s.tray = false }
+        .ShotHotkey => s.shot_hotkey()
+        .CardOver(over) => s.shot.card_over = over
+        .ShotCardClose => s.shot_close_card()
+        .ShotEdit => s.shot_open_edit()
+        .ShotSave => s.shot_save()
+        .ShotCopy => s.shot_copy()
+        .ShotBackdrop(i) => s.shot_backdrop(i)
+        .ShotTurn { knob, share } => s.shot_turn(knob, share.to_f64())
+        .ShotKeyEdit => s.shot_key_edit(mut cmds)
+        .ShotKeyCancel => s.shot_key_cancel(mut cmds)
+        .ShotKey { key, mods } => s.shot_key_take(key, mods, mut cmds)
         .Tray => s.toggle_tray()
         .TrayScroll(by) => s.scroll_tray(by)
         .TrayRename(dir) => s.tray_rename_begin(dir, mut cmds)
@@ -162,10 +178,11 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Open(i) => s.open(i)
         .Recover => if s.cut_short.len() > 0 { s.recover(s.cut_short[0].dir.clone()) }
         .LeaveCutShort => s.cut_short = []
-        .Home => s.leave()
+        .Home => if s.screen is .ShotEdit { s.shot_leave() } else { s.leave() }
         // The app was asked to quit. Closing the editor's window is not this: `close_pressed` sees to that.
         .Shut => match s.screen {
             .Edit => cmds.send(.Quit)
+            .ShotEdit => cmds.send(.Quit)
             // Quitting never throws a recording away: it stops, and its editor opens.
             .Counting | .Recording => cmds.send(.Stop)
             .Home => {}
@@ -175,6 +192,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.shut_sheet()
             if s.job is .Some(j) { j.cancel() }
             s.stop_writing()
+            s.shot_discard()
             cmds.quit()
         }
         .Play => if !s.cropping { s.toggle_play() }
@@ -265,9 +283,9 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
         .Captions(m) => { s.list = .None; s.on_captions(m) }
         .BackdropImage => if s.job is .None && s.screen is .Edit { s.asking_image = true }
-        .GroundColour(c) => { s.set_ground_colour(c); s.remember_colour(c); s.save() }
-        .InkColour(c) => { s.set_ink_colour(c); s.remember_colour(c); s.save() }
-        .OriginalColours => { s.original_colours(); s.save() }
+        .GroundColour(c) => if s.screen is .ShotEdit { s.shot_ground_colour(c); s.remember_colour(c) } else { s.set_ground_colour(c); s.remember_colour(c); s.save() }
+        .InkColour(c) => if s.screen is .ShotEdit { s.shot_ink_colour(c); s.remember_colour(c) } else { s.set_ink_colour(c); s.remember_colour(c); s.save() }
+        .OriginalColours => if s.screen is .ShotEdit { s.shot_original_colours() } else { s.original_colours(); s.save() }
         .SplashOff => { s.splash_off(); s.save() }
         .SplashKind(kind) => { s.set_splash_kind(kind); s.save() }
         .StyleApply(name) => s.style_apply(name)
