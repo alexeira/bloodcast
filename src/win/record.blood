@@ -256,7 +256,7 @@ fn noted_looks(looks: Vec<bloodcast.CursorChange>, from: u64, to: u64, zero: f64
 }
 
 /// Notes what is new of the recording in `dir`, so that a kill leaves a journal to recover from.
-fn Pointer.jot(mut p: Pointer, keys: Keys, dir: str, system: bool, mic: bool, camera: bool, start: i64, told: Told) -> (bloodcast.Jotted, Told)
+fn Pointer.jot(mut p: Pointer, keys: Keys, dir: str, tracks: Vec<bloodcast.Track>, start: i64, told: Told) -> (bloodcast.Jotted, Told)
     needs { Services, std.sys.Fs, std.Unsafe } {
     let zero = start.to_f64() / 10_000_000.0
     let after = Told { points: p.points.len(), clicks: p.clicks.len(), looks: p.looks.len(), shapes: p.shapes.len(), shortcuts: told.shortcuts }
@@ -271,20 +271,10 @@ fn Pointer.jot(mut p: Pointer, keys: Keys, dir: str, system: bool, mic: bool, ca
     let first = std.num.min<u64>(told.shortcuts, all.len())
     for i in first..all.len() { shortcuts.push(all[i].clone()) }
     after.shortcuts = all.len()
-    let tracks: Vec<bloodcast.Track> = []
-    if system && (std.sys.Fs.exists("$dir/${bloodcast.SOUND_FILE}") ?? false) {
-        tracks.push(bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE })
-    }
-    if mic && (std.sys.Fs.exists("$dir/${bloodcast.MIC_FILE}") ?? false) {
-        tracks.push(bloodcast.Track { kind: .Microphone, file: bloodcast.MIC_FILE })
-    }
-    if camera && (std.sys.Fs.exists("$dir/${bloodcast.CAMERA_FILE}") ?? false) {
-        tracks.push(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE })
-    }
     let news = bloodcast.Jotted {
         samples: noted_points(p.points, told.points, after.points, start)
         clicks: noted_points(p.clicks, told.clicks, after.clicks, start)
-        cursors, looks: noted_looks(p.looks, told.looks, after.looks, zero), shortcuts, tracks
+        cursors, looks: noted_looks(p.looks, told.looks, after.looks, zero), shortcuts, tracks: [t.clone() for t in tracks]
     }
     (news, after)
 }
@@ -409,7 +399,10 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         if start != 0 && end == 0 && (last_note_ns == 0 || now_ns() - last_note_ns >= bloodcast.JOT_NS) {
             let first = last_note_ns == 0
             last_note_ns = now_ns()
-            let (news, after) = pointer.jot(keys, o.dir.clone(), o.system, o.mic, o.camera != 0, start, told)
+            let tracks = booth.so_far(start * 100)
+            if reel.so_far(start * 100) is .Some(t) { tracks.push(t) }
+            let (news, after) = pointer.jot(keys, o.dir.clone(), tracks, start, told)
+
             told = after
             let head: Option<bloodcast.JournalHead> = if first {
                 .Some(bloodcast.JournalHead { name: o.name.clone(), w, h, scale: aim.scale, mac: false })
@@ -432,7 +425,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let shortcuts = Keys.take(keys, start)
     let cursors = save_shapes(pointer.shapes, o.dir)?
     let zero = start.to_f64() / 10_000_000.0
-    let looks = [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in pointer.looks]
+    let looks = noted_looks(pointer.looks, 0, pointer.looks.len(), zero)
     let take = bloodcast.Take {
         name: o.name.clone(), w, h, scale: aim.scale, duration
         frames: movie.written, dropped

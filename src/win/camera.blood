@@ -692,6 +692,8 @@ struct Spool {
     end_ns: i64
     clock: bloodcast.CameraClock
     kept: u64
+    /// Where the film thread publishes its first frame's time on the recording's clock.
+    progress: u64
 }
 
 /// What writes the file, once the first picture has said how large it is.
@@ -732,6 +734,7 @@ fn Canister.close(c: Canister) needs { Com, std.Unsafe } {
 /// Writes the camera's pictures until the recording stops. A file with no picture in it is not left behind.
 fn film(spool: std.ffi.MutPtr<Spool>, path: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let first = spool.read()
+    let progress = first.progress
     let fresh = std.ffi.MutPtr.from_raw<Glass>(first.glass).read().fresh
     let clock = bloodcast.CameraClock {}
     let seen = Sight {}
@@ -753,6 +756,10 @@ fn film(spool: std.ffi.MutPtr<Spool>, path: str) needs { Services, std.Unsafe } 
                 if seen.w == reel[0].w && seen.h == reel[0].h && reel[0].expose(seen, at / 100)? {
                     clock = next
                     exposed += 1
+                    if progress != 0 {
+                        poke64(progress, clock.start_ns.cast_unsigned())
+                        poke64(progress + 8, clock.frames)
+                    }
                 }
             }
         }
@@ -804,16 +811,28 @@ pub fn Reel.open(glass: u64, dir: str, gate: u64) -> Reel needs { Services, std.
     forget_file(file)
     let (path, path_len) = keep(file)
     let spool = block(std.mem.size_of<Spool>())
+    let progress = block(16)
     let manual: i32 = 1
     let ready = Kernel.create_event(0, manual, 0, 0)
     let stop = Kernel.create_event(0, manual, 0, 0)
-    std.ffi.MutPtr.from_raw<Spool>(spool).write(Spool { glass, path, path_len, gate, ready, stop, end_ns: 0, clock: bloodcast.CameraClock {}, kept: 0 })
+    std.ffi.MutPtr.from_raw<Spool>(spool).write(Spool { glass, path, path_len, gate, ready, stop, end_ns: 0, clock: bloodcast.CameraClock {}, kept: 0, progress })
     let id: u32 = 0
     let thread = Kernel.create_thread(0, 0, Callbacks.film(), spool, 0, mut id)
     if thread != 0 {
         let _ = Kernel.wait(ready, READYING_MS)
+    } else {
+        Kernel.free(progress)
     }
     Reel { spool, thread }
+}
+
+/// What the reel has filmed so far, with its first frame as an offset from `zero`.
+pub fn Reel.so_far(r: Reel, zero: i64) -> Option<bloodcast.Track> needs { Kernel, std.Unsafe } {
+    if r.thread == 0 || r.spool == 0 { return .None }
+    let progress = std.ffi.MutPtr.from_raw<Spool>(r.spool).read().progress
+    if progress == 0 || peek64(progress + 8) == 0 { return .None }
+    let start_ns = peek64(progress).cast_signed()
+    .Some(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE, offset: (start_ns - zero).to_f64() / 1_000_000_000.0 })
 }
 
 /// Tells the reel that the recording ended at `end_ns` on the host clock.
@@ -837,6 +856,7 @@ pub fn Reel.close(r: Reel, zero: i64) -> Option<bloodcast.Track> needs { Kernel,
     let _ = Kernel.close(s.ready)
     let _ = Kernel.close(s.stop)
     Kernel.free(s.path)
+    if s.progress != 0 { Kernel.free(s.progress) }
     Kernel.free(r.spool)
     if s.kept == 0 { return .None }
     .Some(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE, offset: s.clock.offset(zero) })

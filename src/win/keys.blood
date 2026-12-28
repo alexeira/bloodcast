@@ -25,11 +25,13 @@ struct KeyShare {
     held_vk: u64 = 0
     stopped: u64 = 0
     thread: u32 = 0
+    /// Zeroed SRW lock: the hook writes a mark under it and only then publishes its count.
+    lock: u64 = 0
 }
 
 /// A keyboard capture, or none when the hook could not start.
 @derive(Copy)
-pub struct Keys { priv share: u64 = 0, priv thread: u64 = 0, priv ready: u64 = 0 }
+pub struct Keys { priv share: u64 = 0, priv thread: u64 = 0, priv ready: u64 = 0, priv lock: u64 = 0 }
 
 pub fn Keys.none() -> Keys { Keys {} }
 
@@ -169,14 +171,16 @@ fn key_thread(at: u64) -> u32 {
 pub fn Keys.start(gate: u64) -> Keys needs { Services, std.Unsafe } {
     let share = block(std.mem.size_of<KeyShare>())
     let marks = Kernel.calloc(MOST_KEYS, std.mem.size_of<KeyMark>())
+    let lock = block(8)
     let cell = std.ffi.MutPtr.from_raw<KeyShare>(share)
     let manual: i32 = 1
     let ready = Kernel.create_event(0, manual, 0, 0)
-    cell.write(KeyShare { gate, marks, ready })
+    cell.write(KeyShare { gate, marks, ready, lock })
     let id: u32 = 0
     let thread = Kernel.create_thread(0, 0, Callbacks.keys(), share, 0, mut id)
     if thread == 0 {
         let _ = Kernel.close(ready)
+        Kernel.free(lock)
         Kernel.free(marks)
         Kernel.free(share)
         return Keys {}
@@ -188,11 +192,12 @@ pub fn Keys.start(gate: u64) -> Keys needs { Services, std.Unsafe } {
         let _ = Kernel.wait(thread, forever)
         let _ = Kernel.close(thread)
         let _ = Kernel.close(ready)
+        Kernel.free(lock)
         Kernel.free(marks)
         Kernel.free(share)
         return Keys {}
     }
-    Keys { share, thread, ready }
+    Keys { share, thread, ready, lock }
 }
 
 /// Stops the hook thread and unhooks, keeping what was written down for `take`.
@@ -233,6 +238,9 @@ pub fn Keys.take(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { Kernel, 
 pub fn Keys.every(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { Kernel, std.Unsafe } {
     let out: Vec<bloodcast.Shortcut> = []
     if k.share == 0 { return out }
+    if k.lock != 0 { Kernel.lock(k.lock) }
+    // The marks block is fixed when listening starts, never grows, and is freed only after the hook has
+    // stopped. The lock makes the count and the record it publishes one.
     let share = std.ffi.MutPtr.from_raw<KeyShare>(k.share).read()
     for i in 0..share.count {
         let mark = share.marks + i * std.mem.size_of<KeyMark>()
@@ -245,6 +253,7 @@ pub fn Keys.every(k: Keys, zero: i64) -> Vec<bloodcast.Shortcut> needs { Kernel,
         let keys = b.to_str() catch { std.Malformed { .. } => "" }
         if !keys.is_empty() { out.push(bloodcast.Shortcut { t, keys }) }
     }
+    if k.lock != 0 { Kernel.unlock(k.lock) }
     out
 }
 
@@ -257,6 +266,7 @@ pub fn Keys.stop(k: Keys) needs { Kernel, std.Unsafe } {
     if k.thread != 0 { let _ = Kernel.close(k.thread) }
     if k.ready != 0 { let _ = Kernel.close(k.ready) }
     if s.marks != 0 { Kernel.free(s.marks) }
+    if k.lock != 0 { Kernel.free(k.lock) }
     Kernel.free(k.share)
 }
 
@@ -299,11 +309,14 @@ fn key_hook(code: i32, wparam: u64, lparam: i64) -> i64 {
                         let at = key_share()
                         if at != 0 {
                             let cell = std.ffi.MutPtr.from_raw<KeyShare>(at)
+                            let lock = cell.read().lock
+                            if lock != 0 { Kernel.lock(lock) }
                             let share = cell.read()
                             if share.held_vk == vk.to_u64() {
                                 share.held_vk = 0
                                 cell.write(share)
                             }
+                            if lock != 0 { Kernel.unlock(lock) }
                         }
                     }
                 } else {
@@ -341,14 +354,20 @@ fn key_hook(code: i32, wparam: u64, lparam: i64) -> i64 {
                                     keypad, stop_key, repeat: false, secure: false, own, paused
                                 }
                                 if bloodcast.shortcut_of(press) is .Some(keys) && share.count < MOST_KEYS {
-                                    let mark = share.marks + share.count * std.mem.size_of<KeyMark>()
-                                    std.ffi.MutPtr.from_raw<i64>(mark).write(ticks)
-                                    let n = std.num.min<u64>(keys.len(), KEY_CHARS)
-                                    std.ffi.MutPtr.from_raw<u64>(mark + 8).write(n)
-                                    for i in 0..n { std.ffi.MutPtr.from_raw<u8>(mark + KEY_MARK_BYTES + i).write(keys.byte(i)) }
-                                    share.count += 1
-                                    share.held_vk = vk.to_u64()
-                                    cell.write(share)
+                                    let lock = share.lock
+                                    if lock != 0 { Kernel.lock(lock) }
+                                    let published = cell.read()
+                                    if published.held_vk != vk.to_u64() && published.count < MOST_KEYS {
+                                        let mark = published.marks + published.count * std.mem.size_of<KeyMark>()
+                                        std.ffi.MutPtr.from_raw<i64>(mark).write(ticks)
+                                        let n = std.num.min<u64>(keys.len(), KEY_CHARS)
+                                        std.ffi.MutPtr.from_raw<u64>(mark + 8).write(n)
+                                        for i in 0..n { std.ffi.MutPtr.from_raw<u8>(mark + KEY_MARK_BYTES + i).write(keys.byte(i)) }
+                                        published.count += 1
+                                        published.held_vk = vk.to_u64()
+                                        cell.write(published)
+                                    }
+                                    if lock != 0 { Kernel.unlock(lock) }
                                 }
                             }
                         }

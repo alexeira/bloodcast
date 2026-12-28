@@ -1,0 +1,70 @@
+/// Built only by scripts/check-windows.ps1, as the process a recovery test kills half way through a
+/// fragmented recording. It writes synthetic picture and sound in real time and keeps its journal current.
+namespace bloodcast.recovery_child
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } {
+        provide { bloodcast.win.Services } {
+            let args = std.os.args()
+            if args.len() < 2 { return 1 }
+            let dir = args[0].clone()
+            let seconds = std.num.parse_u64(args[1]) ?? 6
+            try {
+                run_child(dir, seconds)?
+            } catch {
+                bloodcast.Fault { why } => {
+                    bloodcast.win.say_error("bloodcast recovery child: $why\n")
+                    1
+                }
+                std.sys.IoError { path, .. } => {
+                    bloodcast.win.say_error("bloodcast recovery child: could not write $path\n")
+                    2
+                }
+            }
+        }
+    }
+}
+
+fn run_child(dir: str, seconds: u64) -> u8 needs { std.sys.Fs, std.Unsafe, bloodcast.win.Services } fails { bloodcast.Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let gpu = bloodcast.win.open_gpu()?
+    defer bloodcast.win.close_gpu(gpu)
+    let format = bloodcast.win.Format { w: 640, h: 360, fps: 60, codec: .H264, bits: 4_000_000, keyframes: 30 }
+    let movie = bloodcast.win.Movie.open_fragmented(gpu, "$dir/${bloodcast.MOVIE}", format)?
+    defer movie.close()
+    let sound = bloodcast.win.Aac.open_fragmented("$dir/${bloodcast.SOUND_FILE}", 2)?
+    let packet: u64 = 800
+    let data = bloodcast.win.Kernel.calloc(packet * 2, 4)
+    defer bloodcast.win.Kernel.free(data)
+    let tone = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..packet {
+        let t = i.to_f64() / 48_000.0
+        let v = (0.25 * std.f64.sin(2.0 * 3.141592653589793 * 480.0 * t)).to_f32()
+        tone.write_at(i * 2, v)
+        tone.write_at(i * 2 + 1, v)
+    }
+    let tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+    bloodcast.note_down(dir.clone(), .Some(bloodcast.JournalHead { name: "killed", w: 640, h: 360, scale: 1.0, mac: false }),
+        bloodcast.Jotted { tracks: [t.clone() for t in tracks] })
+    let frames = seconds * 60
+    let started = bloodcast.win.now_ns()
+    for i in 0..frames {
+        let due = (i * 1_000_000_000 / 60).cast_signed()
+        while bloodcast.win.now_ns() - started < due { bloodcast.win.Kernel.sleep(1) }
+        let held: Option<bloodcast.win.FreeFrame> = .None
+        while held is .None {
+            held = movie.frame()?
+            if held is .None { bloodcast.win.Kernel.sleep(1) }
+        }
+        let blank = held ?? fail bloodcast.Fault { why: "no frame to write" }
+        movie.submit(blank, bloodcast.win.frame_ticks(i, 60))?
+        sound.write(data, packet)?
+        if i % 60 == 0 {
+            bloodcast.note_down(dir.clone(), .None, bloodcast.Jotted { tracks: [t.clone() for t in tracks] })
+        }
+    }
+    let _ = sound.finish("$dir/${bloodcast.SOUND_FILE}")
+    movie.finish(bloodcast.win.frame_ticks(frames, 60))?
+    0
+}
