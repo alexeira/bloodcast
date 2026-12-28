@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2-alpha
+
+- **Screenshots.** Choose `SHOT` in the bar, then a screen, a window or an area. The picture gets your backdrop and is copied at once, ready to paste.
+- **Dress it your way.** Put a pattern, a colour or an image of yours behind it, and set the margin, the corners and the shadow. The next one starts with the same look.
+- **A shortcut for it.** Shift+Cmd+1 on a Mac and Ctrl+Shift+1 on Windows open the choice of an area. Change it in the settings, under General.
+- **Save when you want.** Saved screenshots go to a `Screenshots` folder beside your recordings. Those you do not save are removed.
+- **Cleaner captures of Bloodcast.** With "Show Bloodcast in captures" on, the veil and the frame that choose an area no longer appear in them.
+
 ## 0.8.1-alpha
 
 - **A recording cut short can be saved on Windows too.** If the app closes in the middle of one, the bar offers to recover it the next time you open it.
