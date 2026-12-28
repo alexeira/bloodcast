@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1-alpha
+
+- **A recording cut short can be saved on Windows too.** If the app closes in the middle of one, the bar offers to recover it the next time you open it.
+- **Covers can be resized again.** Drag any corner or side on the picture, or the ends of its bar on the timeline.
+- **Finer pixels.** The squares are small now, and what is under them is as hidden as before.
+- **Solid covers in your colour.** They start in red. Those you already had were almost black and turn red too, until you choose another colour.
+- **Covers come and go softly.** They fade in just before their time and out just after it, and hide everything in between.
+
 ## 0.8.0-alpha
 
 - **A recording cut short can be saved.** If the app closes in the middle of one, the bar offers to recover it, with its picture, sound, pointer and clicks. On a Mac for now.

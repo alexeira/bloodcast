@@ -177,7 +177,7 @@ fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_n
     let piece = d.strip.place(holds, from_ns, frames)
     if piece.silent + piece.count == 0 { return }
     try {
-        if d.file.len() == 0 { d.file.push(Aac.open(d.path, d.intake.channels)?) }
+        if d.file.len() == 0 { d.file.push(Aac.open_fragmented(d.path, d.intake.channels)?) }
         d.file[0].write(0, piece.silent)?
         d.file[0].write(if data == 0 { 0 } else { data + piece.first * d.intake.channels * 4 }, piece.count)?
     } catch { bloodcast.Fault { why } => {
@@ -252,7 +252,13 @@ struct Station {
     stop: u64
     /// When the recording ended, set before `stop`.
     end_ns: i64
+    /// Where the sound thread publishes the start time of each tape, allocated by the starter.
+    progress: u64
 }
+
+/// The two tapes' first frames on the recording's clock: system, then microphone.
+@derive(Copy) @repr(C)
+struct TapeProgress { start_ns: [i64; 2], found: [u64; 2] }
 
 fn listen_until_stopped(o: Listen, station: std.ffi.MutPtr<Station>) -> Heard needs { Services, std.Unsafe } {
     let shared = station.read()
@@ -271,6 +277,11 @@ fn listen_until_stopped(o: Listen, station: std.ffi.MutPtr<Station>) -> Heard ne
             // At the end the silence runs to the very end of the recording.
             let owed = if stopped { frames_between(decks[i].covered_ns, now) } else { quiet_frames(decks[i].covered_ns, now) }
             decks[i].pad(o.gate, owed)
+            if shared.progress != 0 && decks[i].strip.written > 0 && decks[i].strip.start_ns != 0 {
+                let slot = if decks[i].mic { 1u64 } else { 0u64 }
+                poke64(shared.progress + slot * 8, decks[i].strip.start_ns.cast_unsigned())
+                poke64(shared.progress + 16 + slot * 8, 1)
+            }
         }
         if stopped { break }
     }
@@ -309,6 +320,7 @@ fn sound_thread(at: u64) -> u32 {
 pub struct Booth {
     priv station: u64 = 0
     priv thread: u64 = 0
+    priv progress: u64 = 0
 }
 
 /// Starts recording what `o` asks for. An input that will not start is left out.
@@ -316,17 +328,36 @@ pub fn Booth.open(o: Listen) -> Booth needs { Services, std.Unsafe } {
     if !o.system && !o.mic { return Booth {} }
     let (order, order_len) = keep(std.json.encode(o))
     let station = block(std.mem.size_of<Station>())
+    let progress = block(std.mem.size_of<TapeProgress>())
     let manual: i32 = 1
     let ready = Kernel.create_event(0, manual, 0, 0)
     let stop = Kernel.create_event(0, manual, 0, 0)
-    std.ffi.MutPtr.from_raw<Station>(station).write(Station { order, order_len, report: 0, report_len: 0, ready, stop, end_ns: 0 })
+    std.ffi.MutPtr.from_raw<Station>(station).write(Station { order, order_len, report: 0, report_len: 0, ready, stop, end_ns: 0, progress })
     let id: u32 = 0
     let thread = Kernel.create_thread(0, 0, Callbacks.sound(), station, 0, mut id)
     if thread != 0 {
         // A driver that hangs must not hold the picture up.
         let _ = Kernel.wait(ready, 3000)
+    } else {
+        Kernel.free(progress)
     }
-    Booth { station, thread }
+    Booth { station, thread, progress: if thread != 0 { progress } else { 0 } }
+}
+
+/// What the booth has heard so far, with each tape's first frame as its offset from `zero`.
+pub fn Booth.so_far(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { std.Unsafe } {
+    let tracks: Vec<bloodcast.Track> = []
+    if b.progress == 0 { return tracks }
+    for slot in 0..2u64 {
+        if peek64(b.progress + 16 + slot * 8) == 0 { continue }
+        let start_ns = peek64(b.progress + slot * 8).cast_signed()
+        tracks.push(bloodcast.Track {
+            kind: if slot == 1 { .Microphone } else { .SystemAudio }
+            file: if slot == 1 { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }
+            offset: (start_ns - zero).to_f64() / 1_000_000_000.0
+        })
+    }
+    tracks
 }
 
 /// Tells the booth that the recording ended at `end_ns` on the host clock.
@@ -360,6 +391,7 @@ pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Kernel, 
     let _ = Kernel.close(s.stop)
     Kernel.free(s.order)
     Kernel.free(s.report)
+    if s.progress != 0 { Kernel.free(s.progress) }
     Kernel.free(b.station)
     tracks
 }

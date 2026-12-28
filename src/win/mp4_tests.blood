@@ -83,3 +83,39 @@ test "a BT.601 camera file is found by its matrix, and no other is" {
     assert matrix_470bg_at(other.view_of()) is .None
     assert matrix_470bg_at(moov.view_of()[0..14]) is .None
 }
+
+test "fragments give a movie its length where its header says none" {
+    let none: Vec<Vec<u8>> = []
+    let mvhd = boxed("mvhd", [words_of([0, 0, 0, 600, 0])])
+    let tkhd = boxed("tkhd", [words_of([0, 0, 0, 1])])
+    let mdhd = boxed("mdhd", [words_of([0, 0, 0, 600, 0])])
+    let hdlr = boxed("hdlr", [words_of([0, 0]), name_of("vide"), words_of([0, 0, 0])])
+    let trak = boxed("trak", [tkhd, boxed("mdia", [mdhd, hdlr])])
+    let moov = boxed("moov", [mvhd, boxed("mvex", none.clone()), trak.clone()])
+    assert fragmented_moov(moov.view_of())
+    let tracks: Vec<TrackSpan> = []
+    assert scan_moov(moov.view_of(), mut tracks) == 0.0
+    assert tracks.len() == 1 && tracks[0].id == 1 && tracks[0].scale == 600 && tracks[0].end == 0
+    let tfhd = boxed("tfhd", [words_of([0x020000, 1])])
+    let tfdt = boxed("tfdt", [words_of([0, 600])])
+    let trun = boxed("trun", [words_of([0x100, 2, 300, 300])])
+    let moof = boxed("moof", [boxed("mfhd", [words_of([0, 1])]), boxed("traf", [tfhd, tfdt, trun])])
+    let frags = moof_frags(moof.view_of(), tracks)
+    assert frags.len() == 1 && frags[0].id == 1 && frags[0].has_base && frags[0].base == 600 && frags[0].dur == 600
+    let plain = boxed("moov", [boxed("mvhd", [words_of([0, 0, 0, 600, 3600])]), trak])
+    assert !fragmented_moov(plain.view_of())
+    let plain_tracks: Vec<TrackSpan> = []
+    assert scan_moov(plain.view_of(), mut plain_tracks) == 6.0
+}
+
+test "moving a fragment moves the base offset its header declares" {
+    provide { std.Unsafe } {
+    let tfhd = boxed("tfhd", [words_of([0x000001, 1, 0, 1000])])
+    let moof = boxed("moof", [boxed("mfhd", [words_of([0, 1])]), boxed("traf", [tfhd])])
+    let bytes = moof.clone()
+    patch_moof_offsets(mut bytes, 100)
+    let whole = Mp4Box { at: 0, len: bytes.len() }
+    let traf = child(bytes.view_of(), whole, "traf") ?? fail bloodcast.Fault { why: "no traf" }
+    let header = child(bytes.view_of(), traf, "tfhd") ?? fail bloodcast.Fault { why: "no tfhd" }
+    assert big64(bytes.view_of(), header.at + 16) == 1100
+    } }
