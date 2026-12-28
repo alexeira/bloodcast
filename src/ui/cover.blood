@@ -43,6 +43,8 @@ pub struct CoverDesk {
     pub picked: Option<u64> = .None
     pub hand: Option<CoverHand> = .None
     pub over: Option<CoverGrip> = .None
+    /// What a press would take of a cover that is outlined and not selected.
+    pub near: Option<CoverGrip> = .None
     pub bar: Option<CoverBarHand> = .None
     pub over_bar: Option<CoverSpot> = .None
     pub page: CoverPage = .Covers
@@ -77,6 +79,7 @@ pub fn State.let_go_cover(mut s: State) {
     s.cover.picked = .None
     s.cover.hand = .None
     s.cover.over = .None
+    s.cover.near = .None
     s.cover.swallow = false
 }
 
@@ -275,6 +278,17 @@ fn State.grip_cover(s: State, i: u64, px: f64, py: f64, w: f64, h: f64) -> Optio
     }
 }
 
+/// The outlined mark whose frame is under `px`, `py`, and the part of it a press takes. Only the Cover section outlines them.
+fn State.outline_grip(s: State, px: f64, py: f64, w: f64, h: f64) -> Option<(u64, CoverGrip)> {
+    if !(s.section is .Cover) { return .None }
+    for k in 0..s.project.marks.len() {
+        let i = s.project.marks.len() - 1 - k
+        let kind = s.project.marks[i].kind
+        if kind is .Arrow || kind.is_cover() != (s.cover.page is .Covers) { continue }
+        if s.grip_cover(i, px, py, w, h) is .Some(g) { return .Some((i, g)) }
+    }
+    .None
+}
 
 /// The pointer touched the preview at `x`, `y`, fractions of the canvas. Says whether a mark took it.
 pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool needs { Native, std.sys.Fs } {
@@ -286,7 +300,7 @@ pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool nee
     if !inside || !in_rect(clip, px, py) {
         if touch is .Down { return false }
         if s.cover.hand is .None {
-            if s.cover.over is .Some(_) { s.cover.over = .None; s.dirty = true }
+            if s.cover.over is .Some(_) || s.cover.near is .Some(_) { s.cover.over = .None; s.cover.near = .None; s.dirty = true }
             return false
         }
     }
@@ -301,10 +315,11 @@ pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool nee
                     return true
                 }
             }
-            let hit: Option<(u64, CoverGrip)> = .None
+            let hit = s.outline_grip(px, py, w, h)
             let frames = s.cover_frames(w, h)
             let arrows = s.arrow_frames(w, h)
             for k in 0..s.project.marks.len() {
+                if hit is .Some(_) { break }
                 let i = s.project.marks.len() - 1 - k
                 let m = s.project.marks[i].held(s.project.take.duration)
                 if m.kind is .Arrow {
@@ -348,13 +363,15 @@ pub fn State.touch_cover(mut s: State, touch: Touch, x: f64, y: f64) -> bool nee
             }
             // The pointer over the selected frame says which part it would take.
             let over: Option<CoverGrip> = if s.picked_mark() is .Some(i) { s.grip_cover(i, px, py, w, h) } else { .None }
-            if over != s.cover.over { s.cover.over = over; s.dirty = true }
+            let near: Option<CoverGrip> = if over is .Some(_) { .None } else if s.outline_grip(px, py, w, h) is .Some((_, g)) { .Some(g) } else { .None }
+            if over != s.cover.over || near != s.cover.near { s.cover.over = over; s.cover.near = near; s.dirty = true }
             s.cover.swallow
         }
         .Up | .Leave => {
             let swallowed = s.cover.swallow
             s.cover.swallow = false
             s.cover.over = .None
+            s.cover.near = .None
             if s.cover.hand is .Some(g) {
                 s.cover.hand = .None
                 if g.dragging { s.save() }
@@ -791,7 +808,11 @@ pub fn draw_cover_panel(s: State, mut v: ui.View<Msg>, w: f32) {
                         tab(mut v, "pixels", "PIXELS", m.kind is .Pixels, .CoverKind(.Pixels), 0.0, 12.0)
                         tab(mut v, "solid", "SOLID", m.kind is .Solid, .CoverKind(.Solid), 0.0, 12.0)
                     }
-                    dial(mut v, "strength", "Strength", "${(m.strength * 100.0).to_u64()}%", w, s.cover_share().to_f32(), .LetGo) { x => .Turn { knob: .Cover, share: x } }
+                    if m.kind is .Solid {
+                        draw_colours(s, mut v, "colour", .MarkColour, m.color, w)
+                    } else {
+                        dial(mut v, "strength", "Strength", "${(m.strength * 100.0).to_u64()}%", w, s.cover_share().to_f32(), .LetGo) { x => .Turn { knob: .Cover, share: x } }
+                    }
                     v.row("whole", ui.Box { w: .Fixed(w), align: .Center }) { v =>
                         let whole = m.start == 0.0 && m.end == s.project.take.duration
                         link(mut v, "whole", "Whole recording", 12.0, .CoverWhole, !whole)
