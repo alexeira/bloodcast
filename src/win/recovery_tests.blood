@@ -259,6 +259,20 @@ test "a finished fragmented recording exports, seeks and measures as a plain one
                 }
                 dbg("$name: worst frame step error $worst")
                 assert worst < 0.01
+                rw_dump_mp4("$dir/${bloodcast.MOVIE}")
+                let steps = ""
+                let bad: u64 = 0
+                for i in 1..times.len() {
+                    let step = times[i] - times[i - 1]
+                    if std.f64.abs(step - 1.0 / RW_FPS.to_f64()) > 0.0001 {
+                        bad += 1
+                        steps.push(" $i:${times[i - 1]}->${times[i]}=$step")
+                    }
+                }
+                say_error("$name STEPS bad=$bad$steps\n")
+                let all_times = ""
+                for t in times { all_times.push(" $t") }
+                say_error("$name TIMES${all_times}\n")
                 let p = rw_project(dir)
                 let project_error = std.f64.abs(p.take.duration - movie_seconds)
                 assert project_error < 0.000001
@@ -312,6 +326,43 @@ test "a finished fragmented recording exports, seeks and measures as a plain one
     }
 }
 
+
+fn rw_kind(bytes: Vec<u8>, at: u64) -> str {
+    let s = ""
+    for i in 0..4u64 { s.push_scalar(bytes[at + i].to_u64().to_u32()) }
+    s
+}
+
+fn rw_hex(bytes: Vec<u8>, from: u64, len: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..len {
+        let b = bytes[from + i].to_u64()
+        out.push_scalar(digits.byte(b / 16).to_u32())
+        out.push_scalar(digits.byte(b % 16).to_u32())
+    }
+    out
+}
+
+fn rw_show_boxes(bytes: Vec<u8>, from: u64, to: u64, depth: u64) needs { Kernel, std.Unsafe } {
+    if depth > 6 { return }
+    for b in boxes(bytes.view_of(), from, to) {
+        let kind = rw_kind(bytes, b.at + 4)
+        let pad = ""
+        for _ in 0..depth { pad.push("  ") }
+        let plen = std.num.min<u64>(b.len - 8, 120)
+        say_error("$pad$kind at ${b.at} len ${b.len} ${rw_hex(bytes, b.at + 8, plen)}\n")
+        if kind == "moov" || kind == "trak" || kind == "mdia" || kind == "edts" || kind == "minf" || kind == "stbl" || kind == "moof" || kind == "traf" || kind == "mvex" || kind == "mfra" {
+            rw_show_boxes(bytes, b.at + 8, b.at + b.len, depth + 1)
+        }
+    }
+}
+
+fn rw_dump_mp4(path: str) needs { std.sys.Fs, Mf, Com, Wasapi, Kernel, std.Unsafe } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    say_error("DUMP $path size ${bytes.len()} seconds_of ${seconds_of(path)} media_seconds ${media_seconds(path)}\n")
+    rw_show_boxes(bytes, 0, bytes.len(), 0)
+}
 /// Quotes one argument as Windows CreateProcess parses it.
 fn rw_quote_arg(arg: str) -> str {
     if arg.is_empty() { return "\"\"".clone() }
