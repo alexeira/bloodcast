@@ -7,7 +7,7 @@ const RW_SECS: u64 = 3
 const RW_FRAMES: u64 = RW_SECS * RW_FPS
 
 /// A synthetic recording movie, fragmented as recordings are or plain as exports and older files are.
-fn rw_movie(gpu: Gpu, path: str, fragmented: bool, frames: u64) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+fn rw_movie(gpu: Gpu, path: str, fragmented: bool, frames: u64, indexed: bool = false) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let format = Format { w: RW_W, h: RW_H, fps: RW_FPS, codec: .H264, bits: 4_000_000, keyframes: 30 }
     let movie = if fragmented { Movie.open_fragmented(gpu, path, format)? } else { Movie.open(gpu, path, format)? }
     let closed = false
@@ -24,8 +24,12 @@ fn rw_movie(gpu: Gpu, path: str, fragmented: bool, frames: u64) -> bool needs { 
     movie.finish(frame_ticks(frames, RW_FPS))?
     closed = true
     movie.close()
-    if fragmented { let _ = drop_mfra(path) }
+    if fragmented && !indexed { assert_dropped(path)? }
     true
+}
+
+fn assert_dropped(path: str) needs { Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if !drop_mfra(path) { fail bloodcast.Fault { why: "the index stayed" } }
 }
 
 /// A synthetic stereo tone, written in the 10 ms packets a device gives.
@@ -476,6 +480,34 @@ test "the sound and camera threads publish the track offsets a journal carries" 
             assert track.kind is .Camera && camera_error < 0.000001
             Kernel.free(camera_progress)
             Kernel.free(spool)
+        } }
+    }
+}
+
+test "a recording killed before its index was taken out is mended, once no other program holds it" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let cast = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-recovery-indexed-test.cast"
+            let _ = try std.sys.Fs.remove_tree(cast)
+            std.sys.Fs.make_dir_all(cast)?
+            defer { let _ = try std.sys.Fs.remove_tree(cast) }
+            let gpu = open_gpu()?
+            defer close_gpu(gpu)
+            let movie = "$cast/${bloodcast.MOVIE}"
+            assert rw_movie(gpu, movie, true, RW_FRAMES, true)?
+            rw_journal(cast, "indexed", [])
+            let read: u32 = 0x8000_0000
+            let other = open_file(movie, read)
+            assert other != std.u64.MAX
+            let refused = try { bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?; false }
+                catch { bloodcast.Fault { why } => why.contains("another program") }
+            let _ = Kernel.close(other)
+            assert refused && std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}")?
+            let (p, _) = bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?
+            assert std.f64.abs(p.take.duration - RW_SECS.to_f64()) < 0.05
+            let times = rw_frames(gpu, movie)
+            assert times.len() == RW_FRAMES
+            for i in 0..times.len() { assert std.f64.abs(times[i] - i.to_f64() / RW_FPS.to_f64()) < 0.001 }
         } }
     }
 }
