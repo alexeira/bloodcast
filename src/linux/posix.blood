@@ -22,6 +22,7 @@ pub shareable extern service Posix {
     fn go_to(file: i32, by: i64, from: i32) -> i64 = "lseek";
     fn read_at(file: i32, into: u64, length: u64, at: i64) -> i64 = "pread";
     fn write_at(file: i32, @ptr from: [u8], length: u64, at: i64) -> i64 = "pwrite";
+    fn room(path: std.ffi.CStr, out: u64) -> i32 = "statvfs";
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket";
     fn connect(socket: i32, address: u64, length: u32) -> i32 = "connect";
     fn control(file: i32, request: u64, ...argument: u64) -> i32 = "ioctl";
@@ -95,6 +96,16 @@ pub fn now_ticks() -> i64 needs { Posix, std.Unsafe } { now_ns() / 100 }
 
 pub fn nap(milliseconds: u32) needs { Posix } { let _ = Posix.usleep(milliseconds * 1000) }
 pub fn poke32(at: u64, value: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(value) }
+
+/// The bytes that can still be written where `path` is, or `.None` when nobody knows.
+pub fn room_left(path: str) -> Option<u64> needs { Posix, std.Unsafe } {
+    let about = block(256)
+    defer Posix.free(about)
+    let unknown = provide { std.mem.Arena } { Posix.room(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, about) != 0 }
+    if unknown { return .None }
+    let (piece, free_to_us): (u64, u64) = (8, 32)
+    .Some(peek64(about + piece) * peek64(about + free_to_us))
+}
 
 /// The text of the file at `path`, when it can be read and is not very large.
 pub fn text_of_file(path: str) -> Option<str> needs { Posix, std.Unsafe } {

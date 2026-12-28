@@ -10,6 +10,9 @@ const LEVEL_LASTS: i64 = 300_000_000
 /// How long nothing but zeros is taken for a microphone that is muted. One that is waking up sends some too.
 const MUTED_AFTER: i64 = 1_500_000_000
 
+/// How long after an input is lost it is tried again, in nanoseconds.
+const TRY_AGAIN_AFTER: i64 = 1_000_000_000
+
 /// How loud the system and the microphone were, when that was, and when they last sent anything but zeros.
 @derive(Copy) @repr(C)
 struct Meter { level: [f64; 2], heard_ns: [i64; 2], alive_ns: [i64; 2] }
@@ -100,6 +103,10 @@ fn Intake.close(i: Intake) needs { Gst } {
 /// One input being written. It belongs to the recording thread.
 struct Deck {
     priv intake: Intake
+    /// When to listen again to an input that was lost, or 0 while there is one.
+    priv again_ns: i64 = 0
+    priv told: bool = false
+    priv device: str
     priv mic: bool
     priv path: str
     priv file: Vec<Aac> = []
@@ -114,8 +121,9 @@ struct Deck {
 fn deck(dir: str, mic: Option<str>) -> Option<Deck> needs { Services, std.Unsafe } {
     try {
         let own = !(mic is .None)
-        let intake = Intake.open(mic ?? "@DEFAULT_MONITOR@")?
-        .Some(Deck { intake, mic: own, path: "$dir/${if own { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }}", covered_ns: now_ns() })
+        let device: str = if mic is .Some(id) { id.clone() } else { "@DEFAULT_MONITOR@" }
+        let intake = Intake.open(device)?
+        .Some(Deck { intake, device, mic: own, path: "$dir/${if own { bloodcast.MIC_FILE } else { bloodcast.SOUND_FILE }}", covered_ns: now_ns() })
     } catch { bloodcast.Fault { why } => {
         say_error("bloodcast: $why\n")
         .None
@@ -138,15 +146,32 @@ fn Deck.take(mut d: Deck, holds: bloodcast.Holds, data: u64, frames: u64, from_n
     } }
 }
 
+/// Opens the input again once it was lost, as when the sound server starts anew. The strip fills the hole with silence.
+fn Deck.listen_again(mut d: Deck) needs { Services, std.Unsafe } {
+    if d.again_ns == 0 {
+        let why = trouble_in(d.intake.bus) ?? return
+        if !d.told { say_error("bloodcast: ${if d.mic { "the microphone" } else { "the system's sound" }} was lost: $why\n") }
+        d.told = true
+        d.intake.close()
+        d.again_ns = now_ns() + TRY_AGAIN_AFTER
+    }
+    if now_ns() < d.again_ns { return }
+    try {
+        d.intake = Intake.open(d.device)?
+        d.again_ns = 0
+    } catch { bloodcast.Fault { .. } => { d.again_ns = now_ns() + TRY_AGAIN_AFTER } }
+}
+
 /// Takes every packet that is waiting, and makes up with silence for a device that sends nothing while nothing plays.
 /// `end` is when the recording ended, or 0 while it goes on.
 fn Deck.turn(mut d: Deck, holds: bloodcast.Holds, meter: u64, end: i64) needs { Services, std.Unsafe } {
+    d.listen_again()
     let intake = d.intake
-    intake.drain { data, frames, from =>
+    if d.again_ns == 0 { intake.drain { data, frames, from =>
         heard(meter, if d.mic { 1 } else { 0 }, power_of(data, frames * 2))
         let left = if end == 0 { frames } else { std.num.min<u64>(frames, bloodcast.frames_between(from, end)) }
         if left > 0 { d.take(holds, data, left, from) }
-    }
+    } }
     if d.mic { return }
     let owed = if end == 0 { bloodcast.quiet_frames(d.covered_ns, now_ns()) } else { 0 }
     if owed > 0 { d.take(holds, 0, owed, d.covered_ns) }
@@ -154,7 +179,7 @@ fn Deck.turn(mut d: Deck, holds: bloodcast.Holds, meter: u64, end: i64) needs { 
 
 /// Finishes the file and says what track it is. One that could not be written is deleted.
 fn Deck.close(mut d: Deck, zero: i64) -> Option<bloodcast.Track> needs { Services, std.sys.Fs, std.Unsafe } {
-    d.intake.close()
+    if d.again_ns == 0 { d.intake.close() }
     if d.file.len() == 0 { return .None }
     let written = d.file[0].finish(d.path)
     if d.broken || !written || d.strip.written == 0 {

@@ -55,6 +55,10 @@ const WENT_WRONG: i32 = 2
 /// Frames waiting for the encoder beyond which a new one is left out.
 const MOST_WAITING: u64 = 4
 
+/// Writes a second at a time, so that what was recorded can be read when the app or the computer dies before the end.
+/// Finishing makes a usual MP4 of it.
+pub const SAFE_MUXER: str = "mp4mux fragment-duration=1000 fragment-mode=first-moov-then-finalise"
+
 /// An encoder and how it is told how much to write in a second and how far apart its key frames are.
 struct Encoder { name: str, words: str }
 
@@ -101,13 +105,13 @@ fn pixels_named(format: u32) -> str { if format == RGBX || format == RGBA { "RGB
 pub fn Movie.open(path: str, w: u64, h: u64, format: u32) -> Movie needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     // Handing the card RGB takes 12 ms a frame at 1080p on an Iris Xe, and NV12 made here takes 7 with its encoding.
     let source = "is-live=true block=false max-buffers=8 caps=video/x-raw,format=${pixels_named(format)},width=$w,height=$h,framerate=60/1,colorimetry=sRGB ! videoconvert n-threads=4 ! video/x-raw,format=NV12,colorimetry=bt709"
-    start_movie(path, w, h, source, .H264, std.num.max<u64>(w * h * 12, 12_000_000) / 1000, 60, 30)?
+    start_movie(path, w, h, source, .H264, std.num.max<u64>(w * h * 12, 12_000_000) / 1000, 60, 30, false, SAFE_MUXER)?
 }
 
 /// Opens a movie for a camera, whose pictures `add_shared` takes as they are.
 pub fn Movie.open_for_camera(path: str, w: u64, h: u64) -> Movie needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let source = "is-live=true block=false max-buffers=8 caps=video/x-raw,format=NV12,width=$w,height=$h,framerate=30/1,colorimetry=bt709"
-    start_movie(path, w, h, source, .H264, std.num.max<u64>(w * h * 6, 4_000_000) / 1000, bloodcast.CAMERA_FPS, 30)?
+    start_movie(path, w, h, source, .H264, std.num.max<u64>(w * h * 6, 4_000_000) / 1000, bloodcast.CAMERA_FPS, 30, false, SAFE_MUXER)?
 }
 
 /// Opens a movie for finished frames, whose planes `add_planes` takes, and with `sound` for what `hear` does. It makes who writes them wait while the encoder is behind.
@@ -116,7 +120,7 @@ pub fn Movie.open_for_frames(path: str, w: u64, h: u64, codec: bloodcast.Codec, 
     start_movie(path, w, h, source, codec, bits / 1000, fps, fps * 2, sound)?
 }
 
-fn start_movie(path: str, w: u64, h: u64, source: str, codec: bloodcast.Codec, kbits: u64, fps: u64, keys: u64, sound: bool = false) -> Movie needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+fn start_movie(path: str, w: u64, h: u64, source: str, codec: bloodcast.Codec, kbits: u64, fps: u64, keys: u64, sound: bool = false, muxer: str = "mp4mux") -> Movie needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     Gst.init(0, 0)
     let (called, tail) = match codec {
         .H264 => ("H.264", "h264parse")
@@ -129,7 +133,7 @@ fn start_movie(path: str, w: u64, h: u64, source: str, codec: bloodcast.Codec, k
         let factory = provide { std.mem.Arena } { Gst.factory(std.ffi.CStr.from_str(e.name) catch { std.Malformed { .. } => c"" }) }
         if factory == 0 { continue }
         Gst.drop_object(factory)
-        let words = "appsrc name=screen format=time max-bytes=0 $source ! queue max-size-buffers=2 ! ${e.words} ! $tail ! queue ! mp4mux name=mux ! filesink name=file$voice"
+        let words = "appsrc name=screen format=time max-bytes=0 $source ! queue max-size-buffers=2 ! ${e.words} ! $tail ! queue ! $muxer name=mux ! filesink name=file$voice"
         let opened = provide { std.mem.Arena } {
             let error: u64 = 0
             let pipeline = Gst.launch(std.ffi.CStr.from_str(words) catch { std.Malformed { .. } => c"" }, mut error)

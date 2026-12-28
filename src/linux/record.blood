@@ -5,6 +5,8 @@
 namespace bloodcast.linux
 
 const MAX_SHAPES: u64 = 24
+/// A recording ends by itself when less than this can be written, which leaves room to finish its files and to export a little.
+const LEAST_ROOM: u64 = 200_000_000
 const TICKS_A_SECOND: f64 = 10_000_000.0
 
 @derive(std.Json)
@@ -113,8 +115,12 @@ fn Trail.save(t: Trail, dir: str, scale: f64) -> Vec<bloodcast.Cursor> needs { s
     out
 }
 
+/// Whether the disk of `dir` is too full to go on recording.
+pub fn short_of_room(dir: str) -> bool needs { Posix, std.Unsafe } { if room_left(dir) is .Some(bytes) { bytes < LEAST_ROOM } else { false } }
+
 fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.sys.Host, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
     let c = cell.read()
+    if short_of_room(o.dir) { fail bloodcast.Fault { why: "the disk is almost full: a recording needs 200 MB free to start" } }
     let granted = ask_for_stream(if o.window { .Window } else { .Display }, c.stop)?
     defer granted.close()
     let capture = Capture.open(granted)?
@@ -149,6 +155,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let dropped: u64 = 0
     let holes = bloodcast.Holes {}
     let polled: i64 = 0
+    let weighed = opened
     let was_held = true
     // A picture came during a hold and nothing newer has reached the movie.
     let stale: Option<Look> = .None
@@ -226,7 +233,12 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         for at in buttons.presses() { trail.click(holds, at) }
         for i in 0..decks.len() { decks[i].turn(holds, o.meter, end * 100) }
         reel.turn(holds, end * 100)
-        let stopped = if granted.over() { Option<str>.Some("the system stopped sharing the screen") } else { capture.failure() }
+        let full = now_ticks() - weighed > 10_000_000
+        if full {
+            weighed = now_ticks()
+            full = short_of_room(o.dir)
+        }
+        let stopped = if full { Option<str>.Some("the disk is almost full") } else if granted.over() { Option<str>.Some("the system stopped sharing the screen") } else { capture.failure() }
         if stopped is .Some(why) {
             // What was recorded until the user stopped the sharing from the system's own sign is kept.
             if start == 0 { fail bloodcast.Fault { why } }
