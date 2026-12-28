@@ -287,6 +287,7 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native } {
         .Notice(words) => { s.notice = words.clone() }
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
+        .CutShort => { s.cut_short = [Cast { name: "2026-12-24 16.50.12 Safari", dir: "" }] }
         .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: "Micrófono (Realtek High Definition Audio)" }, Device { id: "desk", name: "Studio USB" }] }
         .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
         .Pictured => s.see_picture()
@@ -349,11 +350,11 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             ignores_mouse: true
         } })
     }
-    if s.sheet is .Some(_) && s.stands(.Sheet) {
+    if s.sheet is .Some(_) && !(s.screen is .Edit) && s.stands(.Sheet) {
         let (sw, shh) = s.sheet_box()
         sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: sw, h: shh }
-            origin: .Some(seat(0.0, 0.0, shh, main.h.to_f32()))
+            origin: .Some(seat((main.w.to_f32() - sw) / 2.0, (main.h.to_f32() - shh) / 2.0, shh, main.h.to_f32()))
             focus: .Activating, visible: s.panel_ready(s.sheet_up)
         } })
         sh.on_close(.SheetClose)
@@ -446,6 +447,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.notice = "that recording could not be opened" }
         }
     }
+    if !touring || std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") is .Some(_) { s.look_for_cut_short(std.time.wall_ns()) }
     let tour = if script is .Some(t) { Tour.new(t)? } else { Tour {} }
     let r = if touring { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
@@ -494,6 +496,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.elapsed = rec.elapsed()
             let (system, mic) = rec.levels()
             s.level = std.num.max<f64>(system, mic).to_f32()
+            s.jot()
         }
         if s.asking_folder {
             s.asking_folder = false
@@ -553,7 +556,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
         let at: Win = match s.screen {
             .Counting | .Recording => .Hud
-            .Edit => if s.sheet is .Some(_) { .Sheet } else { .Main }
+            .Edit => .Main
             .Home => if s.sheet is .Some(_) { .Sheet } else if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
         }
         // Where the bar is moved by opening it anew, it is a window that has just come up.
@@ -563,16 +566,17 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
-            let there = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
+            let _ = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(at)
-            marked = if there { .Some(at) } else { .None }
-        } else { marked = .Some(at) }
+        }
         if s.lifted() != lifted {
             lifted = !lifted
             let _ = r.with_window(.Lift) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(if s.screen is .Home { .Bar } else { .Hud })
         }
         if lifted { r.invalidate(.Lift) }
+        // A window asked for on this turn opens on the next.
+        marked = if r.find_slot(at) is .Some(_) { .Some(at) } else { .None }
         let what = at
         // Several windows make the loop turn at the screen's rate, so what only breathes is held to its own.
         let due = s.lively() || s.breathing() && s.time - painted >= 0.036
@@ -583,7 +587,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 match what {
                     .Sheet => if s.sheet is .Some(.News) { s.paint_news(mut w)? }
                     .Hud | .Strip | .Menu | .Devices | .Bubble | .Lift => {}
-                    .Main => s.paint(mut w, calm)?
+                    .Main => {
+                        s.paint(mut w, calm)?
+                        if s.sheet is .Some(.News) { s.paint_news(mut w)? }
+                    }
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
                     .Welcome => s.paint_welcome(mut w)?
@@ -642,13 +649,13 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             }
         }
         if !touring {
-            bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, BAR_ROUND.to_f64()))
-            sheet_dressed = s.sheet is .Some(_) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, 0.0))
+            bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+            sheet_dressed = s.sheet is .Some(_) && !(s.screen is .Edit) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
             if s.sheet is .None { s.sheet_up = false } else if r.find_slot(.Sheet) is .Some(_) { s.sheet_up = true }
-            hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, BAR_ROUND.to_f64()))
-            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, BAR_ROUND.to_f64()))
-            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, BAR_ROUND.to_f64()))
-            devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, BAR_ROUND.to_f64()))
+            hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast menu", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+            devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
             if s.bubble_shows() { s.dress_bubble(r.find_slot(.Bubble) is .Some(_)) }
             // Dressed just now, or before: the next turn shows them.
             if !(s.screen is .Home) { s.bar_up = false } else if s.bar_shows() && r.find_slot(.Bar) is .Some(_) { s.bar_up = true }

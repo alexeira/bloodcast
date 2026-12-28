@@ -1,0 +1,72 @@
+namespace bloodcast
+
+fn jotted_at(at: f64) -> Jotted {
+    Jotted {
+        samples: [Sample { t: at, x: 0.1, y: 0.2 }], clicks: [Sample { t: at + 0.5, x: 0.3, y: 0.4 }]
+        tracks: [Track { kind: .Microphone, file: MIC_FILE, offset: 0.25 }]
+    }
+}
+
+fn journal_of(notes: u64) -> str {
+    let out = "${std.json.encode(JournalHead { name: "Señal", w: 640, h: 360, scale: 2.0 })}\n"
+    for i in 0..notes { out.push("${std.json.encode(jotted_at(i.to_f64()))}\n") }
+    out
+}
+
+test "a journal gives back what was noted, up to where the recording ends" {
+    let (take, tracks) = journal_take(journal_of(4)) ?? fail Fault { why: "nothing" }
+    take.end_at(2.5)
+    assert take.name == "Señal" && take.w == 640 && take.h == 360 && take.scale == 2.0 && take.duration == 2.5
+    assert [s.t for s in take.samples] == [0.0, 1.0, 2.0] && [s.t for s in take.clicks] == [0.5, 1.5, 2.5]
+    assert tracks == [Track { kind: .Microphone, file: MIC_FILE, offset: 0.25 }]
+}
+
+test "wherever writing a journal stopped, the whole lines before it are kept" {
+    let whole = journal_of(3)
+    let head = whole.find("\n")? + 1
+    for end in 0..whole.len() + 1 {
+        if !whole.is_char_boundary(end) { continue }
+        let found = journal_take("${whole[0..end]}")
+        // A line that only misses its end of line is whole.
+        if end + 1 < head { assert found is .None; continue }
+        let (take, _) = found ?? fail Fault { why: "nothing at $end" }
+        let lines: u64 = 0
+        for i in head..end { if whole.byte(i) == 10 { lines += 1 } }
+        assert take.samples.len() == lines || take.samples.len() == lines + 1 && end < whole.len() && whole.byte(end) == 10
+    }
+}
+
+test "only a recording with a journal nobody writes to any more, and nothing written down, was cut short" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/a.cast")?
+        let far = std.i64.MAX
+        assert !was_cut_short("/r/a.cast", far)
+        std.sys.Fs.write("/r/a.cast/$JOURNAL", [1])?
+        let written = std.sys.Fs.stat("/r/a.cast/$JOURNAL")?.modified.ns
+        assert was_cut_short("/r/a.cast", far) && !was_cut_short("/r/a.cast", written + 1_000_000_000)
+        Project.blank().settle("/r/a.cast")?
+        assert !was_cut_short("/r/a.cast", far) && !std.sys.Fs.exists("/r/a.cast/$JOURNAL")?
+    }
+}
+
+test "the bar offers to recover a recording once it has nothing more urgent to say, and takes no for an answer" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            let painter = Painter.new()?
+            let s = State { painter: move painter, settings_file: "", touring: true }
+            let bare = s.bar_height()
+            s.cut_short = [Cast { name: "a", dir: "/r/a.cast" }]
+            assert s.offers_recovery() && s.bar_height() == bare + NOTICE_H
+            s.notice = "no"
+            assert !s.offers_recovery()
+            s.notice = ""
+            // Too little of it: said once, and not offered again.
+            send(mut s, .Recover)
+            assert s.screen is .Home && !s.notice.is_empty() && s.cut_short.is_empty()
+            s.notice = ""
+            s.cut_short = [Cast { name: "a", dir: "/r/a.cast" }]
+            send(mut s, .LeaveCutShort)
+            assert !s.offers_recovery() && s.bar_height() == bare
+        }
+    } }
+}

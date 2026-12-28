@@ -1,0 +1,129 @@
+/// What only this process knows of a recording while it is made, noted beside the movie every second. It is read when
+/// the app ended before the recording did: `cast.json` is written last, and takes its place.
+namespace bloodcast
+
+pub const JOURNAL: str = "journal.jsonl"
+pub const JOT_NS: i64 = 1_000_000_000
+/// A journal nobody has written to for this long belongs to a recording that is over.
+const LEFT_NS: i64 = 10_000_000_000
+
+/// The first line of a journal.
+@derive(Eq, Show, std.Json)
+pub struct JournalHead { pub name: str, pub w: u64, pub h: u64, pub scale: f64 }
+
+/// Every other line: what is new since the one before, and the tracks there are so far.
+@derive(std.Json)
+pub struct Jotted {
+    pub samples: Vec<Sample> = []
+    pub clicks: Vec<Sample> = []
+    pub cursors: Vec<Cursor> = []
+    pub looks: Vec<CursorChange> = []
+    pub tracks: Vec<Track> = []
+}
+
+/// The recording that `journal` tells of, without its length. The last line may have been cut short.
+pub fn journal_take(journal: str) -> Option<(Take, Vec<Track>)> {
+    let lines = journal.split("\n")
+    let head = std.json.decode<JournalHead>(lines[0]) catch { std.json.Bad { .. } => return .None }
+    let take = Take {
+        name: head.name.clone(), w: head.w, h: head.h, scale: head.scale, duration: 0.0, frames: 0, dropped: 0
+        samples: [], clicks: [], cursors: [], looks: []
+    }
+    let tracks: Vec<Track> = []
+    for i in 1..lines.len() {
+        let j = std.json.decode<Jotted>(lines[i]) catch { std.json.Bad { .. } => break }
+        for s in j.samples { take.samples.push(s) }
+        for s in j.clicks { take.clicks.push(s) }
+        for c in j.cursors { take.cursors.push(c) }
+        for l in j.looks { take.looks.push(l) }
+        tracks = [t.clone() for t in j.tracks]
+    }
+    .Some((take, tracks))
+}
+
+/// Has the recording end at `duration`, with nothing after it.
+pub fn Take.end_at(mut take: Take, duration: f64) {
+    take.duration = duration
+    take.samples = [s for s in take.samples if s.t <= duration]
+    take.clicks = [s for s in take.clicks if s.t <= duration]
+    take.looks = [l for l in take.looks if l.t <= duration]
+}
+
+fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// Adds `news` to the journal in `dir`, which `head` begins. A note that cannot be written is let go: the movie is on
+/// the same disk, and says so itself.
+pub fn note_down(dir: str, head: Option<JournalHead>, news: Jotted) needs { std.sys.Fs } {
+    let path = "$dir/$JOURNAL"
+    try {
+        if head is .Some(h) { add_line(path, std.json.encode(h))? }
+        add_line(path, std.json.encode(news))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Notes in `dir` what is new of the recording, once a second at most.
+pub fn Recorder.jot(mut r: Recorder, dir: str) needs { Native, std.sys.Fs } {
+    let now = now_ns()
+    if now - r.jotted_ns < JOT_NS { return }
+    let .Some(head) = r.head() else { return }
+    let first = r.jotted_ns == 0
+    r.jotted_ns = now
+    note_down(dir, if first { .Some(head) } else { .None }, r.news())
+}
+
+/// Writes a recording that ended down as whole. Nothing is left to recover.
+pub fn Project.settle(p: Project, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    p.save(dir)?
+    let _ = try std.sys.Fs.remove("$dir/$JOURNAL")
+}
+
+/// Whether the recording in `dir` was cut short, at `now` on the wall's clock: another process may still be making it.
+pub fn was_cut_short(dir: str, now: i64) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$dir/$PROJECT") ?? true { return false }
+    let s = std.sys.Fs.stat("$dir/$JOURNAL") catch { std.sys.IoError { .. } => return false }
+    now - s.modified.ns > LEFT_NS
+}
+
+/// Makes a whole recording of what there is in `dir` of one that was cut short.
+pub fn recover_cast(dir: str, camera: Camera) -> Project needs { Native, std.sys.Fs } fails { Fault } {
+    let little = Fault { why: "that recording ended too soon to recover" }
+    let journal = std.sys.Fs.read_text("$dir/$JOURNAL") catch { std.sys.IoError { .. } | std.Malformed { .. } => fail little.clone() }
+    let seconds = media_seconds("$dir/$MOVIE")
+    if seconds <= 0.0 { fail little.clone() }
+    let .Some((take, told)) = journal_take(journal) else { fail little }
+    let tracks: Vec<Track> = []
+    for t in told {
+        let lasts = media_seconds("$dir/${t.file}")
+        if lasts <= 0.0 { continue }
+        // The movie of a screen that went still ends with its last picture, which was there for as long as the rest.
+        seconds = std.num.max<f64>(seconds, t.offset + lasts)
+        tracks.push(t.clone())
+    }
+    take.end_at(seconds)
+    let p = Project.new(move take)
+    p.tracks = tracks
+    p.look.camera = camera
+    p.settle(dir) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
+    p
+}
+
+/// Looks for recordings that were cut short, at `now` on the wall's clock.
+pub fn State.look_for_cut_short(mut s: State, now: i64) needs { std.sys.Fs } {
+    s.cut_short = [c.clone() for c in s.casts if was_cut_short(c.dir, now)]
+}
+
+/// Opens the recording in `dir`, recovering it first when it was cut short.
+fn State.recover(mut s: State, dir: str) needs { Native, std.sys.Fs } {
+    s.cut_short = [c.clone() for c in s.cut_short if c.dir != dir]
+    try {
+        let p = recover_cast(dir, s.settings.camera_look)?
+        let seconds = p.take.duration
+        s.edit(move p, dir.clone())
+        s.remark = "recovered: ${clock(seconds)} of it was safe."
+    } catch { Fault { why } => { s.notice = why.clone() } }
+}

@@ -150,3 +150,25 @@ test "an export at 120 draws the moving camera between the recording's frames, a
         voice.close()
     }
 }
+
+test "the preview goes on with the sound where the movie of a recovered recording ends before it" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-short-movie")?.keep()
+        still_recording(dir)?
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        for i in 0..1400u64 {
+            fill(data, i % 2 == 0)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+        let sounds: Vec<bloodcast.Track> = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+        let uncut: Vec<bloodcast.Cut> = []
+        for cuts in [uncut, [bloodcast.Cut { start: 2.0, end: 3.0 }]] {
+            let kept = bloodcast.kept_pieces(0.0, 14.0, cuts)
+            let (whole, _) = composed(dir, sounds, kept)
+            assert std.f64.abs(Cinema.length(whole).to_ns().to_f64() / 1_000_000_000.0 - kept.length()) < 0.1
+        }
+    }
+}

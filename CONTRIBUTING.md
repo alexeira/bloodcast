@@ -98,6 +98,23 @@ and mean nothing to the compiler. Tests sit beside what they test.
   the app tells of it.
 - Comments say what the code cannot: a reason, a limit of the system, a workaround.
 
+## The website
+
+It is in `site/`, made with Astro, and everything runs on Bun. A pull request checks and builds it, and nothing publishes it on its own:
+
+```sh
+cd site && bun install
+bun run dev         # see it while you change it
+bun run check       # types and tests
+bun run release     # publish what is committed
+bun run releases    # what was published, and from which commit
+bun run rollback    # go back to the one before, or to the ID you give
+```
+
+The version, the changelog and the guide for agents come from `CHANGELOG.md` and `docs/agents.md`, so a new version of the app needs
+a release of the site too. The site has the changelog in Spanish as well, in `site/src/words/changelog.es.md`: add the version there, or
+`bun run check` fails.
+
 ## Sending it
 
 One subject for each pull request. Titles follow [Conventional Commits](https://www.conventionalcommits.org), such as

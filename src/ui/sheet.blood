@@ -1,5 +1,5 @@
-/// The settings sheet: General, Recording, Updates, About and the licences page. It floats over the bar or the
-/// editor in a window of its own, square-cornered like the rest of the app.
+/// The settings sheet: General, Recording, Updates, About and the licences page. From the bar it is a window of its
+/// own, no larger than itself. In the editor it opens inside the editor, which steps back.
 namespace bloodcast
 
 @derive(Copy, Eq, Show)
@@ -11,21 +11,30 @@ const NAV_W: f32 = 196.0
 const PAD: f32 = 26.0
 const INNER: f32 = SHEET_W - NAV_W - PAD * 2.0
 
-/// The size the sheet lays out at. Tours size it to the window under test; the real sheet covers the display.
-/// How dark the sheet makes what is around it. A panel that is not over the whole screen has nothing to darken.
-fn scrim_dark() -> f32 { if system_picks() { 0.0 } else { 0.58 } }
+/// The sheet itself, without what is around it.
+pub fn State.sheet_size(s: State) -> (f32, f32) {
+    if s.sheet is .Some(.News) { (NEWS_W, news_height(s)) } else { (SHEET_W, SHEET_H) }
+}
 
+/// What the sheet lays out in: the editor it opens over, or a window of its own size.
 pub fn State.sheet_box(s: State) -> (f32, f32) {
-    if s.touring { return (s.win.w, s.win.h) }
-    // Where the size of the screen is not known, only what the largest of them takes.
-    if system_picks() { return (NEWS_W + 40.0, 760.0) }
-    (s.main_screen.w.to_f32(), s.main_screen.h.to_f32())
+    if s.screen is .Edit { (s.win.w, s.win.h) } else { s.sheet_size() }
+}
+
+/// Darkens the editor behind the sheet, and closes the sheet on a click there. Elsewhere nothing is behind it.
+pub fn draw_scrim(s: State, mut v: ui.View<Msg>, dark: f32) {
+    if !(s.screen is .Edit) { return }
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, dark)) })
+    put(mut v, "scrim", 0.0, 0.0, s.win.w, s.win.h) { v =>
+        v.col("hit", ui.Box { w: .Fixed(s.win.w), h: .Fixed(s.win.h), style: dim }) { v => v.on_click(.SheetClose) }
+    }
 }
 
 /// Opens the sheet on `tab`. `explain` makes a copy with no feed say so at once, as the Version row and the
 /// update pill do.
 pub fn State.open_settings(mut s: State, tab: SettingsTab, explain: bool) needs { Native } {
     s.shut_menu()
+    s.end_entry()
     s.pick = .None
     s.target = .None
     s.tray = false
@@ -68,8 +77,8 @@ const PILL_GAP: f32 = 10.0
 pub fn State.pill_extra(s: State) -> f32 { if s.pill_shows() { PILL_W + PILL_GAP } else { 0.0 } }
 
 pub fn update_pill(mut v: ui.View<Msg>, words: str) {
-    let hot = v.hover_within(v.scope_id())
-    let st = v.style(ui.Style { bg: .Some(rgb(if hot { 0xf4475f } else { RED })), radius: 0.0 })
+    let hot = v.hover_within(v.scope_id().child("update-pill"))
+    let st = v.style(ui.Style { bg: .Some(rgb(if hot { EMBER } else { RED })), radius: 0.0 })
     v.stack("update-pill", ui.Box { w: .Fixed(PILL_W), h: .Fixed(26.0), style: st }) { v =>
         v.on_click(.Update)
         v.row("in", ui.Box { w: .Fixed(PILL_W), h: .Fixed(26.0), align: .Center, justify: .Center }) { v =>
@@ -105,34 +114,19 @@ fn sheet_rule<M>(mut v: ui.View<M>, key: str, w: f32) {
 }
 
 fn nav_item(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, on: bool, tab: SettingsTab) {
-    let hot = v.is_hovered(v.scope_id())
-    let tint = if on { if hot { 0xf4475f } else { RED } } else if hot { WHITE } else { SOFT }
-    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)) })
-    v.col(key, ui.Box { w: .Fixed(NAV_W - PAD - 16.0), h: .Fixed(46.0), gap: 3.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: st }) { v =>
+    let hot = v.hover_within(v.scope_id().child(key))
+    v.col(key, ui.Box { w: .Fixed(NAV_W - PAD - 16.0), h: .Fixed(46.0), justify: .Center }) { v =>
         v.on_click(.SheetTab(tab))
         v.row("in", ui.Box { align: .Center, gap: 12.0 }) { v =>
-            v.canvas_static("i", ui.Size { w: 20.0, h: 20.0 }) { c => draw_icon(mut c, icon, 0.0, tint) }
-            say_in(mut v, "l", label, 14.0, if on { WHITE } else if hot { WHITE } else { SOFT })
-        }
-        if on {
-            v.canvas_static("brush", ui.Size { w: 132.0, h: 4.0 }) { c =>
-                let n: u64 = 18
-                let step = 132.0 / n.to_f32()
-                for i in 0..n {
-                    let y = 1.6 + 0.5 * rough(i * 7 + 5)
-                    let x = i.to_f32() * step
-                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + step + 0.8, y + 0.2), ui.canvas.StrokeStyle { width: 2.2, ink: rgb(RED) })
-                }
-            }
-        } else {
-            v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+            v.canvas_static("i", ui.Size { w: 20.0, h: 20.0 }) { c => draw_icon(mut c, icon, 0.0, tone(on, hot)) }
+            say_in(mut v, "l", label, 14.0, if on || hot { WHITE } else { SOFT })
         }
     }
 }
 
 fn draw_nav(s: State, mut v: ui.View<Msg>) {
-    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(LINE)) })
-    v.col("nav-col", ui.Box { w: .Fixed(NAV_W), h: .Fixed(SHEET_H), pad: ui.Insets { left: PAD, top: PAD, right: 16.0, bottom: 20.0 }, style: ground }) { v =>
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)) })
+    v.col("nav-col", ui.Box { w: .Fixed(NAV_W), h: .Fixed(SHEET_H - 2.0), pad: ui.Insets { left: PAD, top: PAD, right: 16.0, bottom: 20.0 }, style: ground }) { v =>
         v.row("brand", ui.Box { h: .Fixed(42.0), align: .Center }) { v => logo(mut v, 18.0) }
         v.spacer("sp", .Fill, .Fixed(22.0))
         let here = s.sheet ?? .General
@@ -154,12 +148,11 @@ fn sheet_title<M>(mut v: ui.View<M>, title: str) {
     }
 }
 
-fn switch(mut v: ui.View<Msg>, key: str, on: bool, onable: bool, move msg: Msg) {
-    let hot = v.is_hovered(v.scope_id().child(key))
-    let track = v.style(ui.Style { bg: if on { .Some(rgb(RED)) } else { .Some(rgb(if hot && onable { HOVER } else { PLATE })) }, border_w: 1.0, border: .Some(rgb(if on { RED } else if hot && onable { SOFT } else { EDGE })), radius: 2.0 })
+fn switch(mut v: ui.View<Msg>, key: str, on: bool, onable: bool, hot: bool, move msg: Msg) {
+    let track = v.style(ui.Style { bg: .Some(rgb(if on { tone(true, hot) } else { PLATE })), border_w: 1.0, border: .Some(rgb(if on { tone(true, hot) } else if hot && onable { SOFT } else { EDGE })), radius: 2.0 })
     v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), style: track }) { v =>
         if onable { v.on_click(move msg) }
-        let knob = v.style(ui.Style { bg: .Some(rgb(if on { VOID } else if onable { SOFT } else { FAINT })), radius: 1.0 })
+        let knob = v.style(ui.Style { bg: .Some(rgb(if on { VOID } else { tone(false, hot, onable) })), radius: 1.0 })
         v.row("knob-row", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0) }) { v =>
             v.rect("k", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: knob })
         }
@@ -167,20 +160,20 @@ fn switch(mut v: ui.View<Msg>, key: str, on: bool, onable: bool, move msg: Msg) 
 }
 
 fn toggle_row(mut v: ui.View<Msg>, key: str, label: str, note: str, on: bool, onable: bool, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)) })
-    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(50.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { v =>
+    let hot = onable && v.hover_within(v.scope_id().child(key))
+    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(50.0), align: .Center, gap: 12.0 }) { v =>
         if onable { v.on_click(msg.clone()) }
-        v.col("words", ui.Box { w: .Fixed(INNER - 80.0), gap: 2.0 }) { v =>
-            say_in(mut v, "l", label, 14.0, if onable { WHITE } else { DIM })
+        v.col("words", ui.Box { w: .Fixed(INNER - 64.0), gap: 2.0 }) { v =>
+            say_in(mut v, "l", label, 14.0, if !onable { DIM } else { tone(false, hot) })
             if note.len() > 0 { say_in(mut v, "n", note, 11.0, MUTED) }
         }
         v.space()
-        switch(mut v, "sw", on, onable, move msg)
+        switch(mut v, "sw", on, onable, hot, move msg)
     }
 }
 
 fn stepper(mut v: ui.View<Msg>, key: str, words: str, move prev: Msg, move next: Msg, onable: bool) {
-    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(36.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { v =>
+    v.row(key, ui.Box { w: .Fixed(INNER), h: .Fixed(36.0), align: .Center, gap: 8.0 }) { v =>
         say_in(mut v, "v", words, 13.0, if onable { SOFT } else { FAINT })
         v.space()
         if onable {
@@ -247,14 +240,14 @@ fn draw_recording(s: State, mut v: ui.View<Msg>) {
 /// Words to take away, in a plate that copies them when it is clicked.
 fn copy_plate(mut v: ui.View<Msg>, key: str, words: str, copied: bool, which: u64, tall: f32) {
     let hot = v.is_hovered(v.scope_id().child(key))
-    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(if hot { SOFT } else { LINE })), radius: 0.0 })
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))), radius: PANEL_ROUND })
     v.col(key, ui.Box { w: .Fixed(INNER), h: .Fixed(tall), pad: ui.Insets.xy(14.0, 11.0), style: plate }) { v =>
         v.on_click(.AgentCopy(which))
         prose(mut v, "t", words, 12.0, WHITE, INNER - 28.0)
         v.space()
         v.row("say", ui.Box { w: .Fixed(INNER - 28.0) }) { v =>
             v.space()
-            say_in(mut v, "c", if copied { "COPIED" } else { "CLICK TO COPY" }, 10.0, if copied { RED } else if hot { WHITE } else { DIM })
+            say_in(mut v, "c", if copied { "COPIED" } else { "CLICK TO COPY" }, 10.0, tone(copied, hot, true, DIM))
         }
     }
 }
@@ -303,7 +296,7 @@ fn one(x: f64) -> str {
 }
 
 fn update_status(s: State, mut v: ui.View<Msg>) {
-    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 0.0 })
+    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(LINE)), radius: PANEL_ROUND })
     v.col("status", ui.Box { w: .Fixed(INNER), gap: 8.0, pad: ui.Insets.all(16.0), style: plate }) { v =>
         if s.no_feed {
             say_in(mut v, "h", "This copy was built from source.", 14.0, WHITE)
@@ -434,6 +427,7 @@ fn draw_about(s: State, mut v: ui.View<Msg>) {
     v.row("links", ui.Box { w: .Fixed(INNER), align: .Center, gap: 28.0 }) { v =>
         link(mut v, "gh", "GitHub ↗", 13.0, RED, .Github)
         link(mut v, "web", "blood-lang.org ↗", 13.0, RED, .Website)
+        link(mut v, "sponsor", "Sponsor ↗", 13.0, RED, .Sponsor)
         v.space()
         link(mut v, "news", "What's new", 13.0, SOFT, .SheetNews)
         link(mut v, "lic", "Licences", 13.0, SOFT, .SheetLicences)
@@ -490,11 +484,8 @@ pub fn draw_sheet(s: State, mut v: ui.View<Msg>) {
     let (w, h) = s.sheet_box()
     let x = std.f32.max((w - SHEET_W) / 2.0, 0.0)
     let y = std.f32.max((h - SHEET_H) / 2.0, 0.0)
-    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, scrim_dark())) })
-    put(mut v, "scrim", 0.0, 0.0, w, h) { v =>
-        v.col("hit", ui.Box { w: .Fixed(w), h: .Fixed(h), style: dim }) { v => v.on_click(.SheetClose) }
-    }
-    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 0.0 })
+    draw_scrim(s, mut v, 0.58)
+    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: WINDOW_ROUND, clip_children: true })
     put(mut v, "sheet", x, y, SHEET_W, SHEET_H) { v =>
         v.col("panel", ui.Box { w: .Fixed(SHEET_W), h: .Fixed(SHEET_H), style: ground }) { v =>
             v.on_click(.Nothing)

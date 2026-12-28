@@ -6,6 +6,8 @@ A native screen recorder for macOS and Windows that moves the camera for you, wr
 Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
+**[bloodcast.alexeira.com](https://bloodcast.alexeira.com)**: see it, and record a take right on the page. [En español](https://bloodcast.alexeira.com/es/).
+
 ![Pointing at a window, following a click, aiming a zoom by hand and rendering](assets/demo.webp)
 
 > [!WARNING]
@@ -205,6 +207,15 @@ scripts/bundle.sh && open Bloodcast.app
 Everything in this repository is Blood, with shaders in the system's own language, and no web view.
 [CONTRIBUTING.md](CONTRIBUTING.md) says where everything is and how to try a change. Bugs, ideas and pull requests are
 welcome, and anything that touches security or privacy goes [in private](SECURITY.md).
+
+## Sponsor
+
+Bloodcast is free and MIT. If it saves you time, you can help pay for the tokens.
+
+[![Sponsor on GitHub](assets/sponsor-github.svg)](https://github.com/sponsors/alexeira)
+![Wallbit: $alexander-pincheira](assets/sponsor-wallbit.svg)
+
+With Wallbit, send it to the tag `$alexander-pincheira`. There is no fee between accounts.
 
 ## Licence
 

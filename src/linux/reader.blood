@@ -90,6 +90,36 @@ fn Reader.set_position(r: Reader, t: f64) needs { Services, std.Unsafe } fails {
     }
 }
 
+/// How long the movie or the sound in the file `path` lasts. 0 when it cannot be read. One that was cut short does not
+/// say how long it is, so its packets are gone through.
+pub fn media_seconds(path: str) -> f64 needs { Services, std.Unsafe } {
+    let pipeline = launched("filesrc name=file ! qtdemux ! appsink name=out sync=false max-buffers=64", path) catch { bloodcast.Fault { .. } => return 0.0 }
+    let (sink, bus) = (Gst.named(pipeline, c"out"), Gst.bus(pipeline))
+    let _ = Gst.set_state(pipeline, PLAYING)
+    let (shown_at, lasts_for): (u64, u64) = (72, 88)
+    let length: u64 = 0
+    let waited: u64 = 0
+    let step: u64 = 100_000_000
+    // The end of a file that was cut inside a packet comes as an error.
+    while waited < PATIENCE_NS && Gst.ended(sink) == 0 {
+        let sample = Gst.pull(sink, step)
+        if sample == 0 {
+            if trouble_in(bus) is .Some(_) { break }
+            waited += step
+            continue
+        }
+        waited = 0
+        let buffer = Gst.buffer_of(sample)
+        let at = Gst.moment(Gst.segment_of(sample), TIME, peek64(buffer + shown_at))
+        let lasts = peek64(buffer + lasts_for)
+        if at != std.u64.MAX { length = std.num.max<u64>(length, at + (if lasts == std.u64.MAX { 0 } else { lasts })) }
+        Gst.drop_small(sample)
+    }
+    let _ = Gst.set_state(pipeline, STOPPED)
+    for o in [sink, bus, pipeline] { Gst.drop_object(o) }
+    length.to_f64() / 1_000_000_000.0
+}
+
 fn Reader.pull(r: Reader) -> Option<Shot> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let sample = Gst.pull(r.sink, PATIENCE_NS)
     if sample != 0 {
