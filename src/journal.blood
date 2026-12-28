@@ -3,7 +3,7 @@
 namespace bloodcast
 
 pub const JOURNAL: str = "journal.jsonl"
-const JOT_NS: i64 = 1_000_000_000
+pub const JOT_NS: i64 = 1_000_000_000
 /// A journal nobody has written to for this long belongs to a recording that is over.
 const LEFT_NS: i64 = 10_000_000_000
 
@@ -59,19 +59,24 @@ fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError }
     written?
 }
 
-/// Notes in `dir` what is new of the recording, once a second at most. A note that cannot be written is let go:
-/// the movie is on the same disk, and says so itself.
+/// Adds `news` to the journal in `dir`, which `head` begins. A note that cannot be written is let go: the movie is on
+/// the same disk, and says so itself.
+pub fn note_down(dir: str, head: Option<JournalHead>, news: Jotted) needs { std.sys.Fs } {
+    let path = "$dir/$JOURNAL"
+    try {
+        if head is .Some(h) { add_line(path, std.json.encode(h))? }
+        add_line(path, std.json.encode(news))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Notes in `dir` what is new of the recording, once a second at most.
 pub fn Recorder.jot(mut r: Recorder, dir: str) needs { Native, std.sys.Fs } {
     let now = now_ns()
     if now - r.jotted_ns < JOT_NS { return }
     let .Some(head) = r.head() else { return }
-    let path = "$dir/$JOURNAL"
     let first = r.jotted_ns == 0
     r.jotted_ns = now
-    try {
-        if first { add_line(path, std.json.encode(head))? }
-        add_line(path, std.json.encode(r.news()))?
-    } catch { std.sys.IoError { .. } => {} }
+    note_down(dir, if first { .Some(head) } else { .None }, r.news())
 }
 
 /// Writes a recording that ended down as whole. Nothing is left to recover.

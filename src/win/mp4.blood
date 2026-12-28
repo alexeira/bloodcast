@@ -235,8 +235,14 @@ pub fn declare_no_lead(path: str) needs { Kernel, std.Unsafe } fails { bloodcast
     if file == std.u64.MAX { fail broken }
     defer { let _ = Kernel.close(file) }
     let (at, len, last) = find_moov(file) ?? fail broken.clone()
-    if !last || len > 64_000_000 { fail broken }
+    if len > 64_000_000 { fail broken }
     let moov = file_bytes(file, at, len) ?? fail broken.clone()
+    if !last {
+        // A fragmented movie keeps its moov before its fragments, which growing it would shift.
+        // Its sound has no lead-in either way, and Media Foundation's fragment writer needs no tag.
+        if fragmented_moov(moov.view_of()) { return }
+        fail broken
+    }
     let fresh = without_lead(moov.view_of()) ?? return
     let moved: i64 = 0
     let written: u32 = 0
@@ -306,4 +312,224 @@ pub fn declare_601(path: str) needs { Kernel, std.Unsafe } {
     let written: u32 = 0
     if Kernel.seek_file(file, (at + found).cast_signed(), mut moved, 0) == 0 { return }
     let _ = Kernel.write_file(file, six, 2, mut written, 0)
+}
+
+/// A fragmented movie has `mvex` in its `moov`: its fragments follow it in the file.
+fn fragmented_moov(moov: [u8]) -> bool {
+    if moov.len() < 8 { return false }
+    child(moov, Mp4Box { at: 0, len: moov.len() }, "mvex") is .Some(_)
+}
+
+fn big64(bytes: [u8], at: u64) -> u64 { (big32(bytes, at) << 32) | big32(bytes, at + 4) }
+
+/// A track of a movie: its id, its samples a second, and the last of its time counted so far.
+@derive(Copy)
+struct TrackSpan { pub id: u64 = 0, pub scale: u64 = 0, pub end: u64 = 0 }
+
+@derive(Copy)
+struct Frag { pub id: u64 = 0, pub base: u64 = 0, pub has_base: bool = false, pub dur: u64 = 0 }
+
+fn find_span(tracks: Vec<TrackSpan>, id: u64) -> TrackSpan {
+    let found = TrackSpan {}
+    for t in tracks { if t.id == id { found = t } }
+    found
+}
+
+fn first_scale(tracks: Vec<TrackSpan>) -> u64 {
+    for t in tracks { if t.scale > 0 { return t.scale } }
+    1
+}
+
+/// The scale and length of an `mvhd` or `mdhd` box.
+fn header_duration(bytes: [u8], box: Mp4Box) -> (u64, u64) {
+    if box.len < 20 { return (0, 0) }
+    if bytes[box.at + 8] == 1 {
+        if box.len < 44 { return (0, 0) }
+        return (big32(bytes, box.at + 28), big64(bytes, box.at + 32))
+    }
+    if box.len < 28 { return (0, 0) }
+    (big32(bytes, box.at + 20), big32(bytes, box.at + 24))
+}
+
+/// Adds the tracks of `moov` to `tracks` and returns its own duration, when a plain movie says one.
+fn scan_moov(moov: [u8], mut tracks: Vec<TrackSpan>) -> f64 {
+    let whole = Mp4Box { at: 0, len: moov.len() }
+    let fragmented = child(moov, whole, "mvex") is .Some(_)
+    let best: f64 = 0.0
+    if !fragmented && child(moov, whole, "mvhd") is .Some(h) {
+        let (scale, length) = header_duration(moov, h)
+        if scale > 0 && length > 0 && length != 0xFFFF_FFFF {
+            let seconds = length.to_f64() / scale.to_f64()
+            if seconds > best { best = seconds }
+        }
+    }
+    for trak in boxes(moov, 8, moov.len()) {
+        if !kind_is(moov, trak.at + 4, "trak") { continue }
+        let id: u64 = 0
+        if child(moov, trak, "tkhd") is .Some(h) && h.len >= 24 {
+            if moov[h.at + 8] == 1 { if h.len >= 32 { id = big32(moov, h.at + 28) } }
+            else { id = big32(moov, h.at + 20) }
+        }
+        let scale: u64 = 0
+        let length: u64 = 0
+        if child(moov, trak, "mdia") is .Some(mdia) {
+            if child(moov, mdia, "mdhd") is .Some(h) {
+                let (s, l) = header_duration(moov, h)
+                scale = s
+                length = l
+            }
+        }
+        if scale == 0 { continue }
+        let known = if fragmented || length == 0 || length == 0xFFFF_FFFF { 0 } else { length }
+        tracks.push(TrackSpan { id, scale, end: known })
+        if !fragmented && known > 0 {
+            let seconds = known.to_f64() / scale.to_f64()
+            if seconds > best { best = seconds }
+        }
+    }
+    best
+}
+
+/// The fragments of one `moof`, with the tracks they belong to and how long they last.
+fn moof_frags(moof: [u8], tracks: Vec<TrackSpan>) -> Vec<Frag> {
+    let out: Vec<Frag> = []
+    for traf in boxes(moof, 8, moof.len()) {
+        if !kind_is(moof, traf.at + 4, "traf") { continue }
+        let id: u64 = 0
+        let default_dur: u64 = 0
+        let has_base = false
+        let base: u64 = 0
+        let dur: u64 = 0
+        for b in boxes(moof, traf.at + 8, traf.at + traf.len) {
+            if b.len < 16 { continue }
+            if kind_is(moof, b.at + 4, "tfhd") {
+                let flags = (moof[b.at + 9].to_u64() << 16) | (moof[b.at + 10].to_u64() << 8) | moof[b.at + 11].to_u64()
+                id = big32(moof, b.at + 12)
+                let at = b.at + 16
+                if (flags & 1) != 0 { at += 8 }
+                if (flags & 2) != 0 { at += 4 }
+                if (flags & 8) != 0 {
+                    if at + 4 <= b.at + b.len { default_dur = big32(moof, at) }
+                    at += 4
+                }
+            } else if kind_is(moof, b.at + 4, "tfdt") {
+                if moof[b.at + 8] == 1 && b.len >= 20 {
+                    base = big64(moof, b.at + 12)
+                    has_base = true
+                } else if b.len >= 16 {
+                    base = big32(moof, b.at + 12)
+                    has_base = true
+                }
+            } else if kind_is(moof, b.at + 4, "trun") {
+                let flags = (moof[b.at + 9].to_u64() << 16) | (moof[b.at + 10].to_u64() << 8) | moof[b.at + 11].to_u64()
+                let count = big32(moof, b.at + 12)
+                let at = b.at + 16
+                if (flags & 1) != 0 { at += 4 }
+                if (flags & 4) != 0 { at += 4 }
+                let each = at
+                for _ in 0..count {
+                    let d = default_dur
+                    if (flags & 0x100) != 0 {
+                        if each + 4 <= b.at + b.len { d = big32(moof, each) }
+                        each += 4
+                    } else if default_dur == 0 {
+                        d = 0
+                    }
+                    if (flags & 0x200) != 0 { each += 4 }
+                    if (flags & 0x400) != 0 { each += 4 }
+                    if (flags & 0x800) != 0 { each += 4 }
+                    dur += d
+                }
+            }
+        }
+        if id != 0 { out.push(Frag { id, base, has_base, dur }) }
+    }
+    out
+}
+
+/// How long the movie or sound file at `path` lasts, from its boxes alone. 0 when it cannot be read.
+/// A fragmented movie takes its length from the complete fragments before where it ends.
+pub fn seconds_of(path: str) -> f64 needs { Kernel, std.Unsafe } {
+    let read: u32 = 0x8000_0000
+    let file = open_file(path, read)
+    if file == std.u64.MAX { return 0.0 }
+    defer { let _ = Kernel.close(file) }
+    let measured: i64 = 0
+    if Kernel.seek_file(file, 0, mut measured, 2) == 0 { return 0.0 }
+    let total = measured.cast_unsigned()
+    let tracks: Vec<TrackSpan> = []
+    let pending: Vec<Frag> = []
+    let waiting = false
+    let best: f64 = 0.0
+    let at: u64 = 0
+    while at + 8 <= total {
+        let head = file_bytes(file, at, 8) ?? break
+        let len = big32(head.view_of(), 0)
+        let header: u64 = 8
+        let size: u64 = 0
+        if len == 1 {
+            let long = file_bytes(file, at + 8, 8) ?? break
+            header = 16
+            size = big64(long.view_of(), 0)
+        } else if len == 0 {
+            size = total - at
+        } else {
+            size = len
+        }
+        if size < header { break }
+        let fits = size <= total - at
+        let end = if fits { at + size } else { total }
+        if fits && kind_is(head.view_of(), 4, "moov") && size <= 64_000_000 {
+            let moov = file_bytes(file, at, size) ?? break
+            let seconds = scan_moov(moov.view_of(), mut tracks)
+            if seconds > best { best = seconds }
+        } else if fits && kind_is(head.view_of(), 4, "moof") && size <= 16_000_000 {
+            let moof = file_bytes(file, at, size) ?? break
+            pending = moof_frags(moof.view_of(), tracks)
+            waiting = true
+        } else if kind_is(head.view_of(), 4, "mdat") {
+            if waiting && fits {
+                for f in pending {
+                    let span = find_span(tracks, f.id)
+                    let scale = if span.scale > 0 { span.scale } else { first_scale(tracks) }
+                    let base = if f.has_base { f.base } else { span.end }
+                    let finish = base + f.dur
+                    let found = false
+                    for i in 0..tracks.len() {
+                        if tracks[i].id == f.id { tracks[i].end = finish; found = true }
+                    }
+                    if !found { tracks.push(TrackSpan { id: f.id, scale, end: finish }) }
+                    if scale > 0 {
+                        let seconds = finish.to_f64() / scale.to_f64()
+                        if seconds > best { best = seconds }
+                    }
+                }
+            }
+            waiting = false
+            pending = []
+        }
+        if !fits { break }
+        at = end
+    }
+    best
+}
+
+/// How long the movie or sound file at `path` lasts. 0 when it cannot be read.
+/// A boxed length is used first: a fragmented file has no final header, and its fragments say its length.
+pub fn media_seconds(path: str) -> f64 needs { Mf, Com, Wasapi, Kernel, std.Unsafe } {
+    let boxed = seconds_of(path)
+    if boxed > 0.0 { return boxed }
+    let url = wide(path)
+    defer Kernel.free(url)
+    let reader: u64 = 0
+    if Mf.source_reader(url, 0, mut reader) != 0 { return 0.0 }
+    defer release(reader)
+    let value = block(24)
+    defer Kernel.free(value)
+    let id = guid("6C990D33-BB8E-477A-8598-0D5D96FCD88A")
+    defer Kernel.free(id)
+    let whole_file: u64 = 0xFFFF_FFFF
+    let length = if Com.i3(method(reader, 12), reader, whole_file, id, value) >= 0 { peek64(value + 8).to_f64() / 10_000_000.0 } else { 0.0 }
+    let _ = Wasapi.clear_variant(value)
+    if length > 0.0 { length } else { 0.0 }
 }
