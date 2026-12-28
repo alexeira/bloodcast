@@ -1,0 +1,75 @@
+/// Other programs that the app starts, and threads of its own.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Errands {
+    fn spawn(folder: u64, words: u64, environment: u64, flags: i32, setup: u64, data: u64, pid: u64, told: u64, heard: u64, complained: u64, mut error: u64) -> i32 = "g_spawn_async_with_pipes";
+    fn find(program: std.ffi.CStr) -> u64 = "g_find_program_in_path";
+    fn wait_for(pid: i32, status: u64, flags: i32) -> i32 = "waitpid";
+    fn signal(pid: i32, what: i32) -> i32 = "kill";
+    fn lower(which: i32, pid: u32, by: i32) -> i32 = "setpriority";
+}
+
+const GONE_BY_A_SIGNAL: i64 = -1
+
+/// A program at work. `told` staying open keeps a helper alive, and `heard` is what it prints; both are -1 for one that
+/// is not followed.
+@derive(Copy)
+pub struct Running { pub pid: i32, pub told: i32, pub heard: i32 }
+
+/// Starts the program that `words` begin with, looked for in the PATH unless it is a path.
+pub fn start_program(words: Vec<str>, follow: bool) -> Option<Running> needs { Services, std.Unsafe } {
+    let list = block((words.len() + 1) * 8)
+    for i in 0..words.len() { poke64(list + i * 8, keep(words[i]).0) }
+    let out = block(16)
+    defer {
+        for i in 0..words.len() { Posix.free(peek64(list + i * 8)) }
+        Posix.free(list)
+        Posix.free(out)
+    }
+    let (we_wait_for_it, look_in_the_path, unheard, complaints_unheard, pipes_of_ours_alone): (i32, i32, i32, i32, i32) = (2, 4, 8, 16, 256)
+    let flags = we_wait_for_it | look_in_the_path | complaints_unheard | pipes_of_ours_alone | (if follow { 0 } else { unheard })
+    let error: u64 = 0
+    if Errands.spawn(0, list, 0, flags, 0, 0, out, if follow { out + 4 } else { 0 }, if follow { out + 8 } else { 0 }, 0, mut error) == 0 {
+        let _ = error_words(error)
+        return .None
+    }
+    .Some(Running { pid: peek_i32(out), told: if follow { peek_i32(out + 4) } else { -1 }, heard: if follow { peek_i32(out + 8) } else { -1 } })
+}
+
+/// Waits for the program to end, and says with what code.
+pub fn Running.end(r: Running) -> i64 needs { Services, std.Unsafe } {
+    let status = block(8)
+    defer Posix.free(status)
+    if Errands.wait_for(r.pid, status, 0) != r.pid { return GONE_BY_A_SIGNAL }
+    let said = peek32(status)
+    if (said & 0x7F) != 0 { GONE_BY_A_SIGNAL } else { ((said >> 8) & 0xFF).to_i64() }
+}
+
+/// Runs a program and waits for it.
+pub fn run_program(words: Vec<str>) -> i64 needs { Services, std.Unsafe } {
+    let r = start_program(words, false) ?? return GONE_BY_A_SIGNAL
+    r.end()
+}
+
+pub fn has_program(name: std.ffi.CStr) -> bool needs { Services, std.Unsafe } { !taken(Errands.find(name)).is_empty() }
+
+/// The thread that runs `entry` with `at`, or 0 when it could not start.
+pub fn begin_thread(entry: std.ffi.CFn<fn(u64) -> u64>, at: u64) -> u64 needs { Posix, std.Unsafe } {
+    let id = block(8)
+    defer Posix.free(id)
+    if Posix.start_thread(id, 0, entry, at) == 0 { peek64(id) } else { 0 }
+}
+
+pub fn new_semaphore() -> u64 needs { Posix } {
+    let at = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(at, 0, 0)
+    at
+}
+
+/// Whether the semaphore at `at` was posted, which it stays.
+pub fn posted(at: u64) -> bool needs { Posix } {
+    if Posix.try_wait(at) != 0 { return false }
+    let _ = Posix.post(at)
+    true
+}

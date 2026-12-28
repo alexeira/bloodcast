@@ -10,7 +10,7 @@ const LEAST_ROOM: u64 = 200_000_000
 const TICKS_A_SECOND: f64 = 10_000_000.0
 
 @derive(std.Json)
-struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str, system: bool, mic: Option<str>, meter: u64, camera: u64 }
+struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str, system: bool, mic: Option<str>, meter: u64, camera: u64, shortcuts: bool }
 
 @derive(std.Json)
 struct Outcome {
@@ -42,6 +42,8 @@ pub struct Recorder {
 struct Trail {
     points: Vec<bloodcast.Point> = []
     clicks: Vec<bloodcast.Point> = []
+    /// Timed as `looks` are.
+    shortcuts: Vec<bloodcast.Shortcut> = []
     shapes: Vec<Shape> = []
     looks: Vec<bloodcast.CursorChange> = []
     /// Where it was last, as fractions of the picture.
@@ -103,6 +105,11 @@ fn Trail.click(mut t: Trail, holds: bloodcast.Holds, at_ns: i64) {
     if !held && t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0 { t.clicks.push(bloodcast.Point { ticks, x: t.x, y: t.y }) }
 }
 
+fn Trail.stroke(mut t: Trail, holds: bloodcast.Holds, keyboard: Keyboard, s: Stroke) needs { Services, std.Unsafe } {
+    let (ticks, held) = bloodcast.recorded_ticks(holds, s.at_ns / 100)
+    if keyboard.shortcut(s, held) is .Some(keys) { t.shortcuts.push(bloodcast.Shortcut { t: ticks.to_f64() / TICKS_A_SECOND, keys }) }
+}
+
 /// Writes the pointer's pictures into `dir`, from the `first` on, for a screen of `scale` pixels per point.
 fn Trail.save(t: Trail, dir: str, scale: f64, first: u64 = 0) -> Vec<bloodcast.Cursor> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<bloodcast.Cursor> = []
@@ -115,8 +122,13 @@ fn Trail.save(t: Trail, dir: str, scale: f64, first: u64 = 0) -> Vec<bloodcast.C
     out
 }
 
+/// The shortcuts pressed from `zero` on, timed from it.
+fn shortcuts_from(all: Vec<bloodcast.Shortcut>, zero: f64) -> Vec<bloodcast.Shortcut> {
+    [bloodcast.Shortcut { t: s.t - zero, keys: s.keys.clone() } for s in all if s.t >= zero]
+}
+
 /// How much of the trail is in the journal.
-struct Noted { at_ns: i64 = 0, points: u64 = 0, clicks: u64 = 0, shapes: u64 = 0, looks: u64 = 0 }
+struct Noted { at_ns: i64 = 0, points: u64 = 0, clicks: u64 = 0, shapes: u64 = 0, looks: u64 = 0, shortcuts: u64 = 0 }
 
 /// What the trail has that the last call did not tell, without its pointers. `start` is the first frame's tick.
 fn Noted.fresh(mut n: Noted, t: Trail, start: i64) -> bloodcast.Jotted {
@@ -125,10 +137,12 @@ fn Noted.fresh(mut n: Noted, t: Trail, start: i64) -> bloodcast.Jotted {
         samples: bloodcast.samples([t.points[i] for i in n.points..t.points.len()], start, std.f64.MAX)
         clicks: bloodcast.samples([t.clicks[i] for i in n.clicks..t.clicks.len()], start, std.f64.MAX)
         looks: [bloodcast.CursorChange { t: t.looks[i].t - zero, cursor: t.looks[i].cursor } for i in n.looks..t.looks.len()]
+        shortcuts: shortcuts_from([t.shortcuts[i].clone() for i in n.shortcuts..t.shortcuts.len()], zero)
     }
     n.points = t.points.len()
     n.clicks = t.clicks.len()
     n.looks = t.looks.len()
+    n.shortcuts = t.shortcuts.len()
     news
 }
 
@@ -166,8 +180,10 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             let _ = reel.close(0, 0)
         }
     }
-    let buttons = Buttons.open()
+    let buttons = Buttons.open(o.shortcuts)
     defer buttons.close()
+    let keyboard: Vec<Keyboard> = if o.shortcuts { [Keyboard.open()] } else { [] }
+    defer { for i in 0..keyboard.len() { keyboard[i].close() } }
     // What was pressed in the system's dialog is no click of the recording.
     let _ = buttons.presses()
 
@@ -261,6 +277,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             }
         }
         for at in buttons.presses() { trail.click(holds, at) }
+        for s in buttons.strokes { trail.stroke(holds, keyboard[0], s) }
         for i in 0..decks.len() { decks[i].turn(holds, o.meter, end * 100) }
         reel.turn(holds, end * 100)
         if start != 0 && now - noted.at_ns > bloodcast.JOT_NS {
@@ -305,6 +322,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         samples: bloodcast.samples(trail.points, start, duration)
         clicks: bloodcast.samples(trail.clicks, start, duration)
         cursors, looks: [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in trail.looks]
+        shortcuts: shortcuts_from(trail.shortcuts, zero)
     }
     Outcome { take: .Some(take), stop_at: holes.at.to_f64() / TICKS_A_SECOND, stop_lasts: holes.lasts.to_f64() / TICKS_A_SECOND, encoder: movies[0].encoder.clone(), clicks_read: buttons.any(), tracks }
 }
@@ -360,7 +378,7 @@ pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs
     } } }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket()
-        system: inputs.sound, mic: inputs.mic.clone(), meter, camera
+        system: inputs.sound, mic: inputs.mic.clone(), meter, camera, shortcuts: inputs.shortcuts
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(block(std.mem.size_of<Cell>()))
     let ready = block(SEMAPHORE)

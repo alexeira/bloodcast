@@ -1,0 +1,208 @@
+/// Writing down the voice on Linux: GStreamer decodes the track, and `bloodcast-ears` reads it in a process of its own,
+/// at less than normal priority.
+namespace bloodcast.linux
+
+const HELPER: str = "bloodcast-ears"
+const HELPER_FOR_AVX2: str = "bloodcast-ears-avx2"
+const END_IT: i32 = 15
+
+/// `share`, `process` and the report are written by the thread, `cancel` by the interface, each in a word of its own.
+/// The report is read only once `over` is posted.
+@derive(Copy) @repr(C)
+struct HearCell { order: u64, order_len: u64, report: u64, report_len: u64, share: f64, process: u64, cancel: u64, over: u64 }
+
+const HEARD_REPORT: u64 = 16
+const HEARD_REPORT_LENGTH: u64 = 24
+const HEARD_SHARE: u64 = 32
+const HEARD_PROCESS: u64 = 40
+const HEARD_CANCEL: u64 = 48
+
+pub struct Hearing { priv cell: std.ffi.MutPtr<HearCell>, priv thread: u64 }
+
+fn exists(path: str) -> bool needs { Posix } {
+    let file = open_at(path, ONLY_TO_READ)
+    if file >= 0 { let _ = Posix.close(file) }
+    file >= 0
+}
+
+/// Whether the processor has what the faster helper was built for.
+pub fn has_avx2(processor: str) -> bool {
+    for line in processor.split("\n") {
+        if line.starts_with("flags") {
+            let words = line.split(" ")
+            for needed in ["avx2", "fma", "f16c", "bmi2"] { if !words.contains(needed) { return false } }
+            return true
+        }
+    }
+    false
+}
+
+/// What the kernel says of the first processors. Files of /proc do not say how long they are.
+fn processor() -> str needs { Posix, std.Unsafe } {
+    let file = open_at("/proc/cpuinfo", ONLY_TO_READ)
+    if file < 0 { return "" }
+    let room = block(8192)
+    let got = Posix.read(file, room, 8192)
+    let words = if got <= 0 { "" } else { kept(room, got.to_u64()) }
+    Posix.free(room)
+    let _ = Posix.close(file)
+    words
+}
+
+/// The one built for AVX2 where the processor has it: it is several times faster, and crashes anywhere else.
+fn helper_path() -> str needs { Services, std.Unsafe } {
+    let dir = std.path.parent(program_file()) ?? "."
+    if exists("$dir/$HELPER_FOR_AVX2") && has_avx2(processor()) { "$dir/$HELPER_FOR_AVX2" } else { "$dir/$HELPER" }
+}
+
+fn write_samples(file: i32, samples: Vec<i16>) -> bool needs { Posix, Depot, std.Unsafe } {
+    if samples.is_empty() { return true }
+    let at = block(samples.len() * 2)
+    let out = std.ffi.MutPtr.from_raw<i16>(at)
+    for i in 0..samples.len() { out.write_at(i, samples[i]) }
+    let done = write_whole(file, at, samples.len() * 2)
+    Posix.free(at)
+    done
+}
+
+/// Puts the track at `path` in `file` as 16 kHz mono, each sample where its time says, and returns how many there
+/// are. A gap in the track becomes silence. Nothing when the word at `cancel` is raised.
+fn pour_voice(path: str, file: i32, cancel: u64) -> Option<u64> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let clip = Clip.open(path) catch { bloodcast.Fault { .. } => fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+    defer clip.close()
+    let unwritten = "there is no room for the sound of the recording."
+    if Posix.write_at(file, bloodcast.wav_header(0).view_of(), 44, 0) != 44 || Posix.go_to(file, 44, 0) != 44 { fail bloodcast.Fault { why: unwritten } }
+    let thinner = bloodcast.Thinner.new()
+    let thinned: Vec<i16> = []
+    let written: u64 = 0
+    let at: i64 = 0
+    loop {
+        if peek64(cancel) != 0 { return .None }
+        let next = clip.next() catch { bloodcast.Fault { .. } => fail bloodcast.Fault { why: bloodcast.NO_SOUND } }
+        let .Some(piece) = next else { break }
+        defer clip.done(piece)
+        while at < piece.at {
+            thinner.feed(0.0, mut thinned)
+            at += 1
+        }
+        let data = std.ffi.MutPtr.from_raw<f32>(piece.data)
+        for i in std.num.min<u64>(std.num.max<i64>(0, at - piece.at).to_u64(), piece.frames)..piece.frames {
+            thinner.feed((data.read_at(i * 2) + data.read_at(i * 2 + 1)).to_f64() / 2.0, mut thinned)
+            at += 1
+        }
+        if thinned.len() >= 16_000 {
+            if !write_samples(file, thinned) { fail bloodcast.Fault { why: unwritten } }
+            written += thinned.len()
+            thinned.clear()
+        }
+    }
+    thinner.drain(mut thinned)
+    written += thinned.len()
+    if !write_samples(file, thinned) || Posix.write_at(file, bloodcast.wav_header(written).view_of(), 44, 0) != 44 { fail bloodcast.Fault { why: unwritten } }
+    .Some(written)
+}
+
+/// Runs the helper on `sound`, which is removed as soon as the helper has read it, and follows what it says.
+fn follow_helper(order: bloodcast.HearOrder, sound: str, samples: u64, at: u64) -> bloodcast.Heard needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let words: Vec<str> = [helper_path()]
+    for a in bloodcast.helper_arguments(order.model, sound, order.language) { words.push(a.clone()) }
+    let helper = start_program(words, true) ?? fail bloodcast.Fault { why: bloodcast.NO_HELPER }
+    let (a_process, below_normal): (i32, i32) = (0, 10)
+    let _ = Errands.lower(a_process, helper.pid.cast_unsigned(), below_normal)
+    poke64(at + HEARD_PROCESS, helper.pid.to_u64())
+    if peek64(at + HEARD_CANCEL) != 0 { let _ = Errands.signal(helper.pid, END_IT) }
+    let transcript = bloodcast.Transcript.new(order.offset, samples.to_f64() / bloodcast.EAR_RATE.to_f64())
+    let buffer = block(4096)
+    let there = true
+    loop {
+        let got = Posix.read(helper.heard, buffer, 4096)
+        if got <= 0 { break }
+        let chunk = [peek8(buffer + i) for i in 0..got.to_u64()]
+        transcript.hear(chunk.view_of())
+        if there { there = !erase_file(sound) }
+        std.ffi.MutPtr.from_raw<f64>(at + HEARD_SHARE).write(transcript.share)
+    }
+    Posix.free(buffer)
+    // Once it is waited for, its number may be another program's.
+    poke64(at + HEARD_PROCESS, 0)
+    let code = helper.end()
+    let _ = Posix.close(helper.told)
+    let _ = Posix.close(helper.heard)
+    transcript.end(code)
+}
+
+fn write_down(order: bloodcast.HearOrder, at: u64) -> bloodcast.Heard needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if !exists(order.model) { fail bloodcast.Fault { why: bloodcast.NO_MODEL } }
+    if !exists(helper_path()) { fail bloodcast.Fault { why: bloodcast.NO_HELPER } }
+    // Not in the folder for what is open: it is kept in memory, and an hour of voice is 115 MB.
+    let dir = "${own_dir(c"XDG_CACHE_HOME", ".cache")}/bloodcast"
+    let sound = "$dir/bloodcast-voice-${now_ns()}.wav"
+    let file = if make_folders(dir) { open_at(sound, TO_WRITE | MADE_IF_MISSING | ONLY_NEW) } else { -1 }
+    if file < 0 { fail bloodcast.Fault { why: "there is no room for the sound of the recording." } }
+    defer { let _ = erase_file(sound) }
+    let poured = try { pour_voice(order.track, file, at + HEARD_CANCEL)? } catch { bloodcast.Fault { why } => {
+        let _ = Posix.close(file)
+        fail bloodcast.Fault { why: why.clone() }
+    } }
+    let _ = Posix.close(file)
+    let .Some(samples) = poured else { fail bloodcast.Fault { why: "stopped" } }
+    follow_helper(order, sound, samples, at)?
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_hear")
+fn hear_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let c = std.ffi.MutPtr.from_raw<HearCell>(at).read()
+            let report = try {
+                let order = std.json.decode<bloodcast.HearOrder>(kept(c.order, c.order_len))?
+                bloodcast.HearReport.of(write_down(order, at)?)
+            } catch {
+                bloodcast.Fault { why } => bloodcast.HearReport { why: why.clone() }
+                std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) }
+            }
+            let (words, length) = keep(std.json.encode(report))
+            poke64(at + HEARD_REPORT, words)
+            poke64(at + HEARD_REPORT_LENGTH, length)
+            let _ = Posix.post(c.over)
+        }
+    }
+    0
+}
+
+pub fn Hearing.start(order: bloodcast.HearOrder) -> Hearing needs { Services, std.Unsafe } {
+    let (words, length) = keep(std.json.encode(order))
+    let cell = std.ffi.MutPtr.from_raw<HearCell>(block(std.mem.size_of<HearCell>()))
+    cell.write(HearCell { order: words, order_len: length, report: 0, report_len: 0, share: 0.0, process: 0, cancel: 0, over: new_semaphore() })
+    Hearing { cell, thread: begin_thread(Callbacks.hear(), cell.raw()) }
+}
+
+/// Frees what a finished hearing holds and returns what it said.
+fn Hearing.take(h: Hearing) -> bloodcast.Heard needs { Services, std.Unsafe } {
+    if h.thread != 0 { let _ = Posix.join_thread(h.thread, 0) }
+    let c = h.cell.read()
+    let words = if c.report == 0 { "" } else { kept(c.report, c.report_len) }
+    for at in [c.order, c.report, c.over, h.cell.raw()] { Posix.free(at) }
+    let report = std.json.decode<bloodcast.HearReport>(words) catch { std.json.Bad { .. } => bloodcast.HearReport { why: bloodcast.helper_failure(-1) } }
+    report.heard()
+}
+
+/// Once it gives an end, `h` is over and must not be used again.
+pub fn Hearing.look(h: Hearing) -> bloodcast.Heard needs { Services, std.Unsafe } {
+    let c = h.cell.read()
+    if h.thread != 0 && !posted(c.over) { return .Working { share: c.share } }
+    h.take()
+}
+
+/// Ends the helper and waits for the thread, which removes what it wrote. It asks again while it waits, as the
+/// helper may only just be starting.
+pub fn Hearing.stop(h: Hearing) needs { Services, std.Unsafe } {
+    poke64(h.cell.raw() + HEARD_CANCEL, 1)
+    while h.thread != 0 && !posted(h.cell.read().over) {
+        let process = h.cell.read().process
+        if process != 0 { let _ = Errands.signal(process.to_i32(), END_IT) }
+        nap(20)
+    }
+    let _ = h.take()
+}

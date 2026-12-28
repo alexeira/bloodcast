@@ -1,0 +1,185 @@
+/// The shortcuts pressed while recording, out of what the keyboards say to the kernel. What a key is called comes from the
+/// layout that the compositor gives every program. Only what `shortcut_of` accepts is kept, as on the other systems.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Keymaps {
+    fn connect(name: u64) -> u64 = "wl_display_connect";
+    fn disconnect(display: u64) = "wl_display_disconnect";
+    fn roundtrip(display: u64) -> i32 = "wl_display_roundtrip";
+    fn ask(proxy: u64, what: u32, interface: u64, version: u32, flags: u32, arguments: u64) -> u64 = "wl_proxy_marshal_array_flags";
+    fn listen(proxy: u64, listener: u64, data: u64) -> i32 = "wl_proxy_add_listener";
+    fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn new_context(flags: i32) -> u64 = "xkb_context_new";
+    fn read_keymap(context: u64, words: u64, format: i32, flags: i32) -> u64 = "xkb_keymap_new_from_string";
+    fn usual_keymap(context: u64, names: u64, flags: i32) -> u64 = "xkb_keymap_new_from_names";
+    fn new_state(keymap: u64) -> u64 = "xkb_state_new";
+    fn press(state: u64, key: u32, down: i32) -> i32 = "xkb_state_update_key";
+    fn holds(state: u64, name: std.ffi.CStr, kind: i32) -> i32 = "xkb_state_mod_name_is_active";
+    fn layout(state: u64, key: u32) -> u32 = "xkb_state_key_get_layout";
+    fn signs(keymap: u64, key: u32, layout: u32, level: u32, out: u64) -> i32 = "xkb_keymap_key_get_syms_by_level";
+    fn letters(sign: u32, out: u64, room: u64) -> i32 = "xkb_keysym_to_utf8";
+    fn drop_state(state: u64) = "xkb_state_unref";
+    fn drop_keymap(keymap: u64) = "xkb_keymap_unref";
+    fn drop_context(context: u64) = "xkb_context_unref";
+}
+
+/// What the compositor says while it is asked for its layout.
+@derive(Copy) @repr(C)
+struct Asked { seat: u64, seat_name: u64, has_keyboard: u64, words: u64 }
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_global")
+fn on_global(data: u64, _registry: u64, name: u32, interface: u64, _version: u32) {
+    provide { std.Unsafe } {
+        provide { Posix } { if text_at(interface) == "wl_seat" && peek64(data + 8) == 0 { poke64(data + 8, name.to_u64() + 1) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_global_gone")
+fn on_global_gone(_data: u64, _registry: u64, _name: u32) {}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_seat")
+fn on_seat(data: u64, _seat: u64, has: u32) {
+    let keyboard: u32 = 2
+    provide { std.Unsafe } { poke64(data + 16, if (has & keyboard) != 0 { 1 } else { 0 }) }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_keymap")
+fn on_keymap(data: u64, _keyboard: u64, _format: u32, file: i32, size: u32) {
+    provide { std.Unsafe } {
+        provide { Posix } {
+            let (to_read, our_own): (i32, i32) = (1, 2)
+            let at = Posix.map(0, size.to_u64(), to_read, our_own, file, 0)
+            if at != std.u64.MAX {
+                if peek64(data + 24) == 0 { poke64(data + 24, keep(text_at(at)).0) }
+                let _ = Posix.unmap(at, size.to_u64())
+            }
+            let _ = Posix.close(file)
+        }
+    }
+}
+
+/// The layout of the compositor, as xkbcommon writes it. Wayland sends it to whoever asks for the keyboard, though the
+/// keys go only to the window in front.
+fn layout_words() -> str needs { Services, std.Unsafe } {
+    let display = Keymaps.connect(0)
+    if display == 0 { return "" }
+    defer Keymaps.disconnect(display)
+    let asked = block(std.mem.size_of<Asked>())
+    let arguments = block(4 * 8)
+    let listeners = block(8 * 8)
+    defer { for at in [asked, arguments, listeners] { Posix.free(at) } }
+    let (registry_kind, seat_kind, keyboard_kind) = (Keymaps.symbol(0, c"wl_registry_interface"), Keymaps.symbol(0, c"wl_seat_interface"), Keymaps.symbol(0, c"wl_keyboard_interface"))
+    if registry_kind == 0 || seat_kind == 0 || keyboard_kind == 0 { return "" }
+    let (get_registry, bind, get_keyboard): (u32, u32, u32) = (1, 0, 1)
+    let registry = Keymaps.ask(display, get_registry, registry_kind, 1, 0, arguments)
+    poke64(listeners, Callbacks.global().raw())
+    poke64(listeners + 8, Callbacks.global_gone().raw())
+    let _ = Keymaps.listen(registry, listeners, asked)
+    let _ = Keymaps.roundtrip(display)
+    let name = peek64(asked + 8)
+    if name == 0 { return "" }
+    poke64(arguments, name - 1)
+    poke64(arguments + 8, peek64(seat_kind))
+    poke64(arguments + 16, 1)
+    let seat = Keymaps.ask(registry, bind, seat_kind, 1, 0, arguments)
+    poke64(listeners + 16, Callbacks.seat().raw())
+    let _ = Keymaps.listen(seat, listeners + 16, asked)
+    let _ = Keymaps.roundtrip(display)
+    if peek64(asked + 16) == 0 { return "" }
+    let _ = Posix.fill(arguments, 0, 32)
+    let keyboard = Keymaps.ask(seat, get_keyboard, keyboard_kind, 1, 0, arguments)
+    // The rest of its events are for a window in front, and this connection has none.
+    poke64(listeners + 24, Callbacks.keymap().raw())
+    let _ = Keymaps.listen(keyboard, listeners + 24, asked)
+    let _ = Keymaps.roundtrip(display)
+    let words = text_at(peek64(asked + 24))
+    Posix.free(peek64(asked + 24))
+    words
+}
+
+/// The layout, and which keys are held.
+pub struct Keyboard { priv context: u64, priv keymap: u64, priv state: u64 }
+
+/// With the layout that `words` describe, or the usual one without them.
+pub fn Keyboard.of(words: str) -> Keyboard needs { Services, std.Unsafe } {
+    let context = Keymaps.new_context(0)
+    let text_format: i32 = 1
+    let keymap: u64 = 0
+    if !words.is_empty() {
+        let (at, _) = keep(words)
+        keymap = Keymaps.read_keymap(context, at, text_format, 0)
+        Posix.free(at)
+    }
+    if keymap == 0 { keymap = Keymaps.usual_keymap(context, 0, 0) }
+    Keyboard { context, keymap, state: if keymap == 0 { 0 } else { Keymaps.new_state(keymap) } }
+}
+
+pub fn Keyboard.open() -> Keyboard needs { Services, std.Unsafe } { Keyboard.of(layout_words()) }
+
+/// What the kernel calls the keys that type nothing, and the space.
+fn key_kind(code: u16) -> (bloodcast.KeyKind, str) {
+    if code >= 59 && code <= 68 { return (.Function, "F${code - 58}") }
+    if code == 87 || code == 88 { return (.Function, "F${code - 76}") }
+    if code >= 183 && code <= 194 { return (.Function, "F${code - 170}") }
+    match code {
+        29 | 97 | 42 | 54 | 56 | 100 | 125 | 126 | 58 | 69 | 70 | 127 => (.Modifier, "")
+        1 => (.Escape, "Escape"), 14 | 111 => (.Delete, "Delete"), 15 => (.Tab, "Tab"), 28 | 96 => (.Enter, "Enter"), 57 => (.Typing, "Space")
+        102 => (.Home, "Home"), 103 => (.Up, "Up"), 104 => (.PageUp, "PageUp"), 105 => (.Left, "Left"), 106 => (.Right, "Right"), 107 => (.End, "End")
+        108 => (.Down, "Down"), 109 => (.PageDown, "PageDown")
+        _ => (.Typing, "")
+    }
+}
+
+/// What the key writes by itself in the layout in use, as its cap says.
+fn Keyboard.cap(k: Keyboard, key: u32) -> str needs { Services, std.Unsafe } {
+    let room = block(24)
+    defer Posix.free(room)
+    let layout = Keymaps.layout(k.state, key)
+    if layout == std.u32.MAX || Keymaps.signs(k.keymap, key, layout, 0, room) < 1 { return "" }
+    let sign = peek32(peek64(room))
+    if Keymaps.letters(sign, room + 8, 16) <= 1 { "" } else { text_at(room + 8) }
+}
+
+/// Whether the modifier that xkbcommon calls `name` is held, or locked.
+fn Keyboard.holds(k: Keyboard, name: std.ffi.CStr) -> bool needs { Keymaps } {
+    let in_effect: i32 = 8
+    Keymaps.holds(k.state, name, in_effect) > 0
+}
+
+/// Takes in a key, and gives the shortcut that it completes, if it does.
+pub fn Keyboard.shortcut(k: Keyboard, s: Stroke, paused: bool) -> Option<str> needs { Services, std.Unsafe } {
+    if k.state == 0 { return .None }
+    let key = s.code.to_u32() + 8
+    let (kind, name) = key_kind(s.code)
+    let keep: Option<str> = .None
+    if s.down && !(kind is .Modifier) {
+        let e = bloodcast.KeyEvent {
+            mac: false, linux: true, kind, name, ctrl: k.holds(c"Control"), alt: k.holds(c"Mod1"), shift: k.holds(c"Shift"), win: k.holds(c"Mod4"), altgr: k.holds(c"Mod5")
+            keypad: s.code >= 71 && s.code <= 83 || s.code == 55 || s.code == 98, paused
+        }
+        if bloodcast.may_be_shortcut(e) {
+            if e.name.is_empty() { e.name = k.cap(key) }
+            keep = bloodcast.shortcut_of(e)
+        }
+    }
+    let _ = Keymaps.press(k.state, key, if s.down { 1 } else { 0 })
+    keep
+}
+
+pub fn Keyboard.close(k: Keyboard) needs { Keymaps } {
+    if k.state != 0 { Keymaps.drop_state(k.state) }
+    if k.keymap != 0 { Keymaps.drop_keymap(k.keymap) }
+    Keymaps.drop_context(k.context)
+}
+
+/// Whether the keyboard can be read here, which takes a rule that the user installs.
+pub fn shortcut_access() -> bool needs { Services, std.Unsafe } {
+    let buttons = Buttons.open(true)
+    defer buttons.close()
+    buttons.keyboards > 0
+}

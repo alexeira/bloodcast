@@ -51,13 +51,18 @@ pub fn panels_stay() -> bool { std.os.target() is .Linux }
 pub fn can_pause() -> bool { true }
 /// The keys of the shortcut that stops a recording, as they are read out.
 pub fn stop_keys() -> str { if std.os.target() is .Windows { "ctrl shift 2" } else if std.os.target() is .Linux { "" } else { "shift cmd 2" } }
-/// Whether the shortcuts pressed while recording can be kept. On Linux that takes reading the whole keyboard, past
-/// what the desktop allows.
-pub fn keeps_shortcuts() -> bool { !(std.os.target() is .Linux) }
 /// Whether a file can be put on the clipboard, and not only words.
-pub fn copies_files() -> bool { !(std.os.target() is .Linux) }
+pub fn copies_files() -> bool needs { Native } { if std.os.target() is .Linux { bloodcast.linux.copies_files() } else { true } }
+/// What is said once when shortcuts could not be kept because the system did not allow listening.
+pub fn shortcuts_blocked() -> str {
+    if std.os.target() is .Linux { "shortcuts were not kept: Linux does not let apps read the keyboard. The guide says how to allow it." } else { "shortcuts were not kept: allow Bloodcast in System Settings, Privacy & Security, Input Monitoring, then open it again." }
+}
+/// The same under the setting, while it is on.
+pub fn how_to_allow_shortcuts() -> str {
+    if std.os.target() is .Linux { "Not allowed: Linux keeps the keyboard from apps. The guide on GitHub says how to allow it." } else { "Not allowed: allow Input Monitoring in System Settings, then open Bloodcast again." }
+}
 /// Whether the system lets this program listen to the keyboard for shortcuts.
-pub fn shortcut_access() -> bool needs { Native } { if std.os.target() is .MacOs { bloodcast.mac.shortcut_access() } else { keeps_shortcuts() } }
+pub fn shortcut_access() -> bool needs { Native } { if std.os.target() is .MacOs { bloodcast.mac.shortcut_access() } else if std.os.target() is .Linux { bloodcast.linux.shortcut_access() } else { true } }
 /// Asks for permission to listen to the keyboard, when the user turns the setting on.
 pub fn ask_for_shortcuts() needs { Native } { if std.os.target() is .MacOs { bloodcast.mac.ask_for_shortcuts() } }
 /// Whether the font drawn for shortcut plates has the symbol glyphs.
@@ -66,9 +71,6 @@ pub fn shortcut_glyphs() -> bool { std.os.target() is .MacOs }
 pub fn library_words() -> str { if std.os.target() is .Windows { "Videos/Bloodcast" } else if std.os.target() is .Linux { "Videos/Bloodcast" } else { "Movies/Bloodcast" } }
 pub fn file_manager() -> str { if std.os.target() is .Windows { "Explorer" } else if std.os.target() is .Linux { "the file manager" } else { "Finder" } }
 
-/// Where a window of ours goes: at `x`, with its foot `rise` above the foot of the main display,
-/// which is `screen` high. AppKit counts from the foot and Windows from the top.
-const NO_HEARING: str = "captions cannot be written on Linux yet"
 
 /// The picture kept for `slot` of a window.
 pub fn slot_image(slot: u32) -> ui.ImageId {
@@ -76,6 +78,8 @@ pub fn slot_image(slot: u32) -> ui.ImageId {
     if ui.ExternalSlot.new(slot) is .Some(s) { ui.ImageId.external(s) } else { ui.ImageId.none() }
 }
 
+/// Where a window of ours goes: at `x`, with its foot `rise` above the foot of the main display,
+/// which is `screen` high. AppKit counts from the foot and Windows from the top.
 pub fn seat(x: f32, rise: f32, high: f32, screen: f32) -> ui.app.Point {
     seat_from(!(std.os.target() is .MacOs), x, rise, high, screen)
 }
@@ -252,8 +256,10 @@ pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder need
 /// It comes back at once: `heard` says what they answered, and nothing is recorded until `go`.
 pub fn Recorder.ask(source: Source, dir: str, inputs: Inputs) -> Recorder needs { Native } fails { Fault } {
     if std.os.target() is .Linux {
-        let linux = bloodcast.linux.Recorder.ask(source, dir, inputs)?
-        Recorder { started_ns: linux.started_ns, linux: [linux], name: source.name.clone() }
+        let allowed = inputs.shortcuts && bloodcast.linux.shortcut_access()
+        let asked = Inputs { shortcuts: allowed, ..inputs.clone() }
+        let linux = bloodcast.linux.Recorder.ask(source, dir, asked)?
+        Recorder { started_ns: linux.started_ns, linux: [linux], name: source.name.clone(), shortcuts: allowed }
     } else { fail Fault { why: "this system has no dialog to ask with" } }
 }
 /// After a refusal the recorder is gone, and is not used again.
@@ -602,42 +608,42 @@ pub fn Job.close(j: Job) needs { Native } {
 }
 
 /// The look for new releases and what is done about them, as each system does it.
-pub struct Updates { priv mac: bloodcast.mac.Updates = bloodcast.mac.Updates.none(), priv win: bloodcast.win.Updates = bloodcast.win.Updates.none() }
+pub struct Updates { priv mac: bloodcast.mac.Updates = bloodcast.mac.Updates.none(), priv win: bloodcast.win.Updates = bloodcast.win.Updates.none(), priv linux: bloodcast.linux.Updates = bloodcast.linux.Updates.none() }
 
 /// What this copy of the app knows about itself. Only an official build names a feed.
 pub fn Updates.new() -> Updates needs { Native } {
-    if std.os.target() is .Windows { Updates { win: bloodcast.win.Updates.new() } } else if std.os.target() is .Linux { Updates {} } else { Updates { mac: bloodcast.mac.Updates.new() } }
+    if std.os.target() is .Windows { Updates { win: bloodcast.win.Updates.new() } } else if std.os.target() is .Linux { Updates { linux: bloodcast.linux.Updates.new() } } else { Updates { mac: bloodcast.mac.Updates.new() } }
 }
 /// Moves on with whatever is under way. `time` is the app's clock; `auto` lets a found release download itself.
 pub fn Updates.turn(mut u: Updates, time: f64, auto: bool = false) needs { Native } {
-    if std.os.target() is .Windows { u.win.turn(time, auto) } else if std.os.target() is .Linux {} else { u.mac.turn(time, auto) }
+    if std.os.target() is .Windows { u.win.turn(time, auto) } else if std.os.target() is .Linux { u.linux.turn(time, auto) } else { u.mac.turn(time, auto) }
 }
 /// Whether this copy has somewhere to look. A build from source, or one told to skip, does not.
-pub fn Updates.can_look(u: Updates) -> bool { if std.os.target() is .Windows { u.win.can_look() } else if std.os.target() is .Linux { false } else { u.mac.can_look() } }
+pub fn Updates.can_look(u: Updates) -> bool { if std.os.target() is .Windows { u.win.can_look() } else if std.os.target() is .Linux { u.linux.can_look() } else { u.mac.can_look() } }
 /// Looks for a newer version now. False in a build that is not official, which has nowhere to look.
-pub fn Updates.look(mut u: Updates) -> bool { if std.os.target() is .Windows { u.win.look() } else if std.os.target() is .Linux { false } else { u.mac.look() } }
-pub fn Updates.looked(u: Updates) -> Looked { if std.os.target() is .Windows { u.win.looked } else if std.os.target() is .Linux { .Unasked } else { u.mac.looked } }
+pub fn Updates.look(mut u: Updates) -> bool { if std.os.target() is .Windows { u.win.look() } else if std.os.target() is .Linux { u.linux.look() } else { u.mac.look() } }
+pub fn Updates.looked(u: Updates) -> Looked { if std.os.target() is .Windows { u.win.looked } else if std.os.target() is .Linux { u.linux.looked } else { u.mac.looked } }
 /// The app clock when the last look ended, or -1 before one has.
-pub fn Updates.checked_at(u: Updates) -> f64 { if std.os.target() is .Windows { u.win.checked_at } else if std.os.target() is .Linux { -1.0 } else { u.mac.checked_at } }
+pub fn Updates.checked_at(u: Updates) -> f64 { if std.os.target() is .Windows { u.win.checked_at } else if std.os.target() is .Linux { u.linux.checked_at } else { u.mac.checked_at } }
 /// Downloads and checks the release found, leaving it staged for a safe restart or quit.
 pub fn Updates.download(mut u: Updates) needs { Native } {
-    if std.os.target() is .Windows { u.win.download() } else if std.os.target() is .Linux {} else { u.mac.download() }
+    if std.os.target() is .Windows { u.win.download() } else if std.os.target() is .Linux { u.linux.download() } else { u.mac.download() }
 }
 /// Stops a download under way and forgets what it had made.
 pub fn Updates.cancel_download(mut u: Updates) needs { Native } {
-    if std.os.target() is .Windows { u.win.cancel_download() } else if std.os.target() is .Linux {} else { u.mac.cancel_download() }
+    if std.os.target() is .Windows { u.win.cancel_download() } else if std.os.target() is .Linux { u.linux.cancel_download() } else { u.mac.cancel_download() }
 }
 /// Swaps a checked copy in on an explicit restart. True when the app should quit and open again.
 pub fn Updates.restart(mut u: Updates) -> bool needs { Native } {
-    if std.os.target() is .Windows { u.win.restart() } else if std.os.target() is .Linux { false } else { u.mac.restart() }
+    if std.os.target() is .Windows { u.win.restart() } else if std.os.target() is .Linux { u.linux.restart() } else { u.mac.restart() }
 }
 /// Swaps a ready copy in as the app quits, without opening again. True when it is installed.
 pub fn Updates.install_at_quit(mut u: Updates) -> bool needs { Native } {
-    if std.os.target() is .Windows { u.win.install_at_quit() } else if std.os.target() is .Linux { false } else { u.mac.install_at_quit() }
+    if std.os.target() is .Windows { u.win.install_at_quit() } else if std.os.target() is .Linux { u.linux.install_at_quit() } else { u.mac.install_at_quit() }
 }
 /// Drops what was downloaded or was being downloaded without installing it.
 pub fn Updates.give_up(mut u: Updates) needs { Native } {
-    if std.os.target() is .Windows { u.win.give_up() } else if std.os.target() is .Linux {} else { u.mac.give_up() }
+    if std.os.target() is .Windows { u.win.give_up() } else if std.os.target() is .Linux { u.linux.give_up() } else { u.mac.give_up() }
 }
 /// Call it as the app quits. Windows replaces files one by one and must not be cut short; the Mac does it in one step.
 pub fn Updates.settle(u: Updates) needs { Native } {
@@ -647,14 +653,15 @@ pub fn Updates.settle(u: Updates) needs { Native } {
 pub fn Updates.leave(u: Updates) needs { Native } {
     if std.os.target() is .Windows { u.win.leave() } else if std.os.target() is .Linux {} else { u.mac.leave() }
 }
-pub fn Updates.build(u: Updates) -> u64 { if std.os.target() is .Windows { u.win.build() } else if std.os.target() is .Linux { 0 } else { u.mac.build() } }
-pub fn Updates.phase(u: Updates) -> UpdatePhase { if std.os.target() is .Windows { u.win.phase.clone() } else if std.os.target() is .Linux { .Quiet } else { u.mac.phase.clone() } }
+pub fn Updates.build(u: Updates) -> u64 { if std.os.target() is .Windows { u.win.build() } else if std.os.target() is .Linux { u.linux.build() } else { u.mac.build() } }
+pub fn Updates.phase(u: Updates) -> UpdatePhase { if std.os.target() is .Windows { u.win.phase.clone() } else if std.os.target() is .Linux { u.linux.phase.clone() } else { u.mac.phase.clone() } }
 pub fn Updates.release(u: Updates) -> Option<Release> {
     if std.os.target() is .Windows {
         let r = u.win.release.clone() ?? return .None
         .Some(Release { version: r.version.clone(), build: r.build, sha256: r.sha256.clone(), size: r.size, macos: 0 })
     } else if std.os.target() is .Linux {
-        .None
+        let r = u.linux.release.clone() ?? return .None
+        .Some(Release { version: r.version.clone(), build: r.build, sha256: r.sha256.clone(), size: r.size, macos: 0 })
     } else {
         u.mac.release.clone()
     }
@@ -662,7 +669,7 @@ pub fn Updates.release(u: Updates) -> Option<Release> {
 
 /// Whether this is the first time anyone opens the app here. Says so once.
 pub fn first_launch() -> bool needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.first_launch() } else if std.os.target() is .Linux { false } else { bloodcast.mac.first_launch() }
+    if std.os.target() is .Windows { bloodcast.win.first_launch() } else if std.os.target() is .Linux { bloodcast.linux.first_launch() } else { bloodcast.mac.first_launch() }
 }
 /// The system this copy runs on, as About says it.
 pub fn system_words() -> str needs { Native } {
@@ -695,7 +702,7 @@ pub fn move_to_trash(path: str) needs { Native } fails { Fault } {
 /// Puts the file at `path` on the clipboard so it can be pasted elsewhere. False when the file is gone or the system refused.
 pub fn copy_file(path: str) -> bool needs { Native, std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
-    if std.os.target() is .Windows { bloodcast.win.copy_file(path) } else if std.os.target() is .Linux { false } else { bloodcast.mac.copy_file(path) }
+    if std.os.target() is .Windows { bloodcast.win.copy_file(path) } else if std.os.target() is .Linux { bloodcast.linux.copy_file(path) } else { bloodcast.mac.copy_file(path) }
 }
 
 /// Now, in nanoseconds, on the clock that recordings are timed with.
@@ -724,6 +731,34 @@ pub fn Turn.end(t: Turn) needs { Native } {
 pub fn turn_system_loop(secs: f64) needs { Native } {
     if std.os.target() is .Windows {} else if std.os.target() is .Linux { bloodcast.linux.nap((secs * 1000.0).to_u32()) } else { bloodcast.mac.turn_run_loop(secs) }
 }
+/// How the keys that the desktop gives to stop a recording are, where it is the desktop who gives them.
+pub enum GivenKeys { Unasked, Asking, Given(str), None }
+/// What came from outside the app: the shortcut, or a word to stop.
+@derive(Copy, Eq, Show)
+pub enum Bell { Nothing, Shortcut, Stop }
+
+/// Whether the shortcut that stops a recording is the desktop's to give, and not ours to take.
+pub fn asks_for_stop_keys() -> bool { std.os.target() is .Linux }
+
+/// Where the shortcut comes from on such a desktop. Empty anywhere else.
+pub struct StopBell { priv linux: Vec<bloodcast.linux.StopBell> = [] }
+
+pub fn StopBell.start() -> StopBell needs { Native } { if std.os.target() is .Linux { StopBell { linux: [bloodcast.linux.StopBell.start()] } } else { StopBell {} } }
+/// Has the desktop ask the user which keys, the first time.
+pub fn StopBell.want(b: StopBell) needs { Native } { if std.os.target() is .Linux && b.linux.len() > 0 { b.linux[0].want() } }
+pub fn StopBell.rang(mut b: StopBell) -> Bell needs { Native } {
+    if std.os.target() is .Linux && b.linux.len() > 0 { match b.linux[0].rang() { .Nothing => .Nothing, .Keys => .Shortcut, .Stop => .Stop } } else { .Nothing }
+}
+pub fn StopBell.keys(b: StopBell) -> GivenKeys needs { Native } {
+    if std.os.target() is .Linux && b.linux.len() > 0 {
+        match b.linux[0].keys() { .Unasked => .Unasked, .Asking => .Asking, .Given => .Given(b.linux[0].words()), .None => .None }
+    } else { .Unasked }
+}
+/// Tells the app that is open to stop recording. False when none is.
+pub fn tell_to_stop() -> bool needs { Native } fails { Fault } {
+    if std.os.target() is .Linux { bloodcast.linux.tell_to_stop()? } else { fail Fault { why: "this is for Linux. here, ${stop_keys()} stops a recording" } }
+}
+
 /// The shortcut that stops a recording from any app: the keys `stop_keys` names.
 pub fn register_stop_hotkey(mut w: ui.Window) -> bool needs { ui.WindowHost } {
     if std.os.target() is .Windows { w.register_hotkey(1, 0x32, ui.Mods { cmd: true, shift: true }) } else if std.os.target() is .Linux { false } else { bloodcast.mac.register_stop_hotkey(mut w) }
@@ -790,27 +825,27 @@ pub fn places_panels() -> bool needs { Native } { if std.os.target() is .Linux {
 pub fn panels_are_filmed() -> bool { std.os.target() is .Linux }
 
 /// The download of a speech model on a thread of its own, which `Models` in `src/models.blood` steers.
-pub struct Fetcher { priv mac: Vec<bloodcast.mac.Fetcher>, priv win: Vec<bloodcast.win.Fetcher> }
+pub struct Fetcher { priv mac: Vec<bloodcast.mac.Fetcher> = [], priv win: Vec<bloodcast.win.Fetcher> = [], priv linux: Vec<bloodcast.linux.Fetcher> = [] }
 
 pub fn Fetcher.start(model: SpeechModel, dir: str) -> Fetcher needs { Native } {
-    if std.os.target() is .Windows { Fetcher { mac: [], win: [bloodcast.win.Fetcher.start(model, dir)] } } else if std.os.target() is .Linux { Fetcher { mac: [], win: [] } } else { Fetcher { mac: [bloodcast.mac.Fetcher.start(model, dir)], win: [] } }
+    if std.os.target() is .Windows { Fetcher { win: [bloodcast.win.Fetcher.start(model, dir)] } } else if std.os.target() is .Linux { Fetcher { linux: [bloodcast.linux.Fetcher.start(model, dir)] } } else { Fetcher { mac: [bloodcast.mac.Fetcher.start(model, dir)] } }
 }
 /// Never waits. Once it gives an end the download is over, and `f` is not used again.
 pub fn Fetcher.look(f: Fetcher) -> FetchLook needs { Native } {
-    if std.os.target() is .Windows { f.win[0].look() } else if std.os.target() is .Linux { FetchLook { got: 0, checking: false, end: .Some(.Failed(NO_HEARING)) } } else { f.mac[0].look() }
+    if std.os.target() is .Windows { f.win[0].look() } else if std.os.target() is .Linux { f.linux[0].look() } else { f.mac[0].look() }
 }
 pub fn Fetcher.stop(f: Fetcher) needs { Native } {
-    if std.os.target() is .Windows { f.win[0].stop() } else if std.os.target() is .Linux {} else { f.mac[0].stop() }
+    if std.os.target() is .Windows { f.win[0].stop() } else if std.os.target() is .Linux { f.linux[0].stop() } else { f.mac[0].stop() }
 }
 /// A step of `src/models.blood` on the disk.
 pub fn model_disk(step: FetchStep) -> FetchReply needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.model_disk(step) } else if std.os.target() is .Linux { .No } else { bloodcast.mac.model_disk(step) }
+    if std.os.target() is .Windows { bloodcast.win.model_disk(step) } else if std.os.target() is .Linux { bloodcast.linux.model_disk(step) } else { bloodcast.mac.model_disk(step) }
 }
 pub fn models_dir() -> str needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.models_dir() } else if std.os.target() is .Linux { "" } else { bloodcast.mac.models_dir() }
+    if std.os.target() is .Windows { bloodcast.win.models_dir() } else if std.os.target() is .Linux { bloodcast.linux.models_dir() } else { bloodcast.mac.models_dir() }
 }
 pub fn models_override() -> Option<str> needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.models_override() } else if std.os.target() is .Linux { .None } else { bloodcast.mac.models_override() }
+    if std.os.target() is .Windows { bloodcast.win.models_override() } else if std.os.target() is .Linux { bloodcast.linux.models_override() } else { bloodcast.mac.models_override() }
 }
 /// A folder for files that do not last, which no other user of the computer reads.
 pub fn temporary_dir() -> str needs { Native, std.sys.Env } {
@@ -821,35 +856,36 @@ pub fn nap(milliseconds: u32) needs { Native } {
 }
 
 /// Writing down the voice of a recording, away from the interface. `src/hearing.blood` says what it gives.
-pub struct Hearing { priv mac: Vec<bloodcast.mac.Hearing>, priv win: Vec<bloodcast.win.Hearing>, priv over: Option<Heard> }
+pub struct Hearing { priv mac: Vec<bloodcast.mac.Hearing> = [], priv win: Vec<bloodcast.win.Hearing> = [], priv linux: Vec<bloodcast.linux.Hearing> = [], priv over: Option<Heard> = .None }
 
 /// Starts on the voice of `project`, whose recording is in `dir`, with the speech model in the file `model`.
 /// `language` is "auto" or a code such as "es". Times are those of the whole recording: cuts do not matter here.
 pub fn Hearing.start(project: Project, dir: str, model: str, language: str) -> Hearing needs { Native } {
-    let .Some(track) = project.spoken() else { return Hearing { mac: [], win: [], over: .Some(.Failed { why: NO_VOICE }) } }
-    if !plain_language(language) { return Hearing { mac: [], win: [], over: .Some(.Failed { why: helper_failure(2) }) } }
+    let .Some(track) = project.spoken() else { return Hearing { over: .Some(.Failed { why: NO_VOICE }) } }
+    if !plain_language(language) { return Hearing { over: .Some(.Failed { why: helper_failure(2) }) } }
     let order = HearOrder { track: "$dir/${track.file}", offset: track.offset, model: model.clone(), language: language.clone() }
     if std.os.target() is .Windows {
-        Hearing { mac: [], win: [bloodcast.win.Hearing.start(order)], over: .None }
+        Hearing { win: [bloodcast.win.Hearing.start(order)] }
     } else if std.os.target() is .Linux {
-        Hearing { mac: [], win: [], over: .Some(.Failed { why: NO_HEARING }) }
+        Hearing { linux: [bloodcast.linux.Hearing.start(order)] }
     } else {
-        Hearing { mac: [bloodcast.mac.Hearing.start(order)], win: [], over: .None }
+        Hearing { mac: [bloodcast.mac.Hearing.start(order)] }
     }
 }
 
 /// Never waits. After an end it gives the same one again.
 pub fn Hearing.look(mut h: Hearing) -> Heard needs { Native } {
     if h.over is .Some(end) { return end.clone() }
-    let now = if std.os.target() is .Windows { h.win[0].look() } else if std.os.target() is .Linux { Heard.Failed { why: NO_HEARING } } else { h.mac[0].look() }
+    let now = if std.os.target() is .Windows { h.win[0].look() } else if std.os.target() is .Linux { h.linux[0].look() } else { h.mac[0].look() }
     if now is .Working { .. } { return now }
     h.mac = []
     h.win = []
+    h.linux = []
     h.over = .Some(now.clone())
     now
 }
 
 /// Ends the helper and removes its files. One that has given its end has neither.
 pub fn Hearing.stop(h: Hearing) needs { Native } {
-    if std.os.target() is .Windows { for w in h.win { w.stop() } } else if std.os.target() is .Linux {} else { for m in h.mac { m.stop() } }
+    if std.os.target() is .Windows { for w in h.win { w.stop() } } else if std.os.target() is .Linux { for l in h.linux { l.stop() } } else { for m in h.mac { m.stop() } }
 }

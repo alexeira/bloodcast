@@ -7,7 +7,7 @@ pub shareable extern service Gio {
     fn unique_name(bus: u64) -> u64 = "g_dbus_connection_get_unique_name";
     fn call(bus: u64, name: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: u64, reply: u64, flags: i32, timeout: i32, cancel: u64, mut error: u64) -> u64 = "g_dbus_connection_call_sync";
     fn call_for_file(bus: u64, name: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: u64, reply: u64, flags: i32, timeout: i32, sent: u64, mut files: u64, cancel: u64, mut error: u64) -> u64 = "g_dbus_connection_call_with_unix_fd_list_sync";
-    fn subscribe(bus: u64, sender: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr, path: std.ffi.CStr, first: u64, flags: i32, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64) -> ()>, data: u64, freed: u64) -> u32 = "g_dbus_connection_signal_subscribe";
+    fn subscribe(bus: u64, sender: Option<std.ffi.CStr>, interface: std.ffi.CStr, member: std.ffi.CStr, path: std.ffi.CStr, first: u64, flags: i32, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64) -> ()>, data: u64, freed: u64) -> u32 = "g_dbus_connection_signal_subscribe";
     fn unsubscribe(bus: u64, id: u32) = "g_dbus_connection_signal_unsubscribe";
     fn take_file(files: u64, index: i32, mut error: u64) -> i32 = "g_unix_fd_list_get";
     fn new_context() -> u64 = "g_main_context_new";
@@ -23,6 +23,7 @@ pub shareable extern service Gio {
     fn unwrap(value: u64) -> u64 = "g_variant_get_variant";
     fn number(value: u64) -> u32 = "g_variant_get_uint32";
     fn signed(value: u64) -> i32 = "g_variant_get_int32";
+    fn truth(value: u64) -> i32 = "g_variant_get_boolean";
     fn text(value: u64, length: u64) -> u64 = "g_variant_get_string";
     fn hold(value: u64) -> u64 = "g_variant_ref";
     fn drop_value(value: u64) = "g_variant_unref";
@@ -98,6 +99,10 @@ fn Desk.open() -> Desk needs { Services, std.Unsafe } fails { bloodcast.Fault } 
     let session_bus: i32 = 2
     let bus = Gio.session_bus(session_bus, 0, mut error)
     if bus == 0 { fail no_portal(error) }
+    // An app that is not in a sandbox says who it is, before it asks for anything, or it is given no keys. Portals older
+    // than 1.20 do not listen, and the bus connection is the same one every time, so later calls are refused.
+    let introduced = Gio.call(bus, PORTAL, DESKTOP, c"org.freedesktop.host.portal.Registry", c"Register", Gio.parse(0, c"('bloodcast', @a{sv} {})", 0, 0, mut error), 0, 0, 2_000, 0, mut error)
+    if introduced != 0 { Gio.drop_value(introduced) } else { let _ = error_words(error) }
     // The answers arrive on the context that is current as they are subscribed to.
     let context = Gio.new_context()
     Gio.push_context(context)
@@ -139,7 +144,7 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
         let cell = block(std.mem.size_of<Answer>())
         defer Posix.free(cell)
         // Before the call, or a quick answer would be missed.
-        let id = Gio.subscribe(d.bus, PORTAL, c"org.freedesktop.portal.Request", c"Response", path, 0, 0, Callbacks.answer(), cell, 0)
+        let id = Gio.subscribe(d.bus, .Some(PORTAL), c"org.freedesktop.portal.Request", c"Response", path, 0, 0, Callbacks.answer(), cell, 0)
         defer Gio.unsubscribe(d.bus, id)
         let error: u64 = 0
         let values = Gio.parse(0, words, 0, 0, mut error)
@@ -235,7 +240,7 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { 
     let cell = block(std.mem.size_of<Answer>())
     let ends = provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str(session) catch { std.Malformed { .. } => c"" }
-        Gio.subscribe(d.bus, PORTAL, c"org.freedesktop.portal.Session", c"Closed", path, 0, 0, Callbacks.answer(), cell, 0)
+        Gio.subscribe(d.bus, .Some(PORTAL), c"org.freedesktop.portal.Session", c"Closed", path, 0, 0, Callbacks.answer(), cell, 0)
     }
     Granted { node, remote, pointer, x, y, w, h, bus: Gio.hold_object(d.bus), session, ends, cell, context: Gio.hold_context(d.context) }
 }
