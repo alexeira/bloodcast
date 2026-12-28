@@ -22,7 +22,7 @@ tidy_up() {
 }
 
 fetch_everything() {
-  for file in update.json update.json.sig Bloodcast.zip; do
+  for file in $description $description.sig $pack; do
     curl -fsSL -o "$work/$file" "$feed/$file" || { echo failed >"$work/done"; return; }
   done
   echo arrived >"$work/done"
@@ -105,15 +105,31 @@ drip_until_done_then_spell_the_name() {
     }'
 }
 
-check_the_release() {
+check_the_signature() {
   printf '%s\n' "$public_key" >"$work/key.pub"
-  /usr/bin/openssl dgst -sha256 -verify "$work/key.pub" -signature "$work/update.json.sig" "$work/update.json" >/dev/null 2>&1 ||
+  "$1" dgst -sha256 -verify "$work/key.pub" -signature "$work/$description.sig" "$work/$description" >/dev/null 2>&1 ||
     stop "the release is not signed by bloodcast. nothing was installed."
+}
+
+check_the_release() {
+  check_the_signature /usr/bin/openssl
   expected=$(plutil -extract sha256 raw "$work/update.json")
   [ "$(shasum -a 256 "$work/Bloodcast.zip" | cut -d' ' -f1)" = "$expected" ] || stop "the download arrived damaged. nothing was installed."
   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge "$(plutil -extract macos raw "$work/update.json")" ] || stop "bloodcast needs a newer macOS."
   ditto -x -k "$work/Bloodcast.zip" "$work/new"
   codesign --verify --deep --strict "$work/new/Bloodcast.app" 2>/dev/null || stop "the app is not whole. nothing was installed."
+}
+
+said_of_linux() {
+  sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$work/$description"
+}
+
+check_and_install_on_linux() {
+  check_the_signature openssl
+  [ "$(sha256sum "$work/$pack" | cut -d' ' -f1)" = "$(said_of_linux sha256)" ] || stop "the download arrived damaged. nothing was installed."
+  tar -xzf "$work/$pack" -C "$work"
+  "$work/Bloodcast/install.sh"
+  printf '\n  bloodcast %s is in your menu, and its signature is good.\n\n' "$(said_of_linux version)"
 }
 
 put_it_in_place() {
@@ -129,8 +145,17 @@ put_it_in_place() {
 }
 
 main() {
-  [ "$(uname -sm)" = "Darwin arm64" ] || stop "bloodcast runs on Macs with Apple silicon."
-  pgrep -xq Bloodcast && stop "bloodcast is open. close it and try again."
+  case $(uname -sm) in
+  "Darwin arm64")
+    description=update.json pack=Bloodcast.zip
+    pgrep -xq Bloodcast && stop "bloodcast is open. close it and try again."
+    ;;
+  "Linux x86_64")
+    description=update-linux-x86_64.json pack=Bloodcast-linux-x86_64.tar.gz
+    command -v openssl >/dev/null || stop "openssl is needed to check the signature. install it and try again."
+    ;;
+  *) stop "bloodcast runs on Macs with Apple silicon and on 64-bit Linux. for Windows, see https://github.com/alexeira/bloodcast" ;;
+  esac
   work=$(mktemp -d)
   trap tidy_up EXIT
   trap 'exit 130' INT TERM
@@ -146,6 +171,10 @@ main() {
   fi
   [ "$(cat "$work/done")" = arrived ] || stop "bloodcast could not be downloaded. is there a connection?"
 
+  if [ "$(uname)" = Linux ]; then
+    check_and_install_on_linux
+    return
+  fi
   check_the_release
   put_it_in_place
   printf '\n  bloodcast %s is in %s, and its signature is good.\n' "$(plutil -extract version raw "$work/update.json")" "$place"
