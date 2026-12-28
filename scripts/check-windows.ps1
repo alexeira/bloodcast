@@ -17,5 +17,9 @@ Get-Content "$scratch\out.txt", "$scratch\err.txt"
 if ($run.ExitCode -ne 0) { throw "check: the shaders do not compile" }
 Write-Output "ok: $((Get-ChildItem "$scratch\shaders").Count) shaders"
 
-blood test
+# The rest of the tests run on the Mac and on Linux. Here every one that draws compiles the shaders again without a
+# graphics card, which takes half an hour in all.
+$env:BLOOD_TEST_TIMEOUT_MS = "180000"
+$tests = @(Get-ChildItem src\win\*_tests.blood) + (Get-Item src\shortcuts_tests.blood) | ForEach-Object { "./" + (Resolve-Path -Relative $_).TrimStart(".\").Replace("\", "/") }
+blood test @tests
 if ($LASTEXITCODE -ne 0) { throw "check: the tests failed" }
