@@ -13,6 +13,7 @@
 - **GIF, and copy.** Render a GIF, and copy any finished file to paste it in a chat.
 - **One look for every control.** What is on turns red, and the settings open in a window that fits them.
 - **More for your agent.** Covers, marks, words, silences, shortcuts, styles and GIF, with the same limits you have. It cannot delete recordings or styles.
+- **Bloodcast in captures.** Its bar and menus stay out of your recordings. Turn on "Show Bloodcast in captures" in the settings when you want them in, or need a screenshot of its menu.
 - A recording with covers that is opened in an earlier version shows what they hid, and loses them if it is changed there.
 
 ## 0.7.0-alpha

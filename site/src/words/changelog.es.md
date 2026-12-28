@@ -13,6 +13,7 @@
 - **GIF y copiar.** Exporta un GIF, y copia cualquier archivo terminado para pegarlo en un chat.
 - **Un mismo aspecto para todos los controles.** Lo que está activo se pone rojo, y los ajustes se abren en una ventana a su medida.
 - **Más para tu agente.** Zonas tapadas, marcas, palabras, silencios, atajos, estilos y GIF, con los mismos límites que tú. No puede borrar grabaciones ni estilos.
+- **Bloodcast en las capturas.** Su barra y sus menús no salen en tus grabaciones. Activa «Show Bloodcast in captures» en los ajustes si quieres que salgan, o si necesitas una captura de su menú.
 - Si una grabación con zonas tapadas se abre en una versión anterior, se ve lo que ocultaban, y se pierden si la cambias ahí.
 
 ## 0.7.0-alpha

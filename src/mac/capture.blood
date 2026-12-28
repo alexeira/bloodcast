@@ -421,17 +421,33 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     let crop: Option<objc.CgRect> = .None
     match source.kind {
         .Display | .Area => {
-            // Our own windows never appear in the movie, including ones opened later.
-            let mine = Mac.array_new(Mac.NSMutableArray())
-            let apps = Mac.applications(content)
-            for i in 0..Mac.count(apps) {
-                if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(mine, Mac.at(apps, i)) }
+            let excluded = Mac.array_new(Mac.NSMutableArray())
+            if inputs.show_app {
+                // Our windows show, even ones opened later, but not the camera picture that is recorded apart.
+                let windows = Mac.windows(content)
+                for i in 0..Mac.count(windows) {
+                    let win = Mac.at(windows, i)
+                    let owner = Mac.owner(win) ?? continue
+                    if Mac.process_id(owner) != Mac.getpid() { continue }
+                    let title = if Mac.title(win) is .Some(t) { string_of(t) } else { "" }
+                    if title == "Bloodcast camera" { Mac.array_add(excluded, win) }
+                }
+            } else {
+                // Our own windows never appear in the movie, including ones opened later.
+                let apps = Mac.applications(content)
+                for i in 0..Mac.count(apps) {
+                    if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(excluded, Mac.at(apps, i)) }
+                }
             }
             let list = Mac.displays(content)
             for i in 0..Mac.count(list) {
                 let d = Mac.at(list, i)
                 if Mac.display_id(d) != source.id { continue }
-                filter = Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, mine, Mac.array_new(Mac.NSMutableArray()))
+                filter = if inputs.show_app {
+                    Mac.filter_display_windows(Mac.alloc(Mac.SCContentFilter()), d, excluded)
+                } else {
+                    Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, excluded, Mac.array_new(Mac.NSMutableArray()))
+                }
                 bounds = Mac.display_bounds(source.id)
                 size = display_pixels(source.id, bounds)
                 if source.kind is .Area {
