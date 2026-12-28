@@ -33,6 +33,6 @@ try {
 # graphics card, which takes half an hour in all. Those tagged need that card, or a machine as quick as one that has it.
 $env:BLOOD_TEST_TIMEOUT_MS = "360000"
 $env:BLOODCAST_RECOVERY_CHILD = "$scratch\recovery-test-child.exe"
-$tests = @("./src/win/recovery_tests.blood")
+$tests = @(Get-ChildItem src\win\*_tests.blood) + (Get-Item src\shortcuts_tests.blood) | ForEach-Object { "./" + (Resolve-Path -Relative $_).TrimStart(".\").Replace("\", "/") }
 blood test @tests --skip-tag graphics-card
 if ($LASTEXITCODE -ne 0) { throw "check: the tests failed" }

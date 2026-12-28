@@ -661,3 +661,38 @@ fn patch_shifted(file: u64, from: u64, to: u64, delta: i64) -> bool needs { Kern
     }
     true
 }
+/// Cuts off the optional `mfra` index at the end of a fragmented movie. The index's `tfra` entries name
+/// keyframes within fragments, and Media Foundation's reader takes them for the start of the fragment.
+pub fn drop_mfra(path: str) -> bool needs { Kernel, std.Unsafe } {
+    let read_and_write: u32 = 0xC000_0000
+    let file = open_file(path, read_and_write)
+    if file == std.u64.MAX { return false }
+    defer { let _ = Kernel.close(file) }
+    let measured: i64 = 0
+    if Kernel.seek_file(file, 0, mut measured, 2) == 0 { return false }
+    let total = measured.cast_unsigned()
+    let at: u64 = 0
+    while at + 8 <= total {
+        let head = file_bytes(file, at, 8) ?? return false
+        let len = big32(head.view_of(), 0)
+        let header: u64 = 8
+        let size: u64 = 0
+        if len == 1 {
+            let long = file_bytes(file, at + 8, 8) ?? return false
+            header = 16
+            size = big64(long.view_of(), 0)
+        } else if len == 0 {
+            return false
+        } else {
+            size = len
+        }
+        if size < header || size > total - at { return false }
+        if kind_is(head.view_of(), 4, "mfra") && at + size == total {
+            let moved: i64 = 0
+            if Kernel.seek_file(file, at.cast_signed(), mut moved, 0) == 0 { return false }
+            return Kernel.set_end_of_file(file) != 0
+        }
+        at += size
+    }
+    true
+}
