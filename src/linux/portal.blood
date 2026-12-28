@@ -204,10 +204,11 @@ fn pair_in(dictionary: u64, key: std.ffi.CStr) -> (i32, i32) needs { Gio } {
     out
 }
 
-/// How the pointer is asked for, out of what the portal offers: apart, or not at all, so that it can be drawn from
-/// somewhere else.
-pub fn pointer_mode(offered: u32) -> u32 {
-    if (offered & POINTER_APART) != 0 { POINTER_APART } else if (offered & POINTER_HIDDEN) != 0 { POINTER_HIDDEN } else { POINTER_IN_PICTURE }
+/// How the pointer is asked for, out of what the portal offers: apart, or left out when the compositor says by other
+/// means where it is, as sway does not. A pointer that nobody can follow is better in the picture than nowhere.
+pub fn pointer_mode(offered: u32, told_elsewhere: bool) -> u32 {
+    if (offered & POINTER_APART) != 0 { return POINTER_APART }
+    if told_elsewhere && (offered & POINTER_HIDDEN) != 0 || (offered & POINTER_IN_PICTURE) == 0 { POINTER_HIDDEN } else { POINTER_IN_PICTURE }
 }
 
 /// Shows the system's dialog for a display or a window and opens what is picked. `stop` is a semaphore that gives up
@@ -215,7 +216,7 @@ pub fn pointer_mode(offered: u32) -> u32 {
 pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let d = Desk.open()?
     defer d.close()
-    let pointer = pointer_mode(d.offers("AvailableCursorModes")?)
+    let pointer = pointer_mode(d.offers("AvailableCursorModes")?, !hyprland_socket().is_empty())
     let opened = d.ask(SCREENCAST, c"CreateSession", "({'session_handle_token': <'${d.mark}'>, ", stop, "},)")?
     let handle = Gio.lookup(opened, c"session_handle", 0)
     if handle == 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }

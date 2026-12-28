@@ -63,7 +63,7 @@ sudo cp ~/.local/share/bloodcast/app/linux/70-bloodcast.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger -s input
 ```
 
-**A key to stop.** On GNOME, KDE and Hyprland turn on Stop from any app in the settings, under Recording, and your desktop gives
+**A key to stop.** On GNOME and KDE turn on Stop from any app in the settings, under Recording, and your desktop gives
 it one. Anywhere else, bind a key of your desktop to `bloodcast stop`.
 
 **Shortcuts on screen** take one more rule, `71-bloodcast-shortcuts.rules`, installed the same way. Think before you do: with it
@@ -71,7 +71,8 @@ it one. Anywhere else, bind a key of your desktop to `bloodcast stop`.
 rest. Delete the file from `/etc/udev/rules.d` and restart to close the keyboard again.
 
 What Wayland does not let an app do: the bar and the camera are in a recording of the whole screen, as nothing can leave them out, and
-the system asks what to record every time. On GNOME the bar opens in the middle and is moved as any window.
+the system asks what to record every time. On GNOME the bar opens in the middle and is moved as any window. sway does not say where the
+pointer is: it comes inside the picture as it is, and zooms there are aimed by hand.
 
 To take it away: `~/.local/share/bloodcast/app/install.sh --remove`.
 
@@ -104,7 +105,7 @@ touch ~/.config/bloodcast/skip-update-check
 
 ## What it does
 
-- **Records** a screen, a window or an area at up to 60 frames a second, with your camera, a microphone and the sound of the
+- **Records** a screen, a window or, on a Mac and Windows, an area at up to 60 frames a second, with your camera, a microphone and the sound of the
   computer. Each goes to a file of its own, so all of it can still be changed afterwards. Every recording waits in the tray,
   where you can scroll through them, find one by its name or date, rename it in place, or send it to the Trash. If the app
   closes in the middle of a recording, it offers to recover it, on a Mac and on Linux.
@@ -203,7 +204,7 @@ On Windows and Linux, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
-| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return. On Linux the system asks what |
+| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return. On Linux choose SCREEN or WINDOW, and the system asks which |
 | Stop | Shift Cmd 2 anywhere, or STOP. On Linux, the key you [gave it](#linux) |
 | Play, step a frame, step a second | Space, arrows, Shift arrows |
 | Add a zoom, and aim it | Z at the playhead, or click the empty lane under the artery. Select it, MANUAL, and drag the frame |

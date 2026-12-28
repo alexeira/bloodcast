@@ -2,11 +2,11 @@
 
 ## 0.9.0-alpha
 
-- **Bloodcast on Linux.** Record, edit and render on a 64-bit PC with Wayland, with all that there is on a Mac: zooms, covers, marks, captions from your voice, GIF and your agent. Tried on GNOME, KDE Plasma, niri, sway and Hyprland.
+- **Bloodcast on Linux.** Record, edit and render on a 64-bit PC with Wayland, with zooms, covers, marks, captions from your voice, GIF and your agent. Tried on GNOME, KDE Plasma, niri, sway and Hyprland.
 - **One line to install it, or a package.** The same line as on a Mac installs it for you alone and checks its signature, and it updates itself. There is a `.deb` for Debian and Ubuntu.
-- **Your system picks what is recorded.** On Linux its own dialog asks for the screen or the window, every time.
+- **Your system picks what is recorded.** On Linux its own dialog asks for the screen or the window, every time. There is no AREA, and the bar is in a recording of the whole screen.
 - **Clicks and shortcuts with your permission.** Linux keeps the mouse and the keyboard from apps. A rule that you install opens the clicks, and another, off unless you want it, the shortcuts.
-- **Stop from any app on Linux.** GNOME, KDE and Hyprland give you a key for it from the settings. Anywhere else, bind one to `bloodcast stop`.
+- **Stop from any app on Linux.** GNOME and KDE give you a key for it from the settings. Anywhere else, bind one to `bloodcast stop`.
 - **A recording cut short can be saved on Linux too.** If the app or the computer goes down in the middle of one, the bar offers to recover it.
 
 ## 0.8.0-alpha
