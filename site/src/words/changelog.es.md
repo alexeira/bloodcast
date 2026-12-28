@@ -1,5 +1,13 @@
 # Cambios
 
+## 0.8.1-alpha
+
+- **Recupera también en Windows una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla la próxima vez que la abras.
+- **Las zonas tapadas vuelven a cambiar de tamaño.** Arrastra cualquier esquina o lado sobre la imagen, o los extremos de su barra en la línea de tiempo.
+- **Píxeles más finos.** Ahora los cuadros son pequeños, y lo que hay debajo queda igual de oculto que antes.
+- **Zonas lisas de tu color.** Empiezan en rojo. Las que ya tenías eran casi negras y también pasan a rojo, hasta que elijas otro color.
+- **Las zonas tapadas entran y salen con suavidad.** Aparecen justo antes de su momento y se van justo después, y en medio lo ocultan todo.
+
 ## 0.8.0-alpha
 
 - **Recupera una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla, con su imagen, sonido, puntero y clics. De momento, solo en Mac.
