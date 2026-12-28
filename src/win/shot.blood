@@ -38,17 +38,8 @@ pub fn take_shot(source: bloodcast.Source, dir: str, show_app: bool) -> bloodcas
         let .Some(m) = chosen else { fail bloodcast.Fault { why: "${source.name} is no longer on screen" } }
         (.Display { monitor: m.handle }, m.scale, m.bounds)
     }
-    let item = open_item(grab)?
-    let capture = start_capture(gpu, item)?
+    let (capture, frame) = fitting_frame(gpu, grab, source.name)?
     defer close_capture(capture)
-    let taken: Option<ScreenFrame> = .None
-    for _ in 0..500u64 {
-        match next_frame(capture)? {
-            .Some(f) => { taken = .Some(f); break }
-            .None => Kernel.sleep(10)
-        }
-    }
-    let .Some(frame) = taken else { fail bloodcast.Fault { why: "the screen sent no frames" } }
     defer close_frame(frame)
     let rect = if source.kind is .Area {
         area_crop(source.area, bounds, main, frame.w, frame.h)
@@ -81,6 +72,28 @@ pub fn take_shot(source: bloodcast.Source, dir: str, show_app: bool) -> bloodcas
         write_png(file, packed, rect.w, rect.h, BGRA_PIXELS, 4)?
     }
     bloodcast.Shot { file, w: rect.w, h: rect.h, scale, name: source.name.clone() }
+}
+
+/// The first frame of a capture whose texture is the size of what it shows. The texture is made for the size
+/// the source had when the capture was opened, so one resized since is opened again at its new size.
+fn fitting_frame(gpu: Gpu, grab: Grab, name: str) -> (Capture, ScreenFrame) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    for _ in 0..4u64 {
+        let item = open_item(grab)?
+        let capture = start_capture(gpu, item)?
+        errdefer close_capture(capture)
+        let taken: Option<ScreenFrame> = .None
+        for _ in 0..500u64 {
+            match next_frame(capture)? {
+                .Some(f) => { taken = .Some(f); break }
+                .None => Kernel.sleep(10)
+            }
+        }
+        let .Some(frame) = taken else { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        if frame.w == item.w && frame.h == item.h { return (capture, frame) }
+        close_frame(frame)
+        close_capture(capture)
+    }
+    fail bloodcast.Fault { why: "$name kept changing size, so no picture was taken" }
 }
 
 /// Draws `shot` with `look` into `out`, at its own pixels unless `most` limits a preview's long side.

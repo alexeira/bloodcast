@@ -486,6 +486,9 @@ fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
     found ?? (false, false)
 }
 
+/// How long quitting waits for screenshots still being saved or copied.
+const SHOT_QUIT_WAIT_MS: u64 = 5_000
+
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
@@ -608,7 +611,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) }
             if !shot_hotkey && !touring {
                 shot_hotkey = register_shot_hotkey(mut w, s.settings.shot_key)
-                if !shot_hotkey { s.shot.refused = true; s.shot.refused_old = s.settings.shot_key }
+                s.shot_keys_started(shot_hotkey)
             }
         }
         if s.shot.key_apply && !touring {
@@ -616,18 +619,13 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             if s.shot.key_trial is .Some(trial) {
                 let old = s.settings.shot_key
                 let ok = false
-                let _ = r.with_window(.Main) { mut w => ok = register_shot_hotkey(mut w, trial) }
-                if ok {
-                    s.settings.shot_key = trial
-                    s.shot.refused = false
-                    s.shot.key_trial = .None
-                    s.keep()
-                } else {
-                    let _ = r.with_window(.Main) { mut w => { let _ = register_shot_hotkey(mut w, old); } }
-                    s.shot.refused = true
-                    s.shot.refused_old = old
-                    s.shot.key_trial = .None
+                let old_ok = false
+                let _ = r.with_window(.Main) { mut w =>
+                    ok = register_shot_hotkey(mut w, trial)
+                    if !ok { old_ok = register_shot_hotkey(mut w, old) }
                 }
+                shot_hotkey = ok || old_ok
+                s.shot_keys_tried(trial, ok, old_ok)
                 r.invalidate(.Sheet)
             }
         }
@@ -776,7 +774,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 .Welcome => s.welcome = .Some(s.time)
                 .Pretend(fake) => { s.pretend(fake); strip_bound = ""; r.invalidate_all() }
                 .Resized(wide, high) => { let info = s.win; s.win = ui.WindowInfo { w: wide, h: high, scale: info.scale, focused: info.focused }; r.invalidate_all() }
-                .Done => { if s.stale { s.save() }; s.shot_discard(); return 0 }
+                .Done => { if s.stale { s.save() }; s.shot_settle(SHOT_QUIT_WAIT_MS); return 0 }
                 .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
                 .ShotHotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 2, 0) } } }
                 .Shoot(path) => if r.find_slot(on) is .Some(ix) {
@@ -792,7 +790,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.lively() || busy && due { r.invalidate(at) }
     }
     if s.stale { s.save() }
-    s.shot_discard()
+    s.shot_settle(SHOT_QUIT_WAIT_MS)
     if !touring { let _ = r.with_window(.Main) { mut w => { let _ = register_shot_hotkey(mut w, ShotKey { key: 0 }); } } }
     s.update.settle()
     s.update.leave()

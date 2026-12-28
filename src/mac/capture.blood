@@ -302,21 +302,74 @@ pub fn on_pointer(ctx: std.ffi.Ptr<u8>) {
     }
 }
 
-/// Asks ScreenCaptureKit what can be recorded. The caller releases the result.
-fn shareable() -> Obj needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
-    let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(2, 8))
-    defer Mac.free(cell.raw())
-    let done = Mac.sema_new(0)
-    let block = Mac.content_block() { content, err =>
-        if content is .Some(c) { cell.write(Mac.retain(c).raw) }
-        if err is .Some(e) { cell.write_at(1, Mac.retain(e).raw) }
-        let _ = Mac.sema_signal(done)
-    }
+/// Where a completion block leaves its answer. The block and the one waiting share it and whichever is done
+/// with it last frees it, so an answer that comes after the wait was given up harms nothing.
+@derive(Copy) @repr(C)
+struct PendingCell { users: u64, value: u64, error: u64, done: u64 }
+
+/// One answer to wait for: `give` is for the block and `take` for the waiter, once each.
+@derive(Copy)
+struct Pending { priv cell: std.ffi.MutPtr<PendingCell> }
+
+fn Pending.new() -> Pending needs { Mac, std.Unsafe } {
+    // The lock lies just after the cell.
+    let cell = std.ffi.MutPtr.from_raw<PendingCell>(Mac.calloc(1, std.mem.size_of<PendingCell>() + 8))
+    cell.write(PendingCell { users: 2, value: 0, error: 0, done: Mac.sema_new(0).raw })
+    Pending { cell }
+}
+
+fn Pending.give(a: Pending, value: Option<Obj>, error: Option<Obj>) needs { Mac, std.Unsafe } {
+    let lock = a.cell.raw() + std.mem.size_of<PendingCell>()
+    Mac.unfair_lock(lock)
+    let c = a.cell.read()
+    if value is .Some(v) { c.value = Mac.retain(v).raw }
+    if error is .Some(e) { c.error = Mac.retain(e).raw }
+    c.users -= 1
+    let last = c.users == 0
+    a.cell.write(c)
+    let _ = Mac.sema_signal(Obj { raw: c.done })
+    Mac.unfair_unlock(lock)
+    if last { a.free() }
+}
+
+/// Waits `limit` nanoseconds at most, or for ever at `std.u64.MAX`. Gives the value and the error, 0 for
+/// each that did not come; the caller releases them.
+fn Pending.take(a: Pending, limit: u64) -> (u64, u64) needs { Mac, std.Unsafe } {
+    let until = if limit == std.u64.MAX { limit } else { Mac.dispatch_time(0, limit.cast_signed()) }
+    let _ = Mac.sema_wait(Obj { raw: a.cell.read().done }, until)
+    let lock = a.cell.raw() + std.mem.size_of<PendingCell>()
+    Mac.unfair_lock(lock)
+    let c = a.cell.read()
+    let got = (c.value, c.error)
+    c.value = 0
+    c.error = 0
+    c.users -= 1
+    let last = c.users == 0
+    a.cell.write(c)
+    Mac.unfair_unlock(lock)
+    if last { a.free() }
+    got
+}
+
+fn Pending.free(a: Pending) needs { Mac, std.Unsafe } {
+    let c = a.cell.read()
+    if c.value != 0 { Mac.release(Obj { raw: c.value }) }
+    if c.error != 0 { Mac.release(Obj { raw: c.error }) }
+    Mac.release(Obj { raw: c.done })
+    Mac.free(a.cell.raw())
+}
+
+/// Asks ScreenCaptureKit what can be recorded, waiting `limit` nanoseconds at most. The caller releases the result.
+fn shareable(limit: u64 = std.u64.MAX) -> Obj needs { Mac, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let answer = Pending.new()
+    let block = Mac.content_block() { content, err => answer.give(content, err) }
     defer objc.once_block_release(move block)
     Mac.content_get(Mac.SCShareableContent(), true, true, block)
-    let _ = Mac.sema_wait(done, std.u64.MAX)
-    if cell.read() == 0 { fail fault("could not list the screen", .Some(Obj { raw: cell.read_at(1) })) }
-    Obj { raw: cell.read() }
+    let (content, error) = answer.take(limit)
+    let reason: Option<Obj> = if error != 0 { .Some(Obj { raw: error }) } else { .None }
+    defer { if reason is .Some(e) { Mac.release(e) } }
+    if content == 0 { fail fault("could not list the screen", reason) }
+    Obj { raw: content }
 }
 
 fn display_pixels(id: u32, fallback: objc.CgRect) -> (u64, u64) needs { Mac } {

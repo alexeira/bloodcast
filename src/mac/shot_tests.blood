@@ -333,3 +333,36 @@ test "a shot is drawn on its kept image, and on the plain ground once the image 
         assert !shot_red(rgb_of(gone, 4, 4))
     }
 }
+
+@target(os: "macos")
+pub extern service Counted {
+    fn holders(o: Obj) -> i64 = "CFGetRetainCount"
+}
+
+test "closing a renderer lets go of what it made" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Counted } {
+        let r = Renderer.new()?
+        let made: Vec<Obj> = [Mac.retain(r.queue), Mac.retain(r.cache), Mac.retain(r.cell_tex), Mac.retain(r.blank)]
+        r.close()
+        for o in made {
+            assert Counted.holders(o) == 1
+            Mac.release(o)
+        }
+    }
+}
+
+test "an answer that comes after the wait was given up is let go of" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Counted } {
+        let value = surface(4, 4)?
+        let late = Pending.new()
+        assert late.take(1_000_000) == (0, 0)
+        late.give(.Some(value), .None)
+        assert Counted.holders(value) == 1
+        let early = Pending.new()
+        early.give(.Some(value), .None)
+        assert early.take(1_000_000) == (value.raw, 0)
+        assert Counted.holders(value) == 2
+        Mac.release(value)
+        Mac.release(value)
+    }
+}

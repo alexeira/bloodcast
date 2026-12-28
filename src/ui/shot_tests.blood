@@ -67,6 +67,23 @@ fn shot_edit_ready(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs
     false
 }
 
+/// Turns until the shots let go of have done what was asked of them and removed their folders.
+fn shot_finished(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    for _ in 0..1000u64 {
+        let _ = s.turn_shot()
+        if s.shot.finishing.is_empty() { return true }
+        nap(5)
+    }
+    false
+}
+
+fn shot_saved(root: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("$root/Screenshots") {
+        .Ok(list) => list.len()
+        .Err(_) => 0
+    }
+}
+
 fn shot_job_idle(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     let n: u64 = 0
     while s.shot.job is .Some(_) && n < 1000u64 {
@@ -90,6 +107,7 @@ test "a shot takes the picture at once, shows the card, and the card leaves its 
         assert std.sys.Fs.exists(dir) ?? false
         shot_send(mut s, .ShotCardClose)
         assert !s.shot.card && s.shot.now is .None && s.shot.job is .None
+        assert shot_finished(mut s)
         assert !(std.sys.Fs.exists(dir) ?? false)
         s.shot_discard()
     } } }
@@ -155,7 +173,8 @@ test "the edit screen keeps its look in settings and the next shot wears it" {
         shot_send(mut s, .LetGo)
         assert Settings.load("$root/settings.json").shot_look == s.settings.shot_look
         shot_send(mut s, .Home)
-        assert s.screen is .Home && s.shot.now is .None && !(std.sys.Fs.exists(dir) ?? false)
+        assert s.screen is .Home && s.shot.now is .None
+        assert shot_finished(mut s) && !(std.sys.Fs.exists(dir) ?? false)
         assert shot_card_ready(mut s)
         let .Some(n) = s.shot.now else { assert false; return }
         assert n.look.background == 1 && shot_near(n.look.padding, 0.1)
@@ -237,7 +256,7 @@ test "the screenshot shortcut changes on the keys pressed, Escape cancels, and a
         s.shot.refuse_next = true
         shot_send(mut s, .ShotKeyEdit)
         shot_send(mut s, .ShotKey { key: .Char { ch: 51u32 }, mods: ui.Mods { cmd: true, shift: true } })
-        assert !s.shot.waiting && s.shot.refused && s.settings.shot_key.key == 50u32
+        assert !s.shot.waiting && s.shot.key_note is .Refused && s.settings.shot_key.key == 50u32
     } } }
 
 test "older settings files get the default shot look and shortcut, and the new ones round-trip" {
@@ -357,4 +376,213 @@ test "the preview keeps moving while a dial is dragged without a pause" {
         assert s.shot.edit_seen >= first + 3
         assert shot_edit_ready(mut s)
         s.shot_discard()
+    } } }
+
+test "a shot that fails leaves a recording and its countdown alone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-fail-busy")?)?
+        for screen in [Screen.Counting, Screen.Recording] {
+            assert shot_card_ready(mut s)
+            s.screen = screen
+            s.shot_job_failed(.Take, "the window closed")
+            assert s.screen == screen && s.notice == "the window closed" && s.shot.now is .None
+            s.screen = .Home
+        }
+        assert shot_finished(mut s)
+    } } }
+
+test "a save and a copy asked for while the picture is being made both happen" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-both")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        s.time = 3.0
+        shot_send(mut s, .ShotSave)
+        shot_send(mut s, .ShotCopy)
+        shot_job_idle(mut s)
+        assert shot_saved(root) == 1 && s.shot.copied_at == 3.0 && s.notice.is_empty()
+        s.shot_discard()
+    } } }
+
+test "a save still pending when the shot is let go is done before its folder goes" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-leave-save")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        let first = match s.shot.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+        shot_send(mut s, .ShotSave)
+        shot_send(mut s, .ShotCardClose)
+        assert s.shot.now is .None
+        assert shot_finished(mut s)
+        assert shot_saved(root) == 1 && !(std.sys.Fs.exists(first) ?? true)
+
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_job_idle(mut s)
+        shot_send(mut s, .ShotTurn { knob: .Padding, share: 0.5 })
+        shot_send(mut s, .ShotSave)
+        shot_send(mut s, .Home)
+        assert shot_finished(mut s)
+        assert shot_saved(root) == 2
+    } } }
+
+test "quitting waits for a save still being made" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-quit")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotSave)
+        s.shot_settle(5_000)
+        assert shot_saved(root) == 1 && s.shot.finishing.is_empty()
+    } } }
+
+test "a save that fails after the shot was let go says so" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-leave-fail")?
+        let s = shot_state(root.clone())?
+        std.sys.Fs.write("$root/Screenshots", [1])?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotSave)
+        shot_send(mut s, .ShotCardClose)
+        assert shot_finished(mut s)
+        assert s.notice.starts_with("could not write to ")
+    } } }
+
+test "a folder that cannot be removed is tried again" {
+    // Permissions stand in for Windows refusing to delete a file a worker has open.
+    if std.os.target() is .MacOs {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let s = shot_state(shot_root("bloodcast-shot-refused")?)?
+            assert shot_card_ready(mut s)
+            shot_job_idle(mut s)
+            let dir = match s.shot.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+            std.sys.Fs.create_dir_mode("$dir/held", 0o700)?
+            std.sys.Fs.write("$dir/held/file", [1])?
+            let lock = std.sys.command("chmod")
+            lock.args = ["500", "$dir/held"]
+            let _ = std.sys.Process.run(lock)?
+            shot_send(mut s, .ShotCardClose)
+            let _ = s.turn_shot()
+            assert s.shot.finishing.len() == 1 && (std.sys.Fs.exists(dir) ?? false)
+            let open = std.sys.command("chmod")
+            open.args = ["700", "$dir/held"]
+            let _ = std.sys.Process.run(open)?
+            assert shot_finished(mut s) && !(std.sys.Fs.exists(dir) ?? true)
+        } }
+    }
+}
+
+test "a picture is used only once its composition has been reported finished" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-ready")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        // The worker has written the file, and the interface has not yet heard from it.
+        let job = std.mem.replace(mut s.shot.job, .None)
+        if job is .Some(j) {
+            while ShotJob.state(j) is .Running { .. } { nap(5) }
+            s.shot.job = .Some(j)
+        }
+        assert s.shot.job is .Some(_)
+        shot_send(mut s, .ShotSave)
+        assert shot_saved(root) == 0
+        shot_job_idle(mut s)
+        assert shot_saved(root) == 1
+        s.shot_discard()
+    } } }
+
+test "a saved shot never writes over a file that is there" {
+    provide { std.Unsafe, std.sys.Host } {
+        let root = shot_root("bloodcast-shot-exclusive")?
+        std.sys.Fs.write("$root/name.png", [1])?
+        // A link to nothing is what a check for the file does not see, as it does not see another copy's save.
+        if std.os.target() is .MacOs { std.sys.Fs.symlink("$root/nowhere", "$root/name 2.png")? }
+        write_new_png(root, "name", [2, 3])?
+        assert std.sys.Fs.read("$root/name.png")? == [1u8]
+        let made = if std.os.target() is .MacOs { "$root/name 3.png" } else { "$root/name 2.png" }
+        assert std.sys.Fs.read(made)? == [2u8, 3u8]
+        assert !(std.sys.Fs.exists("$root/nowhere") ?? true)
+    }
+}
+
+test "a preview that failed to draw is asked again for the next look" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-preview-fail")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        if s.shot.preview is .Some(p) { ShotPreview.close(p) }
+        s.shot.preview = .Some(ShotPreview.open(Shot { file: "$root/none.png", w: 320, h: 180, scale: 1.0, name: "test" })?)
+        for _ in 0..1000u64 {
+            let _ = s.turn_shot()
+            if !s.notice.is_empty() { break }
+            nap(5)
+        }
+        assert !s.notice.is_empty()
+        shot_send(mut s, .ShotTurn { knob: .Shadow, share: 0.75 })
+        let _ = s.turn_shot()
+        let .Some(n) = s.shot.now else { assert false; return }
+        assert s.shot.preview_version == .Some(n.version)
+        s.shot_discard()
+    } } }
+
+test "the recording shortcut records, also from SHOT with something chosen" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-toggle")?)?
+        shot_aim(mut s)
+        s.shot.mode = .Shot
+        shot_send(mut s, .Toggle)
+        assert s.shot.mode is .Record
+        shot_send(mut s, .Record)
+        assert s.screen is .Counting && s.shot.now is .None
+    } } }
+
+test "the A key can be a shortcut" {
+    assert shot_key_code(97u32) == .Some(if std.os.target() is .Windows { 65u32 } else { 0u32 })
+    assert shot_key_code(233u32) is .None
+}
+
+test "keys refused and keys never registered are told apart, and a later success clears it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-note")?)?
+        let old = s.settings.shot_key
+        let next = ShotKey { key: 51u32, cmd: true, shift: true, opt: false, ctrl: false }
+        s.shot_keys_started(false)
+        assert s.shot_key_note_words() is .Some(never) && never.contains("could not be registered")
+        s.shot_keys_started(true)
+        assert s.shot_key_note_words() is .None
+        s.shot_keys_tried(next, false, true)
+        assert s.settings.shot_key == old
+        assert s.shot_key_note_words() is .Some(kept) && kept.contains("still takes a shot")
+        s.shot_keys_started(true)
+        assert s.shot.key_note is .Refused
+        s.shot_keys_tried(next, false, false)
+        assert s.shot.key_note is .Unregistered
+        s.shot_keys_tried(next, true, false)
+        assert s.settings.shot_key == next && s.shot.key_note is .None
+    } } }
+
+test "the card gets back all the time the pointer was on it, however seldom it was looked at" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-still")?)?
+        assert shot_card_ready(mut s)
+        s.time = 100.0
+        s.shot.card_out = 104.0
+        let _ = s.turn_shot()
+        s.shot.card_over = true
+        s.time = 120.0
+        s.dt = 0.1
+        let _ = s.turn_shot()
+        s.shot.card_over = false
+        let _ = s.turn_shot()
+        assert s.shot.card
+        s.time = 123.9
+        let _ = s.turn_shot()
+        assert s.shot.card
+        s.time = 124.0
+        let _ = s.turn_shot()
+        assert !s.shot.card
+        assert shot_finished(mut s)
     } } }

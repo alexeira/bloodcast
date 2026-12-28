@@ -16,18 +16,18 @@ pub enum Target {
 
 pub struct Renderer {
     pub gpu: Gpu
-    priv bgra: u64
-    priv nv12: u64
-    priv paint: u64
-    priv shot: u64
+    priv bgra: u64 = 0
+    priv nv12: u64 = 0
+    priv paint: u64 = 0
+    priv shot: u64 = 0
     priv cells: u64 = 0
     priv cell_image: Image = Image {}
-    priv constants: u64
-    priv bilinear: u64
-    priv sprite: u64
+    priv constants: u64 = 0
+    priv bilinear: u64 = 0
+    priv sprite: u64 = 0
     priv backdrop: Image = Image {}
     priv backdrop_key: Backdrop = Backdrop {}
-    priv blank: Image
+    priv blank: Image = Image {}
     priv sprites: Vec<Sprite> = []
     /// Built when a camera is first drawn.
     priv inset_bgra: u64 = 0
@@ -51,19 +51,20 @@ pub struct Renderer {
 pub fn Renderer.new(gpu: Gpu) -> Renderer needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let zero = block(4)
     defer Kernel.free(zero)
-    let blank = image(gpu, 1, 1, RGBA8, false)?
-    update(gpu, blank.texture, zero, 4)
-    Renderer {
-        gpu
-        bgra: shader(gpu, SHADER, c"to_bgra")?, nv12: shader(gpu, SHADER, c"to_nv12")?
-        paint: shader(gpu, SHADER, c"paint_backdrop")?
-        shot: shader(gpu, SHADER, c"to_bgra_shot")?,
-        cells: shader(gpu, SHADER, c"paint_cells")?
-        cell_image: image(gpu, bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F, true)?
-        constants: constants(gpu, std.mem.size_of<bloodcast.Uniforms>())?
-        bilinear: sampler(gpu, false)?, sprite: sampler(gpu, true)?
-        blank
-    }
+    let r = Renderer { gpu }
+    errdefer r.release_made()
+    r.blank = image(gpu, 1, 1, RGBA8, false)?
+    update(gpu, r.blank.texture, zero, 4)
+    r.bgra = shader(gpu, SHADER, c"to_bgra")?
+    r.nv12 = shader(gpu, SHADER, c"to_nv12")?
+    r.paint = shader(gpu, SHADER, c"paint_backdrop")?
+    r.shot = shader(gpu, SHADER, c"to_bgra_shot")?
+    r.cells = shader(gpu, SHADER, c"paint_cells")?
+    r.cell_image = image(gpu, bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F, true)?
+    r.constants = constants(gpu, std.mem.size_of<bloodcast.Uniforms>())?
+    r.bilinear = sampler(gpu, false)?
+    r.sprite = sampler(gpu, true)?
+    r
 }
 
 /// Loads the pointer images of `take` from its folder.
@@ -112,11 +113,17 @@ fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8
 pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
     r.release_sprites()
     r.close_texts()
-    release_image(r.blank)
     release_image(r.backdrop)
     release_image(r.image)
+    for s in [r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
+    r.release_made()
+}
+
+/// What `new` makes, all that there is when one of its later steps fails.
+fn Renderer.release_made(r: Renderer) needs { Com, std.Unsafe } {
+    release_image(r.blank)
     release_image(r.cell_image)
-    for s in [r.bgra, r.nv12, r.paint, r.shot, r.cells, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
+    for s in [r.bgra, r.nv12, r.paint, r.shot, r.cells, r.constants, r.bilinear, r.sprite] { release(s) }
 }
 
 /// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
@@ -188,8 +195,10 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: 
     bind(context, 70, 0, [r.bilinear, r.sprite, 0, 0], 2)
     let key = Backdrop { kind: shown.background.to_u64(), w, h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
     if r.backdrop_key != key {
+        // Made before the old one goes: a failure must leave nothing that `close` would release again.
+        let fresh = image(r.gpu, w, h, RGBA16F, true)?
         release_image(r.backdrop)
-        r.backdrop = image(r.gpu, w, h, RGBA16F, true)?
+        r.backdrop = fresh
         r.backdrop_key = key
         bind(context, 68, 3, [r.backdrop.write, 0, 0, 0], 1)
         bind(context, 67, 4, [if image_id != 0 && r.image.texture != 0 { r.image.read } else { r.blank.read }, 0, 0, 0], 1)
@@ -252,8 +261,9 @@ pub fn Renderer.draw_shot(mut r: Renderer, picture: Image, target: Image, u: blo
     let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
     let key = Backdrop { kind: shown.background.to_u64(), w: target.w, h: target.h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
     if r.backdrop_key != key {
+        let fresh = image(r.gpu, target.w, target.h, RGBA16F, true)?
         release_image(r.backdrop)
-        r.backdrop = image(r.gpu, target.w, target.h, RGBA16F, true)?
+        r.backdrop = fresh
         r.backdrop_key = key
         constant_values(r.gpu, r.constants, shown)
         bind(context, 71, 0, [r.constants, 0, 0, 0], 1)

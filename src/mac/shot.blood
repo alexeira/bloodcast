@@ -35,13 +35,16 @@ pub fn area_rect(area: bloodcast.Spot, bounds: bloodcast.Spot, px_w: u64, px_h: 
     AreaRect { w: w.to_u64(), h: h.to_u64(), scale: sx, crop_x: left / sx, crop_y: top / sy, crop_w: w / sx, crop_h: h / sy }
 }
 
+/// How long a shot waits for each of ScreenCaptureKit's answers.
+const SCREEN_LIMIT_NS: u64 = 10_000_000_000
+
 /// Takes `source` as a PNG at `$dir/shot.png`, at its own pixels, without the pointer and with Bloodcast's
 /// windows left out unless `show_app`.
 pub fn take_shot(source: bloodcast.Source, dir: str, show_app: bool) -> bloodcast.Shot
     needs { Mac, Shelf, Gpu, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
-    let content = shareable()?
+    let content = shareable(SCREEN_LIMIT_NS)?
     defer Mac.release(content)
     let filter = NONE
     let size: (u64, u64) = (0, 0)
@@ -118,20 +121,15 @@ pub fn take_shot(source: bloodcast.Source, dir: str, show_app: bool) -> bloodcas
     Mac.cfg_space(cfg, constant(c"kCGColorSpaceSRGB"))
     Mac.cfg_no_shadow(cfg, true)
 
-    let cell = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(2, 8))
-    defer Mac.free(cell.raw())
-    let done = Mac.sema_new(0)
-    defer Mac.release(done)
+    let answer = Pending.new()
     let block = Mac.content_block() { sample, err =>
-        if sample is .Some(b) && Mac.sample_image(b) is .Some(image) { cell.write(Mac.retain(image).raw) }
-        if err is .Some(e) { cell.write_at(1, Mac.retain(e).raw) }
-        let _ = Mac.sema_signal(done)
+        let image: Option<Obj> = if sample is .Some(b) { Mac.sample_image(b) } else { .None }
+        answer.give(image, err)
     }
     defer objc.once_block_release(move block)
     Shelf.screenshot(Shelf.SCScreenshotManager(), filter, cfg, block)
-    let _ = Mac.sema_wait(done, std.u64.MAX)
-    let raw = cell.read()
-    let reason: Option<Obj> = if cell.read_at(1) != 0 { .Some(Obj { raw: cell.read_at(1) }) } else { .None }
+    let (raw, error) = answer.take(SCREEN_LIMIT_NS)
+    let reason: Option<Obj> = if error != 0 { .Some(Obj { raw: error }) } else { .None }
     defer { if reason is .Some(e) { Mac.release(e) } }
     if raw == 0 { fail fault("could not take the picture", reason) }
     let image = Obj { raw }
@@ -466,7 +464,12 @@ pub fn on_preview(ctx: std.ffi.Ptr<u8>) {
             let allowed: u64 = 16384
             if bloodcast.shot_texture_problem(base.shot.w, base.shot.h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
             let r = Renderer.new()?
-            let t = r.load_shot(base.shot.file.clone(), allowed)?
+            let t = r.load_shot(base.shot.file.clone(), allowed) catch {
+                bloodcast.Fault { why } => {
+                    r.close()
+                    fail bloodcast.Fault { why: why.clone() }
+                }
+            }
             let real = bloodcast.Shot { file: base.shot.file.clone(), w: t.w, h: t.h, scale: base.shot.scale, name: base.shot.name.clone() }
             live.push(PreviewLive { r, texture: t.texture, shot: real })
             ""

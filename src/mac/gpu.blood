@@ -90,17 +90,17 @@ struct BackdropPicture { image: Obj, w: u64, h: u64 }
 
 pub struct Renderer {
     pub device: Obj
-    pub queue: Obj
-    priv cache: Obj
-    priv bgra: Obj
-    priv nv12: Obj
-    priv paint: Obj
-    priv paint_cells: Obj
-    priv shot: Obj
+    pub queue: Obj = NONE
+    priv cache: Obj = NONE
+    priv bgra: Obj = NONE
+    priv nv12: Obj = NONE
+    priv paint: Obj = NONE
+    priv paint_cells: Obj = NONE
+    priv shot: Obj = NONE
     priv cell_tex: Obj = NONE
     priv backdrop: Obj = NONE
     priv backdrop_key: Backdrop = Backdrop {}
-    priv blank: Obj
+    priv blank: Obj = NONE
     priv sprites: Vec<Sprite> = []
     /// Built when a camera is first drawn.
     priv inset_bgra: Obj = NONE
@@ -121,22 +121,24 @@ pub struct Renderer {
 }
 
 pub fn Renderer.new() -> Renderer needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
-    let device = Gpu.device() ?? fail bloodcast.Fault { why: "this Mac has no Metal device" }
+    let r = Renderer { device: Gpu.device() ?? fail bloodcast.Fault { why: "this Mac has no Metal device" } }
+    errdefer r.close()
     let err: u64 = 0
-    let library = Gpu.library(device, text(SHADER), .None, mut err) ?? fail fault("the shader does not compile", .Some(Obj { raw: err }))
+    let library = Gpu.library(r.device, text(SHADER), .None, mut err) ?? fail fault("the shader does not compile", .Some(Obj { raw: err }))
     defer Mac.release(library)
     let cache: u64 = 0
-    if Gpu.cache_new(.None, .None, device, .None, mut cache) != 0 { fail bloodcast.Fault { why: "no texture cache" } }
+    if Gpu.cache_new(.None, .None, r.device, .None, mut cache) != 0 { fail bloodcast.Fault { why: "no texture cache" } }
+    r.cache = Obj { raw: cache }
     let cd = Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA16F, bloodcast.CELLS_W, bloodcast.CELLS_H, false)
     Gpu.set_usage(cd, 3)
-    let cell_tex = Gpu.texture(device, cd)
-    let r = Renderer {
-        device, queue: Gpu.queue(device), cache: Obj { raw: cache }
-        bgra: pipeline(device, library, "to_bgra")?, nv12: pipeline(device, library, "to_nv12")?, paint: pipeline(device, library, "paint_backdrop")?
-        paint_cells: pipeline(device, library, "paint_cells")?,
-        shot: pipeline(device, library, "to_bgra_shot")?, cell_tex
-        blank: Gpu.texture(device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, 1, 1, false))
-    }
+    r.cell_tex = Gpu.texture(r.device, cd)
+    r.queue = Gpu.queue(r.device)
+    r.bgra = pipeline(r.device, library, "to_bgra")?
+    r.nv12 = pipeline(r.device, library, "to_nv12")?
+    r.paint = pipeline(r.device, library, "paint_backdrop")?
+    r.paint_cells = pipeline(r.device, library, "paint_cells")?
+    r.shot = pipeline(r.device, library, "to_bgra_shot")?
+    r.blank = Gpu.texture(r.device, Gpu.describe_texture(Gpu.MTLTextureDescriptor(), RGBA8, 1, 1, false))
     r
 }
 
@@ -149,7 +151,7 @@ fn pipeline(device: Obj, library: Obj, name: str) -> Obj needs { Mac, Gpu, std.U
 
 /// Loads the pointer images of `take` from its folder.
 pub fn Renderer.load_cursors(mut r: Renderer, take: bloodcast.Take, dir: str) needs { Mac, Gpu, std.Unsafe } {
-    for s in r.sprites { Mac.release(s.texture) }
+    r.release_sprites()
     r.sprites.clear()
     for i in 0..take.cursors.len() {
         let c = take.cursors[i]
@@ -279,11 +281,17 @@ pub fn Renderer.load_shot(r: Renderer, path: str, allowed: u64) -> ShotTexture n
 fn channel(v: f32) -> u32 { std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u32() }
 fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8) | channel(b) }
 
-/// Lets go of the textures a render keeps between its frames.
+/// A pointer image that could not be read is `blank`, which is let go once, with the rest.
+fn Renderer.release_sprites(r: Renderer) needs { Mac } {
+    for s in r.sprites { if s.texture != r.blank { Mac.release(s.texture) } }
+}
+
+/// Lets go of what `new` made and of the textures kept between frames. Nothing of `r` is used afterwards.
 pub fn Renderer.close(r: Renderer) needs { Mac } {
-    if r.backdrop != NONE { Mac.release(r.backdrop) }
-    if r.cell_tex != NONE { Mac.release(r.cell_tex) }
-    if r.image != NONE { Mac.release(r.image) }
+    r.release_sprites()
+    for o in [r.backdrop, r.image, r.cell_tex, r.blank, r.shot, r.paint_cells, r.paint, r.nv12, r.bgra, r.cache, r.queue, r.device] {
+        if o != NONE { Mac.release(o) }
+    }
 }
 
 /// A pixel buffer the GPU, the encoder and the window server can all read without copying.
