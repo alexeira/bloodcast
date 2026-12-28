@@ -177,8 +177,7 @@ test "a newer preview ask replaces an older one and its picture lands last" {
         let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-preview")?.keep()
         let pic = "$dir/pic.png"
         lined_png(pic, 100, 60)?
-        let out = "$dir/preview.png"
-        let p = bloodcast.ShotPreview.open(bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" }, out.clone())?
+        let p = bloodcast.ShotPreview.open(bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" })?
         p.ask(bloodcast.Look { padding: 0.0, radius: 0.0, shadow: 0.0 }, .None)
         p.ask(bloodcast.Look { padding: 0.1, radius: 0.0, shadow: 0.0 }, .None)
         let state = wait_preview(p)
@@ -187,8 +186,15 @@ test "a newer preview ask replaces an older one and its picture lands last" {
             .Failed(why) => { dbg(why); assert false }
             _ => assert false
         }
+        if p.pixels() is .Some((px, pw, ph, ver)) {
+            assert pw == 116 && ph == 76 && ver == 2
+            let bytes = std.buf.slice_u8(px, 0, pw * ph * 4)
+            assert bytes.len() == pw * ph * 4
+            let lit: u64 = 0
+            for b in bytes { if b != 0u8 { lit += 1 } }
+            assert lit > 0
+        } else { assert false }
         p.close()
-        assert std.sys.Fs.exists(out) ?? false
     }
     }
 }
@@ -298,5 +304,32 @@ test "transparent corners show the backdrop, and the shadow follows the visible 
         let under_corner = rgb_of(dark, cx + 2, cy + 40)
         let under_edge = rgb_of(dark, cx + 30, cy + 40)
         assert under_corner.0 > under_edge.0 + 10 && under_corner.1 > under_edge.1 + 10 && under_corner.2 > under_edge.2 + 10
+    }
+}
+
+test "a shot is drawn on its kept image, and on the plain ground once the image is gone" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-backdrop")?.keep()
+        let pic = "$dir/pic.png"
+        lined_png(pic, 100, 60)?
+        let red = surface(40, 40)?
+        defer Mac.release(red)
+        let _ = Gpu.lock(red, 0)
+        let pixels = std.ffi.MutPtr.from_raw<u32>(Gpu.base(red).raw())
+        let stride = Gpu.row_bytes(red) / 4
+        for y in 0..40u64 { for x in 0..40u64 { pixels.write_at(y * stride + x, 0xFFFF_0000) } }
+        let _ = Gpu.unlock(red, 0)
+        save_png(red, bloodcast.backdrop_path(dir, 1))?
+        let shot = bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" }
+        let look = bloodcast.Look { background: 7, image: 1, padding: 0.2, radius: 0.0, shadow: 0.0 }
+        let _ = compose_shot(shot, look, "$dir/on.png", .None, dir)?
+        let on = read_png("$dir/on.png")?
+        defer Mac.release(on)
+        assert shot_red(rgb_of(on, 4, 4))
+        std.sys.Fs.remove(bloodcast.backdrop_path(dir, 1))?
+        let _ = compose_shot(shot, look, "$dir/gone.png", .None, dir)?
+        let gone = read_png("$dir/gone.png")?
+        defer Mac.release(gone)
+        assert !shot_red(rgb_of(gone, 4, 4))
     }
 }

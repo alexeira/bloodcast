@@ -73,9 +73,10 @@ pub fn take_shot(source: Source, dir: str, show_app: bool) -> Shot needs { Nativ
 }
 
 /// Draws `shot` with `look` (background, padding, radius, shadow) into the PNG `out`. The picture itself is not scaled down:
-/// the canvas grows around it. `most` limits the long side for a preview; None is full size. Returns the size written.
-pub fn compose_shot(shot: Shot, look: Look, out: str, most: Option<u64>) -> (u64, u64) needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { bloodcast.win.compose_shot(shot, look, out, most)? } else { bloodcast.mac.compose_shot(shot, look, out, most)? }
+/// the canvas grows around it. `most` limits the long side for a preview; None is full size. `backdrop_dir` holds
+/// backdrop pictures the look can name. Returns the size written.
+pub fn compose_shot(shot: Shot, look: Look, out: str, most: Option<u64>, backdrop_dir: str = "") -> (u64, u64) needs { Native } fails { Fault } {
+    if std.os.target() is .Windows { bloodcast.win.compose_shot(shot, look, out, most, backdrop_dir)? } else { bloodcast.mac.compose_shot(shot, look, out, most, backdrop_dir)? }
 }
 
 /// Puts the PNG at `file` on the clipboard as an image that chats, documents and editors can paste.
@@ -98,23 +99,23 @@ pub enum ShotJobState {
 /// A picture being taken or composed on a worker thread.
 pub struct ShotJob { priv mac: Vec<bloodcast.mac.ShotJob>, priv win: Vec<bloodcast.win.ShotJob> }
 
-/// Starts the whole shot: `take_shot` into `dir`, `compose_shot` of the preview at `preview_most`, `compose_shot`
-/// of the full picture, and `copy_image` of the full picture when `copy`. Never blocks.
-pub fn ShotJob.take(source: Source, dir: str, show_app: bool, look: Look, preview_out: str, preview_most: Option<u64>,
-    full_out: str, copy: bool) -> ShotJob needs { Native } fails { Fault } {
+/// Starts taking the raw picture only: `take_shot` into `dir`. Never blocks.
+pub fn ShotJob.take(source: Source, dir: str, show_app: bool) -> ShotJob needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
-        ShotJob { mac: [], win: [bloodcast.win.ShotJob.take(source, dir, show_app, look, preview_out, preview_most, full_out, copy)?] }
+        ShotJob { mac: [], win: [bloodcast.win.ShotJob.take(source, dir, show_app)?] }
     } else {
-        ShotJob { mac: [bloodcast.mac.ShotJob.take(source, dir, show_app, look, preview_out, preview_most, full_out, copy)?], win: [] }
+        ShotJob { mac: [bloodcast.mac.ShotJob.take(source, dir, show_app)?], win: [] }
     }
 }
 
-/// Starts composing `shot` with `look` into `out`; `most` limits the long side of a preview. Never blocks.
-pub fn ShotJob.compose(shot: Shot, look: Look, out: str, most: Option<u64>) -> ShotJob needs { Native } fails { Fault } {
+/// Starts composing `shot` with `look` into `out`; `most` limits the long side of a preview. `backdrop_dir` holds
+/// backdrop pictures the look can name, and `copy` puts the finished picture on the clipboard. Never blocks.
+pub fn ShotJob.compose(shot: Shot, look: Look, out: str, most: Option<u64>, backdrop_dir: str = "",
+    copy: bool = false) -> ShotJob needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
-        ShotJob { mac: [], win: [bloodcast.win.ShotJob.compose(shot, look, out, most)?] }
+        ShotJob { mac: [], win: [bloodcast.win.ShotJob.compose(shot, look, out, most, backdrop_dir, copy)?] }
     } else {
-        ShotJob { mac: [bloodcast.mac.ShotJob.compose(shot, look, out, most)?], win: [] }
+        ShotJob { mac: [bloodcast.mac.ShotJob.compose(shot, look, out, most, backdrop_dir, copy)?], win: [] }
     }
 }
 
@@ -143,15 +144,17 @@ pub enum ShotPreviewState {
 }
 
 /// Composes previews of one picture while its look is edited. Only the newest pending request is drawn: asking
-/// again replaces an older request, and the newest picture always lands in `out` last.
+/// again replaces an older request, and the newest picture always lands in `out` last. The newest picture can also
+/// be read straight back as pixels.
 pub struct ShotPreview { priv mac: Vec<bloodcast.mac.ShotPreview>, priv win: Vec<bloodcast.win.ShotPreview> }
 
-/// Opens a preview worker for `shot`, which writes every picture to `out`.
-pub fn ShotPreview.open(shot: Shot, out: str) -> ShotPreview needs { Native } fails { Fault } {
+/// Opens a preview worker for `shot`. `backdrop_dir` holds backdrop pictures
+/// the look can name.
+pub fn ShotPreview.open(shot: Shot, backdrop_dir: str = "") -> ShotPreview needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
-        ShotPreview { mac: [], win: [bloodcast.win.ShotPreview.open(shot, out)?] }
+        ShotPreview { mac: [], win: [bloodcast.win.ShotPreview.open(shot, backdrop_dir)?] }
     } else {
-        ShotPreview { mac: [bloodcast.mac.ShotPreview.open(shot, out)?], win: [] }
+        ShotPreview { mac: [bloodcast.mac.ShotPreview.open(shot, backdrop_dir)?], win: [] }
     }
 }
 
@@ -165,6 +168,11 @@ pub fn ShotPreview.state(p: ShotPreview) -> ShotPreviewState needs { Native } {
     if std.os.target() is .Windows { p.win[0].state() } else { p.mac[0].state() }
 }
 
+/// The newest drawn picture as straight pixels, with its width, height and version, or `.None` while none is drawn.
+pub fn ShotPreview.pixels(p: ShotPreview) -> Option<(buf<u8>, u64, u64, u64)> needs { Native } {
+    if std.os.target() is .Windows { p.win[0].pixels() } else { p.mac[0].pixels() }
+}
+
 /// Stops the worker and lets go of it without blocking. Do not ask or poll afterwards.
 pub fn ShotPreview.close(p: ShotPreview) needs { Native } {
     if std.os.target() is .Windows { p.win[0].close() } else { p.mac[0].close() }
@@ -173,7 +181,8 @@ pub fn ShotPreview.close(p: ShotPreview) needs { Native } {
 /// An order for a worker, as JSON between the interface and the thread.
 @derive(std.Json)
 pub struct ShotOrder {
-    /// 0: take, compose preview and full, copy; 1: compose `most` into `out`.
+    /// `true`: take the raw picture into `dir` only; `false`: compose `shot` with `look` into `out`, and copy it
+    /// when `copy`.
     pub take: bool = false
     pub source_kind: SourceKind = .Display
     pub source_id: u32 = 0
@@ -185,20 +194,18 @@ pub struct ShotOrder {
     pub dir: str = ""
     pub shot: Shot = Shot { file: "", w: 0, h: 0, scale: 1.0, name: "" }
     pub look: Look = Look {}
-    pub preview_out: str = ""
-    pub preview_most: Option<u64> = .None
-    pub full_out: str = ""
+    pub backdrop_dir: str = ""
     pub copy: bool = false
     pub out: str = ""
     pub most: Option<u64> = .None
 }
 
-/// Turns a source and its area into an order.
-pub fn ShotOrder.of(source: Source, dir: str, show_app: bool, look: Look, preview_out: str, preview_most: Option<u64>, full_out: str, copy: bool) -> ShotOrder {
+/// Turns a source and its area into a raw-take order.
+pub fn ShotOrder.of(source: Source, dir: str, show_app: bool) -> ShotOrder {
     ShotOrder {
         take: true, source_kind: source.kind, source_id: source.id, name: source.name.clone(), detail: source.detail.clone()
         w: source.w, h: source.h, x: source.area.x, y: source.area.y, area_w: source.area.w, area_h: source.area.h
-        show_app, dir: dir.clone(), look, preview_out: preview_out.clone(), preview_most, full_out: full_out.clone(), copy
+        show_app, dir: dir.clone()
     }
 }
 
@@ -222,8 +229,8 @@ pub struct ShotReport {
 }
 
 
-/// Runs one order on a worker thread: a take with its preview, full picture and copy, or a single
-/// composition. `progress` hears the raw shot as soon as it is taken; `stopped` is asked between steps.
+/// Runs one order on a worker thread: a raw take, or a single composition with an optional copy.
+/// `progress` hears the raw shot as soon as it is taken; `stopped` is asked between steps.
 pub fn execute_shot_order(o: ShotOrder, progress: Shot -> (), stopped: () -> bool) -> ShotReport needs { Native, std.sys.Fs } {
     if stopped() { return ShotReport { failed: "cancelled" } }
     if o.take {
@@ -231,29 +238,27 @@ pub fn execute_shot_order(o: ShotOrder, progress: Shot -> (), stopped: () -> boo
             Fault { why } => return ShotReport { failed: why.clone() }
         }
         progress(shot.clone())
-        if stopped() { return ShotReport { failed: "cancelled", shot: shot.clone(), has_shot: true } }
-        let (pw, ph) = compose_shot(shot.clone(), o.look, o.preview_out.clone(), o.preview_most) catch {
-            Fault { why } => return ShotReport { failed: why.clone(), shot: shot.clone(), has_shot: true }
-        }
-        if stopped() { return ShotReport { failed: "cancelled", shot: shot.clone(), has_shot: true } }
-        let (fw, fh) = compose_shot(shot.clone(), o.look, o.full_out.clone(), .None) catch {
-            Fault { why } => return ShotReport { failed: why.clone(), shot: shot.clone(), has_shot: true }
+        return ShotReport { shot, has_shot: true }
+    } else {
+        if stopped() { return ShotReport { failed: "cancelled" } }
+        let (w, h) = compose_shot(o.shot.clone(), o.look, o.out.clone(), o.most, o.backdrop_dir.clone()) catch {
+            Fault { why } => return ShotReport { failed: why.clone(), shot: o.shot.clone(), has_shot: true }
         }
         let copied = false
         if o.copy && !stopped() {
             copied = try {
-                copy_image(o.full_out.clone())?
+                copy_image(o.out.clone())?
                 true
             } catch {
                 Fault { .. } => false
             }
         }
-        ShotReport { shot, has_shot: true, preview_w: pw, preview_h: ph, full_w: fw, full_h: fh, copied }
-    } else {
-        if stopped() { return ShotReport { failed: "cancelled" } }
-        let (w, h) = compose_shot(o.shot.clone(), o.look, o.out.clone(), o.most) catch {
-            Fault { why } => return ShotReport { failed: why.clone(), shot: o.shot.clone(), has_shot: true }
-        }
-        ShotReport { shot: o.shot.clone(), has_shot: true, full_w: w, full_h: h }
+        ShotReport { shot: o.shot.clone(), has_shot: true, full_w: w, full_h: h, copied }
     }
+}
+
+/// Windows that stay out of captures even when Bloodcast's own windows are shown: the choosing veil and the ring of
+/// an area lie over what is captured, and the camera is recorded apart.
+pub fn hidden_from_capture(title: str) -> bool {
+    title == "Bloodcast sheet" || title == "Bloodcast marks" || title == "Bloodcast camera"
 }

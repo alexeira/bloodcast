@@ -274,7 +274,7 @@ fn State.paint_strip(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
 }
 
 /// What a tour puts in place of the desktop, a recording or the system, none of which it may touch.
-fn State.pretend(mut s: State, fake: Fake) needs { Native } {
+fn State.pretend(mut s: State, fake: Fake) needs { Native, std.sys.Env, std.sys.Fs } {
     match fake {
         .Desk(n) => {
             let apps = ["Safari", "Terminal", "Notes", "Figma", "Mail", "Xcode", "Music", "Calendar", "Preview", "Maps"]
@@ -309,6 +309,7 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native } {
             s.lib.rename = .None
             s.lib.trash = .None
         }
+        .ShotImage(w, h) => s.shot_tour_image(w, h)
         .Display(w, h) => {
             let spot = Spot { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }
             let screen = Screenful { id: 1u32, spot, free: Spot {} }
@@ -377,7 +378,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         for i in 0..s.screens.len() {
             let d = s.screens[i].spot
             let k = s.sheet_zoom(i)
-            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
                 size: ui.app.Size { w: (d.w * k).to_f32(), h: (d.h * k).to_f32() }
                 origin: .Some(seat(d.x.to_f32(), (main.h - d.y - d.h).to_f32(), d.h.to_f32(), main.h.to_f32()))
             } })
@@ -386,7 +387,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if s.ringed() {
         let ring = s.ring_spot()
         let k = s.sheet_zoom(s.display_of(s.area))
-        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
             size: ui.app.Size { w: (ring.w * k).to_f32(), h: (ring.h * k).to_f32() }
             origin: .Some(seat(ring.x.to_f32(), (main.h - ring.y - ring.h).to_f32(), ring.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
@@ -495,6 +496,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
     }
     if !touring || std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") is .Some(_) { s.look_for_cut_short(std.time.wall_ns()) }
+    if !touring { shot_clean_leftovers() }
     let tour = if script is .Some(t) { Tour.new(t)? } else { Tour {} }
     let r = if touring { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
@@ -560,8 +562,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.asking_image = false
             if !touring {
                 if choose_image() is .Some(path) {
-                    s.take_backdrop_image(path)
-                    r.invalidate(.Main)
+                    if s.screen is .ShotEdit { s.shot_take_image(path); r.invalidate(.Main) } else {
+                        s.take_backdrop_image(path)
+                        r.invalidate(.Main)
+                    }
                 }
             }
         }
@@ -662,16 +666,26 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             } catch { Fault { why } => { broken = why.clone() } }
         }
         if s.shot_card_shows() && !s.shot.card_uploaded && r.find_slot(.Card) is .Some(_) {
-            let path = match s.shot.now { .Some(n) => n.preview.clone(), .None => "".clone() }
-            let done = false
-            let _ = r.with_window(.Card) { mut w => if upload_png(mut w, S_SHOT_CARD, path) { done = true } }
-            if done { s.shot.card_uploaded = true; r.invalidate(.Card) }
+            let p = std.mem.replace(mut s.shot.preview, .None)
+            if p is .Some(pr) {
+                if ShotPreview.pixels(pr) is .Some((px, ww, hh, ver)) && ver == s.shot.card_seen {
+                    let done = false
+                    let _ = r.with_window(.Card) { mut w => if upload_pixels(mut w, S_SHOT_CARD, mut px, ww, hh) { done = true } }
+                    if done { s.shot.card_uploaded = true; r.invalidate(.Card) }
+                }
+                s.shot.preview = .Some(pr)
+            }
         }
         if s.screen is .ShotEdit && s.shot.edit_seen > s.shot.edit_uploaded && r.find_slot(.Main) is .Some(_) {
-            let path = match s.shot.now { .Some(n) => n.edit.clone(), .None => "".clone() }
-            let done = false
-            let _ = r.with_window(.Main) { mut w => if upload_png(mut w, S_SHOT_EDIT, path) { done = true } }
-            if done { s.shot.edit_uploaded = s.shot.edit_seen; r.invalidate(.Main) }
+            let p = std.mem.replace(mut s.shot.preview, .None)
+            if p is .Some(pr) {
+                let done = false
+                if ShotPreview.pixels(pr) is .Some((px, ww, hh, ver)) {
+                    let _ = r.with_window(.Main) { mut w => if upload_pixels(mut w, S_SHOT_EDIT, mut px, ww, hh) { done = true } }
+                    if done { s.shot.edit_uploaded = ver; r.invalidate(.Main) }
+                }
+                s.shot.preview = .Some(pr)
+            }
         }
         let shows = s.strip_key()
         if shows.is_empty() { strip_bound = "" } else if shows != strip_bound && r.find_slot(.Strip) is .Some(_) {
