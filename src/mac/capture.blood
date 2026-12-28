@@ -180,8 +180,8 @@ fn info_number(info: Obj, key: std.ffi.CStr) -> i64 needs { Mac, std.Unsafe } {
     if Mac.dict_get(info, constant(key)) is .Some(n) { Mac.number(n) } else { -1 }
 }
 
-/// The app windows on the desktop, frontmost first, without our own.
-pub fn windows_now() -> Vec<bloodcast.Seen> needs { Mac, std.Unsafe } {
+/// The app windows on the desktop, frontmost first. Of our own, the editor and the settings when `show_app`.
+pub fn windows_now(show_app: bool) -> Vec<bloodcast.Seen> needs { Mac, std.Unsafe } {
     let out: Vec<bloodcast.Seen> = []
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
@@ -191,11 +191,14 @@ pub fn windows_now() -> Vec<bloodcast.Seen> needs { Mac, std.Unsafe } {
     for i in 0..Mac.count(list) {
         let info = Mac.at(list, i)
         let pid = info_number(info, c"kCGWindowOwnerPID")
-        if info_number(info, c"kCGWindowLayer") != 0 || pid == me { continue }
+        let own = pid == me
+        let title = if own && Mac.dict_get(info, constant(c"kCGWindowName")) is .Some(n) { string_of(n) } else { "" }
+        // Our settings float above the other apps' windows, so theirs alone are held to the ordinary layer.
+        if own && !bloodcast.own_window_listed(title, show_app) || !own && info_number(info, c"kCGWindowLayer") != 0 { continue }
         let bounds = Mac.dict_get(info, constant(c"kCGWindowBounds")) ?? continue
         let r = objc.CgRect.zero()
         if !Mac.rect_from(bounds, mut r) || r.size.width < 160.0 || r.size.height < 120.0 { continue }
-        let name = if Mac.dict_get(info, constant(c"kCGWindowOwnerName")) is .Some(n) { string_of(n) } else { "" }
+        let name = if own { title } else if Mac.dict_get(info, constant(c"kCGWindowOwnerName")) is .Some(n) { string_of(n) } else { "" }
         if name.is_empty() { continue }
         out.push(bloodcast.Seen { id: info_number(info, c"kCGWindowNumber").to_u32(), pid: pid.to_i32(), name, spot: spot(r) })
     }

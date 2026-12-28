@@ -106,14 +106,17 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 put(mut v, "drop", std.f32.max(x - DROP / 2.0, 0.0), std.f32.max(y - DROP / 2.0, 0.0), DROP, DROP) { v => picture(mut v, "p", S_BLOB, DROP, DROP) }
                 mid(mut v, "name", x, y + 74.0, cut(t.name, 40), 17.0, WHITE)
                 mid(mut v, "size", x, y + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
-                mid(mut v, "how", x, y + 122.0, if s.near_on { if s.shot.mode is .Shot { "Press to take the picture." } else { "Press to record. ${stop_keys()} stops it." } } else if s.locked || !(t.kind is .Window) { if s.shot.mode is .Shot { "Press the drop to take the picture." } else { "Press the drop to record." } } else { "Click the window to keep it." }, 13.0, if s.near_on { WHITE } else { EMBER })
+                mid(mut v, "how", x, y + 122.0, s.drop_words(t.kind), 13.0, if s.near_on { WHITE } else { EMBER })
             }
         } else {
             fill(mut v, "all", 0.0, 0.0, w, h, dark)
+            // Over an editor no bar says that windows are being chosen.
+            if s.shot.aim is .Some(_) && s.pick == .Some(.Window) && n == 0 { mid(mut v, "other", w / 2.0, 40.0, "Click a window. Space chooses an area.", 13.0, SOFT) }
             if s.pick == .Some(.Area) {
                 let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
                 let (x, y) = if s.bar_cover() is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
-                mid(mut v, "ask", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() - 12.0, if s.shot.mode is .Shot { "Drag over the part to capture." } else { "Drag over the part to record." }, 17.0, WHITE)
+                mid(mut v, "ask", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() - 12.0, if s.shooting() { "Drag over the part to capture." } else { "Drag over the part to record." }, 17.0, WHITE)
+                if s.shot.aim is .Some(_) { mid(mut v, "other", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() + 16.0, "Space chooses a window.", 13.0, SOFT) }
             }
         }
     }
@@ -127,6 +130,15 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
             _ => .Pass
         }
     }
+}
+
+/// What the drop says a press will do. The shortcut's choice names the key that changes what is chosen.
+fn State.drop_words(s: State, kind: SourceKind) -> str {
+    let aimed = s.shot.aim is .Some(_)
+    if s.near_on { return if s.shooting() { "Press to take the picture.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
+    if !s.locked && kind is .Window { return if aimed { "Click to keep it. Space: area.".clone() } else { "Click the window to keep it.".clone() } }
+    if aimed { return if kind is .Window { "Press the drop. Space: area.".clone() } else { "Press the drop. Space: window.".clone() } }
+    if s.shooting() { "Press the drop to take the picture.".clone() } else { "Press the drop to record.".clone() }
 }
 
 /// Where the middle of the bar is, from the top of a display `h` points high.
@@ -844,6 +856,10 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
     if s.sheet is .Some(_) { draw_sheet(s, mut v) } else if s.list is .Some(l) { draw_open_list(s, mut v, l, 8.0, s.win.h - 8.0, s.win.w, s.win.h) }
     }
     if s.sheet is .Some(_) { return }
+    if s.shot.aim is .Some(_) {
+        choosing_keys(s, mut v)
+        return
+    }
     v.key(.Space, ui.Mods {}, .Play)
     if s.framing.held || s.picked_text() is .Some(_) {
         for big in [false, true] {

@@ -188,19 +188,29 @@ fn State.start_again(mut s: State) needs { Native, std.sys.Fs } {
     s.wait_then_record()
 }
 
+/// A recording cannot be of a window of ours, which a shot may have left chosen.
+fn State.set_mode(mut s: State, mode: ShotMode) needs { Native } {
+    s.shot.mode = mode
+    if mode is .Record && s.target is .Some(t) && t.kind is .Window && t.pid.to_i64() == this_process_id() {
+        s.target = .None
+        s.locked = false
+    }
+}
+
 /// The shortcut: stops a recording, records what is pointed at, or starts pointing.
 fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
     if s.screen is .Recording { s.end() } else if s.screen is .Home {
-        // These keys record, also when the bar was left on SHOT.
-        s.shot.mode = .Record
+        // These keys record, also when the bar was left on SHOT or a shot was being chosen.
+        s.shot_aim_end()
+        s.set_mode(.Record)
         if s.pick is .Some(_) && s.target is .Some(_) { cmds.send(.Record) } else { cmds.send(.Choose(.Display)) }
     }
 }
 
 /// Starts the countdown for what is pointed at.
 fn State.count_in(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
-    if !(s.screen is .Home) || s.pick is .None { return }
-    if s.shot.mode is .Shot { s.shot_take(); return }
+    if !s.choosing() { return }
+    if s.shooting() { s.shot_take(); return }
     let .Some(t) = s.target else { return }
     if t.kind is .Window { bring_forward(t.pid) }
     s.menu = .Shut
