@@ -19,6 +19,7 @@ pub struct Renderer {
     priv bgra: u64
     priv nv12: u64
     priv paint: u64
+    priv shot: u64
     priv cells: u64 = 0
     priv cell_image: Image = Image {}
     priv constants: u64
@@ -56,6 +57,7 @@ pub fn Renderer.new(gpu: Gpu) -> Renderer needs { Dx, Com, Kernel, std.Unsafe } 
         gpu
         bgra: shader(gpu, SHADER, c"to_bgra")?, nv12: shader(gpu, SHADER, c"to_nv12")?
         paint: shader(gpu, SHADER, c"paint_backdrop")?
+        shot: shader(gpu, SHADER, c"to_bgra_shot")?,
         cells: shader(gpu, SHADER, c"paint_cells")?
         cell_image: image(gpu, bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F, true)?
         constants: constants(gpu, std.mem.size_of<bloodcast.Uniforms>())?
@@ -114,7 +116,7 @@ pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
     release_image(r.backdrop)
     release_image(r.image)
     release_image(r.cell_image)
-    for s in [r.bgra, r.nv12, r.paint, r.cells, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
+    for s in [r.bgra, r.nv12, r.paint, r.shot, r.cells, r.constants, r.bilinear, r.sprite, r.inset_bgra, r.inset_nv12, r.inset_alone, r.glazing] { release(s) }
 }
 
 /// Binds up to four objects from slot `first` through the context method at `slot`: 67 inputs,
@@ -219,6 +221,55 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Planes>, target: Target, w: 
     }
     if over is .Some(o) { r.lay(o, target, w, h)? }
     if lettering is .Some(l) { r.inscribe(l, over, target, w, h)? }
+    r.unbind()
+}
+
+/// Draws a shot alone: backdrop, shadow, rounded corners and `picture` at its own pixels, with no pointer,
+/// camera, captions or marks. The backdrop is the one the look asks for, as in `draw`.
+pub fn Renderer.draw_shot(mut r: Renderer, picture: Image, target: Image, u: bloodcast.Uniforms, dir: str = "")
+    needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let context = r.gpu.context
+    let shown = u
+    let image_id: u64 = 0
+    let epoch: u64 = 0
+    if u.img_on > 0.5 {
+        let id = u.img_id.to_u64()
+        if r.use_image(dir, id) {
+            shown.img_w = r.image.w.to_f32()
+            shown.img_h = r.image.h.to_f32()
+            image_id = id
+        } else {
+            shown.img_on = 0.0
+            shown.img_id = 0.0
+            shown.background = 6.0
+        }
+        epoch = r.image_epoch
+    } else {
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let key = Backdrop { kind: shown.background.to_u64(), w: target.w, h: target.h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
+    if r.backdrop_key != key {
+        release_image(r.backdrop)
+        r.backdrop = image(r.gpu, target.w, target.h, RGBA16F, true)?
+        r.backdrop_key = key
+        constant_values(r.gpu, r.constants, shown)
+        bind(context, 71, 0, [r.constants, 0, 0, 0], 1)
+        bind(context, 70, 0, [r.bilinear, r.sprite, 0, 0], 2)
+        bind(context, 68, 3, [r.backdrop.write, 0, 0, 0], 1)
+        bind(context, 67, 4, [if image_id != 0 && r.image.texture != 0 { r.image.read } else { r.blank.read }, 0, 0, 0], 1)
+        dispatch(context, r.paint, target.w, target.h)
+        r.unbind()
+    }
+    constant_values(r.gpu, r.constants, u)
+    bind(context, 71, 0, [r.constants, 0, 0, 0], 1)
+    bind(context, 70, 0, [r.bilinear, r.sprite, 0, 0], 2)
+    bind(context, 67, 2, [r.backdrop.read, 0, 0, 0], 1)
+    bind(context, 67, 4, [picture.read, 0, 0, 0], 1)
+    bind(context, 68, 0, [target.write, 0, 0, 0], 1)
+    dispatch(context, r.shot, target.w, target.h)
     r.unbind()
 }
 
