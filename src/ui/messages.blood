@@ -8,11 +8,16 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if s.framing.held && msg.turns_away() { s.release_picture() }
     if !(s.menu is .Shut) && msg.dismisses_menu() { s.shut_menu() }
     if msg.leaves_piece() && s.piece is .Some(_) { s.piece = .None; s.dirty = true }
-    if s.desk.typing && msg.leaves_field() { s.end_entry(); s.note_edit() }
+    if s.desk.typing && msg.leaves_field() {
+        let style_name = s.desk.entry.field is .StyleName
+        s.end_entry()
+        if style_name { let _ = s.style_name_commit() }
+        s.note_edit()
+    }
     match msg {
         .Split => if !s.cropping { s.split() }
         .Tool => if !s.cropping { s.toggle_tool() }
-        .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.dirty = true }
+        .ShowCuts => { s.cuts_shown = !s.cuts_shown; s.whole = false; s.over = .None; s.audio_changed(); s.dirty = true }
         .Speed(rate) => { s.set_speed(rate); s.save() }
         .SpeedDial(share) => {
             s.set_speed(dial_rate(share.to_f64()))
@@ -20,14 +25,22 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.touched = s.time
         }
         .PieceSound(on) => { s.set_piece_sound(on); s.save() }
-        .Remove => if !s.cropping { if s.phrase_to_remove() { s.delete_phrase() } else { s.remove_selected() } }
-        .Deselect => s.let_go_text()
-        .Screened => if !s.cropping { if s.desk.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() } }
+        .AudioOn { kind, on } => { s.set_audio_on(kind, on); s.save() }
+        .AudioGain { kind, share } => s.set_audio_gain(kind, share.to_f64())
+        .AudioFull(kind) => { s.set_audio_full(kind); s.save() }
+        .PauseMin(share) => { s.pause_min = pause_from_share(share.to_f64()); s.audio_changed(); s.dirty = true }
+        .PauseAir(share) => { s.pause_air = air_from_share(share.to_f64()); s.audio_changed(); s.dirty = true }
+        .RemoveSilences => s.remove_silences()
+        .Remove => if !s.cropping {
+            if s.words_selected() { s.remove_picked_words() } else if s.phrase_to_remove() { s.delete_phrase() } else if !s.at_caption_words() { s.remove_selected() }
+        }
+        .Deselect => { s.let_go_text(); s.let_go_cover() }
+        .Screened => if !s.cropping { if s.desk.picked is .Some(_) || s.cover.picked is .Some(_) { s.let_go_text() } else { s.toggle_play() } }
         .Undo => { let _ = s.close_colour(); s.forgive(); s.undo() }
         .Redo => { let _ = s.close_colour(); s.forgive(); s.redo() }
-        .LetGo => s.save()
+        .LetGo => { s.player.flush_sounds(); s.save() }
         .Tick | .Nothing => {}
-        .Size(info) => { s.win = info; s.dirty = true }
+        .Size(info) => { s.win = info; s.audio_changed(); s.dirty = true }
         .Choose(kind) => {
             s.menu = .Shut
             s.strip_first = 0
@@ -36,7 +49,12 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if !s.allowed { cmds.send(.Allow) }
         }
         .Tray => s.toggle_tray()
-        .Back => if !(s.menu is .Shut) { s.menu_back() } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else { s.tray = false }
+        .TrayScroll(by) => s.scroll_tray(by)
+        .TrayRename(dir) => s.tray_rename_begin(dir, mut cmds)
+        .TrayTrashAsk(dir) => s.tray_ask_trash(dir)
+        .TrayTrashYes => s.tray_trash_yes()
+        .TrayTrashNo => s.lib.trash = .None
+        .Back => if !(s.menu is .Shut) { s.menu_back() } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else if s.tray { s.tray_back(mut cmds) } else { s.tray = false }
         .Camera => s.toggle_camera()
         .Mic => s.toggle_mic()
         .Sound => s.toggle_sound()
@@ -44,13 +62,38 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .SettingsOpen => s.open_settings(.General, false)
         .SettingsOpenUpdates => s.open_settings(.Updates, true)
         .SheetClose | .SheetLater => s.shut_sheet()
-        .SheetTab(t) => { s.sheet = .Some(t); s.no_feed = false; s.agent_copied = .None }
+        .SheetTab(t) => { s.sheet = .Some(t); s.list = .None; s.no_feed = false; s.agent_copied = .None; if !s.touring && t is .Recording { s.shortcuts_allowed = shortcut_access() } }
         .AgentWay(i) => { s.agent_way = i; if s.agent_copied == .Some(1) { s.agent_copied = .None } }
         .AgentCopy(i) => {
             s.desk.clip_out = .Some(if i == 0 { connect_prompt(s.program) } else { ways_in(s.program)[s.agent_way].words.clone() })
             s.agent_copied = .Some(i)
         }
+        .ListOpen { of, x, y, w, h } => s.list = .Some(OpenList { of, x, y, w, h })
+        .ListShut => s.list = .None
         .SheetAuto => { s.settings.auto_update = !s.settings.auto_update; s.keep() }
+        .SheetShortcuts => {
+            s.settings.show_shortcuts = !s.settings.show_shortcuts
+            s.keep()
+            if s.settings.show_shortcuts && !s.touring {
+                ask_for_shortcuts()
+                s.shortcuts_allowed = shortcut_access()
+            }
+        }
+        .SheetShowApp => { s.settings.show_app = !s.settings.show_app; s.keep() }
+        .ShortcutOn(on) => { s.project.shortcuts_on = on; s.dirty = true; s.save() }
+        .ShortcutHidden { index, hidden } => {
+            if hidden {
+                if !s.project.hidden_shortcuts.contains(index) {
+                    s.project.hidden_shortcuts.push(index)
+                    s.project.hidden_shortcuts.sort()
+                }
+            } else {
+                s.project.hidden_shortcuts = [h for h in s.project.hidden_shortcuts if h != index]
+            }
+            s.dirty = true
+            s.save()
+        }
+        .ShortcutSeek(t) => s.seek(t)
         .SheetCheck => {
             if s.update.can_look() { s.no_feed = false; let _ = s.update.look() } else { s.no_feed = true }
         }
@@ -75,6 +118,11 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .NewsRail(sec) => { s.news.rail = sec; s.news.dirty = true }
         .NewsCopy => { s.desk.clip_out = .Some(connect_prompt(s.program)); s.news.copied = true; s.news.dirty = true }
         .NewsAsk(i) => { s.news.asked[i] = !s.news.asked[i]; s.news.dirty = true }
+        .NewsCoverKind(k) => if k.is_cover() { s.news.cover_kind = k; s.news.dirty = true }
+        .NewsCover { touch, x, y } => s.touch_news_cover(touch, x, y)
+        .NewsWord(i) => if i < s.news.words_cut.len() { s.news.words_cut[i] = !s.news.words_cut[i]; s.news.dirty = true }
+        .NewsMark(k) => if k.is_pointer() { s.news.mark_kind = k; s.news.mark_at = s.time; s.news.dirty = true }
+        .NewsSilences => s.toggle_news_silences()
         .SheetBackAbout => s.sheet = .Some(.About)
         .Github => open_link("https://github.com/alexeira/bloodcast")
         .Website => open_link("https://blood-lang.org")
@@ -83,14 +131,14 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Folder => { s.menu = .Shut; s.asking_folder = true }
         .Countdown => { s.settings.countdown = s.settings.next_countdown(); s.keep() }
         .Mics => s.show_submenu(.Mics)
-        .PickMic(i) => s.pick_mic(i)
+        .PickMic(i) => { s.list = .None; s.pick_mic(i) }
         .Cameras => s.show_submenu(.Cameras)
-        .PickCamera(i) => s.pick_camera(i)
+        .PickCamera(i) => { s.list = .None; s.pick_camera(i) }
         .MenuPointer { sub, x, y } => s.pane.news.push(PointerNews { sub, at: .Some((x, y)) })
         .MenuLeft { sub } => s.pane.news.push(PointerNews { sub, at: .None })
         .MenuKey(key) => if s.menu_key(key) is .Some(chosen) { cmds.send(chosen) }
         .Bubble { touch, x, y } => s.touch_bubble(touch, x, y)
-        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) && !s.touch_caption(touch, x, y) { s.touch_picture(touch, x, y) }
+        .Picture { touch, x, y } => if !s.touch_text(touch, x, y) && !s.touch_caption(touch, x, y) && !s.touch_cover(touch, x, y) { s.touch_picture(touch, x, y) }
         .PictureTwice { x, y } => s.press_twice(x, y, mut cmds)
         .Carry { touch, x, y, grip, twice } => s.touch_bar(touch, x, y, grip, twice)
         .Arrow { dx, dy, big } => if s.framing.held { s.arrow_picture(dx, dy, big) } else { s.arrow_text(dx, dy, big) }
@@ -145,10 +193,12 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Manual(on) => { s.set_manual(on); s.over_frame = .None; s.dirty = true; s.save() }
         .Section(section) => {
+            s.list = .None
             s.section = if section is .Camera && !s.has_camera() { .Backdrop } else { section }
+            if section is .Cover { s.cover.page = .Covers }
             s.dirty = true
         }
-        .TextPage(page) => { s.text_page = page; s.section = .Text; s.dirty = true }
+        .TextPage(page) => { s.list = .None; s.text_page = page; s.section = .Text; s.dirty = true }
         .RenderPop => { let _ = s.close_colour(); s.render_open = true; s.dirty = true }
         .RenderClose => if s.render_open { s.render_open = false; s.dirty = true }
         .CropOpen => s.open_crop()
@@ -172,9 +222,34 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .AddZoom => if !s.cropping { s.add_zoom(s.head); s.save() }
         .CutZoom => { s.cut_zoom(); s.save() }
-        .Short(n) => s.render.short = n
-        .Fps(n) => s.render.fps = n
+        .Short(n) => if s.render.codec is .Gif { s.gif_short = n } else { s.render.short = n }
+        .Fps(n) => if s.render.codec is .Gif { s.gif_fps = n } else { s.render.fps = n }
         .Kind(c) => s.render.codec = c
+        .Copy => {
+            if s.job_out.is_empty() {
+                s.job_copied_at = -1.0
+                s.job_note = "there is no file to copy"
+            } else if s.touring {
+                // A tour never touches the clipboard.
+                if std.sys.Fs.exists(s.job_out) ?? false {
+                    s.job_copied_at = s.time
+                    s.job_note = ""
+                } else {
+                    s.job_copied_at = -1.0
+                    s.job_note = copy_failure_note(false)
+                }
+            } else {
+                let there = std.sys.Fs.exists(s.job_out) ?? false
+                if there && copy_file(s.job_out) {
+                    s.job_copied_at = s.time
+                    s.job_note = ""
+                } else {
+                    s.job_copied_at = -1.0
+                    s.job_note = copy_failure_note(there)
+                }
+            }
+            s.dirty = true
+        }
         .Render => { let _ = s.close_colour(); s.start_render() }
         .Cancel => if s.job is .Some(j) { j.cancel() }
         .Update => s.on_update(mut cmds)
@@ -185,14 +260,29 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Reveal => if s.job_out.len() > 0 { reveal_file(s.job_out) }
         .AddText | .PickText(_) | .DeleteText | .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => s.on_text(msg, mut cmds)
-        .Font(_) | .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
-        .Captions(m) => s.on_captions(m)
+        .AddCover | .AddMark(_) | .PickCover(_) | .DeleteCover | .CoverKind(_) | .CoverWhole | .MarkWhole | .MarkColour(_) | .CoverPage(_) => s.on_cover(msg)
+        .Font(_) => { s.list = .None; s.on_text(msg, mut cmds) }
+        .Align(_) | .TextColour(_) | .Boxed(_) | .BoxColour(_) | .Comes(_) | .Attached(_) | .StartHere | .EndHere | .More => s.on_text(msg, mut cmds)
+        .Captions(m) => { s.list = .None; s.on_captions(m) }
         .BackdropImage => if s.job is .None && s.screen is .Edit { s.asking_image = true }
         .GroundColour(c) => { s.set_ground_colour(c); s.remember_colour(c); s.save() }
         .InkColour(c) => { s.set_ink_colour(c); s.remember_colour(c); s.save() }
         .OriginalColours => { s.original_colours(); s.save() }
         .SplashOff => { s.splash_off(); s.save() }
         .SplashKind(kind) => { s.set_splash_kind(kind); s.save() }
+        .StyleApply(name) => s.style_apply(name)
+        .StyleSave => {
+            s.style_start_save()
+            if s.style_desk.naming is .Some(_) { cmds.focus(style_field_id()) }
+        }
+        .StyleUpdate => s.style_update()
+        .StyleRename => if s.style_start_rename() { cmds.focus(style_field_id()) }
+        .StyleDelete => s.style_ask_delete()
+        .StyleDeleteYes => s.style_delete_yes()
+        .StyleDefault => s.style_toggle_default()
+        .StyleNameCommit => if s.style_name_commit() { s.end_entry(); cmds.focus(ui.Id.none()) }
+        .StyleCancel => s.style_cancel()
+        .StylePage(forward) => s.style_turn_page(forward)
     }
     if s.section != was_section || s.text_page != was_page || s.screen != was_screen {
         if s.picker is .Some(_) { let _ = s.close_colour() }
@@ -201,7 +291,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     if editing && s.screen is .Edit { s.glide_lane(lane, had_texts) }
     // A dial's drag lasts from its first turn until it is let go, or something else is done.
     match msg {
-        .Turn { .. } | .SpeedDial(_) => s.turning = true
+        .Turn { .. } | .SpeedDial(_) | .AudioGain { .. } | .PauseMin(_) | .PauseAir(_) => s.turning = true
         .Tick | .Size(_) | .Undo | .Redo | .Play | .Nudge(_) | .RenderClose | .ColourClose => {}
         _ => s.turning = false
     }
@@ -210,6 +300,9 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         s.settle_head()
         s.measure_texts()
     }
+    s.turn_silences()
+    s.turn_wave_cache()
+    if editing && s.screen is .Edit && !(msg is .Tick | .Size(_) | .RenderClose) { s.style_refresh_match() }
 }
 
 /// Whether this is something done elsewhere than on the artery, which lets go of the selected piece.
@@ -220,8 +313,9 @@ fn Msg.leaves_piece(m: Msg) -> bool {
         .Deselect | .Screened | .Section(_) | .Turn { .. } | .Backdrop(_) | .Canvas(_) | .Splash | .Motion { .. } | .AddZoom | .CutZoom | .CropOpen | .CropReset => true
         .BackdropImage | .GroundColour(_) | .InkColour(_) | .OriginalColours | .SplashOff | .SplashKind(_) => true
         .Shown(_) | .Mirror(_) | .Near(_) | .KeepCamera | .MyCamera | .Manual(_) => true
-        .AddText | .PickText(_) | .Captions(_) => true
-        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .News | .Home => true
+        .StyleApply(_) | .StyleSave | .StyleUpdate | .StyleRename | .StyleDelete | .StyleDeleteYes | .StyleDefault | .StyleNameCommit | .StyleCancel | .StylePage(_) => true
+        .AddText | .PickText(_) | .Captions(_) | .AddCover | .AddMark(_) | .PickCover(_) | .CoverKind(_) | .CoverWhole | .MarkWhole | .MarkColour(_) | .CoverPage(_) | .DeleteCover => true
+        .Short(_) | .Fps(_) | .Kind(_) | .Render | .Cancel | .Reveal | .Copy | .News | .Home => true
         _ => false
     }
 }

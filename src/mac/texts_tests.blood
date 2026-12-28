@@ -101,3 +101,36 @@ test "texts are laid on the frame, at most 32 of them, and an export encodes the
         assert r.inks.len() == 32
     }
 }
+
+test "the renderer plans shortcut plates with the faces it draws titles with" {
+    provide { std.Unsafe, Mac, Gpu, Glyphs } {
+        let r = Renderer.new()?
+        defer r.close_texts()
+        let p = bloodcast.Project.blank()
+        p.take.w = 1920
+        p.take.h = 1080
+        p.take.duration = 4.0
+        p.take.mac = true
+        p.to = 4.0
+        p.take.shortcuts = [bloodcast.Shortcut { t: 1.0, keys: "shift cmd 4" }]
+        p.texts = [bloodcast.Text { words: "A title", start: 0.0, end: 4.0 }]
+        let plan = r.shortcut_plan(p)
+        let (w, h) = bloodcast.canvas(p.look, p.take, bloodcast.PAGE, p.crop_box())
+        let (pw, ph) = (w.to_f64(), h.to_f64())
+        let (x, y, cw, ch) = p.stage(pw, ph).rest()
+        let rest = bloodcast.TextCard { x, y, w: cw, h: ch }
+        let .Some(shown) = plan.at(p.shortcut_size, 1.5, ph, rest, .None) else { fail bloodcast.Fault { why: "no plate" } }
+        let title_face = Face.open(.Anton, p.texts[0].em())?
+        defer title_face.close()
+        let title_layout = bloodcast.lay_out(p.texts[0], pw) { words => title_face.width(.Anton, words) }
+        let title = bloodcast.text_rect(p.texts[0], title_layout, bloodcast.text_seat(p.texts[0], pw, ph, rest, rest))
+        let plate_face = Face.open(.System, shown.text.em())?
+        defer plate_face.close()
+        let plate_layout = bloodcast.lay_out(shown.text, pw) { words => plate_face.width(.System, words) }
+        let plate = bloodcast.text_rect(shown.text, plate_layout, bloodcast.text_seat(shown.text, pw, ph, rest, rest))
+        let meets = plate.x < title.x + title.w && plate.x + plate.w > title.x && plate.y < title.y + title.h && plate.y + plate.h > title.y
+        assert !meets
+        // The scene preview and stills draw from the same planned run.
+        assert p.texts_at_planned(plan, p.poses(), 1.5).shortcut == .Some(shown)
+    }
+}

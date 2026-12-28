@@ -1,0 +1,119 @@
+namespace bloodcast
+
+const COVER_DIR: str = "/covers.cast"
+
+fn cover_cast() -> State needs { Native, std.sys.Host, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(COVER_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: COVER_DIR.clone(), touring: true }
+    s.project.take.w = 2000
+    s.project.take.h = 1000
+    s.project.take.scale = 2.0
+    s.project.take.duration = 20.0
+    s.project.to = 20.0
+    s.poses = s.project.poses()
+    s.camera_path = s.project.filmed_path(s.poses)
+    s.save()
+    s.begin_history()
+    s
+}
+
+fn cover_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+fn cover_mark(mut s: State, m: Mark) {
+    s.project.marks.push(m)
+    s.head = (m.start + m.end) / 2.0
+    s.begin_history()
+}
+
+test "a cover is added at the playhead, chosen, made whole, deleted and undone" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cover_cast()?
+        s.head = 4.0
+        cover_send(mut s, .AddCover)
+        assert s.project.marks.len() == 1 && s.picked_cover() == .Some(0) && s.section is .Cover
+        let m = s.project.marks[0]
+        assert m.kind is .Blur && m.start == 4.0 && m.end == 7.0 && m.strength == 0.5
+        assert s.history.done.len() == 1 && Project.load(COVER_DIR)?.marks == s.project.marks
+        cover_send(mut s, .CoverKind(.Solid))
+        assert s.project.marks[0].kind is .Solid && s.history.done.len() == 2
+        cover_send(mut s, .Turn { knob: .Cover, share: 0.8 })
+        cover_send(mut s, .LetGo)
+        assert std.f64.abs(s.project.marks[0].strength - 0.8) < 0.0001 && s.history.done.len() == 3
+        cover_send(mut s, .CoverWhole)
+        assert s.project.marks[0].start == 0.0 && s.project.marks[0].end == 20.0 && s.history.done.len() == 4
+        cover_send(mut s, .Remove)
+        assert s.project.marks.len() == 0 && s.picked_cover() is .None && s.history.done.len() == 5
+        cover_send(mut s, .Undo)
+        assert s.project.marks.len() == 1 && s.project.marks[0].kind is .Solid && s.project.marks[0].end == 20.0
+        cover_send(mut s, .Redo)
+        assert s.project.marks.len() == 0
+        cover_send(mut s, .Undo)
+        s.cover.picked = .Some(0)
+        cover_send(mut s, .Deselect)
+        assert s.cover.picked is .None && s.project.marks.len() == 1
+    } } }
+}
+
+test "a cover is dragged and resized on the picture, and each drag is one undo step" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cover_cast()?
+        cover_mark(mut s, Mark { x: 0.2, y: 0.2, w: 0.2, h: 0.2, start: 0.0, end: 10.0 })
+        s.pick_cover(0)
+        let (w, h) = s.preview_points()
+        let frame = s.cover_rect_at(0, w, h) ?? fail Fault { why: "the cover is not on the picture" }
+        let (cx, cy) = ((frame.0 + frame.2 / 2.0), (frame.1 + frame.3 / 2.0))
+        let before = s.history.done.len()
+        cover_send(mut s, .Picture { touch: .Down, x: cx, y: cy })
+        assert s.cover.hand is .Some(_) && s.picked_cover() == .Some(0)
+        cover_send(mut s, .Picture { touch: .Move, x: cx + 0.05, y: cy })
+        assert s.history.done.len() == before && s.project.marks[0].x > 0.2
+        cover_send(mut s, .Picture { touch: .Up, x: cx + 0.05, y: cy })
+        assert s.cover.hand is .None && s.history.done.len() == before + 1 && Project.load(COVER_DIR)?.marks == s.project.marks
+        let moved = s.project.marks[0]
+        // Pull the bottom-right corner out by a tenth of the canvas each way.
+        let frame2 = s.cover_rect_at(0, w, h) ?? fail Fault { why: "the cover left the picture" }
+        let (ex, ey) = (frame2.0 + frame2.2, frame2.1 + frame2.3)
+        cover_send(mut s, .Picture { touch: .Down, x: ex, y: ey })
+        cover_send(mut s, .Picture { touch: .Move, x: ex + 0.05, y: ey + 0.05 })
+        cover_send(mut s, .Picture { touch: .Up, x: ex + 0.05, y: ey + 0.05 })
+        let resized = s.project.marks[0]
+        assert resized.w > moved.w && resized.h > moved.h && std.f64.abs(resized.x - moved.x) < 0.0001
+        assert s.history.done.len() == before + 2
+    } } }
+}
+
+test "the covers' lane moves a cover and drags its ends, and a seventeenth cover is refused" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cover_cast()?
+        cover_mark(mut s, Mark { x: 0.2, y: 0.2, w: 0.2, h: 0.2, start: 2.0, end: 5.0 })
+        assert s.cover_lane_h() == TEXT_LANE && s.lane_h() == TEXT_LANE
+        let top = s.cover_lane_top()
+        let .Some(r) = s.cover_bar_room(0, s.cover_rows()) else { fail Fault { why: "no bar for the cover" } }
+        let y = top + r.y + r.h / 2.0
+        let before = s.history.done.len()
+        cover_send(mut s, .Vein { touch: .Down, x: s.vein_x(3.5), y })
+        assert s.picked_cover() == .Some(0) && s.cover.bar is .Some(_)
+        cover_send(mut s, .Vein { touch: .Move, x: s.vein_x(5.5), y })
+        cover_send(mut s, .Vein { touch: .Up, x: s.vein_x(5.5), y })
+        let moved = s.project.marks[0]
+        assert std.f64.abs(moved.start - 4.0) < 0.05 && std.f64.abs(moved.end - 7.0) < 0.05
+        assert s.history.done.len() == before + 1
+        let .Some(r2) = s.cover_bar_room(0, s.cover_rows()) else { fail Fault { why: "no bar after the move" } }
+        let y2 = top + r2.y + r2.h / 2.0
+        cover_send(mut s, .Vein { touch: .Down, x: s.vein_x(moved.end), y: y2 })
+        cover_send(mut s, .Vein { touch: .Move, x: s.vein_x(10.0), y: y2 })
+        cover_send(mut s, .Vein { touch: .Up, x: s.vein_x(10.0), y: y2 })
+        let stretched = s.project.marks[0]
+        assert std.f64.abs(stretched.start - moved.start) < 0.05 && std.f64.abs(stretched.end - 10.0) < 0.05
+        let full = cover_cast()?
+        full.project.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+        full.head = 5.0
+        full.begin_history()
+        cover_send(mut full, .AddCover)
+        assert full.project.marks.len() == 16 && full.notice == COVERS_FULL
+    } } }
+}

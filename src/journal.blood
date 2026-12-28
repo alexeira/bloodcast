@@ -9,7 +9,7 @@ const LEFT_NS: i64 = 10_000_000_000
 
 /// The first line of a journal.
 @derive(Eq, Show, std.Json)
-pub struct JournalHead { pub name: str, pub w: u64, pub h: u64, pub scale: f64 }
+pub struct JournalHead { pub name: str, pub w: u64, pub h: u64, pub scale: f64, pub mac: bool = false }
 
 /// Every other line: what is new since the one before, and the tracks there are so far.
 @derive(std.Json)
@@ -18,6 +18,7 @@ pub struct Jotted {
     pub clicks: Vec<Sample> = []
     pub cursors: Vec<Cursor> = []
     pub looks: Vec<CursorChange> = []
+    pub shortcuts: Vec<Shortcut> = []
     pub tracks: Vec<Track> = []
 }
 
@@ -27,7 +28,7 @@ pub fn journal_take(journal: str) -> Option<(Take, Vec<Track>)> {
     let head = std.json.decode<JournalHead>(lines[0]) catch { std.json.Bad { .. } => return .None }
     let take = Take {
         name: head.name.clone(), w: head.w, h: head.h, scale: head.scale, duration: 0.0, frames: 0, dropped: 0
-        samples: [], clicks: [], cursors: [], looks: []
+        samples: [], clicks: [], cursors: [], looks: [], shortcuts: [], mac: head.mac
     }
     let tracks: Vec<Track> = []
     for i in 1..lines.len() {
@@ -36,6 +37,7 @@ pub fn journal_take(journal: str) -> Option<(Take, Vec<Track>)> {
         for s in j.clicks { take.clicks.push(s) }
         for c in j.cursors { take.cursors.push(c) }
         for l in j.looks { take.looks.push(l) }
+        for s in j.shortcuts { take.shortcuts.push(s.clone()) }
         tracks = [t.clone() for t in j.tracks]
     }
     .Some((take, tracks))
@@ -47,6 +49,7 @@ pub fn Take.end_at(mut take: Take, duration: f64) {
     take.samples = [s for s in take.samples if s.t <= duration]
     take.clicks = [s for s in take.clicks if s.t <= duration]
     take.looks = [l for l in take.looks if l.t <= duration]
+    take.shortcuts = [s.clone() for s in take.shortcuts if s.t <= duration]
 }
 
 fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -84,8 +87,13 @@ pub fn was_cut_short(dir: str, now: i64) -> bool needs { std.sys.Fs } {
     now - s.modified.ns > LEFT_NS
 }
 
-/// Makes a whole recording of what there is in `dir` of one that was cut short.
-pub fn recover_cast(dir: str, camera: Camera) -> Project needs { Native, std.sys.Fs } fails { Fault } {
+/// A recovered recording with its tracks and the look a new one gets.
+pub fn recovered_project(move take: Take, move tracks: Vec<Track>, styles: Styles, dir: str, styles_file: str, camera: Camera) -> (Project, str) needs { std.sys.Fs } {
+    new_recording_project(move take, move tracks, styles, dir, styles_file, camera)
+}
+
+/// Makes a whole recording of what there is in `dir` of one that was cut short, and says what it could not use.
+pub fn recover_cast_with(dir: str, camera: Camera, styles: Styles, styles_file: str) -> (Project, str) needs { Native, std.sys.Fs } fails { Fault } {
     let little = Fault { why: "that recording ended too soon to recover" }
     let journal = std.sys.Fs.read_text("$dir/$JOURNAL") catch { std.sys.IoError { .. } | std.Malformed { .. } => fail little.clone() }
     let seconds = media_seconds("$dir/$MOVIE")
@@ -100,11 +108,13 @@ pub fn recover_cast(dir: str, camera: Camera) -> Project needs { Native, std.sys
         tracks.push(t.clone())
     }
     take.end_at(seconds)
-    let p = Project.new(move take)
-    p.tracks = tracks
-    p.look.camera = camera
+    let (p, note) = recovered_project(move take, move tracks, styles, dir, styles_file, camera)
     p.settle(dir) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
-    p
+    (p, note)
+}
+
+pub fn recover_cast(dir: str, camera: Camera) -> Project needs { Native, std.sys.Fs } fails { Fault } {
+    recover_cast_with(dir, camera, Styles {}, "")?.0
 }
 
 /// Looks for recordings that were cut short, at `now` on the wall's clock.
@@ -116,9 +126,11 @@ pub fn State.look_for_cut_short(mut s: State, now: i64) needs { std.sys.Fs } {
 fn State.recover(mut s: State, dir: str) needs { Native, std.sys.Fs } {
     s.cut_short = [c.clone() for c in s.cut_short if c.dir != dir]
     try {
-        let p = recover_cast(dir, s.settings.camera_look)?
+        s.style_reload()
+        let (p, note) = recover_cast_with(dir, s.settings.camera_look, s.styles, s.style_file())?
         let seconds = p.take.duration
         s.edit(move p, dir.clone())
         s.remark = "recovered: ${clock(seconds)} of it was safe."
+        if !note.is_empty() { s.remark = "${s.remark} $note" }
     } catch { Fault { why } => { s.notice = why.clone() } }
 }

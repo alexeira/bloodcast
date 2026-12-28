@@ -6,8 +6,8 @@ $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $oldBuild = 202612261900
 $newBuild = 202612262000
-$oldVersion = "0.6.0-alpha"
-$newVersion = "0.7.0-alpha"
+$oldVersion = "0.7.0-alpha"
+$newVersion = "0.8.0-alpha"
 $feedUrl = "http://127.0.0.1:$Port"
 $exe = "Bloodcast.exe"
 

@@ -1,0 +1,361 @@
+namespace bloodcast
+
+fn tray_state() -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    State { painter: move painter, touring: true, screen: .Home }
+}
+
+fn tray_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+fn tray_cast(name: str, dir: str) -> Cast { Cast { name: name.clone(), dir: dir.clone() } }
+
+fn tray_disk_cast(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/$PROJECT", std.bytes.of_str(std.json.encode(Project.blank())))?
+}
+
+test "the search matches names and dates without case, and nothing matches plainly" {
+    let cast = tray_cast("2026-12-24 16.50.12 Safari", "/a.cast")
+    assert tray_match(cast, "")
+    assert tray_match(cast, "saf")
+    assert tray_match(cast, "SAFARI")
+    assert tray_match(cast, "12-24 16:50")
+    assert tray_match(cast, "2026-12-24")
+    assert tray_match(cast, "16.50.12 safari")
+    assert !tray_match(cast, "terminal")
+    assert !tray_match(cast, "safari 2025")
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = tray_state()?
+        s.casts = [cast.clone(), tray_cast("2026-11-02 09.05.00 Terminal", "/b.cast")]
+        s.tray = true
+        tray_send(mut s, .FieldFocus(.TraySearch))
+        tray_send(mut s, .Typed { field: .TraySearch, text: "TERM" })
+        assert s.lib.query == "TERM" && s.tray_match_count() == 1 && s.tray_cast_index(0) == .Some(1)
+        tray_send(mut s, .Typed { field: .TraySearch, text: "zzz" })
+        assert s.lib.query == "TERMzzz" && s.tray_match_count() == 0 && s.tray_shown() == 0
+        tray_send(mut s, .FieldKey { field: .TraySearch, key: .Escape, mods: ui.Mods {} })
+        assert s.lib.query == "" && s.tray_match_count() == 2 && s.desk.typing && s.tray
+        tray_send(mut s, .FieldKey { field: .TraySearch, key: .Escape, mods: ui.Mods {} })
+        assert !s.desk.typing && !s.tray
+    } } }
+}
+
+test "the tray scrolls by rows inside its two rows and clamps after a filter" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+    let s = tray_state()?
+    let labels = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"]
+    for i in 0..8u64 {
+        s.casts.push(tray_cast("2026-12-24 16.50.00 ${labels[i]}", "/app$i.cast"))
+    }
+    assert s.tray_rows() == 3 && s.tray_visible_rows() == 2 && s.tray_shown() == 6 && s.tray_scrolls()
+    assert s.tray_cast_index(0) == .Some(0) && s.tray_cast_index(5) == .Some(5) && s.tray_cast_index(6) is .None
+    s.scroll_tray(30.0)
+    assert s.tray_first_row() == 0
+    s.scroll_tray(30.0)
+    assert s.tray_first_row() == 1 && s.tray_cast_index(0) == .Some(3) && s.tray_cast_index(5) is .None
+    s.scroll_tray(900.0)
+    assert s.tray_first_row() == 1
+    s.scroll_tray(-900.0)
+    assert s.tray_first_row() == 0
+    s.lib.first_row = 1
+    s.lib.query = "Theta"
+    assert s.tray_rows() == 1 && s.tray_first_row() == 0 && s.tray_shown() == 1
+    let few = tray_state()?
+    for i in 0..6u64 { few.casts.push(tray_cast("2026-12-24 16.50.${10 + i} App $i", "/a$i.cast")) }
+    few.scroll_tray(900.0)
+    assert !few.tray_scrolls() && few.tray_first_row() == 0 && few.tray_shown() == 6
+    } }
+}
+
+test "renaming keeps the date prefix and refuses every name Windows or a dot at the end forbids" {
+    let (prefix, tail) = cast_parts("2026-12-24 16.50.12 Safari")
+    assert prefix == "2026-12-24 16.50.12 " && tail == "Safari"
+    assert cast_parts("holiday") == ("", "holiday")
+    assert cast_parts("not a date but very long name") == ("", "not a date but very long name")
+    for word in ["Safari 2", "a b", "Notes"] { assert cast_name_problem(word).is_empty() }
+    for bad in ["", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "name.", "name ", "a\tb"] {
+        assert !cast_name_problem(bad).is_empty()
+    }
+}
+
+test "rename changes only the recording folder, keeps finished videos, and never overwrites" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        tray_disk_cast("/lib/2026-12-24 16.50.12 Safari.cast")?
+        std.sys.Fs.write("/lib/2026-12-24 16.50.12 Safari 1080p.mp4", [1])?
+        tray_disk_cast("/lib/2026-12-24 16.50.12 Mail.cast")?
+        let s = tray_state()?
+        s.settings.folder = "/lib"
+        s.list_casts()
+        let dir = "/lib/2026-12-24 16.50.12 Safari.cast"
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename == .Some(dir.clone()) && s.desk.typing && s.desk.entry.field is .TrayName
+        assert s.lib.rename_text == "Safari" && s.desk.entry.from() == 0 && s.desk.entry.to() == 6
+        tray_send(mut s, .Typed { field: .TrayName, text: "Terminal" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        assert !std.sys.Fs.exists(dir)? && std.sys.Fs.exists("/lib/2026-12-24 16.50.12 Terminal.cast/$PROJECT")?
+        assert std.sys.Fs.exists("/lib/2026-12-24 16.50.12 Safari 1080p.mp4")?
+        assert s.lib.rename is .None && s.lib.notice == "" && s.casts.len() == 2
+        assert s.casts.find_index { c => c.name == "2026-12-24 16.50.12 Terminal" } is .Some(_)
+        // A name another recording holds is refused and the recording stays where it is; Escape leaves the field.
+        let now = "/lib/2026-12-24 16.50.12 Terminal.cast"
+        tray_send(mut s, .TrayRename(now.clone()))
+        tray_send(mut s, .Typed { field: .TrayName, text: "Mail" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        assert !s.lib.notice.is_empty() && std.sys.Fs.exists("/lib/2026-12-24 16.50.12 Mail.cast/$PROJECT")?
+        assert std.sys.Fs.exists(now)? && s.lib.rename == .Some(now.clone())
+        // Names that differ only in case are taken on the systems this runs on too.
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        tray_send(mut s, .Typed { field: .TrayName, text: "mail" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        assert s.lib.notice.contains("already") && std.sys.Fs.exists(now)?
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        tray_send(mut s, .Typed { field: .TrayName, text: "" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        assert s.lib.notice.contains("empty") && std.sys.Fs.exists(now)?
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Escape, mods: ui.Mods {} })
+        assert s.lib.rename is .None && !s.desk.typing && std.sys.Fs.exists(now)?
+    } } }
+}
+
+test "the tray index opens the right recording after filtering, and stays right after a trash" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        tray_disk_cast("/lib/2026-12-24 16.50.12 Alpha.cast")?
+        tray_disk_cast("/lib/2026-12-24 16.50.11 Beta.cast")?
+        tray_disk_cast("/lib/2026-12-24 16.50.10 Gamma.cast")?
+        std.sys.Fs.write("/lib/2026-12-24 16.50.10 Gamma 1080p.mp4", [1])?
+        std.sys.Fs.make_dir_all("/bin")?
+        let s = tray_state()?
+        s.settings.folder = "/lib"
+        s.list_casts()
+        s.lib.query = "Bet"
+        assert s.tray_match_count() == 1 && s.tray_cast_index(0) is .Some(_)
+        let picked = s.tray_cast_index(0) ?? 0
+        let expected = s.casts[picked].dir.clone()
+        assert expected == "/lib/2026-12-24 16.50.11 Beta.cast"
+        // Opening that index reaches Beta, not the first cast in the list.
+        s.cut_short = [tray_cast("Beta", expected.clone())]
+        tray_send(mut s, .Open(picked))
+        assert s.cut_short.len() == 0 && s.notice.contains("too soon")
+        // Filtered again after a trash, the visible index still names the recording that is there now.
+        s.lib.query = "Gam"
+        let gamma = s.tray_cast_index(0) ?? 99
+        let gdir = s.casts[gamma].dir.clone()
+        s.lib.trash_dir = "/bin"
+        tray_send(mut s, .TrayTrashAsk(gdir))
+        tray_send(mut s, .TrayTrashYes)
+        assert s.casts.len() == 2 && !std.sys.Fs.exists("/lib/2026-12-24 16.50.10 Gamma.cast")?
+        assert std.sys.Fs.exists("/lib/2026-12-24 16.50.10 Gamma 1080p.mp4")?
+        s.lib.query = ""
+        s.lib.first_row = 0
+        let first = s.tray_cast_index(0) ?? 99
+        assert s.casts[first].dir == "/lib/2026-12-24 16.50.12 Alpha.cast"
+    } } }
+}
+
+test "sending to the trash asks in place, moves only the .cast folder, and failure keeps the entry" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.make_dir_all("/bin")?
+        let dir = "/lib/2026-12-24 16.50.12 Safari.cast"
+        tray_disk_cast(dir)?
+        let video = beside_cast(dir, "1080p.mp4")
+        std.sys.Fs.write(video, [1])?
+        let s = tray_state()?
+        s.settings.folder = "/lib"
+        s.lib.trash_dir = "/bin"
+        s.list_casts()
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash == .Some(dir.clone()) && std.sys.Fs.exists(dir)?
+        tray_send(mut s, .TrayTrashNo)
+        assert s.lib.trash is .None && std.sys.Fs.exists(dir)? && s.casts.len() == 1
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        tray_send(mut s, .TrayTrashYes)
+        assert s.lib.trash is .None && s.casts.len() == 0 && !std.sys.Fs.exists(dir)?
+        assert std.sys.Fs.exists("/bin/2026-12-24 16.50.12 Safari.cast/$PROJECT")?
+        assert std.sys.Fs.exists(video)?
+        assert !std.sys.Fs.exists("/bin/2026-12-24 16.50.12 Safari 1080p.mp4")?
+        // A failed move says why and leaves the recording listed and on disk.
+        let keep = "/lib/2026-12-24 16.50.10 Gamma.cast"
+        tray_disk_cast(keep)?
+        s.list_casts()
+        s.lib.trash_dir = "/missing"
+        tray_send(mut s, .TrayTrashAsk(keep.clone()))
+        tray_send(mut s, .TrayTrashYes)
+        assert !s.lib.notice.is_empty() && s.lib.trash is .None
+        assert s.casts.len() == 1 && std.sys.Fs.exists("$keep/$PROJECT")?
+    } } }
+}
+
+test "a recording being recorded, rendered, recovered or edited is never renamed or trashed" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let dir = "/lib/2026-12-24 16.50.12 Safari.cast"
+        tray_disk_cast(dir)?
+        let s = tray_state()?
+        s.casts = [tray_cast("2026-12-24 16.50.12 Safari", dir.clone())]
+        // Being recorded.
+        s.screen = .Recording
+        s.taking = dir.clone()
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename is .None && s.lib.notice.contains("recorded")
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash is .None && s.lib.notice.contains("recorded")
+        s.screen = .Home
+        s.taking = ""
+        // Waiting for recovery.
+        s.cut_short = [tray_cast("2026-12-24 16.50.12 Safari", dir.clone())]
+        s.lib.notice = ""
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename is .None && s.lib.notice.contains("cut short")
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash is .None && s.lib.notice.contains("cut short")
+        s.cut_short = []
+        // A render beside it is still being written.
+        let part = "${beside_cast(dir, "1080p.mp4")}.part"
+        std.sys.Fs.write(part, [1])?
+        s.lib.now_ns = 0
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename is .None && s.lib.notice.contains("rendered")
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash is .None && s.lib.notice.contains("rendered")
+        // A part nobody has touched for more than two minutes is a leftover, not a running render.
+        s.lib.now_ns = PART_LIVE_NS + 1
+        assert s.cast_in_use(dir).is_empty() && !render_beside_at(dir, s.lib.now_ns)
+        assert part_is_live(1000, 1000 + PART_LIVE_NS) && !part_is_live(1000, 1000 + PART_LIVE_NS + 1)
+        std.sys.Fs.remove(part)?
+        // Another recording whose name begins the same way is not this render.
+        let wrong_part = "${beside_cast(dir, "other")}.part"
+        std.sys.Fs.write(wrong_part, [1])?
+        s.lib.now_ns = 0
+        assert !render_beside_at(dir, 0) && s.cast_in_use(dir).is_empty()
+        std.sys.Fs.remove(wrong_part)?
+        // A journal without cast.json is a recording in progress or one that waits to be recovered.
+        std.sys.Fs.remove("$dir/$PROJECT")?
+        std.sys.Fs.write("$dir/$JOURNAL", [1])?
+        s.lib.notice = ""
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename is .None && !s.lib.notice.is_empty()
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash is .None && !s.lib.notice.is_empty()
+        std.sys.Fs.remove("$dir/$JOURNAL")?
+        std.sys.Fs.write("$dir/$PROJECT", std.bytes.of_str(std.json.encode(Project.blank())))?
+        // Another Bloodcast holds its lock while editing.
+        std.sys.Fs.write("$dir/.lock", [])?
+        let taken = std.sys.Fs.try_lock_path("$dir/.lock", .Exclusive)?
+        let held = match taken {
+            .Some(lock) => lock
+            .None => fail Fault { why: "the test could not hold the lock" }
+        }
+        s.lib.notice = ""
+        tray_send(mut s, .TrayRename(dir.clone()))
+        assert s.lib.rename is .None && s.lib.notice.contains("agent")
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash is .None && s.lib.notice.contains("agent")
+        std.sys.Fs.Lock.release(held)
+    } } }
+}
+
+test "a Spanish name keeps its date through two renames and is found in every spelling" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let dir = "/lib/2026-12-24 16.50.12 Safari.cast"
+        tray_disk_cast(dir)?
+        let s = tray_state()?
+        s.settings.folder = "/lib"
+        s.list_casts()
+        tray_send(mut s, .TrayRename(dir.clone()))
+        tray_send(mut s, .Typed { field: .TrayName, text: "Reunión de diseño" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        let first = "/lib/2026-12-24 16.50.12 Reunión de diseño.cast"
+        assert !std.sys.Fs.exists(dir)? && std.sys.Fs.exists("$first/$PROJECT")?
+        assert s.casts.len() == 1 && s.casts[0].name == "2026-12-24 16.50.12 Reunión de diseño"
+        let (name, day) = cast_words(s.casts[0].name)
+        assert name == "Reunión de diseño" && day == "12-24 16:50"
+        tray_send(mut s, .TrayRename(first.clone()))
+        assert s.lib.rename == .Some(first.clone()) && s.lib.rename_text == "Reunión de diseño"
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        tray_send(mut s, .Typed { field: .TrayName, text: "Reunión de diseño 2" })
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Enter, mods: ui.Mods {} })
+        let second = "/lib/2026-12-24 16.50.12 Reunión de diseño 2.cast"
+        assert !std.sys.Fs.exists(first)? && std.sys.Fs.exists("$second/$PROJECT")?
+        assert s.casts[0].name == "2026-12-24 16.50.12 Reunión de diseño 2"
+        let (name2, day2) = cast_words(s.casts[0].name)
+        assert name2 == "Reunión de diseño 2" && day2 == "12-24 16:50"
+        for spelling in ["reunión", "REUNION", "Reunión", "diseño", "DISENO", "diseño 2"] {
+            assert tray_match(s.casts[0], spelling)
+        }
+        let decomposed = tray_cast("2026-12-24 16.50.12 Reunio\u{301}n de disen\u{303}o", "/d.cast")
+        let (rname, rday) = cast_words(decomposed.name)
+        assert rname == "Reunio\u{301}n de disen\u{303}o" && rday == "12-24 16:50"
+        for spelling in ["reunión", "reunion", "REUNIÓN", "diseño", "diseno"] { assert tray_match(decomposed, spelling) }
+        assert fold_text("Óscar y Ñandú") == "oscar y nandu"
+        assert cut("Reunión de diseño", 8) == "Reunión …"
+    } } }
+}
+
+test "scrolling keeps the row that stays and paints only the new row" {
+    provide { std.Unsafe } { provide { bloodcast.mac.Services } {
+        let s = tray_state()?
+        let labels = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota"]
+        for i in 0..9u64 { s.casts.push(tray_cast("2026-12-24 16.50.00 ${labels[i]}", "/app$i.cast")) }
+        s.lib.thumbs = ["", "", "", "", "", ""]
+        let hits = s.tray_hits()
+        for p in 0..6u64 { s.lib.thumbs[p % 6] = s.casts[hits[p]].dir.clone() }
+        assert s.tray_next_thumb() is .None
+        s.scroll_tray(48.0)
+        assert s.tray_first_row() == 1
+        assert s.lib.thumbs[3] == s.casts[hits[3]].dir.clone() && s.lib.thumbs[4] == s.casts[hits[4]].dir.clone() && s.lib.thumbs[5] == s.casts[hits[5]].dir.clone()
+        let .Some(first) = s.tray_next_thumb() else { fail Fault { why: "nothing new to paint" } }
+        assert first == (0u64, hits[6])
+        s.lib.thumbs[0] = s.casts[hits[6]].dir.clone()
+        let .Some(second) = s.tray_next_thumb() else { fail Fault { why: "nothing new to paint" } }
+        assert second == (1u64, hits[7])
+        s.lib.thumbs[1] = s.casts[hits[7]].dir.clone()
+        let .Some(third) = s.tray_next_thumb() else { fail Fault { why: "nothing new to paint" } }
+        assert third == (2u64, hits[8])
+        s.lib.thumbs[2] = s.casts[hits[8]].dir.clone()
+        assert s.tray_next_thumb() is .None
+    } }
+}
+
+test "a card being renamed or asked about ignores clicks on the rest of it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = tray_state()?
+        s.tray = true
+        let dir = "/fake.cast"
+        s.casts = [tray_cast("2026-12-24 16.50.12 Safari", dir.clone())]
+        let w = ui.Scene.open<Msg>(1200u64, 600.0, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let card = ui.Id.root().child("bar").child("tray").child("r").index(0).child("t").index(0)
+        // Renaming: a click on the picture does not open it.
+        tray_send(mut s, .TrayRename(dir.clone()))
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        let r = w.rect_of(card) ?? fail Fault { why: "the card is not drawn" }
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h * 0.3)
+        w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert s.notice == "" && s.tray && s.lib.rename == .Some(dir.clone())
+        tray_send(mut s, .FieldKey { field: .TrayName, key: .Escape, mods: ui.Mods {} })
+        // Asked about: the same click still does nothing.
+        tray_send(mut s, .TrayTrashAsk(dir.clone()))
+        assert s.lib.trash == .Some(dir.clone()) && s.lib.notice == ""
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        w.input_with(mut s, .Move { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Down { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Up { x, y }, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert s.notice == "" && s.tray && s.lib.trash == .Some(dir)
+    } } }
+}
+
+test "a video or a GIF being rendered is told by its name, and nothing else is" {
+    for tail in ["1080p.mp4.part", "480p.gif.part", "720p 2.gif.part", "720p 13.gif.part"] { assert is_render_part(tail) }
+    for tail in ["", "p.mp4.part", "1080p.mp4", "other.part", "2 1080p.mp4.part", "720p x.gif.part", "720p .gif.part", "720p2.gif.part"] { assert !is_render_part(tail) }
+}

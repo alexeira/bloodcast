@@ -46,6 +46,8 @@ pub struct Captions {
     pub hidden: bool = false
     /// Whether the words or the phrases were changed by hand since they were written.
     pub edited: bool = false
+    /// The language the speech was heard in, or "auto" and empty when it was not told.
+    pub language: str = ""
 }
 
 /// `text` without new lines, tabs or runs of spaces.
@@ -191,7 +193,7 @@ pub fn captions_from(said: Vec<Word>, per_line: u64) -> Vec<Caption> {
 
 /// Takes `words` as the captions, in the style there was or that of new ones. Says whether there was any to take.
 pub fn Project.take_words(mut p: Project, words: Vec<Word>) -> bool {
-    let style = if p.captions is .Some(c) { c.style.clone() } else { CaptionStyle {} }
+    let style = if p.captions is .Some(c) { c.style.clone() } else { p.caption_look ?? CaptionStyle {} }
     let phrases = captions_from(words, caption_per_line(style, p.page_width()))
     if phrases.is_empty() { return false }
     p.captions = .Some(Captions { phrases, style })
@@ -199,10 +201,64 @@ pub fn Project.take_words(mut p: Project, words: Vec<Word>) -> bool {
 }
 
 /// Whether the video has the word: most of it is in a kept stretch.
-pub fn word_heard(kept: Kept, w: Word) -> bool { !kept.edited((w.start + w.end) / 2.0).1 }
+pub fn word_heard(kept: Kept, w: Word) -> bool { word_mostly_kept(kept, w) }
 
 /// The words of a phrase that the video has.
 pub fn heard_words(c: Caption, kept: Kept) -> Vec<Word> { [w.clone() for w in c.words if word_heard(kept, w)] }
+
+fn is_letter_scalar(c: u32) -> bool {
+    c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 0xC0 && c <= 0xD6 || c >= 0xD8 && c <= 0xF6
+        || c >= 0xF8 && c <= 0x24F || c >= 0x1E00 && c <= 0x1EFF
+}
+
+fn is_upper_scalar(c: u32) -> bool {
+    c >= 65 && c <= 90 || c >= 0xC0 && c <= 0xD6 || c >= 0xD8 && c <= 0xDE
+        || c == 0x152 || c == 0x178 || c == 0x1E9E
+}
+
+fn is_lower_scalar(c: u32) -> bool {
+    c >= 97 && c <= 122 || c == 0xDF || c >= 0xE0 && c <= 0xF6 || c >= 0xF8 && c <= 0xFF || c == 0x153
+}
+
+fn upper_scalar(c: u32) -> u32 {
+    if c >= 97 && c <= 122 { return c - 32 }
+    if c >= 0xE0 && c <= 0xF6 || c >= 0xF8 && c <= 0xFE { return c - 32 }
+    if c == 0xFF { return 0x178 }
+    if c == 0xDF { return 0x1E9E }
+    if c == 0x153 { return 0x152 }
+    c
+}
+
+fn phrase_began_upper(words: Vec<Word>) -> bool {
+    if words.is_empty() { return false }
+    for c in words[0].text.chars() {
+        if is_letter_scalar(c) { return is_upper_scalar(c) }
+    }
+    false
+}
+
+fn raise_first_letter(s: str) -> str {
+    let out = ""
+    let done = false
+    for c in s.chars() {
+        if !done && is_letter_scalar(c) {
+            out.push_scalar(if is_lower_scalar(c) { upper_scalar(c) } else { c })
+            done = true
+        } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// What a phrase reads as on screen: its heard words, with the first letter raised when leading words were
+/// cut and the phrase itself began with a capital.
+pub fn caption_wording(c: Caption, kept: Kept) -> Vec<str> {
+    let heard = heard_words(c, kept)
+    let out = texts_of(heard.clone())
+    if heard.is_empty() || c.words.is_empty() { return out }
+    let first = c.words.find_index { w => w == heard[0] } ?? 0
+    if first > 0 && phrase_began_upper(c.words.clone()) { out[0] = raise_first_letter(out[0].clone()) }
+    out
+}
 
 /// A phrase as the video has it: which one, and from when to when it is on screen, in seconds of the video.
 @derive(Copy, Eq, Show)
@@ -256,7 +312,7 @@ pub fn caption_shown(phrases: Vec<Caption>, style: CaptionStyle, kept: Kept, t: 
         let words = heard_words(phrases[span.index], kept)
         let word: u64 = 0
         for i in 1..words.len() { if kept.edited(words[i].start).0 <= near { word = i } }
-        return .Some(CaptionShown { index: span.index, words: texts_of(words), word, style: style.clone() })
+        return .Some(CaptionShown { index: span.index, words: caption_wording(phrases[span.index], kept), word, style: style.clone() })
     }
     .None
 }
@@ -361,7 +417,7 @@ pub fn Project.srt(p: Project) -> str {
     for span in caption_spans(c.phrases, kept) {
         if span.to <= span.from { continue }
         n += 1
-        let text = joined_words(texts_of(heard_words(c.phrases[span.index], kept)))
+        let text = joined_words(caption_wording(c.phrases[span.index], kept))
         let lines = wrap_text(text, per_line.to_f64()) { piece => letters_of(piece) }
         out.push("$n\n${srt_time(span.from)} --> ${srt_time(span.to)}\n")
         for l in lines { out.push("${l.words.trim()}\n") }

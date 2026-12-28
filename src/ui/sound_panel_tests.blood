@@ -1,0 +1,208 @@
+namespace bloodcast
+
+const SOUND_DIR: str = "/sound.cast"
+
+fn sound_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(SOUND_DIR)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: SOUND_DIR.clone(), touring: true }
+    s.project.take.w = 1280
+    s.project.take.h = 720
+    s.project.take.duration = 10.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    s.project.to = 10.0
+    s.project.tracks = [
+        Track { kind: .SystemAudio, file: SOUND_FILE }
+        Track { kind: .Microphone, file: MIC_FILE }
+    ]
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+fn sound_send(mut s: State, move msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg, mut cmds)
+}
+
+fn linear(volume: f64) -> Vec<f32> { [0.0f32 for _ in 0..(volume * PEAKS_A_SECOND).to_u64()] }
+fn steady(volume: f64) -> Vec<f32> { [0.4f32 for _ in 0..(volume * PEAKS_A_SECOND).to_u64()] }
+
+test "Audio is on the rail only when the recording has sound tracks" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        assert s.rail_sections().contains(.Audio)
+        s.project.tracks = [Track { kind: .Camera, file: CAMERA_FILE }]
+        assert !s.rail_sections().contains(.Audio)
+        s.project.tracks = []
+        assert !s.rail_sections().contains(.Audio)
+    } } }
+}
+
+test "volume goes from 0 to LOUDEST_GAIN, back to 100%, and a track turns off and on" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        sound_send(mut s, .AudioGain { kind: .Microphone, share: 2.0 })
+        assert s.project.tracks[1].gain == LOUDEST_GAIN
+        sound_send(mut s, .AudioGain { kind: .Microphone, share: -1.0 })
+        assert s.project.tracks[1].gain == 0.0
+        sound_send(mut s, .AudioFull(.Microphone))
+        assert s.project.tracks[1].gain == 1.0
+        sound_send(mut s, .AudioGain { kind: .Microphone, share: 0.5 })
+        assert std.f64.abs(s.project.tracks[1].gain - LOUDEST_GAIN / 2.0) < 0.011
+        sound_send(mut s, .LetGo)
+        assert std.f64.abs(Project.load(SOUND_DIR)?.tracks[1].gain - LOUDEST_GAIN / 2.0) < 0.011
+        sound_send(mut s, .AudioOn { kind: .SystemAudio, on: false })
+        assert !s.project.tracks[0].enabled && s.project.tracks[1].enabled
+        assert !Project.load(SOUND_DIR)?.tracks[0].enabled
+        sound_send(mut s, .AudioFull(.SystemAudio))
+        assert s.project.tracks[0].gain == 1.0
+    } } }
+}
+
+test "the waveform lane is reserved for a recording with sound, and only then" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        assert s.wave_lane_h() == WAVE_LANE && s.lane_h() >= WAVE_LANE
+        let top = VEIN_H + s.text_lane_h() + s.caption_lane_h()
+        assert s.on_wave_lane(top + 1.0) && !s.on_wave_lane(top - 1.0)
+        s.project.tracks = [Track { kind: .Camera, file: CAMERA_FILE }]
+        assert s.wave_lane_h() == 0.0 && !s.on_wave_lane(VEIN_H + 1.0)
+    } } }
+}
+
+test "removing silences cuts them all as one step, and undo puts everything back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        let all: Vec<f32> = []
+        for v in linear(4.0) { all.push(v) }
+        for v in steady(2.0) { all.push(v) }
+        for v in linear(4.0) { all.push(v) }
+        let both = all.clone()
+        s.peaks = [TrackPeaks { file: SOUND_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: both } }, TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: all } }]
+        let plan = s.silence_plan_now()
+        assert plan.count == 2 && plan.seconds > 7.0
+        sound_send(mut s, .RemoveSilences)
+        assert s.project.cuts.len() == 2 && s.silence_marks.is_empty()
+        assert Project.load(SOUND_DIR)?.cuts == s.project.cuts
+        assert s.history.done.len() == 1
+        let after = s.silence_plan_now()
+        assert after.count == 0 && after.why == "there are no pauses left to remove"
+        sound_send(mut s, .Undo)
+        assert s.project.cuts.is_empty() && Project.load(SOUND_DIR)?.cuts.is_empty()
+        sound_send(mut s, .Redo)
+        assert s.project.cuts.len() == 2
+    } } }
+}
+
+test "nothing to remove says so and changes nothing; captions are used when there are any" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        s.project.tracks[0].enabled = false
+        s.begin_history()
+        let loud: Vec<f32> = []
+        for v in steady(10.0) { loud.push(v) }
+        s.peaks = [TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: loud } }]
+        let before = s.snapshot()
+        sound_send(mut s, .RemoveSilences)
+        assert s.notice == MIC_UNCLEAR && s.snapshot() == before && s.history.done.len() == 0
+        s.peaks = []
+        s.project.captions = .Some(Captions { phrases: [
+            Caption { words: [Word { start: 1.0, end: 2.0, text: "one" }, Word { start: 5.0, end: 6.0, text: "two" }] }
+        ] })
+        let plan = s.silence_plan_now()
+        assert plan.count == 3 && plan.cuts.len() == 3
+    } } }
+}
+
+test "computer sound blocks pauses and says so, and an unread file is not silence" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        let mic: Vec<f32> = []
+        for v in linear(1.0) { mic.push(v) }
+        for v in steady(1.0) { mic.push(v) }
+        for v in linear(8.0) { mic.push(v) }
+        let music: Vec<f32> = []
+        for _ in 0..500u64 { music.push(0.4) }
+        s.peaks = [
+            TrackPeaks { file: SOUND_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: music } }
+            TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: mic.clone() } }
+        ]
+        let blocked = s.silence_plan_now()
+        assert blocked.count == 0 && blocked.why == COMPUTER_BLOCKS
+        sound_send(mut s, .AudioOn { kind: .SystemAudio, on: false })
+        let plan = s.silence_plan_now()
+        assert plan.count == 2 && plan.note.is_empty()
+        // A file that could not be read says so instead of looking like a quiet track.
+        s.peaks = []
+        s.peaks_failed = [MIC_FILE]
+        sound_send(mut s, .RemoveSilences)
+        assert s.notice == SOUND_UNREAD && s.project.cuts.is_empty()
+    } } }
+}
+
+test "the waveform rows follow the marked pauses in each track" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        s.project.cuts = []
+        let levels: Vec<f32> = []
+        for v in linear(1.0) { levels.push(v) }
+        for v in steady(1.0) { levels.push(v) }
+        for v in linear(8.0) { levels.push(v) }
+        s.peaks = [
+            TrackPeaks { file: SOUND_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: levels.clone() } }
+            TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }
+        ]
+        s.turn_silences()
+        s.turn_wave_cache()
+        let plan = s.silence_plan_now()
+        assert plan.count == 2 && plan.marks == [Cut { start: 0.0, end: 1.0 }, Cut { start: 2.0, end: 10.0 }]
+        assert s.wave_rows.len() == 2 && s.wave_rows[0].kind is .SystemAudio && s.wave_rows[1].kind is .Microphone
+        let w = s.win.w
+        for row in s.wave_rows {
+            assert !row.bars.is_empty()
+            for b in row.bars {
+                let share = ((b.x - MARGIN) / (w - 2.0 * MARGIN)).to_f64()
+                let timeline = share * s.span() - s.lead()
+                let rec = s.recorded_at(clamp(timeline, 0.0, s.shown_length()))
+                assert rec > 0.98 && rec < 2.02
+            }
+        }
+        // The plan and the rows are kept until something they depend on changes.
+        let first = s.wave_rows[0].bars[0].x
+        s.turn_silences()
+        s.turn_wave_cache()
+        assert s.wave_rows[0].bars[0].x == first && s.silence_plan_now().count == plan.count
+    } } }
+}
+
+test "a loud two-track wave is drawn in full at the widest window, under the canvas stroke limit" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = sound_cast()?
+        s.win.w = 2400.0
+        let levels: Vec<f32> = []
+        for _ in 0..500u64 { levels.push(0.4) }
+        s.peaks = [
+            TrackPeaks { file: SOUND_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: levels.clone() } }
+            TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }
+        ]
+        s.audio_changed()
+        s.turn_wave_cache()
+        assert s.wave_rows.len() == 2 && s.wave_layers.len() > 1
+        let bars: u64 = s.wave_rows[0].bars.len() + s.wave_rows[1].bars.len()
+        let strokes: u64 = s.wave_layers[0].strokes.len() + s.wave_layers[1].strokes.len()
+        assert bars > ui.canvas.CTX_STROKES && bars > 2000
+        let all: u64 = 0
+        for layer in s.wave_layers { all += layer.strokes.len() }
+        assert all == bars
+        for layer in s.wave_layers {
+            assert layer.strokes.len() <= WAVE_CHUNK && layer.strokes.len() <= ui.canvas.CTX_STROKES
+            let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 2400.0, WAVE_LANE), 0)
+            c.begin()
+            paint_wave_strokes(mut c, layer.strokes)
+            assert c.dropped() == 0 && c.len() == layer.strokes.len()
+        }
+        assert MAX_CUTS <= ui.canvas.CTX_STROKES
+        let _ = strokes
+    } } }
+}

@@ -69,6 +69,7 @@ fn State.text_changed(mut s: State) {
 /// Selects the text `i`, and nothing else.
 pub fn State.pick_text(mut s: State, i: u64) {
     if i >= s.project.texts.len() { return }
+    s.let_go_cover()
     if s.desk.picked != .Some(i) { s.end_entry() }
     s.desk.picked = .Some(i)
     s.zoom = .None
@@ -90,6 +91,7 @@ fn State.show_text(mut s: State, i: u64) needs { Native } {
 }
 
 pub fn State.let_go_text(mut s: State) {
+    s.let_go_cover()
     s.end_entry()
     if s.desk.picked is .Some(_) { s.dirty = true }
     s.desk.picked = .None
@@ -194,6 +196,14 @@ pub fn State.remember_colours(mut s: State) {
     }
 }
 
+pub fn State.write_mark_colour(mut s: State, color: u32) -> bool {
+    let .Some(i) = s.picked_mark() else { return false }
+    let m = s.project.marks[i]
+    if m.color == color { return true }
+    m.color = color
+    s.set_cover(i, m)
+}
+
 pub fn State.write_text_colour(mut s: State, field: Field, color: u32) -> bool {
     let .Some(i) = s.picked_text() else { return false }
     if field is .BoxColour {
@@ -217,16 +227,20 @@ pub fn State.set_colour(mut s: State, field: Field, color: u32) {
     if field is .Ink { s.set_ink_colour(color); return }
     if field is .Splash { s.set_splash_colour(color); return }
     if field.of_captions() { return s.set_caption_colour(field, color) }
-    if s.write_text_colour(field, color) { s.text_changed() }
+    if field is .MarkColour { if s.write_mark_colour(color) { s.cover_changed() } }
+    else if s.write_text_colour(field, color) { s.text_changed() }
     s.sync_colour_picker(field, color)
 }
 
 /// What `field` shows.
 pub fn State.field_value(s: State, field: Field) -> str {
+    if field is .TraySearch { return s.lib.query.clone() }
+    if field is .TrayName { return s.lib.rename_text.clone() }
     if field.is_crop() {
         if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
         return s.crop_field_value(field)
     }
+    if field is .StyleName { return s.style_desk.name.clone() }
     if field is .Ground {
         if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
         return hex_words(s.project.look.ground_here())
@@ -240,6 +254,10 @@ pub fn State.field_value(s: State, field: Field) -> str {
         return hex_words(s.project.look.splash_colour)
     }
     if field.of_captions() { return s.caption_field_value(field) }
+    if field is .MarkColour {
+        if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
+        return if s.picked_mark() is .Some(i) { hex_words(s.project.marks[i].color) } else { hex_words(MARK_COLOUR) }
+    }
     let .Some(i) = s.picked_text() else { return "" }
     if field is .Words { return s.project.texts[i].words.clone() }
     if s.desk.typing && s.desk.entry.field == field { return s.desk.hex.clone() }
@@ -248,9 +266,17 @@ pub fn State.field_value(s: State, field: Field) -> str {
 }
 
 fn State.keep_value(mut s: State, move value: str) {
+    if s.desk.entry.field.is_tray() { s.tray_keep(s.desk.entry.field, move value); return }
     if s.desk.entry.field.is_crop() { return s.keep_crop_value(move value) }
     if s.desk.entry.field.of_captions() { return s.keep_caption_value(move value) }
-    if s.desk.entry.field is .Ground | .Ink | .Splash {
+    if s.desk.entry.field is .StyleName {
+        let clean = style_first_chars(value, STYLE_NAME_LIMIT)
+        if clean != s.style_desk.name { s.style_desk.name = clean.clone(); s.style_desk.error = "" }
+        if clean.len() < value.len() { s.desk.entry.place(clean.len(), false) }
+        s.dirty = true
+        return
+    }
+    if s.desk.entry.field is .Ground | .Ink | .Splash | .MarkColour {
         let changed = s.desk.hex != value
         s.desk.hex = move value
         s.dirty = true
@@ -275,7 +301,9 @@ fn State.keep_value(mut s: State, move value: str) {
 
 /// Puts the caret in `field` of the selected text. All of one stay there is one step of undo.
 pub fn State.begin_entry(mut s: State, field: Field) {
-    if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if !(field is .Ground | .Ink | .Splash) && s.picked_text() is .None { return }
+    if field.is_tray() {
+        if field is .TrayName && s.lib.rename is .None { return }
+    } else if field.of_captions() { if !s.can_type_caption(field) { return } } else if field.is_crop() { if !s.cropping { return } } else if field is .MarkColour { if s.picked_mark() is .None { return } } else if !(field is .Ground | .Ink | .Splash | .StyleName) && s.picked_text() is .None { return }
     if s.desk.typing {
         if s.desk.entry.field == field { return }
         s.end_entry()
@@ -302,6 +330,10 @@ pub fn State.begin_entry(mut s: State, field: Field) {
 pub fn State.end_entry(mut s: State) {
     if !s.desk.typing { return }
     let field = s.desk.entry.field
+    if field is .TrayName {
+        s.lib.rename = .None
+        s.lib.rename_text = ""
+    }
     if field.is_hex() && parse_hex(s.desk.hex) is .Some(c) { s.remember_colour(c) }
     if field is .Caption { s.finish_caption_words() }
     s.desk.typing = false
@@ -316,6 +348,7 @@ fn typed_in(field: Field, words: str) -> str {
     match field {
         .Words => words.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
         .Caption => words.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        .TraySearch | .TrayName | .StyleName => words.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
         _ => words.trim().replace("\n", "")
     }
 }
@@ -353,7 +386,19 @@ pub fn field_passes(key: ui.KeyIn, mods: ui.Mods) -> bool {
 }
 
 /// A key pressed while `field` has the caret.
-fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+fn State.field_key(mut s: State, field: Field, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    if field is .TrayName {
+        if key is .Escape { s.tray_rename_cancel(mut cmds); return }
+        if key is .Enter { s.tray_rename_commit(mut cmds); return }
+    }
+    if field is .TraySearch && key is .Escape { s.search_escape(mut cmds); return }
+    if field is .StyleName {
+        if key is .Escape { s.style_cancel(); s.end_entry(); cmds.focus(ui.Id.none()); return }
+        if key is .Tab || key is .Enter {
+            if s.style_name_commit() { s.end_entry(); cmds.focus(ui.Id.none()) }
+            return
+        }
+    }
     if key is .Escape || key is .Tab || key is .Enter && !(field is .Words) {
         s.end_entry()
         cmds.focus(ui.Id.none())
@@ -498,6 +543,7 @@ fn Msg.leaves_field(m: Msg) -> bool {
     match m {
         .Tick | .Size(_) | .Update | .News | .RenderClose | .ColourClose => false
         .ColourDrag { .. } | .ColourPick(_) => false
+        .StyleApply(_) | .StyleSave | .StyleUpdate | .StyleRename | .StyleDelete | .StyleDeleteYes | .StyleDefault | .StyleNameCommit | .StyleCancel | .StylePage(_) => false
         .Typed { .. } | .Composing { .. } | .FieldKey { .. } | .FieldTouch { .. } | .FieldFocus(_) | .FieldBlur(_) => false
         .Vein { touch, .. } => touch is .Down
         .Aim { touch, .. } => touch is .Down
@@ -511,7 +557,7 @@ fn Msg.leaves_field(m: Msg) -> bool {
 }
 
 /// The messages about texts.
-fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
     match msg {
         .AddText => s.add_text(mut cmds)
         .PickText(i) => { s.pick_text(i); s.show_text(i) }
@@ -524,7 +570,10 @@ fn State.on_text(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native,
         .FieldKey { field, key, mods } => s.field_key(field, key, mods, mut cmds)
         .FieldTouch { field, touch, x, y, clicks } => s.field_touch(field, touch, x, y, clicks)
         .FieldFocus(field) => s.begin_entry(field)
-        .FieldBlur(field) => if s.desk.entry.field == field { s.end_entry() }
+        .FieldBlur(field) => if s.desk.entry.field == field {
+            s.end_entry()
+            if field is .StyleName { let _ = s.style_name_commit() }
+        }
         .Font(font) => if s.picked_text() is .Some(i) { s.project.texts[i].font = font; s.text_changed(); s.save() }
         .Align(align) => if s.picked_text() is .Some(i) { s.project.texts[i].align = align; s.text_changed(); s.save() }
         .Comes(how) => if s.picked_text() is .Some(i) { s.project.texts[i].animation = how; s.text_changed(); s.save() }

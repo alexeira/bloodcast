@@ -243,14 +243,19 @@ fn Msg.turns_away(m: Msg) -> bool {
     }
 }
 
+/// The camera a new recording uses: the default style's when there is one, else the kept camera look.
+pub fn State.camera_default(s: State) -> Camera {
+    if s.styles.default_item() is .Some(st) { return st.look.camera }
+    s.settings.camera_look
+}
+
 /// Keeps how this video's camera looks for the recordings to come.
 fn State.keep_camera(mut s: State) needs { std.sys.Fs } {
-    s.settings.camera_look = s.project.look.camera
-    s.keep()
+    s.style_set_camera(s.project.look.camera)
 }
 
 fn State.my_camera(mut s: State) needs { std.sys.Fs } {
-    s.project.look.camera = s.settings.camera_look
+    s.project.look.camera = s.camera_default()
     s.recamera()
     s.save()
 }
@@ -269,33 +274,24 @@ fn draw_framing(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
 
 fn percent(x: f64) -> str { "${std.f64.round(x * 100.0).to_u64()}%" }
 
-fn on_off(mut v: ui.View<Msg>, key: str, label: str, on: bool, yes: str, no: str, move send_yes: Msg, move send_no: Msg) {
-    v.row(key, ui.Box { gap: 18.0, align: .Center }) { v =>
-        say_in(mut v, "l", label, 13.0, SOFT)
-        v.space()
-        tab(mut v, "on", yes, on, move send_yes)
-        tab(mut v, "off", no, !on, move send_no)
-    }
-}
-
 fn draw_webcam_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     let c = s.project.look.camera
     v.scroll("webcam", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
         v.col("webcam", ui.Box { w: .Fixed(w), gap: 8.0 }) { v =>
-            on_off(mut v, "shown", "in the video", c.on, "SHOW", "HIDE", .Shown(true), .Shown(false))
-            dial(mut v, "size", "size", percent(c.size), w, s.share(.CameraSize).to_f32(), .LetGo) { x => .Turn { knob: .CameraSize, share: x } }
-            dial(mut v, "round", "roundness", percent(c.round), w, s.share(.CameraRound).to_f32(), .LetGo) { x => .Turn { knob: .CameraRound, share: x } }
-            dial(mut v, "shade", "shadow", percent(c.shadow), w, s.share(.CameraShadow).to_f32(), .LetGo) { x => .Turn { knob: .CameraShadow, share: x } }
-            on_off(mut v, "mirror", "mirror", c.mirror, "ON", "OFF", .Mirror(true), .Mirror(false))
-            dial(mut v, "zoomed", "size in zooms", percent(c.in_zoom), w, s.share(.CameraInZoom).to_f32(), .LetGo) { x => .Turn { knob: .CameraInZoom, share: x } }
-            say_in(mut v, "near", "near the pointer", 13.0, SOFT)
+            toggle_row(mut v, "shown", "In the video", "", w, c.on, true, .Shown(!c.on))
+            dial(mut v, "size", "Size", percent(c.size), w, s.share(.CameraSize).to_f32(), .LetGo) { x => .Turn { knob: .CameraSize, share: x } }
+            dial(mut v, "round", "Roundness", percent(c.round), w, s.share(.CameraRound).to_f32(), .LetGo) { x => .Turn { knob: .CameraRound, share: x } }
+            dial(mut v, "shade", "Shadow", percent(c.shadow), w, s.share(.CameraShadow).to_f32(), .LetGo) { x => .Turn { knob: .CameraShadow, share: x } }
+            toggle_row(mut v, "mirror", "Mirror", "", w, c.mirror, true, .Mirror(!c.mirror))
+            dial(mut v, "zoomed", "Size in zooms", percent(c.in_zoom), w, s.share(.CameraInZoom).to_f32(), .LetGo) { x => .Turn { knob: .CameraInZoom, share: x } }
+            say_in(mut v, "near", "Near the pointer", 13.0, SOFT)
             v.row("how", ui.Box { gap: 18.0 }) { v =>
                 choice(mut v, "aside", "MOVES ASIDE", c.near, NearPointer.Aside, .Near(.Aside))
                 choice(mut v, "fade", "FADES", c.near, NearPointer.Fade, .Near(.Fade))
                 choice(mut v, "stay", "STAYS", c.near, NearPointer.Stay, .Near(.Stay))
             }
-            link(mut v, "keep", "keep as my default", 13.0, RED, .KeepCamera)
-            if c != s.settings.camera_look { link(mut v, "mine", "back to my default", 13.0, DIM, .MyCamera) }
+            link(mut v, "keep", "Keep as my default", 13.0, .KeepCamera)
+            if c != s.camera_default() { link(mut v, "mine", "Back to my default", 13.0, .MyCamera) }
         }
     }
 }

@@ -63,16 +63,42 @@ pub enum Edit {
         mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
     }
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// Takes out every pause of `min` seconds or more, leaving `air` seconds on each side.
+    RemoveSilences { min: f64 = SILENCE_PAUSE, air: f64 = SILENCE_AIR }
+    /// Cuts the words `from` through `to - 1` of all the captions' words, without clipping their neighbours.
+    CutWords { from: u64, to: u64 }
+    /// Brings back the cut that took the words `from` through `to - 1`.
+    RestoreWords { from: u64, to: u64 }
+    /// Cuts every clear filler word, and any optional or repeated ones asked for.
+    RemoveFillers { language: Option<str> = .None, optional: bool = false, repeats: bool = false }
     /// The part of the picture that shows, 0 to 1 of the recording. Nothing said shows all of it.
     Crop { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 1.0, height: f64 = 1.0 }
     /// An image of this computer, copied into the recording and put behind it.
     BackdropImage { file: str }
+    AddCover {
+        kind: MarkKind = .Blur, x: f64, y: f64, start: f64, end: f64
+        width: f64 = 0.25, height: f64 = 0.15, strength: f64 = 0.5
+        to_x: f64 = 0.0, to_y: f64 = 0.0, color: Option<str> = .None, thickness: f64 = MARK_THICKNESS
+    }
+    ChangeCover {
+        index: u64, kind: Option<MarkKind> = .None, x: Option<f64> = .None, y: Option<f64> = .None
+        width: Option<f64> = .None, height: Option<f64> = .None, start: Option<f64> = .None, end: Option<f64> = .None
+        strength: Option<f64> = .None, to_x: Option<f64> = .None, to_y: Option<f64> = .None
+        color: Option<str> = .None, thickness: Option<f64> = .None
+    }
+    RemoveCover { index: u64 }
+    /// The keyboard shortcuts pressed while recording: whether they show, and how large.
+    Shortcuts { on: Option<bool> = .None, size: Option<f64> = .None }
+    /// Shows or hides one of the recording's shortcuts without removing it.
+    ShortcutVisible { index: u64, visible: bool }
+    /// A saved style of this computer, by its name, copied into the recording.
+    ApplyStyle { name: str }
 }
 
 /// How many grounds there are to choose from by number. The one after them is an image.
 const BACKGROUNDS: u64 = 7
 const IMAGE_BACKGROUND: u64 = 7
-const LOUDEST_GAIN: f64 = 4.0
+pub const LOUDEST_GAIN: f64 = 4.0
 const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
 
 fn refuse(why: str) fails { Fault } { fail Fault { why: why.clone() } }
@@ -92,6 +118,12 @@ fn stretch_of(start: f64, end: f64, duration: f64) -> Piece fails { Fault } {
     let last = std.num.min<f64>(end, duration)
     if !(last > start) { refuse("a stretch ends after it starts, and $start to $end does not")? }
     Piece { start, end: last }
+}
+
+fn word_range_asked(from: u64, to: u64, count: u64) -> WordRange fails { Fault } {
+    if from >= to { refuse(NO_WORDS_PICKED)? }
+    if to > count { refuse(if count == 0 { "there are no words: write captions first" } else { "there are no words from $from to ${to - 1}: the words go from 0 to ${count - 1}" })? }
+    WordRange { from, to }
 }
 
 fn known(what: str, index: u64, count: u64) fails { Fault } {
@@ -202,6 +234,33 @@ fn Project.cropped(p: Project, x: f64, y: f64, width: f64, height: f64) -> Optio
     crop_of_px(wide, high, x * wide, y * high, (x + width) * wide, (y + height) * high)
 }
 
+/// A mark held inside the recording, with its own kind's geometry, strength, colour, thickness and a stretch it lasts.
+fn Project.covered(p: Project, m: Mark) -> Mark fails { Fault } {
+    let was_arrow = m.kind is .Arrow
+    if was_arrow {
+        if !(m.x >= 0.0 && m.y >= 0.0 && m.x <= 1.0 && m.y <= 1.0 && m.to_x >= 0.0 && m.to_y >= 0.0 && m.to_x <= 1.0 && m.to_y <= 1.0) { refuse("an arrow stays inside the recording: its points are between 0 and 1")? }
+    } else {
+        if !(m.x >= 0.0 && m.y >= 0.0 && m.x + m.w <= 1.000001 && m.y + m.h <= 1.000001) { refuse("a mark stays inside the recording: x + width and y + height are at most 1")? }
+        if !(m.w >= COVER_MIN - 0.000001 && m.h >= COVER_MIN - 0.000001) { refuse("a mark is at least 1% of the recording each way")? }
+    }
+    let s = stretch_of(m.start, m.end, p.take.duration)?
+    if s.end - s.start < MIN_MARK - 0.000001 { refuse("a mark lasts at least $MIN_MARK s")? }
+    let k = m
+    k.start = s.start
+    k.end = s.end
+    k.strength = asked_within("strength", .Some(m.strength), m.strength, 0.0, 1.0)?
+    k.thickness = asked_within("thickness", .Some(m.thickness), m.thickness, THICKNESS_SMALLEST, THICKNESS_LARGEST)?
+    k
+}
+
+/// `marks` when no moment has more covers or more marks showing than each kind allows.
+fn Project.covering(mut p: Project, move marks: Vec<Mark>) -> Vec<Mark> fails { Fault } {
+    if too_many_marks(marks, p.take.duration) is .Some(t) { refuse("this recording has $MOST_MARKS covers at once at ${to_milliseconds(t)} s already: shorten or remove one")? }
+    if too_many_pointers(marks, p.take.duration) is .Some(t) { refuse("this recording has $MOST_POINTERS marks at once at ${to_milliseconds(t)} s already: shorten or remove one")? }
+    marks
+}
+
+
 /// Makes the colours of the pattern the recording's own, so that changing one keeps the other.
 fn Look.own_colours(mut l: Look) {
     if l.colours { return }
@@ -210,8 +269,9 @@ fn Look.own_colours(mut l: Look) {
     l.colours = true
 }
 
-/// `images` are the numbers the pictures of the backdrop edits have in the recording, in their order.
-fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault } {
+/// `images` are the numbers the pictures of the backdrop edits have in the recording, in their order;
+/// `styles` are the styles resolved for the apply_style edits, and `notes` gathers what was not used.
+fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: Vec<StyleUse>, mut notes: Vec<str>, peaks: Vec<TrackPeaks>, unread: Vec<str>) fails { Fault } {
     let long = p.take.duration
     match edit {
         .Trim { from, to } => {
@@ -338,22 +398,114 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>) fails { Fault
             p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
+        .RemoveSilences { min, air } => {
+            let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?
+            let airing = asked_within("air", .Some(air), SILENCE_AIR, LEAST_AIR, MOST_AIR)?
+            let plan = silence_plan(p, peaks, pause, airing, unread)
+            if plan.count == 0 { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .CutWords { from, to } => {
+            let phrases = p.phrases()?
+            let words = caption_words_flat(phrases)
+            let range = word_range_asked(from, to, words.len())?
+            let plan = word_cut_plan(p, words, [range], sounding_peaks(p, peaks))
+            if !plan.why.is_empty() { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .RestoreWords { from, to } => {
+            let phrases = p.phrases()?
+            let words = caption_words_flat(phrases)
+            let range = word_range_asked(from, to, words.len())?
+            let plan = word_restore_plan(p, words, [range])
+            if !plan.why.is_empty() { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
+        .RemoveFillers { language, optional, repeats } => {
+            let .Some(was) = p.captions else { fail Fault { why: NO_CAPTIONS } }
+            let phrases = was.phrases.clone()
+            let lang = language ?? was.language.clone()
+            let items = filler_items(phrases.clone(), lang)
+            if items.is_empty() { refuse(NO_FILLERS_FOUND)? }
+            let chosen: Vec<bool> = [item.kind is .Clear || optional && item.kind is .Optional || repeats && item.kind is .Repeated for item in items.clone()]
+            if !chosen.contains(true) { refuse(NO_FILLERS_FOUND)? }
+            let plan = filler_cut_plan(p, phrases, items, chosen, sounding_peaks(p, peaks))
+            if !plan.why.is_empty() { refuse(plan.why)? }
+            p.cuts = plan.cuts.clone()
+        }
         .Crop { x, y, width, height } => p.crop = p.cropped(x, y, width, height)?
+        .AddCover { kind, x, y, width, height, start, end, strength, to_x, to_y, color, thickness } => {
+            if kind is .Spotlight && color is .Some(_) { refuse("a spotlight has no color: leave color out")? }
+            let tint = if color is .Some(words) { colour("color", words)? } else { MARK_COLOUR }
+            let mark = Mark { kind, x, y, w: width, h: height, start, end, strength, to_x, to_y, color: tint, thickness }
+            let m = p.covered(mark)?
+            let next = p.marks.clone()
+            next.push(m)
+            p.marks = p.covering(move next)?
+        }
+        .ChangeCover { index, kind, x, y, width, height, start, end, strength, to_x, to_y, color, thickness } => {
+            known("cover", index, p.marks.len())?
+            let m = p.marks[index]
+            let next_kind = kind ?? m.kind
+            if next_kind is .Spotlight && color is .Some(_) { refuse("a spotlight has no color: leave color out")? }
+            m.kind = next_kind
+            m.x = x ?? m.x
+            m.y = y ?? m.y
+            m.w = width ?? m.w
+            m.h = height ?? m.h
+            m.start = start ?? m.start
+            m.end = end ?? m.end
+            m.strength = strength ?? m.strength
+            m.to_x = to_x ?? m.to_x
+            m.to_y = to_y ?? m.to_y
+            if color is .Some(words) { m.color = colour("color", words)? }
+            m.thickness = thickness ?? m.thickness
+            let checked = p.covered(m)?
+            let next = p.marks.clone()
+            next[index] = checked
+            p.marks = p.covering(move next)?
+        }
+        .RemoveCover { index } => {
+            known("cover", index, p.marks.len())?
+            let _ = try p.marks.remove(index)
+        }
         .BackdropImage { .. } => {
             p.look.image = images.remove(0) catch { std.NotFound { .. } => fail Fault { why: "the image was not copied" } }
             p.look.background = IMAGE_BACKGROUND
         }
+        .Shortcuts { on, size } => {
+            p.shortcuts_on = on ?? p.shortcuts_on
+            p.shortcut_size = asked_within("size", size, p.shortcut_size, SHORTCUT_SMALLEST, SHORTCUT_LARGEST)?
+        }
+        .ShortcutVisible { index, visible } => {
+            known("shortcut", index, p.take.shortcuts.len())?
+            p.show_shortcut(index, visible)
+        }
+        .ApplyStyle { name } => {
+            let i = styles.find_index { u => std.text.eq_fold(u.style.name, name) } ?? fail Fault { why: "there is no style called \"$name\"" }
+            let use = styles.remove(i) catch { std.NotFound { .. } => fail Fault { why: "there is no style called \"$name\"" } }
+            let note = p.use_style(use)
+            if !note.is_empty() { notes.push(note) }
+        }
     }
 }
 
-/// `p` with all of `edits`, in order, or why one of them cannot be. `images` as `apply` takes them.
-pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = []) -> Project fails { Fault } {
+/// `p` with all of `edits`, in order, or why one of them cannot be. `images` and `styles` as `apply` takes them.
+/// Also says what of a style could not be used, such as a missing backdrop image.
+pub fn Project.edited_by_with(p: Project, edits: Vec<Edit>, images: Vec<u64> = [], styles: Vec<StyleUse> = [], peaks: Vec<TrackPeaks> = [], unread: Vec<str> = []) -> (Project, str) fails { Fault } {
     let out = p.clone()
     out.cuts = cuts_in_force(out.from, out.to, out.cuts)
     out.paces = tidy_paces(out.paces)
     let left = images.clone()
+    let uses = styles.clone()
+    let notes: Vec<str> = []
     for i in 0..edits.len() {
-        try { out.apply(edits[i], mut left)? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
+        try { out.apply(edits[i], mut left, mut uses, mut notes, peaks, unread)? } catch { Fault { why } => fail Fault { why: "nothing was changed. edit $i: $why" } }
     }
-    out
+    (out, std.text.join(notes, " "))
+}
+
+/// `p` with all of `edits`, in order, or why one of them cannot be.
+pub fn Project.edited_by(p: Project, edits: Vec<Edit>, images: Vec<u64> = [], peaks: Vec<TrackPeaks> = [], unread: Vec<str> = []) -> Project fails { Fault } {
+    p.edited_by_with(edits, images, [], peaks, unread)?.0
 }

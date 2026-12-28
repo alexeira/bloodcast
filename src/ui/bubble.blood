@@ -84,7 +84,7 @@ fn State.bubble_screen(s: State) -> Spot { s.bubble_display().spot }
 
 /// The corner of its display that is nearest to where new recordings have the camera.
 pub fn State.bubble_home(s: State) -> (f64, f64) {
-    bubble_corner(s.bubble_display().room(), s.settings.camera_look.x >= 0.5, s.settings.camera_look.y >= 0.5)
+    bubble_corner(s.bubble_display().room(), s.camera_default().x >= 0.5, s.camera_default().y >= 0.5)
 }
 
 /// Takes hold of the picture with the pointer at `px`, `py` on the desktop, in flight or at rest.
@@ -126,9 +126,10 @@ pub fn State.drop_bubble(mut s: State) needs { std.sys.Fs } {
     let (vx, vy) = s.hand_speed()
     s.bubble.screen = s.display_of(Spot { x: s.bubble.x.x, y: s.bubble.y.x, w: BUBBLE, h: BUBBLE })
     let d = s.bubble_screen()
-    s.settings.camera_look.x = if s.bubble.x.x + BUBBLE / 2.0 + vx * THROW >= d.x + d.w / 2.0 { 1.0 } else { 0.0 }
-    s.settings.camera_look.y = if s.bubble.y.x + BUBBLE / 2.0 + vy * THROW >= d.y + d.h / 2.0 { 1.0 } else { 0.0 }
-    s.keep()
+    let camera = s.camera_default()
+    camera.x = if s.bubble.x.x + BUBBLE / 2.0 + vx * THROW >= d.x + d.w / 2.0 { 1.0 } else { 0.0 }
+    camera.y = if s.bubble.y.x + BUBBLE / 2.0 + vy * THROW >= d.y + d.h / 2.0 { 1.0 } else { 0.0 }
+    s.style_set_camera(camera)
     let (tx, ty) = s.bubble_home()
     s.bubble.x.v = without_overshoot(vx, s.bubble.x.x - tx)
     s.bubble.y.v = without_overshoot(vy, s.bubble.y.x - ty)
@@ -286,7 +287,7 @@ fn State.mend(mut s: State) needs { Native } {
 fn State.paint_bubble(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost } fails { Fault } {
     let .Some(eye) = s.bubble.eye else { return }
     let side = px(BUBBLE.to_f32(), 2.0)
-    let look = s.settings.camera_look
+    let look = s.camera_default()
     if s.painter.eye(mut w, S_BUBBLE, eye, side, look.mirror, look.round)? {
         if !s.bubble.pictured && eye.alive() { s.see_picture() }
     } else if s.bubble.pictured {
@@ -339,7 +340,7 @@ fn State.turn_bubble(mut s: State) needs { Native } {
 }
 
 fn State.dress_bubble(mut s: State, window: bool) needs { Native } {
-    let radius = s.settings.camera_look.round * BUBBLE / 2.0
+    let radius = s.camera_default().round * BUBBLE / 2.0
     let want = (s.bubble_level(), std.f64.round(radius).to_u64())
     if s.bubble.dressed != .Some(want) && dress_panel("Bloodcast camera", want.0, radius) { s.bubble.dressed = .Some(want) }
     if window { s.bubble.up = true }
@@ -414,7 +415,7 @@ fn disc(mut c: ui.canvas.Ctx, side: f32, y: f32, r: f32, color: u32) {
 
 fn draw_bubble(s: State, mut v: ui.View<Msg>) {
     let side = BUBBLE.to_f32()
-    let radius = s.settings.camera_look.round.to_f32() * side / 2.0
+    let radius = s.camera_default().round.to_f32() * side / 2.0
     v.stack("bubble", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { v =>
         let pictured = s.bubble.pictured && s.bubble.trouble is .None
         let shown = s.time - s.bubble.pictured_at
@@ -458,12 +459,12 @@ fn draw_bubble(s: State, mut v: ui.View<Msg>) {
             }
         }
         if s.bubble.trouble == .Some(.Waiting) {
-            draw_still_waiting(mut v, side, "${cut(s.camera_name(), 7)} is waiting", "for its camera")
+            draw_still_waiting(mut v, side, "${cut(s.camera_name(), 7)} is waiting", "for its camera.")
         } else if s.bubble.trouble is .Some(t) {
             let (reason, action) = trouble_words(t, s.camera_name())
             draw_trouble(mut v, side, reason, action)
         } else if !s.bubble.pictured && s.time - s.bubble.since >= WAITING_AFTER {
-            draw_still_waiting(mut v, side, "still waiting", "for the camera")
+            draw_still_waiting(mut v, side, "Still waiting", "for the camera.")
         }
         let ring = v.style(ui.Style { radius, border_w: 3.0, border: .Some(rgb(if s.bubble.trouble == .Some(.Waiting) { AMBER } else { RED })) })
         v.rect("ring", ui.Box { w: .Fixed(side), h: .Fixed(side), style: ring })

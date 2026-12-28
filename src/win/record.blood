@@ -16,6 +16,7 @@ const RESUMED_FOR: i64 = 500_000
 struct Order {
     dir: str, name: str, kind: bloodcast.SourceKind, id: u32, x: f64, y: f64, w: f64, h: f64
     system: bool, mic: bool, mic_id: str
+    shortcuts: bool = false
     /// Where the holds and the levels are.
     gate: u64, meter: u64
     /// The open camera to record, or 0.
@@ -266,6 +267,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
 
     let pointer = Pointer { on: aim.on }
     defer { for i in 0..pointer.shapes.len() { Kernel.free(pointer.shapes[i].pixels) } }
+    let keys = if o.shortcuts { Keys.start(o.gate) } else { Keys.none() }
+    defer Keys.stop(keys)
     // Buttons already held are not clicks.
     let _ = pointer.left.pressed(User.key_state(1))
     let _ = pointer.right.pressed(User.key_state(2))
@@ -354,6 +357,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     dropped += holes.show(length)
     movie.finish(length)?
     let duration = length.to_f64() / 10_000_000.0
+    let shortcuts = Keys.take(keys, start)
     let cursors = save_shapes(pointer.shapes, o.dir)?
     let zero = start.to_f64() / 10_000_000.0
     let looks = [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in pointer.looks]
@@ -362,7 +366,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         frames: movie.written, dropped
         samples: samples(pointer.points, start, duration)
         clicks: samples(pointer.clicks, start, duration)
-        cursors, looks
+        cursors, looks, shortcuts
     }
     let tracks = booth.close(start * 100)
     heard = true
@@ -438,7 +442,7 @@ pub fn Recorder.filming(source: bloodcast.Source, dir: str, inputs: bloodcast.In
     let mic_id = if inputs.mic is .Some(id) { id.clone() } else { "" }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), kind: source.kind, id: source.id, x: area.x, y: area.y, w: area.w, h: area.h
-        system: inputs.sound, mic: inputs.mic != .None, mic_id, gate, meter, camera
+        system: inputs.sound, mic: inputs.mic != .None, mic_id, shortcuts: inputs.shortcuts, gate, meter, camera
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(Kernel.calloc(1, std.mem.size_of<Cell>()))
     let manual: i32 = 1

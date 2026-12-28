@@ -1,0 +1,106 @@
+namespace bloodcast
+
+const KEYS_CAST: str = "/keys.cast"
+
+fn keys_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(KEYS_CAST)?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: KEYS_CAST.clone(), touring: true }
+    s.project.take.name = "Keys"
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 10.0
+    s.project.take.mac = true
+    s.project.take.shortcuts = [Shortcut { t: 1.0, keys: "cmd C" }, Shortcut { t: 3.0, keys: "cmd V" }]
+    s.project.to = 10.0
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+test "hiding, turning off and sizing shortcuts are saved, undoable and redoable, and keep the shortcuts" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = keys_cast()?
+        send(mut s, .ShortcutHidden { index: 1, hidden: true })
+        assert s.project.hidden_shortcuts == [1]
+        assert Project.load(KEYS_CAST)?.hidden_shortcuts == [1]
+        assert s.project.take.shortcuts.len() == 2
+        send(mut s, .Undo)
+        assert s.project.hidden_shortcuts.is_empty() && Project.load(KEYS_CAST)?.hidden_shortcuts.is_empty()
+        send(mut s, .Redo)
+        assert s.project.hidden_shortcuts == [1]
+        send(mut s, .ShortcutHidden { index: 1, hidden: false })
+        assert s.project.hidden_shortcuts.is_empty()
+
+        send(mut s, .ShortcutOn(false))
+        assert !s.project.shortcuts_on && !Project.load(KEYS_CAST)?.shortcuts_on
+        send(mut s, .Undo)
+        assert s.project.shortcuts_on && Project.load(KEYS_CAST)?.shortcuts_on
+
+        send(mut s, .Turn { knob: .ShortcutSize, share: 0.5 })
+        send(mut s, .LetGo)
+        let half = (SHORTCUT_SMALLEST + SHORTCUT_LARGEST) / 2.0
+        assert std.f64.abs(s.project.shortcut_size - half) < 0.002
+        assert std.f64.abs(Project.load(KEYS_CAST)?.shortcut_size - s.project.shortcut_size) < 0.000001
+        send(mut s, .Undo)
+        assert s.project.shortcut_size == SHORTCUT_SIZE
+        let want: Vec<Shortcut> = [Shortcut { t: 1.0, keys: "cmd C" }, Shortcut { t: 3.0, keys: "cmd V" }]
+        assert s.project.take.shortcuts == want
+    } } }
+}
+
+test "clicking a shortcut's time moves the playhead" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = keys_cast()?
+        send(mut s, .ShortcutSeek(3.0))
+        assert std.f64.abs(s.head - 3.0) < 0.000001
+    } } }
+}
+
+test "the setting is off at first, asked only when turned on, and written down" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let painter = Painter.new()?
+        let s = State { painter: move painter, settings_file: "/h/settings.json", touring: true }
+        assert !s.settings.show_shortcuts && !Settings.load("/h/settings.json").show_shortcuts
+        assert !Settings {}.inputs([]).shortcuts
+        send(mut s, .SheetShortcuts)
+        assert s.settings.show_shortcuts && Settings.load("/h/settings.json").show_shortcuts
+        assert Settings { show_shortcuts: true }.inputs([]).shortcuts
+        send(mut s, .SheetShortcuts)
+        assert !s.settings.show_shortcuts && !Settings.load("/h/settings.json").show_shortcuts
+    } } }
+}
+
+test "the Pointer section draws the shortcuts and can hide one without losing it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = keys_cast()?
+        let w = ui.Scene.open<Msg>(4096u64, 500.0, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => v.col("box", ui.Box { w: .Fixed(500.0), h: .Fixed(400.0) }) { v => draw_shortcut_panel(s, mut v, 200.0) } })
+        let first = ui.Id.root().child("box").child("keys-list").child("rows").child("shortcut").index(0)
+        assert w.rect_of(first.child("time")) is .Some(_)
+        let hide = w.rect_of(first.child("sw")) ?? fail Fault { why: "hide is not drawn" }
+        let (x, y) = (hide.x + hide.w / 2.0, hide.y + hide.h / 2.0)
+        w.input_with(mut s, .Move { x, y }, { s, mut v => v.col("box", ui.Box { w: .Fixed(500.0), h: .Fixed(400.0) }) { v => draw_shortcut_panel(s, mut v, 200.0) } }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert w.hovered() == first.child("sw")
+        w.input_with(mut s, .Down { x, y }, { s, mut v => v.col("box", ui.Box { w: .Fixed(500.0), h: .Fixed(400.0) }) { v => draw_shortcut_panel(s, mut v, 200.0) } }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        w.input_with(mut s, .Up { x, y }, { s, mut v => v.col("box", ui.Box { w: .Fixed(500.0), h: .Fixed(400.0) }) { v => draw_shortcut_panel(s, mut v, 200.0) } }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        assert s.project.hidden_shortcuts == [0] && s.project.take.shortcuts.len() == 2
+    } } }
+}
+
+test "two hundred shortcuts scroll inside a bounded list so the pointer controls stay in reach" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = keys_cast()?
+        for i in 0..200u64 { s.project.take.shortcuts.push(Shortcut { t: i.to_f64() * 0.1, keys: "shift cmd 4" }) }
+        let w = ui.Scene.open<Msg>(4096u64, 500.0, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => v.col("box", ui.Box { w: .Fixed(500.0), h: .Fixed(400.0) }) { v => draw_shortcut_panel(s, mut v, 200.0) } })
+        let list = ui.Id.root().child("box").child("keys-list")
+        let r = w.rect_of(list) ?? fail Fault { why: "the list is not drawn" }
+        assert r.h > 0.0 && r.h <= 120.5
+        assert w.rect_of(ui.Id.root().child("box").child("key-size")) is .Some(_)
+    } } }
+}

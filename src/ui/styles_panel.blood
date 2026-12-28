@@ -1,0 +1,378 @@
+/// The style row of the Backdrop panel: choosing a style, saving the look, and the actions on the chosen one.
+namespace bloodcast
+
+
+const STYLE_ROWS_SHOWN: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum StyleNaming { Save, Rename }
+
+pub struct StyleDesk {
+    /// The style whose actions show, as its name.
+    pub picked: Option<str> = .None
+    /// The in-place field is naming a new style or renaming the picked one.
+    pub naming: Option<StyleNaming> = .None
+    pub name: str = ""
+    pub error: str = ""
+    /// The picked style is asked to be deleted, once.
+    pub deleting: bool = false
+    /// The first style row shown, so a long list stays small.
+    pub first: u64 = 0
+}
+
+/// The first row of the style list shown, kept on a page of STYLE_ROWS_SHOWN.
+fn style_page_first(s: State) -> u64 {
+    let n = s.styles.items.len()
+    if n <= STYLE_ROWS_SHOWN { return 0 }
+    let last = ((n - 1) / STYLE_ROWS_SHOWN) * STYLE_ROWS_SHOWN
+    let at = (s.style_desk.first / STYLE_ROWS_SHOWN) * STYLE_ROWS_SHOWN
+    std.num.min<u64>(at, last)
+}
+
+/// Brings the page holding `name` into view.
+pub fn State.style_reveal(mut s: State, name: str) {
+    let i = s.styles.find(name) ?? return
+    s.style_desk.first = (i / STYLE_ROWS_SHOWN) * STYLE_ROWS_SHOWN
+}
+
+/// Moves the style list one page forward or back.
+pub fn State.style_turn_page(mut s: State, forward: bool) {
+    let n = s.styles.items.len()
+    if n <= STYLE_ROWS_SHOWN { s.style_desk.first = 0; return }
+    let at = style_page_first(s)
+    if forward {
+        let next = at + STYLE_ROWS_SHOWN
+        if next < n { s.style_desk.first = next }
+    } else {
+        s.style_desk.first = if at >= STYLE_ROWS_SHOWN { at - STYLE_ROWS_SHOWN } else { 0 }
+    }
+    s.dirty = true
+}
+
+/// The id of the in-place style name field, where the keyboard goes when it opens.
+pub fn style_field_id() -> ui.Id {
+    ui.key("window").child("edit").child("mid").child("side").child("panel").child("sheet").child("body").child("style-name")
+}
+
+/// What is said at the limit of styles.
+pub fn style_limit_words() -> str { "There are already $STYLE_LIMIT styles. Remove one first." }
+
+/// Where this state's styles file is: beside the settings file, even when a hand-built state named only the settings.
+pub fn State.style_file(s: State) -> str {
+    if !s.styles_file.is_empty() { return s.styles_file.clone() }
+    if !s.settings_file.is_empty() { return styles_path(s.settings_file) }
+    ""
+}
+
+/// Reads the styles file again, so a style another Bloodcast added can be chosen.
+pub fn State.style_reload(mut s: State) needs { std.sys.Fs } {
+    let path = s.style_file()
+    if path.is_empty() { return }
+    let loaded = Styles.load(path)
+    if !loaded.locked || s.styles.locked { s.styles = loaded }
+}
+
+/// Compares the recording's values with every style, with no remembered name.
+pub fn State.style_refresh_match(mut s: State) needs { std.sys.Fs } {
+    if s.styles.locked { s.style_match = .None; return }
+    let found = s.styles.matching(s.project, s.dir, s.style_file())
+    if found is .Some(i) { s.style_match = .Some(s.styles.items[i].name.clone()) } else { s.style_match = .None }
+}
+
+/// The look and the backdrop image of this recording, for saving or updating a style.
+fn State.style_picture(mut s: State) -> (Vec<u8>, bool, str) needs { std.sys.Fs } {
+    let image = s.project.look.image
+    if image == 0 { return ([], false, "") }
+    let bytes = std.sys.Fs.read(backdrop_path(s.dir, image)) catch {
+        std.sys.IoError { .. } => return ([], false, "the backdrop image of this recording could not be read")
+    }
+    (bytes, true, "")
+}
+
+/// Opens the name field for a new style, or says that the limit is reached.
+pub fn State.style_start_save(mut s: State) needs { std.sys.Fs } {
+    if s.styles.items.len() >= STYLE_LIMIT {
+        s.style_desk.error = style_limit_words()
+        s.style_desk.deleting = false
+        return
+    }
+    s.style_reload()
+    if s.styles.locked {
+        s.style_desk.error = s.styles.problem.clone()
+        return
+    }
+    if s.styles.items.len() >= STYLE_LIMIT {
+        s.style_desk.error = style_limit_words()
+        return
+    }
+    s.end_entry()
+    s.style_desk.naming = .Some(.Save)
+    s.style_desk.name = ""
+    s.style_desk.error = ""
+    s.style_desk.deleting = false
+    s.begin_entry(.StyleName)
+    s.desk.entry.select_all(s.style_desk.name)
+    s.dirty = true
+}
+
+/// Opens the name field with the chosen style's name selected.
+pub fn State.style_start_rename(mut s: State) -> bool {
+    let .Some(picked) = s.style_desk.picked.clone() else { return false }
+    let .Some(i) = s.styles.find(picked) else { return false }
+    s.end_entry()
+    s.style_desk.naming = .Some(.Rename)
+    s.style_desk.name = s.styles.items[i].name.clone()
+    s.style_desk.error = ""
+    s.style_desk.deleting = false
+    s.begin_entry(.StyleName)
+    s.desk.entry.select_all(s.style_desk.name)
+    s.dirty = true
+    true
+}
+
+/// Leaves the name field or the delete question without doing anything.
+pub fn State.style_cancel(mut s: State) {
+    s.end_entry()
+    s.style_desk.naming = .None
+    s.style_desk.name = ""
+    s.style_desk.error = ""
+    s.style_desk.deleting = false
+    s.dirty = true
+}
+
+/// Takes the typed name: saves a new style or renames the chosen one. False and a message when it cannot.
+pub fn State.style_name_commit(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(kind) = s.style_desk.naming else { return true }
+    let clean = style_name_clean(s.style_desk.name)
+    match kind {
+        .Save => {
+            if s.styles.items.len() >= STYLE_LIMIT { s.style_desk.error = style_limit_words(); return false }
+            let problem = s.styles.name_problem(clean, .None)
+            if !problem.is_empty() { s.style_desk.error = problem; return false }
+            let (image, image_on, why) = s.style_picture()
+            if !why.is_empty() { s.style_desk.error = why; return false }
+            let st = Style.of_project(clean, s.project)
+            let done = s.styles.rewrite(s.style_file(), .Add {
+                name: clean.clone(), look: st.look, zoom_amount: st.zoom_amount, captions: st.captions, image, image_on
+            })
+            s.styles = done.styles
+            if !done.why.is_empty() { s.style_desk.error = done.why; return false }
+            s.style_desk.picked = .Some(clean.clone())
+            s.style_desk.naming = .None
+            s.style_desk.name = ""
+            s.style_desk.error = ""
+            s.style_desk.deleting = false
+            s.dirty = true
+            s.style_reveal(clean)
+            s.style_refresh_match()
+            true
+        }
+        .Rename => {
+            let .Some(picked) = s.style_desk.picked.clone() else { s.style_desk.error = "there is no style chosen"; return false }
+            let .Some(i) = s.styles.find(picked) else { s.style_desk.error = "there is no style called \"$picked\""; return false }
+            let problem = s.styles.name_problem(clean, .Some(i))
+            if !problem.is_empty() { s.style_desk.error = problem; return false }
+            let done = s.styles.rewrite(s.style_file(), .Rename { from: picked, to: clean.clone() })
+            s.styles = done.styles
+            if !done.why.is_empty() { s.style_desk.error = done.why; return false }
+            s.style_desk.picked = .Some(clean.clone())
+            s.style_desk.naming = .None
+            s.style_desk.name = ""
+            s.style_desk.error = ""
+            s.style_desk.deleting = false
+            s.dirty = true
+            s.style_reveal(clean)
+            s.style_sync_camera_default()
+            s.style_refresh_match()
+            true
+        }
+    }
+}
+
+/// Keeps the camera default in step when the default style changes.
+fn State.style_sync_camera_default(mut s: State) needs { std.sys.Fs } {
+    if s.styles.default_item() is .Some(st) {
+        s.settings.camera_look = st.look.camera
+        s.keep()
+    }
+}
+
+/// Applies the style called `name`, as one edit step. Its image is copied; a missing one is said and the rest applies.
+pub fn State.style_apply(mut s: State, name: str) needs { std.sys.Fs } {
+    if s.job is .Some(_) { return }
+    s.style_reload()
+    let .Some(i) = s.styles.find(name) else {
+        s.style_desk.error = "there is no style called \"$name\""
+        s.dirty = true
+        return
+    }
+    let st = s.styles.items[i].clone()
+    let use = st.copy_into(s.dir, s.style_file(), s.project.look.image)
+    let note = s.project.use_style(use)
+    s.end_entry()
+    s.style_desk.picked = .Some(st.name.clone())
+    s.style_reveal(st.name.clone())
+    s.style_desk.naming = .None
+    s.style_desk.name = ""
+    s.style_desk.error = ""
+    s.style_desk.deleting = false
+    s.swatches = false
+    s.notice = note
+    s.rebake()
+    s.style_refresh_match()
+    s.save()
+}
+
+/// Replaces the chosen style with the current look.
+pub fn State.style_update(mut s: State) needs { std.sys.Fs } {
+    let .Some(picked) = s.style_desk.picked.clone() else { return }
+    let .Some(i) = s.styles.find(picked) else { s.style_desk.error = "there is no style called \"$picked\""; return }
+    let kept = s.styles.items[i].name.clone()
+    let (image, image_on, why) = s.style_picture()
+    if !why.is_empty() { s.style_desk.error = why; return }
+    let st = Style.of_project(kept.clone(), s.project)
+    let done = s.styles.rewrite(s.style_file(), .Update {
+        name: kept.clone(), look: st.look, zoom_amount: st.zoom_amount, captions: st.captions, image, image_on
+    })
+    s.styles = done.styles
+    if !done.why.is_empty() { s.style_desk.error = done.why; return }
+    s.style_desk.picked = .Some(kept)
+    s.style_desk.error = ""
+    s.style_desk.deleting = false
+    s.dirty = true
+    s.style_sync_camera_default()
+    s.style_refresh_match()
+}
+
+/// Asks once, in place, whether to delete the chosen style.
+pub fn State.style_ask_delete(mut s: State) {
+    if s.style_desk.picked is .Some(_) {
+        s.style_desk.deleting = true
+        s.style_desk.error = ""
+        s.dirty = true
+    }
+}
+
+pub fn State.style_delete_yes(mut s: State) needs { std.sys.Fs } {
+    let .Some(picked) = s.style_desk.picked.clone() else { s.style_desk.deleting = false; return }
+    if !s.styles.default.is_empty() && std.text.eq_fold(s.styles.default_name(), picked) {
+        if s.styles.default_item() is .Some(st) { s.settings.camera_look = st.look.camera; s.keep() }
+    }
+    let done = s.styles.rewrite(s.style_file(), .Remove { name: picked })
+    s.styles = done.styles
+    s.style_desk.deleting = false
+    if !done.why.is_empty() { s.style_desk.error = done.why; return }
+    s.style_desk.error = ""
+    s.style_desk.picked = .None
+    s.dirty = true
+    s.style_sync_camera_default()
+    s.style_refresh_match()
+    let matched = s.style_match.clone()
+    if matched is .Some(name) { s.style_reveal(name.clone()); s.style_desk.picked = .Some(name) }
+}
+
+/// Switches whether the chosen style is used for new recordings.
+pub fn State.style_toggle_default(mut s: State) needs { std.sys.Fs } {
+    let .Some(picked) = s.style_desk.picked.clone() else { return }
+    let .Some(i) = s.styles.find(picked) else { return }
+    let name = s.styles.items[i].name.clone()
+    let on = s.styles.default.is_empty() || !std.text.eq_fold(s.styles.default_name(), name)
+    if !on {
+        // Without a default style the kept camera look takes over; keep the camera it had.
+        if s.styles.default_item() is .Some(st) { s.settings.camera_look = st.look.camera; s.keep() }
+    }
+    let done = s.styles.rewrite(s.style_file(), .Default { name: name.clone(), on })
+    s.styles = done.styles
+    if !done.why.is_empty() { s.style_desk.error = done.why; return }
+    s.style_desk.error = ""
+    s.dirty = true
+    s.style_sync_camera_default()
+    s.style_refresh_match()
+}
+
+/// Keeps a camera as the kept camera look and the default style's camera, so they never disagree.
+pub fn State.style_set_camera(mut s: State, camera: Camera) needs { std.sys.Fs } {
+    s.settings.camera_look = camera
+    s.keep()
+    if s.styles.default_item() is .Some(st) {
+        let done = s.styles.rewrite(s.style_file(), .Camera { name: st.name, camera })
+        if done.why.is_empty() {
+            s.styles = done.styles
+            s.style_refresh_match()
+        } else {
+            s.notice = done.why
+        }
+    }
+}
+
+/// Draws the style row at the top of the Backdrop section.
+pub fn draw_styles_row(s: State, mut v: ui.View<Msg>, w: f32) {
+    v.row("styles", ui.Box { w: .Fixed(w), gap: 10.0, align: .Center }) { v =>
+        say_in(mut v, "l", "Styles", 12.0, SOFT)
+        v.space()
+        if s.style_desk.naming is .None {
+            link(mut v, "save", "Save this look", 12.0, .StyleSave)
+        }
+    }
+    if s.style_desk.naming is .Some(kind) {
+        draw_field(s, mut v, "style-name", .StyleName, w)
+        v.row("nameact", ui.Box { w: .Fixed(w), gap: 16.0, align: .Center }) { v =>
+            link(mut v, "ok", if kind is .Rename { "Rename" } else { "Save" }, 12.0, .StyleNameCommit)
+            link(mut v, "no", "Cancel", 12.0, .StyleCancel)
+        }
+    }
+    if s.style_desk.error.len() > 0 {
+        prose(mut v, "why", sentence(s.style_desk.error), 11.0, ERROR, w)
+    }
+    let n = s.styles.items.len()
+    if n > 0 {
+        let first = style_page_first(s)
+        let shown = std.num.min<u64>(n, STYLE_ROWS_SHOWN)
+        v.col("style-list", ui.Box { w: .Fixed(w), h: .Fixed(shown.to_f32() * ITEM_ROW) }) { v =>
+            for k in 0..STYLE_ROWS_SHOWN {
+                let i = first + k
+                if i >= n { break }
+                let st = s.styles.items[i]
+                let matched = s.style_match is .Some(name) && std.text.eq_fold(name, st.name)
+                item_row(mut v, "style", i, w, "${i + 1}", cut(st.name, if matched { 22 } else { 30 }), matched, .Some(.StyleApply(st.name.clone())), .None) { mut v =>
+                    if matched { say_in(mut v, "m", "Matches", 10.0, EMBER) }
+                }
+            }
+        }
+        if n > STYLE_ROWS_SHOWN {
+            let last = std.num.min<u64>(first + STYLE_ROWS_SHOWN, n)
+            v.row("style-pages", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center }) { v =>
+                say_in(mut v, "of", "${first + 1}-$last of $n", 10.0, DIM)
+                v.space()
+                if first > 0 { link(mut v, "older", "Previous", 11.0, .StylePage(false)) }
+                if last < n { link(mut v, "newer", "Next", 11.0, .StylePage(true)) }
+            }
+        }
+    }
+    let .Some(picked_name) = s.style_desk.picked else {
+        if s.styles.items.len() >= STYLE_LIMIT && s.style_desk.error.len() == 0 { say_in(mut v, "limit", style_limit_words(), 11.0, DIM) }
+        return
+    }
+    let .Some(pi) = s.styles.find(picked_name) else { return }
+    let picked = s.styles.items[pi]
+    let is_default = !s.styles.default.is_empty() && std.text.eq_fold(s.styles.default_name(), picked.name)
+    if s.style_desk.deleting {
+        v.row("delact", ui.Box { w: .Fixed(w), gap: 16.0, align: .Center }) { v =>
+            say_in(mut v, "q", "Cannot be undone.", 11.0, MUTED)
+            v.space()
+            link(mut v, "no", "Cancel", 12.0, .StyleCancel)
+            remove_link(mut v, "yes", 12.0, true, true, .StyleDeleteYes, .StyleDeleteYes)
+        }
+    } else {
+        v.row("style-acts", ui.Box { w: .Fixed(w), gap: 14.0, align: .Center }) { v =>
+            link(mut v, "update", "Update", 12.0, .StyleUpdate)
+            link(mut v, "rename", "Rename", 12.0, .StyleRename)
+            v.space()
+            remove_link(mut v, "delete", 12.0, true, false, .StyleDelete, .StyleDelete)
+        }
+        toggle_row(mut v, "style-default", "Use for new recordings", "", w, is_default, true, .StyleDefault)
+    }
+    if s.styles.items.len() >= STYLE_LIMIT && s.style_desk.error.len() == 0 {
+        say_in(mut v, "limit", style_limit_words(), 11.0, DIM)
+    }
+}

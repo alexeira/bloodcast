@@ -5,11 +5,20 @@ namespace bloodcast
 /// The texts of the moment on screen. While nothing plays the selected one shows as it rests: one that is
 /// still coming or going could not be edited by looking at it. So does one on its first frame, where a new one
 /// is written, or it would vanish on being let go of.
-pub fn State.text_scene(s: State) -> TextScene {
+pub fn State.text_scene(mut s: State) -> TextScene needs { Native } {
     let t = s.moment().t
     // Borrowed, not `shown_poses`: this is asked for with every picture, and a long recording has many poses.
     let resting: Vec<Pose> = []
-    let scene = s.project.texts_at(if s.aiming() is .Some(_) { resting } else { s.poses }, t)
+    let scene = if s.project.shortcuts_on && !s.project.take.shortcuts.is_empty() {
+        let key = shortcut_plan_key(s.project)
+        if s.shortcut_plan_key != key {
+            s.shortcut_plan = s.painter.shortcut_plan(s.project)
+            s.shortcut_plan_key = key
+        }
+        s.project.texts_at_planned(s.shortcut_plan, if s.aiming() is .Some(_) { resting } else { s.poses }, t)
+    } else {
+        s.project.texts_at(if s.aiming() is .Some(_) { resting } else { s.poses }, t)
+    }
     if s.player.playing() { return scene }
     for i in 0..scene.shown.len() {
         if s.desk.picked == .Some(scene.shown[i].index) || t - scene.shown[i].text.start < 1.0 / 60.0 {
@@ -41,6 +50,7 @@ pub fn State.measure_caption(mut s: State) needs { Native } {
     s.caps.place = .None
     if s.screen != .Edit || !s.has_captions() { return }
     s.follow_captions()
+    if s.has_captions() { s.follow_words() }
     let (w, h) = s.preview_points()
     try { s.caps.place = s.painter.caption_place(s.project, s.shown_poses(), s.moment().t, w, h)? } catch {
         Fault { why } => { s.notice = why.clone() }

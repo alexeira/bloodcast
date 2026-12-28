@@ -1,0 +1,57 @@
+namespace bloodcast
+
+fn rv_ui_phrase(line: str, from: f64, each: f64, hold: f64) -> Caption {
+    let words: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        words.push(Word { start, end: start + hold, text: parts[i].clone() })
+    }
+    Caption { words }
+}
+
+fn rv_ui_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/rv.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/rv.cast".clone(), touring: true }
+    s.project.take.w = 1920
+    s.project.take.h = 1080
+    s.project.take.duration = 20.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    s.project.to = 20.0
+    s.project.tracks = [Track { kind: .Microphone, file: "mic.m4a" }]
+    s.project.captions = .Some(Captions { phrases: [rv_ui_phrase("one um two like three", 1.0, 0.5, 0.4)], language: "en".clone() })
+    s.poses = s.project.poses()
+    s.begin_history()
+    s.section = .Text
+    s.text_page = .Captions
+    s
+}
+
+fn rv_ui_send(mut s: State, move msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg, mut cmds)
+}
+
+fn rv_ui_caption(mut s: State, move msg: CaptionMsg) needs { Native, std.sys.Env, std.sys.Fs } {
+    rv_ui_send(mut s, .Captions(msg))
+}
+
+test "filler rows show a word or two around the filler, and clicking the time moves the playhead there" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = rv_ui_cast()?
+        rv_ui_caption(mut s, .FindFillers)
+        assert s.caps.filler_open && s.caps.filler.len() == 2
+        s.turn_transcript()
+        let before = filler_context(s.caps.tx_layout.words.clone(), 1, 2)
+        assert before.before == ["one"] && before.filler == "um" && before.after == ["two", "like"]
+        let like = filler_context(s.caps.tx_layout.words.clone(), 3, 4)
+        assert like.before == ["um", "two"] && like.filler == "like" && like.after == ["three"]
+        let start = s.caps.tx_layout.words[3].start
+        assert s.head != start
+        rv_ui_caption(mut s, .FillerSeek(1))
+        assert std.f64.abs(s.head - start) < 0.001 && s.caps.filler_open
+        rv_ui_caption(mut s, .CloseFillers)
+        assert !s.caps.filler_open
+    } } }
+}

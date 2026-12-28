@@ -1,0 +1,353 @@
+/// Parts of the recording hidden from the finished video, and marks that point at what it shows.
+namespace bloodcast
+
+/// The most covers shown at one moment. More are refused rather than left out.
+pub const MOST_MARKS: u64 = 16
+/// The most arrows, boxes and spotlights shown at one moment, apart from the covers.
+pub const MOST_POINTERS: u64 = 16
+/// How long a new mark lasts, in seconds of the recording.
+pub const COVER_DEFAULT: f64 = 3.0
+/// The shortest a mark may last, and the narrowest side of a cover or box, as a fraction of the recording.
+pub const MIN_MARK: f64 = 0.2
+pub const COVER_MIN: f64 = 0.01
+/// The side of one cover cell, in source pixels, and the texture that holds every cover's cell colours.
+pub const CELL_FLOOR: f64 = 28.0
+pub const CELLS_W: u64 = 1024
+pub const CELLS_H: u64 = 64
+/// How long a pointer takes to come and to go, in seconds of the recording.
+pub const MARK_APPEAR: f64 = 0.2
+pub const MARK_LEAVE: f64 = 0.15
+/// A pointer's colour and line width, as fractions of the canvas's short side.
+pub const MARK_COLOUR: u32 = 0xdc1f3a
+pub const MARK_THICKNESS: f64 = 0.008
+pub const THICKNESS_SMALLEST: f64 = 0.002
+pub const THICKNESS_LARGEST: f64 = 0.03
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MarkKind { Blur, Pixels, Solid, Arrow, Box, Spotlight }
+
+/// What a mark does. Its rectangle and arrow ends are fractions of the whole recording, before any crop, and
+/// its times seconds of the recording. An arrow runs from `x`, `y` to `to_x`, `to_y` so that it can point any
+/// way; the other kinds use `x`, `y`, `w`, `h`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mark {
+    pub kind: MarkKind = .Blur
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.1
+    pub h: f64 = 0.1
+    pub start: f64 = 0.0
+    pub end: f64 = COVER_DEFAULT
+    pub strength: f64 = 0.5
+    pub to_x: f64 = 0.0
+    pub to_y: f64 = 0.0
+    pub color: u32 = MARK_COLOUR
+    pub thickness: f64 = MARK_THICKNESS
+}
+
+/// The number the shaders read for a mark's kind.
+pub fn mark_kind_code(k: MarkKind) -> f32 {
+    match k { .Blur => 0.0, .Pixels => 1.0, .Solid => 2.0, .Arrow => 3.0, .Box => 4.0, .Spotlight => 5.0 }
+}
+
+pub fn MarkKind.is_cover(k: MarkKind) -> bool { match k { .Blur | .Pixels | .Solid => true, _ => false } }
+pub fn MarkKind.is_pointer(k: MarkKind) -> bool { !k.is_cover() }
+
+/// A mark inside the recording, with a side that is not gone and its start before its end.
+pub fn Mark.held(m: Mark, duration: f64) -> Mark {
+    let long = std.num.max<f64>(duration, 0.0)
+    let a = clamp(m.start, 0.0, long)
+    let b = clamp(m.end, 0.0, long)
+    let strength = clamp(m.strength, 0.0, 1.0)
+    let thickness = clamp(m.thickness, THICKNESS_SMALLEST, THICKNESS_LARGEST)
+    let to_x = clamp(m.to_x, 0.0, 1.0)
+    let to_y = clamp(m.to_y, 0.0, 1.0)
+    let start = std.num.min<f64>(a, b)
+    let end = std.num.max<f64>(a, b)
+    if m.kind is .Arrow {
+        return Mark { kind: m.kind, x: clamp(m.x, 0.0, 1.0), y: clamp(m.y, 0.0, 1.0), w: m.w, h: m.h, start, end, strength, to_x, to_y, color: m.color, thickness }
+    }
+    let w = clamp(m.w, COVER_MIN, 1.0)
+    let h = clamp(m.h, COVER_MIN, 1.0)
+    Mark {
+        kind: m.kind, x: clamp(m.x, 0.0, 1.0 - w), y: clamp(m.y, 0.0, 1.0 - h), w, h, start, end, strength
+        to_x, to_y, color: m.color, thickness
+    }
+}
+
+/// The side of a cover's cells in whole source pixels: at most two across its shorter side at
+/// strength 0, coarser as strength grows, and never under `CELL_FLOOR`.
+pub fn mark_cell_px(m: Mark, src_w: f64, src_h: f64) -> f64 {
+    let w = std.num.max<f64>(m.w * src_w, 1.0)
+    let h = std.num.max<f64>(m.h * src_h, 1.0)
+    let short = std.num.min<f64>(w, h)
+    let across = 1.5 - 0.5 * clamp(m.strength, 0.0, 1.0)
+    std.num.max<f64>(CELL_FLOOR, short / across)
+}
+
+/// How many cells of `mark_cell_px` fit across and down a cover.
+pub fn mark_cells(m: Mark, src_w: f64, src_h: f64) -> (u64, u64) {
+    let cell = mark_cell_px(m, src_w, src_h)
+    let cols = (m.w * src_w / cell).ceil()
+    let rows = (m.h * src_h / cell).ceil()
+    (std.num.max<u64>(cols.to_u64(), 1), std.num.max<u64>(rows.to_u64(), 1))
+}
+
+/// Why this recording cannot be rendered or shown as a still, or none.
+pub fn Project.cover_problem(p: Project) -> Option<str> {
+    let cells: u64 = 0
+    for m in p.marks {
+        if !m.kind.is_cover() { continue }
+        let k = m.held(p.take.duration)
+        let (cols, rows) = mark_cells(k, p.take.w.to_f64(), p.take.h.to_f64())
+        cells += cols * rows
+    }
+    if cells > CELLS_W * CELLS_H { return .Some("this recording has more cover cells than the compositor can hold") }
+    match too_many_marks(p.marks, p.take.duration) {
+        .None => .None
+        .Some(t) => {
+            let n = covers_at(p.marks, t, p.take.duration).len()
+            .Some("this recording has $n covers showing at once at ${to_milliseconds(t)} s, more than $MOST_MARKS: shorten or remove one")
+        }
+    }
+}
+
+/// Why this recording's marks cannot be rendered, or none. Covers have their own limit; pointers have theirs.
+pub fn Project.mark_problem(p: Project) -> Option<str> {
+    if p.cover_problem() is .Some(why) { return .Some(why) }
+    match too_many_pointers(p.marks, p.take.duration) {
+        .None => .None
+        .Some(t) => {
+            let n = pointers_at(p.marks, t, p.take.duration).len()
+            .Some("this recording has $n marks showing at once at ${to_milliseconds(t)} s, more than $MOST_POINTERS: shorten or remove one")
+        }
+    }
+}
+
+/// The covers showing at the recording's moment `t`.
+pub fn Project.marks_at(p: Project, t: f64) -> Vec<Mark> { marks_at(p.marks, t, p.take.duration) }
+
+/// What shows at the recording's moment `t`, with a pointer's coming and going, for deciding whether a frame
+/// must be drawn again.
+@derive(Copy, Eq, Show)
+pub struct MarkShow { pub mark: Mark, pub alpha: f64 = 1.0, pub grow: f64 = 1.0 }
+
+pub fn Project.marks_showing(p: Project, t: f64) -> Vec<MarkShow> { marks_showing(p.marks, t, p.take.duration) }
+
+/// How a mark stands at `t`: covers come and go at once; pointers fade and arrows grow from tail to tip.
+@derive(Copy, Eq, Show)
+pub struct MarkState { pub alpha: f64 = 1.0, pub grow: f64 = 1.0 }
+
+pub fn Mark.state(m: Mark, t: f64) -> MarkState {
+    if m.kind.is_cover() {
+        if m.covers(t) { return MarkState {} }
+        return MarkState { alpha: 0.0, grow: 0.0 }
+    }
+    let dur = std.num.max<f64>(m.end - m.start, 0.0)
+    let ap = std.num.min<f64>(MARK_APPEAR, dur * 0.5)
+    let lv = std.num.min<f64>(MARK_LEAVE, dur * 0.5)
+    let appear = if ap <= 0.0 { 1.0 } else { clamp((t - m.start) / ap, 0.0, 1.0) }
+    let leave = if lv <= 0.0 { 1.0 } else { clamp((m.end - t) / lv, 0.0, 1.0) }
+    let fade = 1.0 - appear
+    MarkState { alpha: std.num.min<f64>(appear, leave), grow: 1.0 - fade * fade * fade }
+}
+
+/// Whether the mark shows at the recording's moment `t`, both ends included so that no frame leaks.
+pub fn Mark.covers(m: Mark, t: f64) -> bool { t >= m.start - 0.000001 && t <= m.end + 0.000001 }
+
+/// Whether a point of the whole recording, in its fractions, is under the mark's rectangle.
+pub fn Mark.inside(m: Mark, x: f64, y: f64) -> bool {
+    x >= m.x && x <= m.x + m.w && y >= m.y && y <= m.y + m.h
+}
+
+/// The marks showing at the recording's moment `t`, in their order, held inside the recording.
+pub fn marks_at(marks: Vec<Mark>, t: f64, duration: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for m in marks {
+        let k = m.held(duration)
+        if k.covers(t) { out.push(k) }
+    }
+    out
+}
+
+pub fn covers_at(marks: Vec<Mark>, t: f64, duration: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for m in marks_at(marks, t, duration) { if m.kind.is_cover() { out.push(m) } }
+    out
+}
+
+pub fn pointers_at(marks: Vec<Mark>, t: f64, duration: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for m in marks_at(marks, t, duration) { if m.kind.is_pointer() { out.push(m) } }
+    out
+}
+
+/// What is showing at `t`, with each pointer's place in its coming and going.
+pub fn marks_showing(marks: Vec<Mark>, t: f64, duration: f64) -> Vec<MarkShow> {
+    let out: Vec<MarkShow> = []
+    for m in marks {
+        let k = m.held(duration)
+        if !k.covers(t) { continue }
+        let st = k.state(t)
+        if k.kind.is_pointer() && st.alpha <= 0.000001 { continue }
+        out.push(MarkShow { mark: k, alpha: st.alpha, grow: st.grow })
+    }
+    out
+}
+
+fn cover_counts(marks: Vec<Mark>, t: f64, duration: f64) -> u64 { covers_at(marks, t, duration).len() }
+fn pointer_counts(marks: Vec<Mark>, t: f64, duration: f64) -> u64 { pointers_at(marks, t, duration).len() }
+
+/// The first moment at which more than `MOST_MARKS` covers would show at once, or none.
+pub fn too_many_marks(marks: Vec<Mark>, duration: f64) -> Option<f64> {
+    for m in marks {
+        if !m.kind.is_cover() { continue }
+        let k = m.held(duration)
+        for t in [k.start, k.end] {
+            if cover_counts(marks, t, duration) > MOST_MARKS { return .Some(t) }
+        }
+    }
+    .None
+}
+
+/// The first moment at which more than `MOST_POINTERS` pointers would show at once, or none.
+pub fn too_many_pointers(marks: Vec<Mark>, duration: f64) -> Option<f64> {
+    for m in marks {
+        if !m.kind.is_pointer() { continue }
+        let k = m.held(duration)
+        for t in [k.start, k.end] {
+            if pointer_counts(marks, t, duration) > MOST_POINTERS { return .Some(t) }
+        }
+    }
+    .None
+}
+
+/// The mark's rectangle as fractions of the crop in force, or of the whole recording when there is none.
+pub fn Mark.in_crop(m: Mark, crop: Option<Crop>) -> (f64, f64, f64, f64) {
+    match crop {
+        .None => (m.x, m.y, m.w, m.h)
+        .Some(c) => ((m.x - c.x) / c.w, (m.y - c.y) / c.h, m.w / c.w, m.h / c.h)
+    }
+}
+
+/// Where the mark's rectangle lands on a `w` by `h` canvas at `pose`, as fractions of that canvas.
+pub fn mark_canvas_rect(m: Mark, crop: Option<Crop>, stage: Stage, pose: Pose, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let (x, y, cw, ch) = stage.card(pose)
+    let (mx, my, mw, mh) = m.in_crop(crop)
+    ((x + mx * cw) / w, (y + my * ch) / h, mw * cw / w, mh * ch / h)
+}
+
+/// Where a point of the whole recording lands on a `w` by `h` canvas at `pose`, as fractions of that canvas.
+pub fn mark_point_canvas(px: f64, py: f64, crop: Option<Crop>, stage: Stage, pose: Pose, w: f64, h: f64) -> (f64, f64) {
+    let (ux, uy) = match crop {
+        .None => (px, py)
+        .Some(c) => ((px - c.x) / c.w, (py - c.y) / c.h)
+    }
+    let (x, y, cw, ch) = stage.card(pose)
+    ((x + ux * cw) / w, (y + uy * ch) / h)
+}
+
+/// Where an arrow's tail and tip land on a `w` by `h` canvas at `pose`, as fractions of that canvas.
+pub fn mark_arrow_canvas(m: Mark, crop: Option<Crop>, stage: Stage, pose: Pose, w: f64, h: f64) -> ((f64, f64), (f64, f64)) {
+    (mark_point_canvas(m.x, m.y, crop, stage, pose, w, h), mark_point_canvas(m.to_x, m.to_y, crop, stage, pose, w, h))
+}
+
+/// The whole recording's point, as fractions, under a point `x`, `y` of a `w` by `h` canvas at `pose`.
+pub fn whole_from_canvas(crop: Option<Crop>, stage: Stage, pose: Pose, w: f64, h: f64, x: f64, y: f64) -> (f64, f64) {
+    let (cx, cy, cw, ch) = stage.card(pose)
+    let u = (x * w - cx) / cw
+    let v = (y * h - cy) / ch
+    match crop {
+        .None => (u, v)
+        .Some(c) => c.global(u, v)
+    }
+}
+
+/// What a hand holds on a mark's frame: a side or corner, or the two ends of an arrow.
+@derive(Copy, Eq, Show)
+pub enum CoverGrip { Move, Edge { across: i32, down: i32 }, Corner { across: i32, down: i32 }, Tail, Tip }
+
+/// Moves or resizes `start` by `dx`, `dy` fractions of the whole recording, held inside it. `across` is -1
+/// for the left side and 1 for the right; `down` is -1 for the top and 1 for the foot. An arrow's `Tail`
+/// and `Tip` move its two ends, and `Move` carries both.
+pub fn mark_moved(start: Mark, grip: CoverGrip, dx: f64, dy: f64) -> Mark {
+    let m = start
+    if start.kind is .Arrow {
+        match grip {
+            .Move => {
+                let ddx = clamp(dx, -std.num.min<f64>(start.x, start.to_x), 1.0 - std.num.max<f64>(start.x, start.to_x))
+                let ddy = clamp(dy, -std.num.min<f64>(start.y, start.to_y), 1.0 - std.num.max<f64>(start.y, start.to_y))
+                m.x = start.x + ddx
+                m.to_x = start.to_x + ddx
+                m.y = start.y + ddy
+                m.to_y = start.to_y + ddy
+            }
+            .Tail => {
+                m.x = clamp(start.x + dx, 0.0, 1.0)
+                m.y = clamp(start.y + dy, 0.0, 1.0)
+            }
+            .Tip => {
+                m.to_x = clamp(start.to_x + dx, 0.0, 1.0)
+                m.to_y = clamp(start.to_y + dy, 0.0, 1.0)
+            }
+            _ => {}
+        }
+        return m
+    }
+    m.w = clamp(start.w, COVER_MIN, 1.0)
+    m.h = clamp(start.h, COVER_MIN, 1.0)
+    m.x = clamp(start.x, 0.0, 1.0 - m.w)
+    m.y = clamp(start.y, 0.0, 1.0 - m.h)
+    match grip {
+        .Move => {
+            m.x = clamp(start.x + dx, 0.0, 1.0 - m.w)
+            m.y = clamp(start.y + dy, 0.0, 1.0 - m.h)
+        }
+        .Edge { across, down } | .Corner { across, down } => {
+            if across < 0 {
+                let x = clamp(start.x + dx, 0.0, start.x + start.w - COVER_MIN)
+                m.w = start.x + start.w - x
+                m.x = x
+            } else if across > 0 {
+                m.w = clamp(start.w + dx, COVER_MIN, 1.0 - start.x)
+            }
+            if down < 0 {
+                let y = clamp(start.y + dy, 0.0, start.y + start.h - COVER_MIN)
+                m.h = start.y + start.h - y
+                m.y = y
+            } else if down > 0 {
+                m.h = clamp(start.h + dy, COVER_MIN, 1.0 - start.y)
+            }
+        }
+        .Tail | .Tip => {}
+    }
+    m
+}
+
+fn span_for(at: f64, duration: f64) -> (f64, f64) {
+    let long = std.num.max<f64>(duration, 0.0)
+    let most = std.num.max<f64>(long - MIN_MARK, 0.0)
+    let start = clamp(at, 0.0, most)
+    let end = std.num.min<f64>(start + COVER_DEFAULT, long)
+    (start, std.num.max<f64>(end, std.num.min<f64>(start + MIN_MARK, long)))
+}
+
+/// A new cover from `start` for `COVER_DEFAULT` seconds, held to the recording's end.
+pub fn Mark.new(kind: MarkKind, at: f64, duration: f64) -> Mark {
+    let (start, end) = span_for(at, duration)
+    Mark { kind, x: 0.25, y: 0.25, w: 0.25, h: 0.15, start, end, strength: 0.5 }
+}
+
+/// A new arrow, box or spotlight from `start` for `COVER_DEFAULT` seconds, held to the recording's end.
+pub fn Mark.pointer(kind: MarkKind, at: f64, duration: f64) -> Mark {
+    let (start, end) = span_for(at, duration)
+    match kind {
+        .Arrow => Mark { kind, x: 0.28, y: 0.62, w: 0.1, h: 0.1, start, end, to_x: 0.62, to_y: 0.34, color: MARK_COLOUR, thickness: MARK_THICKNESS }
+        .Box => Mark { kind, x: 0.28, y: 0.28, w: 0.3, h: 0.25, start, end, color: MARK_COLOUR, thickness: MARK_THICKNESS }
+        _ => Mark { kind: .Spotlight, x: 0.25, y: 0.2, w: 0.5, h: 0.5, start, end, color: MARK_COLOUR, thickness: MARK_THICKNESS }
+    }
+}
+
+pub fn MarkKind.word(k: MarkKind) -> str {
+    match k { .Blur => "Blur", .Pixels => "Pixels", .Solid => "Solid", .Arrow => "Arrow", .Box => "Box", .Spotlight => "Spotlight" }
+}

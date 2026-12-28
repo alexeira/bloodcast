@@ -14,6 +14,16 @@ pub fn State.leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.crop_hand = .None
     s.crop_over = .None
     s.crop_lock = false
+    s.cover = CoverDesk {}
+    s.waves.reset()
+    s.peaks = []
+    s.peaks_failed = []
+    s.silence_marks = []
+    s.silence_plan = empty_silence_plan()
+    s.wave_rows = []
+    s.wave_layers = []
+    s.sound_seen = ""
+    s.audio_changed()
     s.screen = .Home
     s.picker = .None
 }
@@ -25,10 +35,20 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native, 
     s.poses = p.poses()
     s.camera_path = p.filmed_path(s.poses)
     s.project = move p
+    s.shortcut_plan_key = ""
     // A file may hold cuts the editor would not have made: from here on they are as the video has them.
     s.project.cuts = cuts_in_force(s.project.from, s.project.to, s.project.cuts)
     s.left_out = s.project.played_cuts()
     s.paced = s.project.paces.clone()
+    s.waves.reset()
+    s.peaks = []
+    s.peaks_failed = []
+    s.silence_marks = []
+    s.silence_plan = empty_silence_plan()
+    s.wave_rows = []
+    s.wave_layers = []
+    s.sound_seen = ""
+    s.audio_changed()
     s.project.paces = tidy_paces(s.project.paces)
     s.held_cut = .None
     s.held_pin = .None
@@ -51,6 +71,10 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native, 
     s.stop_writing()
     s.caps = CaptionDesk {}
     s.desk = TextDesk {}
+    s.cover = CoverDesk {}
+    s.style_desk = StyleDesk {}
+    s.style_match = .None
+    s.style_reload()
     s.swatches = false
     s.asking_image = false
     s.cropping = false
@@ -59,9 +83,14 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native, 
     s.crop_lock = false
     s.remember_colours()
     s.begin_history()
+    s.style_refresh_match()
+    let matched = s.style_match.clone()
+    if matched is .Some(name) { s.style_reveal(name.clone()); s.style_desk.picked = .Some(name) }
     s.job_state = .None
-    s.notice = ""
-    s.remark = if s.project.cuts.len() > MAX_CUTS || s.project.splits.len() > MAX_SPLITS { "the timeline cannot show all of its cuts and splits." } else { "" }
+    s.job_copied_at = -1.0
+    s.job_note = ""
+    if s.notice != s.styles.problem || s.styles.problem.is_empty() { s.notice = "" }
+    s.remark = if s.project.cuts.len() > MAX_CUTS || s.project.splits.len() > MAX_SPLITS { "the timeline cannot show all of its cuts and splits." } else if too_many_marks(s.project.marks, s.project.take.duration) is .Some(_) { "this recording has more covers than can show at once." } else if too_many_pointers(s.project.marks, s.project.take.duration) is .Some(_) { "this recording has more marks than can show at once." } else { "" }
     s.section = .Backdrop
     s.text_page = .Titles
     s.render_open = false
@@ -74,8 +103,11 @@ pub fn State.edit(mut s: State, move p: Project, move dir: str) needs { Native, 
     s.pick = .None
     s.dirty = true
     s.screen = .Edit
+    s.turn_silences()
+    s.turn_wave_cache()
     s.seek(s.head)
 }
+
 
 fn State.seek(mut s: State, t: f64) {
     s.head = t
@@ -105,7 +137,7 @@ fn CastStamp.of(dir: str) -> CastStamp needs { std.sys.Fs } {
     CastStamp { changed_ns: s.modified.ns, size: s.len }
 }
 
-const CHANGED_OUTSIDE: str = "changed from outside. undo brings back how it was."
+const CHANGED_OUTSIDE: str = "Changed from outside. Undo brings back how it was."
 /// Seconds between looks at the disk.
 const DISK_LOOKOUT: f64 = 0.5
 

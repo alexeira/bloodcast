@@ -1,0 +1,224 @@
+namespace bloodcast
+
+fn spoken_line(line: str, from: f64, each: f64, hold: f64 = 0.4) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        let start = from + i.to_f64() * each
+        out.push(Word { start, end: start + hold, text: parts[i].clone() })
+    }
+    out
+}
+
+fn cast_phrases(p: Project) -> Vec<Caption> {
+    match p.captions {
+        .Some(c) => c.phrases.clone()
+        _ => []
+    }
+}
+
+fn worded_cast(words: Vec<Word>, duration: f64 = 20.0) -> Project {
+    let p = Project.blank()
+    p.take.duration = duration
+    p.to = duration
+    p.captions = .Some(Captions { phrases: [Caption { words: words.clone() }] })
+    p
+}
+
+fn quiet_peaks(duration: f64, quiet: Vec<(f64, f64)>) -> Vec<TrackPeaks> {
+    let levels: Vec<f32> = []
+    let frames = std.f64.ceil(duration * PEAKS_A_SECOND).to_u64()
+    for i in 0..frames { levels.push(0.5f32) }
+    for (a, b) in quiet {
+        let first = std.num.max<f64>(a * PEAKS_A_SECOND, 0.0).to_u64()
+        let last = std.num.min<u64>(std.f64.ceil(b * PEAKS_A_SECOND).to_u64(), frames)
+        for i in first..last { levels[i] = 0.0f32 }
+    }
+    [TrackPeaks { file: "mic.m4a".clone(), offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }]
+}
+
+test "captions saved before a language field still load" {
+    let c = Captions { phrases: [Caption { words: [Word { start: 1.0, end: 1.5, text: "hola".clone() }] }] }
+    let old = std.json.encode(c).replace(",\"language\":\"\"", "")
+    let back = std.json.decode<Captions>(old)?
+    assert back.language.is_empty() && back.phrases.len() == 1
+}
+
+test "a word is cut only when most of it is out of the video" {
+    let w = Word { start: 1.0, end: 2.0, text: "word".clone() }
+    let mostly_cut = kept_pieces(0.0, 10.0, [Cut { start: 1.45, end: 2.0 }])
+    assert !word_heard(mostly_cut, w)
+    let mostly_kept = kept_pieces(0.0, 10.0, [Cut { start: 1.6, end: 2.0 }])
+    assert word_heard(mostly_kept, w)
+    // Exactly half cut is not most of it.
+    assert word_heard(kept_pieces(0.0, 10.0, [Cut { start: 1.5, end: 2.0 }]), w)
+    // A trim takes words the same way.
+    assert !word_heard(kept_pieces(0.0, 1.2, []), w)
+    // A word outside is cut, and a word inside a trim is kept.
+    assert !word_heard(kept_pieces(0.0, 10.0, []), Word { start: 11.0, end: 11.5, text: "out".clone() })
+    assert word_heard(kept_pieces(0.0, 10.0, []), Word { start: 2.0, end: 2.5, text: "in".clone() })
+}
+
+test "captions and subtitles omit words cut past half, and a phrase cut in the middle still reads" {
+    let p = worded_cast(spoken_line("Well, um, this very much works.", 1.0, 0.5, 0.45))
+    // Cut most of "very": it goes from the captions and the subtitles, while "much" stays.
+    let phrases: Vec<Caption> = cast_phrases(p);
+    let very = phrases[0].words[3]
+    p.cuts = [Cut { start: very.start + 0.12, end: very.start + 0.45 }]
+    let kept = p.kept()
+    let shown = heard_words(phrases[0], kept)
+    assert joined_words([w.text.clone() for w in shown]) == "Well, um, this much works."
+    let at = p.caption_at(1.2) ?? CaptionShown { index: 99, words: [], word: 99, style: CaptionStyle {} }
+    assert at.words == ["Well,", "um,", "this", "much", "works."]
+    let srt = p.srt()
+    assert srt.contains("Well, um, this much works.")
+    assert !srt.contains("very")
+    // A phrase whose words are all cut leaves no cue, and the next keeps its own text.
+    p.captions = .Some(Captions { phrases: [
+        Caption { words: spoken_line("gone all here", 1.0, 0.5, 0.45) }
+        Caption { words: spoken_line("kept words", 4.0, 0.5, 0.45) }
+    ] })
+    p.cuts = [Cut { start: 0.9, end: 2.7 }]
+    assert !p.srt().contains("gone")
+    assert p.srt().contains("kept words")
+    assert caption_spans(cast_phrases(p), p.kept()).len() == 1
+    // When the words before a remaining one are cut, the phrase starts with a capital again.
+    p.captions = .Some(Captions { phrases: [Caption { words: spoken_line("Well, this works.", 1.0, 0.5, 0.45) }] })
+    p.cuts = [Cut { start: 0.95, end: 1.45 }]
+    let start = p.caption_at(1.6) ?? CaptionShown { index: 99, words: [], word: 99, style: CaptionStyle {} }
+    assert start.words == ["This", "works."] && p.srt().contains("This works.")
+}
+
+test "a cut keeps away from the words on either side and leaves air" {
+    let words = spoken_line("one two three four", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    let plan = word_cut_plan(p, words, [WordRange { from: 1, to: 2 }], [])
+    assert plan.why.is_empty() && plan.cuts.len() == 1 && plan.added == 1
+    let cut = plan.cuts[0]
+    assert cut.start >= 1.5 && cut.start <= 2.0 && cut.end >= 2.5 && cut.end <= 3.0
+    assert cut.start - 1.5 >= WORD_AIR - 0.02 && 3.0 - cut.end >= WORD_AIR - 0.02
+    let kept = kept_pieces(p.from, p.to, plan.cuts, p.paces)
+    assert word_mostly_kept(kept, words[0]) && word_mostly_kept(kept, words[2]) && word_mostly_kept(kept, words[3])
+    assert !word_mostly_kept(kept, words[1])
+}
+
+test "cut edges snap to the quietest nearby moment when peaks are read" {
+    let words = spoken_line("one two three", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    let peaks = quiet_peaks(10.0, [(1.78, 1.82), (2.68, 2.72)])
+    let plan = word_cut_plan(p, words, [WordRange { from: 1, to: 2 }], peaks)
+    assert plan.why.is_empty() && plan.cuts.len() == 1
+    let cut = plan.cuts[0]
+    assert std.f64.abs(cut.start - 1.8) < 0.04 && std.f64.abs(cut.end - 2.7) < 0.04
+    // Even with sound right next to the remaining words, the edges stay outside them and keep some air.
+    let loud = quiet_peaks(10.0, [(1.0, 1.5), (3.0, 3.5)])
+    let again = word_cut_plan(p, words, [WordRange { from: 1, to: 2 }], loud).cuts[0]
+    assert again.start > 1.5 && again.end < 3.0
+}
+
+test "touching word selections become one cut without a sliver" {
+    let words = spoken_line("one two three four", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    let plan = word_cut_plan(p, words.clone(), [WordRange { from: 1, to: 2 }, WordRange { from: 2, to: 3 }], [])
+    assert plan.why.is_empty() && plan.cuts.len() == 1 && plan.added == 1
+    let cut = plan.cuts[0]
+    assert cut.start >= 1.5 && cut.start <= 2.0 && cut.end >= 3.5 && cut.end <= 4.0
+    // A word left between two selections keeps both cuts apart.
+    let apart = word_cut_plan(p, words, [WordRange { from: 0, to: 1 }, WordRange { from: 2, to: 3 }], [])
+    assert apart.why.is_empty() && apart.cuts.len() == 2 && apart.added == 2
+}
+
+test "word cuts keep trims and speeds, and refuse when too little would stay or cuts are full" {
+    let words = spoken_line("one two three four five", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    p.from = 0.5
+    p.to = 9.0
+    p.paces = [Pace { start: 1.0, end: 4.0, rate: 2.0, sound: false }]
+    let plan = word_cut_plan(p, words.clone(), [WordRange { from: 1, to: 2 }], [])
+    assert plan.why.is_empty() && p.from == 0.5 && p.to == 9.0 && p.paces.len() == 1 && p.paces[0].rate == 2.0
+    // Removing the whole recording leaves too little.
+    let short_words: Vec<Word> = [Word { start: 0.2, end: 0.5, text: "one".clone() }]
+    let short = worded_cast(short_words.clone(), 1.0)
+    let whole = word_cut_plan(short, short_words, [WordRange { from: 0, to: 1 }], [])
+    assert whole.why == KEEP_SOME && whole.cuts == short.cuts && whole.added == 0
+    // 128 cuts already leave no room for another.
+    let full_words = spoken_line("one two three", 30.0, 1.0, 0.5)
+    let full = worded_cast(full_words.clone(), 40.0)
+    let cuts: Vec<Cut> = []
+    for i in 0..MAX_CUTS {
+        let at = 1.0 + i.to_f64() * 0.2
+        cuts.push(Cut { start: at, end: at + 0.05 })
+    }
+    full.cuts = cuts
+    let refused = word_cut_plan(full, full_words, [WordRange { from: 1, to: 2 }], [])
+    assert refused.why == CUTS_FULL && refused.added == 0 && refused.cuts.len() == MAX_CUTS
+}
+
+test "a word already cut is refused, and an existing cut it touches is joined" {
+    let words = spoken_line("one two three", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    let cut = word_cut_plan(p, words.clone(), [WordRange { from: 1, to: 2 }], [])
+    p.cuts = cut.cuts.clone()
+    let again = word_cut_plan(p, words.clone(), [WordRange { from: 1, to: 2 }], [])
+    assert again.why == WORDS_ALREADY_CUT && again.added == 0 && again.cuts == p.cuts
+    let touched = worded_cast(words.clone())
+    touched.cuts = [Cut { start: 1.9, end: 2.2 }]
+    let joined = word_cut_plan(touched, words, [WordRange { from: 1, to: 2 }], [])
+    assert joined.why.is_empty() && joined.cuts.len() == 1 && joined.cuts[0].start <= 1.9 && joined.cuts[0].end >= 2.2
+}
+
+test "restoring by words brings back the cut that took them, and leaves its neighbours" {
+    let words = spoken_line("one two three", 1.0, 1.0, 0.5)
+    let p = worded_cast(words.clone())
+    let made = word_cut_plan(p, words.clone(), [WordRange { from: 1, to: 2 }], [])
+    p.cuts = made.cuts.clone()
+    let not_here = word_restore_plan(p, words.clone(), [WordRange { from: 0, to: 1 }])
+    assert not_here.why == WORDS_NOT_CUT && not_here.cuts == p.cuts && not_here.changed == 0
+    let back = word_restore_plan(p, words.clone(), [WordRange { from: 1, to: 2 }])
+    assert back.why.is_empty() && back.cuts.is_empty() && back.changed == 1
+    // A cut elsewhere stays.
+    p.cuts = [Cut { start: 0.2, end: 0.4 }].clone()
+    for c in made.cuts { p.cuts.push(c.clone()) }
+    let one = word_restore_plan(p, words, [WordRange { from: 1, to: 2 }])
+    assert one.cuts == [Cut { start: 0.2, end: 0.4 }]
+}
+
+test "filler words are found by language, with only clear ones chosen and the rest offered apart" {
+    let words = spoken_line("Um, like you know the the cat er eh uh este o sea", 0.5, 0.4, 0.3)
+    let phrases: Vec<Caption> = [Caption { words }]
+    let en = filler_items(phrases.clone(), "en")
+    assert en.contains(FillerItem { from: 0, to: 1, text: "Um,".clone(), kind: .Clear })
+    assert en.contains(FillerItem { from: 5, to: 6, text: "the the".clone(), kind: .Repeated })
+    assert en.contains(FillerItem { from: 1, to: 2, text: "like".clone(), kind: .Optional })
+    assert en.contains(FillerItem { from: 2, to: 4, text: "you know".clone(), kind: .Optional })
+    assert en.contains(FillerItem { from: 7, to: 8, text: "er".clone(), kind: .Clear })
+    assert en.find_index { f => f.text == "este" } is .None
+    // Spanish does not treat "er" as a filler, and knows its own clear and optional words.
+    let es = filler_items(phrases.clone(), "es")
+    assert es.find_index { f => f.text == "er" } is .None
+    assert es.contains(FillerItem { from: 10, to: 11, text: "este".clone(), kind: .Optional })
+    assert es.contains(FillerItem { from: 11, to: 13, text: "o sea".clone(), kind: .Optional })
+    // Nothing is selected except the clear ones.
+    for item in en { if item.kind is .Clear { assert item.text == "Um," || item.text == "er" || item.text == "eh" || item.text == "uh" } }
+    assert filler_language("", phrases.clone()) == "en"
+    let spanish: Vec<Caption> = [Caption { words: spoken_line("Hola que tal este video de la pantalla para los demas", 0.5, 0.4, 0.3) }]
+    assert filler_language("auto", spanish.clone()) == "es"
+    assert filler_items(spanish, "auto").contains(FillerItem { from: 3, to: 4, text: "este".clone(), kind: .Optional })
+    assert filler_items(phrases, "fr").find_index { f => f.kind is .Clear } is .None
+    assert NO_FILLERS_FOUND.contains("speech models")
+}
+
+test "removing only the chosen filler words cuts them and keeps the rest" {
+    let words = spoken_line("one um two uh three", 1.0, 1.0, 0.6)
+    let p = worded_cast(words.clone())
+    let captions: Vec<Caption> = cast_phrases(p)
+    let items = filler_items(captions.clone(), "en")
+    assert items.len() == 2
+    let chosen: Vec<bool> = [true, false]
+    let plan = filler_cut_plan(p, captions, items, chosen, [])
+    assert plan.why.is_empty() && plan.added == 1 && plan.cuts.len() == 1
+    let kept = kept_pieces(p.from, p.to, plan.cuts, p.paces)
+    assert word_mostly_kept(kept, words[0]) && !word_mostly_kept(kept, words[1]) && word_mostly_kept(kept, words[2]) && word_mostly_kept(kept, words[3]) && word_mostly_kept(kept, words[4])
+    let none = filler_cut_plan(p, cast_phrases(p), filler_items(cast_phrases(p), "en"), [false, false], [])
+    assert none.why == NO_WORDS_PICKED
+}

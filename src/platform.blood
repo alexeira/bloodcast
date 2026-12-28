@@ -32,6 +32,7 @@ pub fn main() -> u8 {
                     bloodcast.mac.on_lens(std.ffi.Ptr.null())
                     bloodcast.mac.on_fetch(std.ffi.Ptr.null())
                     bloodcast.mac.on_hear(std.ffi.Ptr.null())
+                    bloodcast.mac.on_peaks(std.ffi.Ptr.null())
                 }
                 command_line()
             }
@@ -45,6 +46,12 @@ pub fn records_sound() -> bool { true }
 pub fn can_pause() -> bool { true }
 /// The keys of the shortcut that stops a recording, as they are read out.
 pub fn stop_keys() -> str { if std.os.target() is .Windows { "ctrl shift 2" } else { "shift cmd 2" } }
+/// Whether the system lets this program listen to the keyboard for shortcuts.
+pub fn shortcut_access() -> bool needs { Native } { if std.os.target() is .Windows { true } else { bloodcast.mac.shortcut_access() } }
+/// Asks for permission to listen to the keyboard, when the user turns the setting on.
+pub fn ask_for_shortcuts() needs { Native } { if std.os.target() is .Windows {} else { bloodcast.mac.ask_for_shortcuts() } }
+/// Whether the font drawn for shortcut plates has the symbol glyphs.
+pub fn shortcut_glyphs() -> bool { if std.os.target() is .Windows { false } else { true } }
 /// The default folder for recordings, as it is read out.
 pub fn library_words() -> str { if std.os.target() is .Windows { "Videos/Bloodcast" } else { "Movies/Bloodcast" } }
 pub fn file_manager() -> str { if std.os.target() is .Windows { "Explorer" } else { "Finder" } }
@@ -197,20 +204,23 @@ pub fn Ear.close(e: Ear) needs { Native } {
 }
 
 /// Holds the recorder of the system it runs on and nothing in the other list.
-pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str, pub jotted_ns: i64 = 0 }
+pub struct Recorder { priv started_ns: i64, priv mac: Vec<bloodcast.mac.Recorder>, priv win: Vec<bloodcast.win.Recorder>, pub name: str, pub jotted_ns: i64 = 0, pub shortcuts: bool = false }
 
 /// Starts recording `source`, and what `inputs` asks for, into the existing folder `dir`.
 pub fn Recorder.start(source: Source, dir: str, inputs: Inputs) -> Recorder needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         let win = bloodcast.win.Recorder.start(source, dir, inputs)?
-        Recorder { started_ns: win.started_ns, mac: [], win: [win], name: source.name.clone() }
+        Recorder { started_ns: win.started_ns, mac: [], win: [win], name: source.name.clone(), shortcuts: inputs.shortcuts }
     } else {
         let mac = bloodcast.mac.Recorder.start(source, dir, inputs)?
-        Recorder { started_ns: mac.started_ns, mac: [mac], win: [], name: source.name.clone() }
+        let keys_on = bloodcast.mac.Recorder.keys_on(mac)
+        Recorder { started_ns: mac.started_ns, mac: [mac], win: [], name: source.name.clone(), shortcuts: keys_on }
     }
 }
 /// Stops recording and finishes the files. The tracks are the ones that were recorded: `Inputs.missing` says
 /// which of those asked for are not among them.
+/// Whether the system let this recording listen for shortcuts.
+pub fn Recorder.shortcuts_on(r: Recorder) -> bool { r.shortcuts }
 pub fn Recorder.stop(r: Recorder) -> (Take, Stop, Vec<Track>) needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         r.win[0].stop()?
@@ -233,7 +243,7 @@ pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Native } {
 
 /// What a journal of the recording begins with, or nothing where its files cannot be read unless they are finished.
 pub fn Recorder.head(r: Recorder) -> Option<JournalHead> {
-    if std.os.target() is .Windows { .None } else { .Some(JournalHead { name: r.name.clone(), w: r.mac[0].w, h: r.mac[0].h, scale: r.mac[0].scale }) }
+    if std.os.target() is .Windows { .None } else { .Some(JournalHead { name: r.name.clone(), w: r.mac[0].w, h: r.mac[0].h, scale: r.mac[0].scale, mac: true }) }
 }
 /// What is new of the recording since the last time this was asked.
 pub fn Recorder.news(mut r: Recorder) -> Jotted needs { Native } {
@@ -242,6 +252,89 @@ pub fn Recorder.news(mut r: Recorder) -> Jotted needs { Native } {
 /// How long the movie or the sound in the file `path` lasts. 0 when it cannot be read.
 pub fn media_seconds(path: str) -> f64 needs { Native } {
     if std.os.target() is .Windows { 0.0 } else { bloodcast.mac.media_seconds(path) }
+}
+
+/// The peaks of the sound file `file` in the recording `dir`, read now. `.None` when it cannot be read.
+pub fn read_peaks(dir: str, file: str) -> Option<Peaks> needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.peaks_of("$dir/$file") } else { bloodcast.mac.peaks_of("$dir/$file") }
+}
+
+/// A sound file whose peaks were asked for, and where they belong in the recording.
+struct WaveWanted { pub path: str, pub file: str, pub offset: f64 }
+
+/// Reads the peaks of a recording's sound tracks once, away from the interface thread, and keeps them in memory.
+pub struct Waveforms {
+    priv mac: Vec<bloodcast.mac.PeaksJob> = []
+    priv win: Vec<bloodcast.win.PeaksJob> = []
+    priv paths: Vec<str> = []
+    priv wanted: Vec<WaveWanted> = []
+}
+
+pub fn Waveforms.new() -> Waveforms { Waveforms {} }
+
+/// Lets go of every file this was reading, for another recording.
+pub fn Waveforms.reset(mut w: Waveforms) needs { Native } {
+    if std.os.target() is .Windows {
+        while !w.win.is_empty() {
+            let job = w.win.pop() catch { std.NotFound { .. } => break }
+            job.close()
+        }
+    } else {
+        while !w.mac.is_empty() {
+            let job = w.mac.pop() catch { std.NotFound { .. } => break }
+            job.close()
+        }
+    }
+    w.paths.clear()
+    w.wanted.clear()
+}
+
+/// Starts what `tracks` need, collecting the peaks that arrived and the files that could not be read.
+pub fn Waveforms.turn(mut w: Waveforms, dir: str, tracks: Vec<Track>) -> (Vec<TrackPeaks>, Vec<str>) needs { Native } {
+    let arrived: Vec<TrackPeaks> = []
+    let failed: Vec<str> = []
+    for t in tracks {
+        if t.kind is .Camera || t.file.is_empty() { continue }
+        let path = "$dir/${t.file}"
+        if (w.wanted.find_index { k => k.path == path }) is .Some(_) { continue }
+        w.wanted.push(WaveWanted { path: path.clone(), file: t.file.clone(), offset: t.offset })
+        if std.os.target() is .Windows { w.win.push(bloodcast.win.PeaksJob.start(path)) } else { w.mac.push(bloodcast.mac.PeaksJob.start(path)) }
+        w.paths.push(path)
+    }
+    if std.os.target() is .Windows {
+        let j = w.win.len()
+        while j > 0 {
+            j -= 1
+            if !w.win[j].ready() { continue }
+            let job = w.win.remove(j) catch { std.NotFound { .. } => { j += 1; continue } }
+            let path = w.paths.remove(j) catch { std.NotFound { .. } => "" }
+            let found = job.take()
+            job.close()
+            let k = w.wanted.find_index { x => x.path == path }
+            if k is .None { continue }
+            let index = k ?? 0
+            if found is .Some(peaks) {
+                arrived.push(TrackPeaks { file: w.wanted[index].file.clone(), offset: w.wanted[index].offset, peaks: move peaks })
+            } else { failed.push(w.wanted[index].file.clone()) }
+        }
+    } else {
+        let i = w.mac.len()
+        while i > 0 {
+            i -= 1
+            if !w.mac[i].ready() { continue }
+            let job = w.mac.remove(i) catch { std.NotFound { .. } => { i += 1; continue } }
+            let path = w.paths.remove(i) catch { std.NotFound { .. } => "" }
+            let found = job.take()
+            job.close()
+            let k = w.wanted.find_index { x => x.path == path }
+            if k is .None { continue }
+            let index = k ?? 0
+            if found is .Some(peaks) {
+                arrived.push(TrackPeaks { file: w.wanted[index].file.clone(), offset: w.wanted[index].offset, peaks: move peaks })
+            } else { failed.push(w.wanted[index].file.clone()) }
+        }
+    }
+    (arrived, failed)
 }
 
 /// Plays a recording for the preview and keeps the frame to show.
@@ -273,6 +366,19 @@ pub fn Player.close(p: Player) needs { Native } {
     if std.os.target() is .Windows { for w in p.win { w.close() } } else { p.mac.close() }
 }
 pub fn Player.playing(p: Player) -> bool { if std.os.target() is .Windows { p.win.len() > 0 && p.win[0].playing } else { p.mac.playing } }
+pub fn Player.sounds(mut player: Player, tracks: Vec<Track>) needs { Native } {
+    if std.os.target() is .Windows {
+        if player.win.len() > 0 { player.win[0].sounds(tracks) }
+    } else {
+        player.mac.sounds(tracks)
+    }
+}
+/// Applies any sound change that was held back, as when a volume drag is let go.
+pub fn Player.flush_sounds(mut player: Player) needs { Native } {
+    if std.os.target() is .Windows {
+        if player.win.len() > 0 { player.win[0].flush_sounds() }
+    }
+}
 pub fn Player.set_playing(mut p: Player, on: bool) needs { Native } {
     if std.os.target() is .Windows { if p.win.len() > 0 { p.win[0].set_playing(on) } } else { p.mac.set_playing(on) }
 }
@@ -340,6 +446,10 @@ pub fn Painter.text_places(mut p: Painter, project: Project, poses: Vec<Pose>, t
     let card = project.text_card(poses, t, w, h)
     if std.os.target() is .Windows { p.win[0].text_places(scene, card, w, h)? } else { p.mac[0].text_places(scene, card, w, h)? }
 }
+/// The shortcut plan laid out with the painter's real text faces.
+pub fn Painter.shortcut_plan(mut p: Painter, project: Project) -> ShortcutPlan needs { Native } {
+    if std.os.target() is .Windows { p.win[0].shortcut_plan(project) } else { p.mac[0].shortcut_plan(project) }
+}
 /// Where the caption on screen at `t` is on a `w` by `h` canvas in any unit, measured as it is drawn.
 pub fn Painter.caption_place(mut p: Painter, project: Project, poses: Vec<Pose>, t: f64, w: f64, h: f64) -> Option<TextRect>
     needs { Native } fails { Fault } {
@@ -376,7 +486,7 @@ pub fn Painter.splash(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, hi
 /// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
 /// `tick` gets the share done and answers whether to carry on.
 pub fn render(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) -> Rendered
-    needs { Native } fails { Fault } {
+    needs { Native, std.sys.Fs } fails { Fault } {
     if std.os.target() is .Windows { bloodcast.win.render(p, dir, out, how, tick)? } else { bloodcast.mac.render(p, dir, out, how, tick)? }
 }
 /// Composes the frame at `t` of `p` on a `w` by `h` canvas, saves it as a PNG, and returns the GPU's seconds.
@@ -488,6 +598,16 @@ pub fn open_link(url: str) needs { Native } {
 /// Shows a file in the system's file manager.
 pub fn reveal_file(path: str) needs { Native } {
     if std.os.target() is .Windows { bloodcast.win.reveal_file(path) } else { bloodcast.mac.reveal_file(path) }
+}
+/// Moves the folder or file at `path` to the system Trash, where the user can bring it back. A failure says why and keeps it.
+pub fn move_to_trash(path: str) needs { Native } fails { Fault } {
+    if std.os.target() is .Windows { bloodcast.win.move_to_trash(path)? } else { bloodcast.mac.move_to_trash(path)? }
+}
+
+/// Puts the file at `path` on the clipboard so it can be pasted elsewhere. False when the file is gone or the system refused.
+pub fn copy_file(path: str) -> bool needs { Native, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    if std.os.target() is .Windows { bloodcast.win.copy_file(path) } else { bloodcast.mac.copy_file(path) }
 }
 
 /// Now, in nanoseconds, on the clock that recordings are timed with.

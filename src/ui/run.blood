@@ -4,7 +4,7 @@ namespace bloodcast
 fn px(points: f32, scale: f32) -> u64 { std.num.max<u64>(2, (points * scale).to_u64() / 2 * 2) }
 
 /// The longest shutter the preview blurs over, for the first picture after a jump.
-const LONGEST_SHUTTER: f64 = 1.0 / 30.0
+pub const LONGEST_SHUTTER: f64 = 1.0 / 30.0
 /// While playing, the artery is drawn at most this often: every other refresh at 120 Hz.
 const ARTERY_REST: f64 = 0.0125
 
@@ -17,13 +17,14 @@ pub struct Drawn {
     priv camera: Option<CameraInset> = .None
     priv texts: TextScene = TextScene {}
     priv crop: Option<Crop> = .None
+    priv marks: Vec<MarkShow> = []
     /// A click, press or corrected trail is still moving the pointer or splashing.
     priv busy: bool = false
 }
 
 /// Whether drawing `b` would give the picture `a` gave, from the same frame of the recording.
 fn Drawn.same(a: Drawn, b: Drawn) -> bool {
-    !a.busy && !b.busy && a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts && a.crop == b.crop
+    !a.busy && !b.busy && a.wide == b.wide && a.high == b.high && a.cursor == b.cursor && b.pose.still(a.pose) && camera_unmoved(b.camera, a.camera) && a.texts == b.texts && a.crop == b.crop && a.marks == b.marks
 }
 
 /// The preview of this moment. While playing, a screen that refreshes more often than anything moves is left
@@ -40,7 +41,7 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
     // The blur's shutter is half of the time since the picture before this one.
     let step = if playing { blur_step(std.num.min<f64>(s.clock.step / now.rate, LONGEST_SHUTTER), now.rate) } else { 0.0 }
     let (u, cursor) = if cropping {
-        (s.project.still_frame(wide.to_f64(), high.to_f64()), 99u64)
+        (s.project.still_frame(wide.to_f64(), high.to_f64(), now.t), 99u64)
     } else {
         s.project.frame(if aimed { resting } else { s.poses }, now.t, step, wide.to_f64(), high.to_f64(), now.since)
     }
@@ -50,6 +51,7 @@ fn State.paint_preview(mut s: State, mut w: ui.Window, fresh: bool) needs { Nati
         camera: if cropping { .None } else { s.picture_now(wide.to_f64(), high.to_f64()) }
         texts: if cropping { TextScene {} } else { s.text_scene() }
         crop: if cropping { .None } else { s.project.crop_box() }
+        marks: s.project.marks_showing(now.t)
         busy: u.busy()
     }
     if playing && !fresh && !s.dirty && s.drawn.same(next) {
@@ -152,13 +154,13 @@ fn State.paint(mut s: State, mut w: ui.Window, calm: bool) needs { Native, ui.Wi
             l.shadow = 0.0
             for i in 0..7u64 {
                 l.background = i
-                let u = uniforms(l, s.project.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None)
+                let u = uniforms(l, s.project.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, .None, [], [], 1.0, [], 0.0)
                 u.has_video = 0.0
                 s.painter.backdrop(mut w, S_SWATCH + i.to_u32(), wide, high, u)?
             }
             if l.image > 0 {
                 l.background = 7
-                let u = uniforms(l, s.project.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None)
+                let u = uniforms(l, s.project.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, .None, [], [], 1.0, [], 0.0)
                 u.has_video = 0.0
                 s.painter.backdrop(mut w, S_BACKDROP_IMAGE, wide, high, u)?
             }
@@ -225,14 +227,23 @@ fn State.paint_welcome(mut s: State, mut w: ui.Window) needs { Native, ui.Window
 
 /// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
 fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, std.sys.Fs } fails { Fault } {
-    let i = s.thumbs
-    s.thumbs += 1
-    let (wide, high) = (px(THUMB_W, 2.0), px(THUMB_H, 2.0))
+    let .Some((slot, i)) = s.tray_next_thumb() else { return }
     let dir = s.casts[i].dir.clone()
+    let (wide, high) = (px(THUMB_W, 2.0), px(THUMB_H, 2.0))
+    // A tour invents its recordings; give their tiles a plain ground.
+    if s.touring && !(std.sys.Fs.exists("$dir/$PROJECT") ?? false) {
+        let u = Uniforms { out_w: wide.to_f32(), out_h: high.to_f32(), background: (i % 6).to_f32(), has_video: 0.0 }
+        s.painter.backdrop(mut w, S_THUMB + slot.to_u32(), wide, high, u)?
+        s.lib.thumbs[slot] = dir
+        return
+    }
     // A folder that is not a whole recording keeps an empty tile.
-    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return }
-    let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, p.crop_box())
-    s.painter.still(mut w, S_THUMB + i.to_u32(), wide, high, dir, p.kept().pieces[0].from, p.take.duration, u)?
+    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.lib.thumbs[slot] = dir.clone(); return } }
+    let first = p.kept().pieces[0].from
+    let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, p.crop_box(), [], [], 1.0, p.marks, first)
+    if p.mark_problem() is .Some(_) { u.has_video = 0.0 }
+    s.lib.thumbs[slot] = dir.clone()
+    s.painter.still(mut w, S_THUMB + slot.to_u32(), wide, high, dir, first, p.take.duration, u)?
 }
 
 /// What the strip shows, so that its pictures are bound again only when that changes. Empty while it is hidden.
@@ -288,6 +299,16 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native } {
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
         .CutShort => { s.cut_short = [Cast { name: "2026-12-24 16.50.12 Safari", dir: "" }] }
+        .Casts(n) => {
+            s.casts = pretend_casts(n)
+            s.lib.pretend = true
+            s.lib.query = ""
+            s.lib.first_row = 0
+            s.lib.thumbs = ["", "", "", "", "", ""]
+            s.lib.notice = ""
+            s.lib.rename = .None
+            s.lib.trash = .None
+        }
         .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: "Micrófono (Realtek High Definition Audio)" }, Device { id: "desk", name: "Studio USB" }] }
         .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
         .Pictured => s.see_picture()
@@ -308,21 +329,21 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
     if s.welcomed_for() is .Some(_) && s.screen is .Home {
-        sh.window_with(.Welcome, "Bloodcast welcome", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+        sh.window_with(.Welcome, "Bloodcast welcome", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
             size: ui.app.Size { w: WELCOME_W, h: main.h.to_f32() }
             origin: .Some(seat((main.w.to_f32() - WELCOME_W) / 2.0, 0.0, main.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
         } })
     }
     if s.screen is .Home {
-        sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+        sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: s.bar_width(), h: tall }
             origin: .Some(origin_of(s.bar_window(), main.h))
             focus: .Activating, visible: s.bar_shows() && s.panel_ready(s.bar_up)
         } })
         sh.on_close(.Quit)
         if s.bar_shows() && s.strip_shows() {
-            sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
                 size: ui.app.Size { w: s.strip_width(), h: STRIP_H }
                 origin: .Some(origin_of(s.strip_window(), main.h))
             } })
@@ -333,7 +354,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         for i in 0..s.screens.len() {
             let d = s.screens[i].spot
             let k = s.sheet_zoom(i)
-            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
                 size: ui.app.Size { w: (d.w * k).to_f32(), h: (d.h * k).to_f32() }
                 origin: .Some(seat(d.x.to_f32(), (main.h - d.y - d.h).to_f32(), d.h.to_f32(), main.h.to_f32()))
             } })
@@ -342,7 +363,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if s.ringed() {
         let ring = s.ring_spot()
         let k = s.sheet_zoom(s.display_of(s.area))
-        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
             size: ui.app.Size { w: (ring.w * k).to_f32(), h: (ring.h * k).to_f32() }
             origin: .Some(seat(ring.x.to_f32(), (main.h - ring.y - ring.h).to_f32(), ring.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
@@ -350,7 +371,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     }
     if s.sheet is .Some(_) && !(s.screen is .Edit) {
         let (sw, shh) = s.sheet_box()
-        sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+        sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: sw, h: shh }
             origin: .Some(seat((main.w.to_f32() - sw) / 2.0, (main.h.to_f32() - shh) / 2.0, shh, main.h.to_f32()))
             focus: .Activating, visible: s.panel_ready(s.sheet_up)
@@ -358,7 +379,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         sh.on_close(.SheetClose)
     }
     if busy {
-        sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+        sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: hud_width(), h: HUD_H }
             origin: .Some(origin_of(s.bar_window(), main.h))
             visible: s.panel_ready(s.hud_up)
@@ -400,28 +421,44 @@ fn State.ring_spot(s: State) -> Spot {
     Spot { x: s.area.x - room, y: s.area.y - room, w: s.area.w + 2.0 * room, h: s.area.h + 2.0 * room }
 }
 
+/// The keys of what hears a press without being a control: the ground of a panel, and what is around one.
+const GROUND: str = "panel"
+const SHADE: str = "hit"
+
+/// What the pointer has under it in one window: nothing, or whether it is a control and whether that is one to
+/// drag. What only keeps a press from going through, and the shade around a sheet, are no controls.
+fn widget_under(scene: ui.Scene<Msg>, bar: bool) -> Option<(bool, bool)> {
+    let id = scene.hovered()
+    if id.is_none() { return .None }
+    let .Some(node) = scene.slab.v.decl.find(id) else { return .Some((true, false)) }
+    let d = node.to_u64()
+    let around = scene.slab.v.decl.parent[d].to_u64()
+    let control = true
+    if around < scene.slab.v.decl.id.len() {
+        let inside = scene.slab.v.decl.id[around]
+        control = id != inside.child(GROUND) && id != inside.child(SHADE)
+    }
+    for m in scene.slab.v.decl.marks {
+        if m.node != node { continue }
+        if m.draggable { return .Some((true, true)) }
+        // An empty part of a bar takes the hand that moves it, and is no button.
+        if m.input_handler && bar { control = false }
+    }
+    .Some((control, false))
+}
+
 /// Whether the pointer is over a control, and whether that is one to drag.
 fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
-    let found = (false, false)
+    let found: Option<(bool, bool)> = .None
     for i in 0..r.open_count() {
         let bar = r.slot_id(i) is .Bar | .Hud
         let leased = r.take_slot(i)
         if move leased is .Some(lw) {
-            let id = lw.session.scene.hovered()
-            if !found.0 && !id.is_none() {
-                found = (true, false)
-                if lw.session.scene.slab.v.decl.find(id) is .Some(node) {
-                    for m in lw.session.scene.slab.v.decl.marks {
-                        if m.node == node && m.draggable { found = (true, true) }
-                        // An empty part of a bar takes the hand that moves it, and is no button.
-                        if m.node == node && m.input_handler && bar { found = (false, false) }
-                    }
-                }
-            }
+            if found is .None { found = widget_under(lw.session.scene, bar) }
             r.restore_slot(i, move lw)
         }
     }
-    found
+    found ?? (false, false)
 }
 
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
@@ -477,6 +514,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let now = (now_ns() - start).to_f64() / 1_000_000_000.0
         s.dt = clamp(now - s.time, 0.0, 0.1)
         s.time = now
+        s.lib.now_ns = std.time.wall_ns()
         if s.recorder is .Some(rec) {
             s.elapsed = rec.elapsed()
             let (system, mic) = rec.levels()
@@ -505,8 +543,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if asked && s.sure is .None { r.invalidate(.Hud) }
         s.watch_job()
         s.settle_lane()
-        if s.watch_captions() { r.invalidate(.Main) }
+        if s.watch_captions() { s.audio_changed(); r.invalidate(.Main) }
         if s.watch_disk() { r.invalidate(.Main) }
+        s.turn_sound()
+        if s.turn_waves() { s.dirty = true; r.invalidate(.Main) }
+        s.turn_silences()
+        s.turn_wave_cache()
         s.update.turn(s.time, s.settings.auto_update)
         s.turn_news()
         s.count_down()
@@ -561,7 +603,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                     .Veil(_) => s.paint_drop(mut w, calm)?
                     .Ring => {}
                     .Welcome => s.paint_welcome(mut w)?
-                    .Bar => if s.tray && s.thumbs < s.thumb_count() { s.paint_thumb(mut w)? }
+                    .Bar => if s.tray && s.tray_next_thumb() is .Some(_) { s.paint_thumb(mut w)? }
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }

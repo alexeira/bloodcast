@@ -52,14 +52,15 @@ const ONE_OF_EACH: str = r##"[
     {"op":"zoom_amount","scale":3},
     {"op":"look","ground":"#112233","splash_kind":"Splatter","splash_color":"#ffaa00"},
     {"op":"crop","x":0.25,"y":0,"width":0.5,"height":1},
-    {"op":"backdrop_image","file":"/a.png"}
+    {"op":"backdrop_image","file":"/a.png"},
+    {"op":"remove_silences","min":0.8,"air":0.15}
 ]"##
 
 test "each kind of edit does what it says, and leaves what was filmed alone" {
     let was = talk()
     let p = was.edited_by(edits_of(ONE_OF_EACH)?, [4])?
     assert p.from == 0.5 && p.to == 19.0
-    assert p.cuts == [Cut { start: 8.0, end: 9.0 }]
+    assert p.cuts == [Cut { start: 0.5, end: 0.85 }, Cut { start: 2.15, end: 19.0 }]
     assert p.paces == [Pace { start: 15.0, end: 17.0, rate: 4.0, sound: false }]
     assert p.zooms.len() == 2 && p.zooms[0].scale == 3.0 && !p.zooms[0].manual
     assert p.zooms[1] == Zoom { start: 10.0, end: 12.0, scale: 3.0, manual: true, x: 0.75, y: 0.25 }
@@ -101,6 +102,31 @@ test "a list with one bad edit changes nothing and says which and why" {
     assert why_not(p, r#"[{"op":"cut","start":1,"end":2,"ends":3}]"#) == "not an edit"
     p.captions = .None
     assert why_not(p, r#"[{"op":"caption_style","hidden":true}]"#).contains(NO_CAPTIONS)
+}
+
+test "remove_silences uses the peaks passed in, with the same limits as the editor" {
+    let p = talk()
+    p.captions = .None
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    let levels: Vec<f32> = []
+    for _ in 0..200u64 { levels.push(0.0) }
+    for _ in 0..100u64 { levels.push(0.4) }
+    for _ in 0..200u64 { levels.push(0.0) }
+    let peaks: Vec<TrackPeaks> = [TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }]
+    let q = p.edited_by(edits_of(r#"[{"op":"remove_silences","min":0.8,"air":0.15}]"#)?, [], peaks.clone())?
+    assert q.cuts.len() == 2 && std.f64.abs(q.cuts[0].end - 3.85) < 0.02 && std.f64.abs(q.cuts[1].start - 6.15) < 0.02
+    assert why_not(p, r#"[{"op":"remove_silences","min":0.1}]"#).contains("min goes from 0.2 to 3")
+    assert why_not(p, r#"[{"op":"remove_silences","air":0.9}]"#).contains("air goes from 0.0 to 0.5")
+    let unread: Vec<str> = [MIC_FILE]
+    let one = edits_of(r#"[{"op":"remove_silences"}]"#)?
+    let failed = try {
+        let made = p.edited_by(one, [], [], unread)?
+        let _ = made
+        ""
+    } catch { Fault { why } => why.clone() }
+    assert failed.contains(SOUND_UNREAD)
+    p.captions = .Some(Captions { phrases: [Caption { words: [Word { start: 0.0, end: 20.0, text: "all" }] }] })
+    assert why_not(p, r#"[{"op":"remove_silences"}]"#).contains("no pauses long enough")
 }
 
 test "a zoom that is changed can grow over where it was, but not over another" {
@@ -377,4 +403,141 @@ test "a recording that a newer version saved is left as it is" {
         assert opened is .None
         assert std.sys.Fs.read_text("/a.cast/$PROJECT")? == was
     }
+}
+
+test "covers are added, changed, removed and shown in the recording's view, and refusals change nothing" {
+    let p = talk().edited_by(edits_of(r#"[{"op":"add_cover","kind":"Pixels","x":0.1,"y":0.2,"width":0.3,"height":0.4,"start":2,"end":6,"strength":0.25}]"#)?)?
+    assert p.marks == [Mark { kind: .Pixels, x: 0.1, y: 0.2, w: 0.3, h: 0.4, start: 2.0, end: 6.0, strength: 0.25 }]
+    let q = p.edited_by(edits_of(r#"[{"op":"change_cover","index":0,"kind":"Solid","width":0.5,"start":1,"end":5,"strength":1}]"#)?)?
+    assert q.marks[0] == Mark { kind: .Solid, x: 0.1, y: 0.2, w: 0.5, h: 0.4, start: 1.0, end: 5.0, strength: 1.0 }
+    let v = q.view("/x.cast", "rev")
+    assert v.covers.len() == 1 && v.covers[0].index == 0 && v.covers[0].kind is .Solid && v.covers[0].start == 1.0 && v.covers[0].end == 5.0
+    let r = q.edited_by(edits_of(r#"[{"op":"remove_cover","index":0}]"#)?)?
+    assert r.marks.len() == 0
+    let tools = agent_tools(true)
+    let i = tool_named(tools, "edit_recording") ?? 0
+    for op in ["add_cover", "change_cover", "remove_cover"] {
+        assert tools[i].takes.contains("\"$op\"") && tools[i].about.contains(op)
+    }
+}
+
+test "a cover outside the recording, too small, too short, too strong or over the limit is refused" {
+    let p = talk()
+    assert why_not(p, r#"[{"op":"add_cover","x":0.9,"y":0,"width":0.2,"height":0.1,"start":2,"end":4}]"#).contains("stays inside")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.001,"height":0.1,"start":2,"end":4}]"#).contains("1%")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":2.1}]"#).contains("at least")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":4,"strength":2}]"#).contains("strength")
+    assert why_not(p, r#"[{"op":"change_cover","index":3,"kind":"Blur"}]"#).contains("there is no cover 3")
+    let full = talk()
+    full.marks = [Mark { start: 0.0, end: 10.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    assert why_not(full, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":1,"end":2}]"#).contains("16 covers")
+    assert why_not(p, r#"[{"op":"add_cover","x":0.1,"y":0.1,"width":0.2,"height":0.1,"start":2,"end":4},{"op":"remove_cover","index":3}]"#) == "nothing was changed. edit 1: there is no cover 3: they go from 0 to 0"
+}
+
+@target(os = "macos")
+test "an agent's preview refuses a recording with more than sixteen covers at once" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/many.cast")?
+        let p = talk()
+        p.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005, strength: 0.0 } for i in 0..17u64]
+        p.save("/many.cast")?
+        let why = try { let _ = preview_frame(TakesFrame { recording: "/many.cast", at: 1.0, size: 320 })?; "it was made" } catch { Fault { why } => why.clone() }
+        assert why.contains("17 covers") && why.contains("16")
+    } } }
+}
+
+test "arrows, boxes and spotlights are added, changed, removed and shown, with their own limit" {
+    let p = talk().edited_by(edits_of(r##"[
+        {"op":"add_cover","kind":"Arrow","x":0.8,"y":0.2,"to_x":0.1,"to_y":0.9,"start":1,"end":4,"color":"#FFFFFF","thickness":0.012},
+        {"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":4},
+        {"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.5,"height":0.5,"start":1,"end":4,"strength":0.2}
+    ]"##)?)?
+    assert p.marks.len() == 3 && p.marks[0].kind is .Arrow && p.marks[0].x == 0.8 && p.marks[0].to_x == 0.1 && p.marks[0].color == 0xffffff && p.marks[0].thickness == 0.012
+    assert p.marks[1].kind is .Box && p.marks[1].color == MARK_COLOUR && p.marks[1].thickness == MARK_THICKNESS
+    assert p.marks[2].kind is .Spotlight
+    let v = p.view("/x.cast", "rev")
+    assert v.covers.len() == 3 && v.covers[0].to_x == 0.1 && v.covers[0].to_y == 0.9 && v.covers[0].color == "#FFFFFF" && v.covers[0].thickness == 0.012
+    let q = p.edited_by(edits_of(r##"[{"op":"change_cover","index":0,"to_x":0.6,"to_y":0.4,"color":"#000000","thickness":0.02}]"##)?)?
+    assert q.marks[0].to_x == 0.6 && q.marks[0].to_y == 0.4 && q.marks[0].color == 0 && q.marks[0].thickness == 0.02
+    let r = q.edited_by(edits_of(r#"[{"op":"remove_cover","index":1}]"#)?)?
+    assert r.marks.len() == 2 && r.marks[1].kind is .Spotlight
+    assert why_not(p, r#"[{"op":"add_cover","kind":"Arrow","x":0.9,"y":0.2,"to_x":1.2,"to_y":0.1,"start":1,"end":3}]"#).contains("stays inside")
+    assert why_not(p, r#"[{"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":3,"thickness":0.5}]"#).contains("thickness")
+    let full = talk()
+    full.marks = [Mark { start: 0.0, end: 20.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.005, h: 0.005 } for i in 0..16u64]
+    let with_box = full.edited_by(edits_of(r#"[{"op":"add_cover","kind":"Box","x":0.2,"y":0.2,"width":0.3,"height":0.2,"start":1,"end":3}]"#)?)?
+    assert with_box.marks.len() == 17 && with_box.cover_problem() is .None && with_box.mark_problem() is .None
+    let crowded = talk()
+    crowded.marks = [Mark { kind: .Arrow, x: 0.1, y: 0.1, to_x: 0.2, to_y: 0.2, w: 0.0, h: 0.0, start: 0.0, end: 20.0 } for i in 0..16u64]
+    assert why_not(crowded, r#"[{"op":"add_cover","kind":"Arrow","x":0.1,"y":0.1,"to_x":0.3,"to_y":0.3,"start":1,"end":3}]"#).contains("16 marks")
+}
+
+test "a spotlight's colour is refused for agents, while its strength is its darkness and its thickness is its softness" {
+    let p = talk()
+    assert why_not(p, r##"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"color":"#FFFFFF"}]"##).contains("spotlight")
+    assert why_not(p, r##"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"color":"#FFFFFF"}]"##).contains("color")
+    let q = p.edited_by(edits_of(r#"[{"op":"add_cover","kind":"Spotlight","x":0.1,"y":0.1,"width":0.4,"height":0.4,"start":1,"end":4,"strength":0.7,"thickness":0.02}]"#)?)?
+    assert q.marks.len() == 1 && q.marks[0].kind is .Spotlight && q.marks[0].strength == 0.7 && q.marks[0].thickness == 0.02
+    assert why_not(q, r##"[{"op":"change_cover","index":0,"color":"#000000"}]"##).contains("spotlight")
+    assert why_not(q, r##"[{"op":"change_cover","index":0,"color":"#000000"}]"##).contains("color")
+    let as_box = q.edited_by(edits_of(r##"[{"op":"change_cover","index":0,"kind":"Box","color":"#00FF00"}]"##)?)?
+    assert as_box.marks[0].kind is .Box && as_box.marks[0].color == 0x00ff00
+    assert why_not(as_box, r##"[{"op":"change_cover","index":0,"kind":"Spotlight","color":"#00FF00"}]"##).contains("spotlight")
+}
+test "agents list and save styles, apply one by name as an edit, and cannot delete one" {
+    let tools = agent_tools(true)
+    let listed = tool_named(tools, "list_styles") ?? fail Fault { why: "no list_styles" }
+    let saver = tool_named(tools, "save_style") ?? fail Fault { why: "no save_style" }
+    assert tools[listed].reads && tools[listed].takes.contains("additionalProperties")
+    assert !tools[saver].reads && tools[saver].takes.contains("\"recording\"") && tools[saver].takes.contains("\"name\"")
+    assert tool_named(tools, "delete_style") is .None && tool_named(tools, "remove_style") is .None
+    let editor = tool_named(tools, "edit_recording") ?? 0
+    assert tools[editor].takes.contains("\"apply_style\"") && tools[editor].about.contains("apply_style")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a.cast")?
+        std.sys.Fs.make_dir_all("/h")?
+        let p = talk()
+        p.look.background = 7
+        p.look.image = 1
+        p.look.shape = .Tall
+        p.zoom_amount = 2.6
+        p.save("/a.cast")?
+        std.sys.Fs.write("/a.cast/backdrop-1", [1, 2, 3])?
+        let saved = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "House")
+        assert saved.why.is_empty() && saved.styles.items.len() == 1
+        assert saved.styles.items[0].look == p.look && saved.styles.items[0].zoom_amount == 2.6
+        assert saved.styles.items[0].captions == p.caption_style_now() && saved.styles.items[0].image == "style-image-1"
+        assert std.sys.Fs.read("/h/style-image-1")? == [1, 2, 3]
+        let view = styles_view(Styles.load("/h/styles.json"))
+        assert view.styles.len() == 1 && view.styles[0].name == "House" && view.styles[0].image && view.note.is_empty()
+        // Another style with the same name is refused, and so is one over the limit.
+        let clash = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "house")
+        assert clash.why.contains("already") && clash.styles.items.len() == 1
+        // Applying it by name is an edit; its picture is copied in like a backdrop_image edit.
+        let applied = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"HOUSE"}]"#)?), [], "/h/styles.json")?
+        assert applied.note.is_empty() && applied.project.look.shape == .Tall && applied.project.look.background == 7
+        assert applied.project.look.image == 2 && applied.project.zoom_amount == 2.6
+        assert applied.project.caption_look == .Some(saved.styles.items[0].captions.clone())
+        assert std.sys.Fs.read("/a.cast/backdrop-2")? == [1, 2, 3]
+        // Cuts, texts and zooms stay as they were.
+        assert applied.project.cuts == talk().cuts && applied.project.texts == talk().texts && applied.project.zooms == talk().zooms
+        // If the style's copy is missing, the rest applies, the cast is still saved, and the answer says so.
+        std.sys.Fs.remove("/h/style-image-1")?
+        let before = open_cast("/a.cast")?
+        let missed = change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"House"}]"#)?), [], "/h/styles.json")?
+        assert missed.note.contains("missing") && missed.project.look.shape == .Tall
+        assert missed.project.look.image == before.project.look.image && open_cast("/a.cast")?.revision == missed.revision
+        // A later refused edit leaves no copied image behind.
+        let made = style_save_from_project("/h/styles.json", Styles {}, "/a.cast", p, "Again")
+        assert made.why.is_empty()
+        let files_before: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/a.cast") ?? [] if e.name.starts_with("backdrop-")]
+        assert (try change_cast("/a.cast", "", .Edits(edits_of(r#"[{"op":"apply_style","name":"Again"},{"op":"remove_zoom","index":9}]"#)?), [], "/h/styles.json")) is .Err(_)
+        let files_after: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/a.cast") ?? [] if e.name.starts_with("backdrop-")]
+        assert files_after == files_before && open_cast("/a.cast")?.project.look.image == 2
+    }
+}
+
+test "an agent recording never shows Bloodcast" {
+    assert !agent_film_inputs(TakesSource {}, .None, .None).show_app
+    assert !Inputs {}.show_app
 }

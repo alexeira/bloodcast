@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0-alpha
+
+- **A recording cut short can be saved.** If the app closes in the middle of one, the bar offers to recover it, with its picture, sound, pointer and clicks. On a Mac for now.
+- **Every recording in the tray.** Scroll through all of them, find one by its name or date, rename it in place, or send it to the Trash.
+- **Hide what others should not see.** Cover a part of the picture with a blur, pixels or a solid colour. It stays on what it hides through zoom and cuts, and no text can be read through it. The original recording still has it.
+- **Point at it.** Arrows, boxes and spotlights, for a moment or for the whole recording.
+- **Cut the video by its words.** Select words in the transcript and the video is cut there. Filler words are found for you, and nothing goes until you choose it.
+- **Sound at hand.** Set the volume of the computer and of the microphone, see their waves on the timeline, and take out the silences with one button. When it is not sure, it cuts nothing.
+- **Shortcuts on screen.** Off until you turn it on in the settings. Only shortcuts are kept, never what you type.
+- **Styles.** Save how a recording looks, use it on another, or have every new recording start with it.
+- **GIF, and copy.** Render a GIF, and copy any finished file to paste it in a chat.
+- **One look for every control.** What is on turns red, and the settings open in a window that fits them.
+- **More for your agent.** Covers, marks, words, silences, shortcuts, styles and GIF, with the same limits you have. It cannot delete recordings or styles.
+- **Bloodcast in captures.** Its bar and menus stay out of your recordings. Turn on "Show Bloodcast in captures" in the settings when you want them in, or need a screenshot of its menu.
+- A recording with covers that is opened in an earlier version shows what they hid, and loses them if it is changed there.
+
 ## 0.7.0-alpha
 
 - **Your agent can edit for you.** Connect Claude, Codex or anything that speaks MCP from the settings, under Agents, and ask: take the silences out, zoom in here, write captions, make it vertical, render. It sees frames of what it makes.

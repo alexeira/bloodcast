@@ -1,0 +1,189 @@
+/// The waveform of the sound tracks that are on, under the artery.
+namespace bloodcast
+
+/// Its height. A recording with sound keeps it from the start, so nothing moves as the peaks arrive.
+pub const WAVE_LANE: f32 = 32.0
+/// A point of the lane takes this much of the waveform.
+const WAVE_STEP: f32 = 2.0
+/// The most strokes in one canvas box, under `ui.canvas.CTX_STROKES` (256).
+pub const WAVE_CHUNK: u64 = 240
+
+@derive(Copy, Eq, Show)
+pub struct WaveBar { pub x: f32, pub tall: f32, pub kept: bool }
+
+/// The waveform of one track, in its own band of the lane.
+pub struct WaveRow {
+    pub kind: TrackKind
+    pub top: f32 = 0.0
+    pub height: f32 = WAVE_LANE
+    pub bars: Vec<WaveBar> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveStroke { pub x: f32, pub mid: f32, pub tall: f32, pub kept: bool, pub kind: TrackKind }
+
+/// One canvas box's share of the waveform, no more than `WAVE_CHUNK` strokes.
+pub struct WaveLayer { pub strokes: Vec<WaveStroke> = [] }
+
+/// Whether the recording has sound tracks, and so a waveform lane.
+pub fn State.wave_lane_h(s: State) -> f32 { if s.has_voice() { WAVE_LANE } else { 0.0 } }
+
+/// Whether `y`, from the top of the timeline, is on the waveform's lane.
+pub fn State.on_wave_lane(s: State, y: f32) -> bool {
+    if s.wave_lane_h() <= 0.0 { return false }
+    let top = s.wave_top()
+    y >= top && y < top + WAVE_LANE
+}
+
+/// The pointer touched the waveform lane: it moves the playhead like an empty lane.
+fn State.touch_wave_lane(mut s: State, touch: Touch, x: f32, t: f64) needs { Native, std.sys.Fs } {
+    match touch {
+        .Down => {
+            if s.job is .Some(_) { return }
+            s.was_playing = s.player.playing()
+            s.play(false)
+            s.forgive()
+            s.press = .None
+            s.piece = .None
+            s.zoom = .None
+            s.let_go_text()
+            s.grip = .Head
+            s.seek(t)
+        }
+        .Move => {
+            s.hover = .Some(t)
+            s.over = .None
+            s.in_lane = false
+            s.desk.over_bar = .None
+        }
+        .Up => {}
+        .Leave => s.hover = .None
+    }
+    s.dirty = true
+}
+
+/// Where the waveform lane begins, from the top of the timeline.
+pub fn State.wave_top(s: State) -> f32 { VEIN_H + s.text_lane_h() + s.caption_lane_h() + s.cover_lane_h() }
+
+/// The tracks whose waveform shows: the sound tracks that are on.
+fn State.waved_tracks(s: State) -> Vec<Track> {
+    [t.clone() for t in s.project.tracks if t.enabled && !(t.kind is .Camera)]
+}
+
+/// Marks the pauses found before cutting them, as bars under the artery, in boxes the canvas can hold.
+fn draw_silence_marks(s: State, mut v: ui.View<Msg>) {
+    let marks: Vec<Cut> = if s.section is .Audio && !s.cropping && s.silence_plan.count > 0 { s.silence_plan.marks.clone() } else { s.silence_marks }
+    if marks.is_empty() { return }
+    let w = s.win.w
+    let groups = (marks.len() + WAVE_CHUNK - 1) / WAVE_CHUNK
+    for g in 0..groups {
+        let first = g * WAVE_CHUNK
+        let last = std.num.min<u64>(first + WAVE_CHUNK, marks.len())
+        v.stack_at("pauses", g, ui.Box { w: .Fixed(w), h: .Fixed(VEIN_H) }) { v =>
+            v.canvas("pauses", ui.Size { w, h: VEIN_H }) { mut c, _ =>
+                let ink = ui.Color.from_rgb(RED, 0.35)
+                let st = ui.canvas.StrokeStyle { width: 5.0, ink, caps: ui.CAP_ROUND }
+                for i in first..last {
+                    let m = marks[i]
+                    let a = s.vein_x(clamp(m.start, s.project.from, s.project.to))
+                    let b = s.vein_x(clamp(m.end, s.project.from, s.project.to))
+                    if b > a + 1.0 { c.line(ui.canvas.Pt.new(a, 60.0), ui.canvas.Pt.new(b, 60.0), st) }
+                }
+            }
+        }
+    }
+}
+
+/// Recomputes the waveform rows and boxes only when something they depend on changed.
+pub fn State.turn_wave_cache(mut s: State) {
+    if !s.wave_dirty { return }
+    s.wave_dirty = false
+    let rows: Vec<WaveRow> = []
+    let layers: Vec<WaveLayer> = []
+    let tracks = s.waved_tracks()
+    let w = s.win.w
+    if tracks.is_empty() || s.wave_lane_h() <= 0.0 { s.wave_rows = rows; s.wave_layers = layers; return }
+    let row_h = WAVE_LANE / tracks.len().to_f32()
+    let ruler = kept_pieces(0.0, s.project.take.duration, s.folds(), s.project.paces)
+    let shown = ruler.length()
+    let span = s.span()
+    let lead = s.lead()
+    let room = w - 2.0 * MARGIN
+    let from = s.project.from
+    let to = s.project.to
+    for i in 0..tracks.len() {
+        let track = tracks[i]
+        let bars: Vec<WaveBar> = []
+        let row = WaveRow { kind: track.kind, top: i.to_f32() * row_h, height: row_h, bars: [] }
+        if (s.peaks.find_index { p => p.file == track.file }) is .Some(k) {
+            let peaks = s.peaks[k].peaks
+            let x = MARGIN
+            while x < w - MARGIN && room > 0.0 {
+                let x1 = std.f32.min(x + WAVE_STEP, w - MARGIN)
+                let tx0 = clamp(((x - MARGIN) / room).to_f64() * span - lead, 0.0, shown)
+                let tx1 = clamp(((x1 - MARGIN) / room).to_f64() * span - lead, 0.0, shown)
+                let r0 = ruler.recorded(tx0)
+                let r1 = ruler.recorded(tx1)
+                let level = peak_between(peaks, track.offset, std.num.min<f64>(r0, r1), std.num.max<f64>(r0, r1))
+                let amp = std.f32.min(std.f64.sqrt(std.num.max<f64>(level.to_f64(), 0.0)).to_f32(), 1.0)
+                let tall = amp * (row_h / 2.0 - 2.0)
+                if tall > 0.2 {
+                    let tmid = ruler.recorded((tx0 + tx1) / 2.0)
+                    bars.push(WaveBar { x: (x + x1) / 2.0, tall, kept: tmid >= from && tmid <= to })
+                }
+                x = x1
+            }
+        }
+        row.bars = bars
+        rows.push(row)
+    }
+    for row in rows {
+        let mid = row.top + row.height / 2.0
+        for bi in 0..row.bars.len() {
+            let b = row.bars[bi]
+            if layers.is_empty() || layers[layers.len() - 1].strokes.len() >= WAVE_CHUNK { layers.push(WaveLayer {}) }
+            let last = layers.len() - 1
+            layers[last].strokes.push(WaveStroke { x: b.x, mid, tall: b.tall, kept: b.kept, kind: row.kind })
+        }
+    }
+    s.wave_rows = rows
+    s.wave_layers = layers
+}
+
+/// Draws a box's strokes of the waveform. Kept under `ui.canvas.CTX_STROKES`.
+pub fn paint_wave_strokes(mut c: ui.canvas.Ctx, strokes: Vec<WaveStroke>) {
+    for st in strokes {
+        let ink = if st.kind is .Microphone {
+            if st.kept { 0x7a343d } else { 0x3d2a2d }
+        } else {
+            if st.kept { 0x555150 } else { 0x322f2e }
+        }
+        c.line(ui.canvas.Pt.new(st.x, st.mid - st.tall), ui.canvas.Pt.new(st.x, st.mid + st.tall),
+            ui.canvas.StrokeStyle { width: 1.4, ink: rgb(ink), caps: ui.CAP_ROUND })
+    }
+}
+
+fn draw_wave(s: State, mut v: ui.View<Msg>, w: f32) {
+    let high = WAVE_LANE
+    v.stack("wave-lane", ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
+        v.canvas("base", ui.Size { w, h: high }) { mut c, _ =>
+            let baseline = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(LINE) }
+            for row in s.wave_rows {
+                let mid = row.top + row.height / 2.0
+                c.line(ui.canvas.Pt.new(MARGIN, mid), ui.canvas.Pt.new(w - MARGIN, mid), baseline)
+            }
+        }
+        for g in 0..s.wave_layers.len() {
+            v.stack_at("wave", g, ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
+                v.canvas("c", ui.Size { w, h: high }) { mut c, _ => paint_wave_strokes(mut c, s.wave_layers[g].strokes) }
+            }
+        }
+        for i in 0..s.wave_rows.len() {
+            let row = s.wave_rows[i]
+            let label = if row.kind is .Microphone { "MIC" } else { "SYS" }
+            put(mut v, "wl", 1.0, row.top + (row.height - 12.0) / 2.0, MARGIN - 4.0, 12.0) { v =>
+                v.row("l", ui.Box { w: .Fixed(MARGIN - 4.0), h: .Fixed(12.0), align: .Center }) { v => say_in(mut v, "t", label, 8.0, DIM) }
+            }
+        }
+    }
+}

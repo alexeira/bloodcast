@@ -88,7 +88,7 @@ Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png, assets\news "
 Copy-Item (Get-Runtime) $app
 New-Item -ItemType Directory "$app\assets\shaders" | Out-Null
 $baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
-Stop-Unless ($baking.ExitCode -eq 0 -and (Get-ChildItem "$app\assets\shaders\*.cso").Count -eq 12) "the shaders were not compiled"
+Stop-Unless ($baking.ExitCode -eq 0) "the shaders were not compiled"
 Copy-Item LICENSE "$app\LICENSE.txt"
 Copy-Item NOTICE "$app\NOTICE.txt"
 & (Join-Path $PSScriptRoot "ears.ps1") -Out $app

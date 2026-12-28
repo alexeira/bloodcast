@@ -23,8 +23,8 @@ const RUN_EDGE: f32 = 12.0
 /// The rates offered with a click.
 const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 4.0, 8.0]
 
-const NO_PIECE: str = "click a piece of the timeline first"
-const ONE_PIECE: str = "cut the video first: a piece has to stay"
+const NO_PIECE: str = "Click a piece of the timeline first."
+const ONE_PIECE: str = "Cut the video first: a piece has to stay."
 
 @derive(Copy, Eq, Show)
 pub enum Tool { Cut, Text, Undo, Redo, Played, Play, Total, Rate(u64), Dial, Sound, Remove, Cuts }
@@ -79,16 +79,16 @@ fn State.tool_words(s: State, tool: Tool) -> str {
     let cmd = if std.os.target() is .Windows { "Ctrl" } else { "Cmd" }
     let piece = s.selected_piece() is .Some(_)
     match tool {
-        .Cut => if s.tool { "put the scissors away   Esc" } else { "cut with the scissors   C cuts at the playhead" }
-        .Text => "add a text   T"
-        .Undo => "undo   $cmd Z"
-        .Redo => "redo   $cmd Shift Z"
-        .Play => if s.player.playing() { "pause   Space" } else { "play   Space" }
-        .Rate(i) => if piece { "play this piece at ${rate_name(SPEEDS[i])}" } else { NO_PIECE.clone() }
-        .Dial => if piece { "any speed, from 0.25× to 16×" } else { NO_PIECE.clone() }
-        .Sound => if s.selected_pace() is .Some(p) { if p.sound { "mute this piece" } else { "hear this piece" } } else { NO_PIECE.clone() }
-        .Remove => if s.removable_piece() is .Some(_) { "remove this piece   Backspace" } else if piece { ONE_PIECE.clone() } else { NO_PIECE.clone() }
-        .Cuts => if s.project.cuts.is_empty() { "nothing has been cut" } else if s.cuts_shown { "hide what was cut" } else { "show what was cut" }
+        .Cut => if s.tool { "Put the scissors away   Esc." } else { "Cut with the scissors   C cuts at the playhead." }
+        .Text => "Add a text   T."
+        .Undo => "Undo   $cmd Z."
+        .Redo => "Redo   $cmd Shift Z."
+        .Play => if s.player.playing() { "Pause   Space." } else { "Play   Space." }
+        .Rate(i) => if piece { "Play this piece at ${rate_name(SPEEDS[i])}." } else { NO_PIECE.clone() }
+        .Dial => if piece { "Any speed, from 0.25× to 16×." } else { NO_PIECE.clone() }
+        .Sound => if s.selected_pace() is .Some(p) { if p.sound { "Mute this piece." } else { "Hear this piece." } } else { NO_PIECE.clone() }
+        .Remove => if s.removable_piece() is .Some(_) { "Remove this piece   Backspace." } else if piece { ONE_PIECE.clone() } else { NO_PIECE.clone() }
+        .Cuts => if s.project.cuts.is_empty() { "Nothing has been cut." } else if s.cuts_shown { "Hide what was cut." } else { "Show what was cut." }
         .Played | .Total => ""
     }
 }
@@ -148,7 +148,7 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
     }
     // With its ends trimmed the video is shorter than the timeline.
     if s.shown_length() - kept > 0.05 && !s.cuts_shown {
-        put(mut v, "keeps", tool_place(.Total, w).0, line + 21.0, 110.0, 14.0) { v => say_in(mut v, "t", "keeps ${tenth(kept)} s", 11.0, DIM) }
+        put(mut v, "keeps", tool_place(.Total, w).0, line + 21.0, 110.0, 14.0) { v => say_in(mut v, "t", "Keeps ${tenth(kept)} s", 11.0, DIM) }
     }
 
     for i in 0..SPEEDS.len() {
@@ -195,5 +195,94 @@ fn draw_plate(mut v: ui.View<Msg>, key: str, x: f32, y: f32, wide: f32, words: s
     let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: PANEL_ROUND, border_w: 1.0, border: .Some(rgb(EDGE)), blocks_input: false })
     put(mut v, key, x, y, wide, 22.0) { v =>
         v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(22.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", words, 12.0, WHITE) }
+    }
+}
+
+/// What an open list chooses among: the devices of the settings, or a choice of a panel.
+@derive(Copy, Eq, Show)
+pub enum PickOf { Mics, Cameras, TextFont, CaptionFont, Language }
+
+/// Where the open list hangs from, in points of the window it is drawn in.
+pub struct OpenList { pub of: PickOf, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+fn State.list_names(s: State, of: PickOf) -> Vec<str> {
+    match of {
+        .Mics => s.choices(.Mics)
+        .Cameras => s.choices(.Cameras)
+        .TextFont | .CaptionFont => [w.clone() for w in FACE_WORDS]
+        .Language => [w.clone() for w in LANGUAGE_WORDS]
+    }
+}
+
+fn State.list_chosen(s: State, of: PickOf) -> u64 {
+    match of {
+        .Mics => s.chosen(.Mics)
+        .Cameras => s.chosen(.Cameras)
+        .TextFont => if s.picked_text() is .Some(i) { FACES.find_index { f => f == s.project.texts[i].font } ?? 0 } else { 0 }
+        .CaptionFont => FACES.find_index { f => f == s.caption_style().font } ?? 0
+        .Language => LANGUAGE_CODES.find_index { c => c == s.settings.speech_language } ?? 0
+    }
+}
+
+fn list_msg(of: PickOf, i: u64) -> Msg {
+    match of {
+        .Mics => .PickMic(i)
+        .Cameras => .PickCamera(i)
+        .TextFont => .Font(FACES[i])
+        .CaptionFont => .Captions(.Font(FACES[i]))
+        .Language => .Captions(.Language(i))
+    }
+}
+
+/// What is chosen among others, in a row that opens all of them.
+pub fn drop_row(mut v: ui.View<Msg>, key: str, label: str, words: str, of: PickOf, open: bool, w: f32) {
+    let hot = v.hover_within(v.scope_id().child(key))
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center, gap: 10.0 }) { v =>
+        if !label.is_empty() {
+            say_in(mut v, "l", label, 13.0, SOFT)
+            v.space()
+        }
+        say_in(mut v, "v", words, 13.0, tone(open, hot))
+        let (cw, ch): (f32, f32) = (10.0, 6.0)
+        let color = tone(open, hot)
+        v.canvas_static("down", ui.Size { w: cw, h: ch }) { c =>
+            let st = pen(1.4, color)
+            c.line(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(cw / 2.0, ch - 1.0), st)
+            c.line(ui.canvas.Pt.new(cw / 2.0, ch - 1.0), ui.canvas.Pt.new(cw - 1.0, 1.0), st)
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Take } else { .Pass }
+            .Up { .. } => .Send(if open { Msg.ListShut } else { Msg.ListOpen { of, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h } })
+            _ => .Pass
+        }
+    }
+}
+
+/// Where the open list goes: under its row, or over it when it does not fit between `head` and `foot`.
+fn list_top(l: OpenList, high: f32, head: f32, foot: f32) -> f32 {
+    let under = l.y + l.h
+    if under + high <= foot { return under }
+    std.f32.max(if l.y - high >= head { l.y - high } else { foot - high }, head)
+}
+
+/// One list for every drop row: its shade, its rows and the red dot on the chosen one.
+pub fn draw_open_list(s: State, mut v: ui.View<Msg>, l: OpenList, head: f32, foot: f32, wide: f32, tall: f32) {
+    put(mut v, "list-shade", 0.0, 0.0, wide, tall) { v =>
+        v.col(SHADE, ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { v => v.on_click(.ListShut) }
+    }
+    let names = s.list_names(l.of)
+    let chosen = s.list_chosen(l.of)
+    let high = rows_high(names.len())
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: PANEL_ROUND, clip_children: true })
+    put(mut v, "list", l.x, list_top(l, high, head, foot), l.w, high) { v =>
+        v.col(GROUND, ui.Box { w: .Fixed(l.w), h: .Fixed(high), pad: ui.Insets.all(MENU_PAD), style: ground }) { v =>
+            v.on_click(.Nothing)
+            for i in 0..names.len() {
+                let lit = v.hover_within(v.scope_id().child("row").index(i))
+                menu_row(mut v, i, cut_middle(names[i], name_room(l.w)), "", lit, false, i == chosen, false, list_msg(l.of, i))
+            }
+        }
     }
 }
