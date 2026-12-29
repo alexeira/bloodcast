@@ -98,7 +98,7 @@
       }
       if (Test-Open) { throw "bloodcast is open. close it and try again." }
       $before = Test-Path -LiteralPath $place
-      if ($before) { Move-Folder $place $old }
+      if ($before) { try { Move-Folder $place $old } catch { throw "another program is using the files of bloodcast. close it and try again. nothing was changed." } }
       try { Move-Folder $app $place } catch {
         $why = $_.Exception.Message
         if ($before) { try { Move-Folder $old $place } catch { throw "bloodcast could not be put in place: $why the one you had is whole in $old" } }

@@ -107,7 +107,7 @@ try {
   $held = [IO.File]::Open("$place\assets\mark.png", "Open", "Read", "None")
   $said = Install-From (Join-Path $lab "good")
   $held.Dispose()
-  Stop-Unless ($said -like "*nothing was changed*" -or $said -like "*denied*" -or $said -like "*in use*" -or $said -like "*used by*") "says so when a file is held: $said"
+  Stop-Unless ($said -like "*another program*") "says so when a file is held: $said"
   Stop-Unless ((Get-Print) -eq $whole) "keeps the one there was when a file is held"
 
   $env:BLOODCAST_REMOVE = "1"
