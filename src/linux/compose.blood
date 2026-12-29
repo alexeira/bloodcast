@@ -28,6 +28,8 @@ pub fn overlay(eye: Option<Eyeful>, inset: Option<bloodcast.CameraInset>) -> Opt
 
 pub struct Renderer {
     priv rgba: u32
+    /// Built when a screenshot is first drawn.
+    priv shot: u32 = 0
     priv nv12: u32
     priv paint: u32
     /// The colours of the covers, worked out before the frame that shows them.
@@ -115,7 +117,7 @@ pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
     r.release_sprites()
     r.close_texts()
     for i in [r.blank, r.backdrop, r.image, r.cell_image] { release_image(i) }
-    for p in [r.rgba, r.nv12, r.paint, r.cells, r.inset_rgba, r.inset_nv12, r.inset_alone] { if p != 0 { Gl.end_program(p) } }
+    for p in [r.rgba, r.shot, r.nv12, r.paint, r.cells, r.inset_rgba, r.inset_nv12, r.inset_alone] { if p != 0 { Gl.end_program(p) } }
     for b in [r.constants, r.glazing] { release_buffer(b) }
     let samplers = block(8)
     poke32(samplers, r.bilinear)
@@ -209,6 +211,43 @@ pub fn Renderer.draw(mut r: Renderer, video: Option<Plates>, target: Target, w: 
     if over is .Some(o) { r.lay(o, target, w, h)? }
     if lettering is .Some(l) { r.inscribe(l, over, target, w, h)? }
     check_gl("draw a frame")?
+}
+
+/// Draws a shot alone: backdrop, shadow, rounded corners and `picture` at its own pixels, with no pointer,
+/// camera, captions or marks. The backdrop is the one the look asks for, as in `draw`.
+pub fn Renderer.draw_shot(mut r: Renderer, picture: Image, target: Image, u: bloodcast.Uniforms, dir: str = "")
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if r.shot == 0 { r.shot = shader(bloodcast.win.SHADER, "to_bgra_shot")? }
+    let shown = u
+    let image_id: u64 = 0
+    if u.img_on > 0.5 && r.use_image(dir, u.img_id.to_u64()) {
+        shown.img_w = r.image.w.to_f32()
+        shown.img_h = r.image.h.to_f32()
+        image_id = u.img_id.to_u64()
+    } else {
+        if u.img_on > 0.5 { shown.background = 6.0 }
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let epoch = if image_id != 0 { r.image_epoch } else { 0 }
+    let key = Backdrop { kind: shown.background.to_u64(), w: target.w, h: target.h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
+    r.set_frame(shown)
+    if r.backdrop_key != key {
+        let fresh = image(target.w, target.h, RGBA16F)?
+        release_image(r.backdrop)
+        r.backdrop = fresh
+        r.backdrop_key = key
+        write_to(3, r.backdrop.texture, RGBA16F)
+        r.read(4, if image_id != 0 { r.image } else { r.blank }, r.bilinear)
+        run(r.paint, target.w, target.h)
+    }
+    r.read(2, r.backdrop, r.bilinear)
+    r.read(4, picture, r.bilinear)
+    write_to(0, target.texture, RGBA8)
+    run(r.shot, target.w, target.h)
+    check_gl("draw the screenshot")?
 }
 
 /// The camera's shaders, built when one is first drawn.

@@ -42,7 +42,7 @@ which brings what it needs: `sudo apt install ./bloodcast_amd64.deb`. It does no
 It has been tried on GNOME, KDE Plasma, niri, sway and Hyprland, on a laptop with Intel graphics. X11 is not supported.
 
 <details>
-<summary>What it needs, your clicks, and a key to stop</summary>
+<summary>What it needs, your clicks, and keys from any app</summary>
 
 It takes PipeWire, GStreamer with its plugins, and the desktop portal of your desktop. Most desktops have nearly all of it:
 
@@ -63,15 +63,17 @@ sudo cp ~/.local/share/bloodcast/app/linux/70-bloodcast.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger -s input
 ```
 
-**A key to stop.** On GNOME and KDE turn on Stop from any app in the settings, under Recording, and your desktop gives
-it one. Anywhere else, bind a key of your desktop to `bloodcast stop`.
+**Keys from any app.** On GNOME and KDE turn on Keys from any app in the settings, under Recording, and your desktop gives
+keys to stop a recording and to take a screenshot, Ctrl+Shift+2 and Ctrl+Shift+1 if they are free. Anywhere else, bind keys of
+your desktop to `bloodcast stop` and `bloodcast shot`.
 
 **Shortcuts on screen** take one more rule, `71-bloodcast-shortcuts.rules`, installed the same way. Think before you do: with it
 **any program you run can read everything you type**, passwords too. Bloodcast keeps only the shortcuts, but it cannot answer for the
 rest. Delete the file from `/etc/udev/rules.d` and restart to close the keyboard again.
 
 What Wayland does not let an app do: the bar and the camera are in a recording of the whole screen, as nothing can leave them out, and
-the system asks what to record every time. On GNOME the bar opens in the middle and is moved as any window. sway does not say where the
+the system asks what to record or to take every time. A screenshot hides Bloodcast's windows first, and its key remembers the
+screen you gave it where the desktop allows. Copying a picture takes `wl-clipboard`. On GNOME the bar opens in the middle and is moved as any window. sway does not say where the
 pointer is: it comes inside the picture as it is, and zooms there are aimed by hand.
 
 To take it away: `~/.local/share/bloodcast/app/install.sh --remove`.
@@ -105,11 +107,11 @@ touch ~/.config/bloodcast/skip-update-check
 
 ## What it does
 
-- **Records** a screen, a window or, on a Mac and Windows, an area at up to 60 frames a second, with your camera, a microphone and the sound of the
+- **Records** a screen, a window or an area at up to 60 frames a second, with your camera, a microphone and the sound of the
   computer. Each goes to a file of its own, so all of it can still be changed afterwards. Every recording waits in the tray,
   where you can scroll through them, find one by its name or date, rename it in place, or send it to the Trash. If the app
   closes in the middle of a recording, it offers to recover it, on a Mac, on Windows and on Linux.
-- **Takes screenshots**, on a Mac and Windows, of a screen, a window or an area, with a backdrop, margin, corners and shadow
+- **Takes screenshots** of a screen, a window or an area, with a backdrop, margin, corners and shadow
   of your choice, copied at once and saved when you want.
 - **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
   each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
@@ -206,7 +208,8 @@ On Windows and Linux, Ctrl takes the place of Cmd.
 
 | Do | How |
 |---|---|
-| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return. On Linux choose SCREEN or WINDOW, and the system asks which |
+| Record | choose SCREEN, WINDOW or AREA on the bar, point at it, and press the drop or Return. On Linux the system asks which screen or window, and an area is dragged on a picture of the screen |
+| Take a screenshot | SHOT on the bar, then SCREEN, WINDOW or AREA. Shift Cmd 1, Ctrl Shift 1 on Windows, or the key you [gave it](#linux) on Linux |
 | Stop | Shift Cmd 2 anywhere, or STOP. On Linux, the key you [gave it](#linux) |
 | Play, step a frame, step a second | Space, arrows, Shift arrows |
 | Add a zoom, and aim it | Z at the playhead, or click the empty lane under the artery. Select it, MANUAL, and drag the frame |

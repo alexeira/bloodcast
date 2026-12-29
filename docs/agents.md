@@ -9,8 +9,8 @@ This text is also `bloodcast guide`, the resource `bloodcast://guide` and `GET /
 ## Connect
 
 On a Mac the program is `/Applications/Bloodcast.app/Contents/MacOS/Bloodcast`, and on Windows the `Bloodcast.exe` of its
-folder. In a terminal or a script of Windows use the `bloodcast-cli.exe` beside it, which is the same program and one that they
-wait for. Below it is called `bloodcast`. To have that name in a Mac's terminal use a script: a symbolic link would not find the
+folder. On Linux it is `bloodcast`, which the package puts in the PATH. In a terminal or a script of Windows use the
+`bloodcast-cli.exe` beside it, which is the same program and one that they wait for. Below it is called `bloodcast`. To have that name in a Mac's terminal use a script: a symbolic link would not find the
 fonts of the app.
 
 ```sh
@@ -47,7 +47,8 @@ bloodcast render-video --help
 ```
 
 **HTTP**, for programs of this computer. `bloodcast serve` listens on `127.0.0.1:4777` (`--port` changes it) and writes its
-address and a new token in `api.json`, in `~/Library/Application Support/Bloodcast` or `%APPDATA%\Bloodcast`.
+address and a new token in `api.json`, in `~/Library/Application Support/Bloodcast`, `%APPDATA%\Bloodcast` or
+`~/.config/bloodcast`.
 
 ```sh
 note="$HOME/Library/Application Support/Bloodcast/api.json"

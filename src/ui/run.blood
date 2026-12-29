@@ -342,14 +342,14 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     // A Mac leaves our windows out of a picture by the capture's filter, Windows only by this. No longer than the
     // shot takes: the editor must be seen when the screen is shared.
     sh.window_with(.Main, "Bloodcast", ui.app.WindowSpec { screen_share_private: std.os.target() is .Windows && !s.settings.show_app && s.shot_in_hand(), kind: .Standard {
-        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit | .ShotEdit
+        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit | .ShotEdit && !s.shot_hides()
     } })
     sh.on_change { info => .Size(info) }
     sh.on_close(.Shut)
     let main = main_display().spot
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
-    if s.welcomed_for() is .Some(_) && s.screen is .Home {
+    if s.welcomed_for() is .Some(_) && s.screen is .Home && !s.shot_hides() {
         sh.window_with(.Welcome, window_title("Bloodcast welcome"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
             size: ui.app.Size { w: WELCOME_W, h: main.h.to_f32() }
             origin: .Some(seat((main.w.to_f32() - WELCOME_W) / 2.0, 0.0, main.h.to_f32(), main.h.to_f32()))
@@ -373,7 +373,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         }
         if s.wants(.Menu) && s.stands(.Menu) { menu_windows(s, mut sh, main.h) }
     }
-    if s.shot_card_shows() {
+    if s.shot_card_shows() && s.stands(.Card) {
         let (cw, ch) = s.card_size()
         let spot = card_placement(main, cw, ch)
         sh.window_with(.Card, window_title("Bloodcast shot"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
@@ -447,6 +447,16 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
     let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() || s.asking is .Some(_) { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
+    // wlroots sends a screen that is still only once something on it changes: a dot that comes and goes, seen by nobody.
+    if places_panels() && s.stirs() {
+        if !s.standing.contains(.Stir) { place_panel(Perch { top: .Some(0), left: .Some(0) }) }
+        sh.window_with(.Stir, "Bloodcast stir", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: 1.0, h: 1.0 }
+            ignores_mouse: true
+        } })
+    }
+    // Waiting for our windows to go, and then for the picture.
+    if s.shot.fresh.job_kind is .Take { sh.every("shot", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
@@ -617,7 +627,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.settings.stop_anywhere { bell.want() }
         let rang = bell.rang()
         if rang == .Stop && s.screen is .Recording { s.end() }
-        if s.sheet is .Some(.Recording) && !touring { s.stop_keys = bell.keys() }
+        if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }
+        if s.sheet is .Some(_) && !touring {
+            s.stop_keys = bell.keys()
+            s.shot_keys = bell.shot_keys()
+            if std.os.target() is .Linux { s.screen_remembered = bloodcast.linux.remembers_screen() }
+        }
         s.count_down()
         let deaf = s.deaf
         s.listen()
@@ -647,7 +662,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w =>
             if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) }
-            if takes_shots() && !shot_hotkey && !touring {
+            if !asks_for_stop_keys() && !shot_hotkey && !touring {
                 shot_hotkey = register_shot_hotkey(mut w, s.settings.shot_key)
                 s.shot_keys_started(shot_hotkey)
             }
@@ -702,7 +717,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             try {
                 match what {
                     .Sheet => if s.sheet is .Some(.News) { s.paint_news(mut w)? }
-                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Lift | .Card => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Lift | .Card | .Stir => {}
                     .Main => {
                         if s.screen is .ShotEdit { s.paint_shot(mut w)? } else { s.paint(mut w, calm)? }
                         if s.sheet is .Some(.News) { s.paint_news(mut w)? }

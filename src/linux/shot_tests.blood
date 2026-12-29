@@ -1,0 +1,56 @@
+namespace bloodcast.linux
+
+test "each shortcut is told by its id, and a press of one is not taken for the other" {
+    assert rung_by("stop") == .Keys
+    assert rung_by("shot") == .ShotKeys
+    assert rung_by("") == .Nothing
+}
+
+test "the picture is given to wl-copy on its input, whatever its name" {
+    assert copy_image_command("/run/a shot's $1.png") == ["sh", "-c", r#"exec wl-copy --type image/png < "$1""#, "sh", "/run/a shot's $1.png"]
+}
+
+test "a frame is kept once the screen has rested, or after a while when it never does" {
+    assert !settled(100_000_000, 100_000_000)
+    assert !settled(600_000_000, 10_000_000)
+    assert settled(600_000_000, 200_000_000)
+    assert settled(SETTLE_MOST_NS, 0)
+}
+
+test "a composed shot is the size of its box, at its own pixels and as a preview" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-shot-compose")?.keep()
+        let (w, h) = (320u64, 180u64)
+        let pixels = block(w * h * 4)
+        defer Posix.free(pixels)
+        for i in 0..w * h { poke32(pixels + i * 4, 0xFF20_80C0) }
+        write_png("$dir/shot.png", pixels, w, h)?
+        let shot = bloodcast.Shot { file: "$dir/shot.png", w, h, scale: 1.0, name: "Screen" }
+        let looks: [bloodcast.Look; 3] = [bloodcast.Look { background: 0 }, bloodcast.Look { background: 4, padding: 0.12 }, bloodcast.Look { background: 6 }]
+        for look in looks {
+            let most: [Option<u64>; 2] = [.None, .Some(200)]
+            for m in most {
+                let b = bloodcast.shot_box(w, h, look, m)
+                assert compose_shot(shot.clone(), look, "$dir/out.png", m)? == (b.w, b.h)
+                let made = read_picture("$dir/out.png")?
+                assert made.w == b.w && made.h == b.h
+                // The picture's own colour is in the middle of the canvas.
+                if m is .None { assert peek32(made.pixels + (b.h / 2 * b.w + b.w / 2) * 4) == 0xFF20_80C0 }
+                Posix.free(made.pixels)
+            }
+        }
+        crop_picture("$dir/shot.png", "$dir/area.png", 10, 20, 100, 50)?
+        let cut = read_picture("$dir/area.png")?
+        assert cut.w == 100 && cut.h == 50
+        Posix.free(cut.pixels)
+    } } }
+
+test "a window keeps what is seen through it, as straight colour, and a screen is opaque" {
+    // Blue first, half seen through, with the colours multiplied by it.
+    assert straight_pixel(0x8040_2010, true, true) == 0x8020_4080
+    assert straight_pixel(0x0000_0000, true, true) == 0
+    assert straight_pixel(0xFF10_2030, true, true) == 0xFF30_2010
+    assert straight_pixel(0x0010_2030, true, false) == 0xFF30_2010
+    assert straight_pixel(0x8030_2010, false, false) == 0xFF30_2010
+}
