@@ -12,6 +12,7 @@ export const INSTALL = "curl -fsSL https://raw.githubusercontent.com/alexeira/bl
 export const INSTALL_LINES = INSTALL.replace(" https", " \\\n  https").replace(" | sh", " \\\n  | sh");
 export const DMG = `${LATEST}/Bloodcast.dmg`;
 export const WINDOWS_ZIP = `${LATEST}/Bloodcast-windows.zip`;
+export const DEB = `${LATEST}/bloodcast_amd64.deb`;
 
 const BINARY = "/Applications/Bloodcast.app/Contents/MacOS/Bloodcast";
 export const CONNECT = [

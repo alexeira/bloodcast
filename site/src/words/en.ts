@@ -1,13 +1,13 @@
 export const en = {
   title: "Bloodcast: free screen recorder with automatic zoom",
   description:
-    "Free, open source screen recorder for Mac and Windows. Every burst of clicks becomes a smooth zoom that follows your pointer. No account, no telemetry.",
+    "Free, open source screen recorder for Mac, Windows and Linux. Every burst of clicks becomes a smooth zoom that follows your pointer. No account, no telemetry.",
   picture: { file: "/og.png", alt: "Bloodcast, the screen recorder that moves the camera for you" },
   skip: "Skip to content",
   copy: { word: "Copy", done: "Copied", failed: "Select it" },
   changelog: {
     title: "Bloodcast changelog: what is new in each version",
-    description: (version: string) => `Every version of Bloodcast, the free screen recorder for Mac and Windows, and what changed in it. The latest is ${version}.`,
+    description: (version: string) => `Every version of Bloodcast, the free screen recorder for Mac, Windows and Linux, and what changed in it. The latest is ${version}.`,
     heading: "Changelog",
     lead: (version: string) => `The latest version is ${version}. The app says when there is a newer one.`,
   },
@@ -17,9 +17,10 @@ export const en = {
     lead: "Record as you always do. Every burst of clicks becomes a zoom that follows your pointer, and the edit is done before you sit down to do it.",
     mac: "Download for Mac",
     windows: "Download for Windows",
-    terminal: "Or paste this in a terminal, and macOS does not warn about an app it does not know:",
-    copy: "Copy the install command for Mac",
-    note: "Free and open source. An early alpha, for Apple Silicon with macOS 15 and for Windows 11.",
+    linux: "Get it for Linux",
+    terminal: "Or paste this in a terminal, on a Mac or on Linux. This way macOS does not warn about an app it does not know:",
+    copy: "Copy the install command for Mac and Linux",
+    note: "Free and open source. An early alpha, for Apple Silicon with macOS 15, Windows 11 and Linux with Wayland.",
   },
   stage: {
     title: "Try it, right here",
@@ -41,13 +42,15 @@ export const en = {
   what: {
     title: "What is Bloodcast?",
     answer:
-      "Bloodcast is a free, open source screen recorder for macOS and Windows that moves the camera for you. It records a screen, a window or an area, turns every burst of clicks into a zoom that follows your pointer, and renders the finished video on your own computer.",
+      "Bloodcast is a free, open source screen recorder for macOS, Windows and Linux that moves the camera for you. It records a screen, a window or an area, turns every burst of clicks into a zoom that follows your pointer, and renders the finished video on your own computer.",
     facts: [
       ["Price", "Free, with nothing to buy"],
       ["Licence", "MIT, open source"],
       ["Mac", "Apple Silicon, macOS 15 or later"],
       ["Windows", "Windows 11, 64-bit"],
+      ["Linux", "64-bit PC with Wayland"],
       ["Records", "Screen, window or area at up to 60 fps, with camera, microphone and computer sound"],
+      ["Screenshots", "Of a screen, a window or an area, with your backdrop"],
       ["Exports", "MP4 in H.265 or H.264, from 720p to 4K"],
       ["Account", "None"],
       ["Telemetry", "None"],
@@ -88,6 +91,7 @@ export const en = {
     connect: "Connect Bloodcast to",
     others: "Cursor and others",
     copy: "Copy it for",
+    elsewhere: ["These are for a Mac. On Linux the program is ", ", and on Windows the ", " of its folder. The app has them ready to copy in its settings, under Agents."],
   },
   speed: {
     title: "Renders 4.7 times as fast as you watch",
@@ -105,26 +109,33 @@ export const en = {
     },
     windows: {
       title: "On Windows",
-      text: "Windows 11, 64-bit. This version is the newer one and the least tried.",
+      text: "Windows 11, 64-bit. It has been tried less than the one for Mac.",
       button: "Download the zip",
       steps: ["Extract all of it to a folder of yours, such as Documents.", "Open Bloodcast.exe. It is not signed, so choose More info, then Run anyway."],
       wrong: "Something wrong on yours? ",
       report: "Say which graphics card it has",
     },
-    linux: { title: "Linux, soon", text: "There is no version for Linux yet, and it is on the way. It will be announced in the ", follow: "releases on GitHub" },
+    linux: {
+      title: "On Linux",
+      text: "A 64-bit PC with Wayland. The same line as on a Mac: it checks the signature of the release and installs the app for you alone. This version is the newest and the least tried.",
+      copy: "Copy the install command for Linux",
+      steps: ["Open Bloodcast and choose what to record. Your system asks which screen or window.", "For zooms on your clicks, add the rule that lets apps read the mouse. The package for Debian and Ubuntu brings it."],
+      more: ["On Debian 12, Ubuntu 24.04 and later there is a ", ".deb package", " too. It has been tried on GNOME, KDE Plasma, niri, sway and Hyprland. ", "What it needs, the rule and a key to stop"],
+    },
   },
   questions: {
     title: "Questions",
     other: ["Is something wrong, or is yours not here? ", "Tell me on GitHub"],
     list: [
       { q: "Is Bloodcast free?", a: "Yes. Bloodcast is open source under the MIT licence, there is nothing to buy and you do not need an account." },
-      { q: "What does it run on?", a: "Macs with Apple Silicon and macOS 15 or later, and PCs with 64-bit Windows 11. The Windows version is the newer one and has been tried the least. Linux is on the way, and there is no version for Intel Macs." },
+      { q: "What does it run on?", a: "Macs with Apple Silicon and macOS 15 or later, PCs with 64-bit Windows 11, and 64-bit PCs with Linux and Wayland. The Linux version is the newest and has been tried the least. There is no version for Intel Macs, X11 or Linux on ARM." },
+      { q: "What is different on Linux?", a: "Wayland, the display system of Linux, lets apps do less on their own. Your system asks what to record every time, the bar and your camera are in a recording of the whole screen, and zooms on your clicks need a rule that you install once. On sway, zooms are aimed by hand." },
       { q: "How does the automatic zoom work?", a: "Bloodcast keeps where your pointer was and when you clicked. After you stop, it opens a zoom just before each burst of clicks, follows the pointer while you work and closes it once the pointer is quiet. You can move, stretch, aim by hand or remove every zoom, because the recording itself is never changed." },
       { q: "Do my recordings leave my computer?", a: "No. Recording, captions and rendering all happen on your computer, and there is no telemetry. Bloodcast connects to look for a newer version once a day, which you can turn off, and to download a speech model when you ask for one. If you let an AI agent edit, what it reads or sees of a recording goes to whoever runs its model." },
       { q: "Can it write captions?", a: "Yes, from your voice, with the word being said in colour. The speech model runs on your computer. You can correct the words, change how they look and save them as an .srt file." },
       { q: "Can Claude, Codex or Cursor edit my recordings?", a: "Yes. Bloodcast has an MCP server with tools to cut, zoom, add text, write captions, look at frames and render. An agent cannot record your screen unless you start the server with --allow-recording." },
       { q: "What does it export?", a: "MP4 in H.265 or H.264, at 720p, 1080p, 1440p or 4K, and 30, 60 or 120 frames a second. The video can be wide, square, vertical or the shape of the recording." },
-      { q: "Is it ready for real work?", a: "It is an early alpha that has been tried on a couple of Macs and one Windows PC. Keep the original of anything you cannot record twice." },
+      { q: "Is it ready for real work?", a: "It is an early alpha that has been tried on a couple of Macs, one Windows PC and one Linux laptop. Keep the original of anything you cannot record twice." },
     ],
   },
   footer: {
@@ -135,10 +146,11 @@ export const en = {
   },
   graph: {
     category: "Screen recorder",
-    systems: "macOS 15 or later on Apple Silicon, Windows 11 64-bit",
+    systems: "macOS 15 or later on Apple Silicon, Windows 11 64-bit, Linux 64-bit with Wayland",
     features: [
       "Automatic zoom that follows the pointer on each burst of clicks",
       "Records a screen, a window or an area at up to 60 fps",
+      "Takes screenshots of a screen, a window or an area, with a backdrop",
       "Records camera, microphone and computer sound in separate files",
       "Captions from your voice, transcribed on your own computer",
       "Cuts, speeds from 0.25x to 16x, titles and crop that never change the recording",

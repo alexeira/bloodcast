@@ -1,6 +1,6 @@
 import film from "../assets/editor.mp4";
 import { homeOf, wordsOf, type Lang } from "../words/index.ts";
-import { DMG, REPO, SITE, VERSION, WINDOWS_ZIP } from "./app.ts";
+import { DEB, DMG, REPO, SITE, VERSION, WINDOWS_ZIP } from "./app.ts";
 
 const APP = `${SITE}/#app`;
 const AUTHOR = `${SITE}/#author`;
@@ -25,7 +25,7 @@ export function homeGraph(lang: Lang) {
       operatingSystem: t.graph.systems,
       softwareVersion: VERSION,
       releaseNotes: `${SITE}/changelog/`,
-      downloadUrl: [DMG, WINDOWS_ZIP],
+      downloadUrl: [DMG, WINDOWS_ZIP, DEB],
       installUrl: `${REPO}/releases/latest`,
       license: "https://opensource.org/license/mit",
       isAccessibleForFree: true,
