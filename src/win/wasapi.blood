@@ -14,6 +14,7 @@ pub const RECORDED: u32 = 1
 const ENUMERATOR_CLASS: str = "BCDE0395-E52F-467C-8E3D-C4579291692E"
 const ENUMERATOR: str = "A95664D2-9614-4F35-A746-DE8DB63617E6"
 const AUDIO_CLIENT: str = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+const ENDPOINT_VOLUME: str = "5CDF2C82-841E-4546-9722-0CF74078229A"
 const CAPTURE_CLIENT: str = "C8ADBD64-E71E-48A0-A4DE-185C395CD317"
 const RENDER_CLIENT: str = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
 const STREAM_CLOCK: str = "CD63314F-3FBA-4A1B-812C-EF96358728E7"
@@ -159,7 +160,7 @@ fn wave_format(channels: u64) -> u64 needs { Kernel, std.Unsafe } {
     ])
 }
 
-fn device_client(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+fn device_of(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
     let list = enumerator()?
     defer release(list)
     let device: u64 = 0
@@ -168,12 +169,40 @@ fn device_client(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe 
         defer Kernel.free(name)
         check(Com.o1(method(list, 5), list, name, mut device), "find that sound device")?
     }
+    device
+}
+
+fn device_client(id: str, flow: u32) -> u64 needs { Dx, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let device = device_of(id, flow)?
     defer release(device)
     let interface = guid(AUDIO_CLIENT)
     defer Kernel.free(interface)
     let client: u64 = 0
     check(Com.o3(method(device, 3), device, interface, EVERY_CONTEXT, 0, mut client), "open the sound device")?
     client
+}
+
+/// The volume control of the microphone `id`, or of the system's own when it is empty, to be released. 0 when it has none.
+pub fn input_volume(id: str) -> u64 needs { Dx, Com, Kernel, std.Unsafe } {
+    try {
+        let device = device_of(id, RECORDED)?
+        defer release(device)
+        let interface = guid(ENDPOINT_VOLUME)
+        defer Kernel.free(interface)
+        let out: u64 = 0
+        check(Com.o3(method(device, 3), device, interface, EVERY_CONTEXT, 0, mut out), "read the microphone's volume")?
+        out
+    } catch { bloodcast.Fault { .. } => 0 }
+}
+
+/// Whether the system has the microphone of `control` muted, or turned all the way down.
+pub fn input_muted(control: u64) -> bool needs { Com, Kernel, std.Unsafe } {
+    if control == 0 { return false }
+    let out = block(8)
+    defer Kernel.free(out)
+    let mute: Option<bool> = if Com.i1(method(control, 15), control, out) < 0 { .None } else { .Some(peek32(out) != 0) }
+    let volume: Option<f64> = if Com.i1(method(control, 9), control, out) < 0 { .None } else { .Some(std.ffi.MutPtr.from_raw<f32>(out).read().to_f64()) }
+    bloodcast.silenced(mute, volume)
 }
 
 /// The channels the device itself runs with, at most two.

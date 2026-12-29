@@ -341,12 +341,16 @@ pub fn Booth.close(b: Booth, zero: i64) -> Vec<bloodcast.Track> needs { Kernel, 
 pub struct Ear {
     priv intake: Intake
     priv meter: u64
+    priv volume: u64
+    priv muted: u64
 }
 
 /// Listens to the microphone `mic`, or to the system's own when it is empty.
 pub fn Ear.open(mic: str) -> Ear needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let intake = Intake.open(.Endpoint { id: mic.clone(), of_played: false })?
-    Ear { intake, meter: new_meter() }
+    let muted = block(std.mem.size_of<bloodcast.Watch>())
+    std.ffi.MutPtr.from_raw<bloodcast.Watch>(muted).write(bloodcast.Watch {})
+    Ear { intake, meter: new_meter(), volume: input_volume(mic), muted }
 }
 
 /// `0..1`.
@@ -360,8 +364,21 @@ pub fn Ear.level(e: Ear) -> f64 needs { Services, std.Unsafe } {
     meter_levels(e.meter).0
 }
 
+/// Whether it is muted in the system.
+pub fn Ear.muted(e: Ear) -> bool needs { Services, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<bloodcast.Watch>(e.muted)
+    let look = cell.read()
+    if look.due(now_ns()) {
+        look.so = input_muted(e.volume)
+        cell.write(look)
+    }
+    look.so
+}
+
 /// Stops listening, which lets go of the microphone.
 pub fn Ear.close(e: Ear) needs { Services, std.Unsafe } {
     e.intake.close()
+    if e.volume != 0 { release(e.volume) }
     Kernel.free(e.meter)
+    Kernel.free(e.muted)
 }

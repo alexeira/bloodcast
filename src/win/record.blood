@@ -41,6 +41,8 @@ struct Cell {
     stop: u64
     started_ns: i64
     running: u64
+    /// Set by the recording thread when it ends the recording as the disk is almost full.
+    full: u64
 }
 
 pub struct Recorder {
@@ -213,7 +215,17 @@ fn Pointer.jot(mut p: Pointer, keys: Keys, dir: str, tracks: Vec<bloodcast.Track
     (news, after)
 }
 
+/// Whether the disk of `dir` is too full to go on recording.
+pub fn short_of_room(dir: str) -> bool needs { Files, Kernel, Depot, std.Unsafe } {
+    bloodcast.short_of(free_room(dir))
+}
+
+fn free_room(dir: str) -> Option<u64> needs { Files, Kernel, Depot, std.Unsafe } {
+    if model_disk(.Free(dir.clone())) is .Number(n) { .Some(n) } else { .None }
+}
+
 fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    if short_of_room(o.dir) { fail bloodcast.Fault { why: bloodcast.NO_ROOM_TO_START.clone() } }
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let aim = aim_of(o)?
@@ -280,11 +292,21 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let valid = (0u64, 0u64)
     let told = Told {}
     let last_note_ns: i64 = 0
+    let room = bloodcast.Watch {}
     loop {
         if end == 0 && Kernel.wait(c.stop, 0) == 0 {
             end = now_ticks()
             booth.stop(end * 100)
             reel.stop(end * 100)
+        }
+        if end == 0 && room.short(now_ns(), o.dir, { d => free_room(d) }) {
+            if start == 0 { fail bloodcast.Fault { why: bloodcast.DISK_ALMOST_FULL.clone() } }
+            end = now_ticks()
+            booth.stop(end * 100)
+            reel.stop(end * 100)
+            let now = cell.read()
+            now.full = 1
+            cell.write(now)
         }
         let holds = bloodcast.holds_at(o.gate)
         let (here, held_now) = bloodcast.recorded_ticks(holds, now_ticks())
@@ -451,7 +473,7 @@ pub fn Recorder.filming(source: bloodcast.Source, dir: str, inputs: bloodcast.In
     let manual: i32 = 1
     let ready = Kernel.create_event(0, manual, 0, 0)
     let stop = Kernel.create_event(0, manual, 0, 0)
-    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0 })
+    cell.write(Cell { order, order_len, outcome: 0, outcome_len: 0, ready, stop, started_ns: 0, running: 0, full: 0 })
     let id: u32 = 0
     let thread = Kernel.create_thread(0, 0, Callbacks.record(), cell.raw(), 0, mut id)
     if thread == 0 {
@@ -473,6 +495,9 @@ pub fn Recorder.filming(source: bloodcast.Source, dir: str, inputs: bloodcast.In
 
 /// Holds the recording, or goes on with it.
 pub fn Recorder.hold(mut r: Recorder, on: bool) needs { Kernel, std.Unsafe } { bloodcast.hold_at(r.gate, on, now_ns()) }
+
+/// Whether the recording has ended by itself, as its disk is almost full. `stop` gives what was kept.
+pub fn Recorder.over(r: Recorder) -> bool needs { std.Unsafe } { r.cell.read().full != 0 }
 
 /// How loud the system and the microphone are now, `0..1` each.
 pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Kernel, std.Unsafe } { meter_levels(r.meter) }

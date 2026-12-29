@@ -8,6 +8,14 @@ namespace bloodcast.mac
 const LINEAR_PCM: u64 = 0x6c70636d
 const MPEG4_AAC: u64 = 0x61616320
 const IS_FLOAT: u32 = 1
+// CoreAudio's four letter codes and its one system object.
+const SYSTEM_OBJECT: u32 = 1
+const DEFAULT_INPUT: u32 = 0x6449_6e20
+const DEVICE_OF_UID: u32 = 0x7569_6464
+const GLOBAL_SCOPE: u32 = 0x676c_6f62
+const INPUT_SCOPE: u32 = 0x696e_7074
+const MUTE: u32 = 0x6d75_7465
+const VOLUME: u32 = 0x766f_6c6d
 const IS_PACKED: u32 = 8
 const NOT_INTERLEAVED: u32 = 32
 /// Silence is written in pieces, so that a long gap needs no long buffer.
@@ -33,6 +41,10 @@ pub struct SoundForm {
 @derive(Copy) @repr(C)
 pub struct Timing { pub duration: CMTime, pub at: CMTime, pub decode: CMTime }
 
+/// `AudioObjectPropertyAddress`.
+@derive(Copy) @repr(C)
+pub struct PropertyAt { pub selector: u32, pub scope: u32, pub element: u32 }
+
 @target(os: "macos")
 pub extern service Audio {
     fn form_of(sample: Obj) -> Option<Obj> = "CMSampleBufferGetFormatDescription"
@@ -48,6 +60,8 @@ pub extern service Audio {
     fn timing_of(sample: Obj, i: i64, mut out: Timing) -> i32 = "CMSampleBufferGetSampleTimingInfo"
     fn retimed(alloc: Option<Obj>, sample: Obj, count: i64, timing: Timing, mut out: u64) -> i32 = "CMSampleBufferCreateCopyWithNewTiming"
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn has_property(object: u32, mut at: PropertyAt) -> u8 = "AudioObjectHasProperty"
+    fn property(object: u32, mut at: PropertyAt, qualifier_len: u32, qualifier: u64, mut len: u32, out: u64) -> i32 = "AudioObjectGetPropertyData"
 
     @objc("setCapturesAudio:") fn captures_sound(c: Obj, on: bool)
     @objc("setExcludesCurrentProcessAudio:") fn excludes_own_sound(c: Obj, on: bool)
@@ -123,7 +137,54 @@ pub fn microphones() -> Vec<bloodcast.Device> needs { Mac, Audio, std.Unsafe } {
     out
 }
 
-pub struct Ear { priv session: Obj, priv output: Obj }
+/// The four bytes of a property of `object`, when it has it.
+fn property_of(object: u32, at: PropertyAt, qualifier: u64) -> Option<u32> needs { Mac, Audio, std.Unsafe } {
+    let asked = at
+    if Audio.has_property(object, mut asked) == 0 { return .None }
+    let out = Mac.calloc(1, 4)
+    defer Mac.free(out)
+    let len: u32 = 4
+    let size: u32 = if qualifier == 0 { 0 } else { 8 }
+    if Audio.property(object, mut asked, size, qualifier, mut len, out) != 0 { return .None }
+    .Some(std.ffi.MutPtr.from_raw<u32>(out).read())
+}
+
+/// CoreAudio's number for the microphone `mic`, or for the system's own when it is empty. 0 when it has none.
+fn input_device(mic: str) -> u32 needs { Mac, Audio, std.Unsafe } {
+    if mic.is_empty() { return property_of(SYSTEM_OBJECT, PropertyAt { selector: DEFAULT_INPUT, scope: GLOBAL_SCOPE, element: 0 }, 0) ?? 0 }
+    let uid = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
+    defer Mac.free(uid.raw())
+    uid.write(text(mic).raw)
+    property_of(SYSTEM_OBJECT, PropertyAt { selector: DEVICE_OF_UID, scope: GLOBAL_SCOPE, element: 0 }, uid.raw()) ?? 0
+}
+
+/// A setting of the input of `device`: the one for the whole of it, else the larger of its two first channels'.
+fn input_setting(device: u32, selector: u32) -> Option<u32> needs { Mac, Audio, std.Unsafe } {
+    let at = PropertyAt { selector, scope: INPUT_SCOPE, element: 0 }
+    if property_of(device, at, 0) is .Some(v) { return .Some(v) }
+    let out: Option<u32> = .None
+    for element in [1u32, 2] {
+        at.element = element
+        // The bits of floats from 0 to 1 are in the order of the floats.
+        if property_of(device, at, 0) is .Some(v) { out = .Some(std.num.max<u32>(v, out ?? 0)) }
+    }
+    out
+}
+
+/// Whether the system has the input of `device` muted, or turned all the way down.
+fn input_muted(device: u32) -> bool needs { Mac, Audio, std.Unsafe } {
+    if device == 0 { return false }
+    let mute: Option<bool> = if input_setting(device, MUTE) is .Some(v) { .Some(v != 0) } else { .None }
+    let volume: Option<f64> = if input_setting(device, VOLUME) is .Some(bits) {
+        let cell = std.ffi.MutPtr.from_raw<u32>(Mac.calloc(1, 4))
+        defer Mac.free(cell.raw())
+        cell.write(bits)
+        .Some(std.ffi.MutPtr.from_raw<f32>(cell.raw()).read().to_f64())
+    } else { .None }
+    bloodcast.silenced(mute, volume)
+}
+
+pub struct Ear { priv session: Obj, priv output: Obj, priv device: u32, priv muted: std.ffi.MutPtr<bloodcast.Watch> }
 
 /// Listens to the microphone `mic`, or to the system's own when it is empty.
 pub fn Ear.open(mic: str) -> Ear needs { Mac, Audio, std.Unsafe } fails { bloodcast.Fault } {
@@ -146,7 +207,9 @@ pub fn Ear.open(mic: str) -> Ear needs { Mac, Audio, std.Unsafe } fails { bloodc
     Audio.take_input(session, input)
     Audio.give_output(session, output)
     Audio.session_start(session)
-    Ear { session, output }
+    let muted = std.ffi.MutPtr.from_raw<bloodcast.Watch>(Mac.calloc(1, std.mem.size_of<bloodcast.Watch>()))
+    muted.write(bloodcast.Watch {})
+    Ear { session, output, device: input_device(mic), muted }
 }
 
 /// `0..1`.
@@ -162,13 +225,24 @@ pub fn Ear.level(e: Ear) -> f64 needs { Mac, Audio } {
     level
 }
 
+/// Whether it is muted in the system.
+pub fn Ear.muted(e: Ear) -> bool needs { Mac, Audio, std.Unsafe } {
+    let look = e.muted.read()
+    if look.due(now_ns()) {
+        look.so = input_muted(e.device)
+        e.muted.write(look)
+    }
+    look.so
+}
+
 /// Stops listening, which lets go of the microphone.
-pub fn Ear.close(e: Ear) needs { Mac, Audio } {
+pub fn Ear.close(e: Ear) needs { Mac, Audio, std.Unsafe } {
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     Audio.session_stop(e.session)
     Mac.release(e.output)
     Mac.release(e.session)
+    Mac.free(e.muted.raw())
 }
 
 /// Written by the main thread only, into the copy that nobody is reading.
