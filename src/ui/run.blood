@@ -580,6 +580,7 @@ const SHOT_QUIT_WAIT_MS: u64 = 5_000
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
+    if !touring && !desktop_there() { fail Fault { why: "there is no desktop here to open a window on" } }
     let s = if touring { State.new_tour()? } else { State.new()? }
     if open is .Some(dir) {
         try { s.edit(Project.load(dir)?, dir.clone()) } catch {
@@ -632,6 +633,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let marked: Option<Win> = .None
     let lifted = false
     let spoke = s.lang
+    let deserted: u64 = 0
+    let asked_at = 0.0
     while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { win, s, mut v => draw(win, s, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) {
         let turn = Turn.begin()
         defer turn.end()
@@ -724,6 +727,15 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         s.standing = [r.slot_id(i) for i in 0..r.open_count()]
         if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
+        // The desktop has ended, and no window of ours can open any more. One that is only slow answers in a while.
+        if !touring && s.time - asked_at > 1.0 && !s.standing.contains(.Bar) && !s.standing.contains(.Hud) {
+            asked_at = s.time
+            deserted = if desktop_there() { 0 } else { deserted + 1 }
+            if deserted >= 3 {
+                if s.screen is .Recording { s.end() }
+                break
+            }
+        }
         s.choose_perch()
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w =>

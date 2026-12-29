@@ -350,24 +350,41 @@ pub fn screen_of(name: str, stated: Option<(i64, i64)>, pixels: (i64, i64), plac
     .Some((places[i].0.to_i32(), places[i].1.to_i32(), sizes[i].0.to_i32(), sizes[i].1.to_i32(), names[i].clone()))
 }
 
-/// Where each output is, how large and what it is called, asked over the compositor's socket in the protocol's own words, because neither
-/// the toolkit nor the portal says. Nothing when it does not answer.
-fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Services, std.Unsafe } {
-    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) = ([], [], [], [])
+/// A connection to the compositor, which does not wait, or a negative number when there is none.
+fn compositor_socket() -> i32 needs { Services, std.Unsafe } {
     let name = environment(c"WAYLAND_DISPLAY")
     let display = if name.is_empty() { "wayland-0" } else { name.clone() }
     let path = if display.starts_with("/") { display } else { "${environment(c"XDG_RUNTIME_DIR")}/$display" }
+    if path.len() > 107 { return -1 }
     let address = block(112)
     defer Posix.free(address)
-    if path.len() > 107 { return none }
     let unix: u8 = 1
     poke8(address, unix)
     for i in 0..path.len() { poke8(address + 2 + i, path.byte(i)) }
     let stream_without_waiting_closed_on_exec: i32 = 1 | 0x800 | 0x80000
     let socket = Posix.socket(1, stream_without_waiting_closed_on_exec, 0)
+    if socket < 0 { return -1 }
+    if Posix.connect(socket, address, 110) == 0 { return socket }
+    let _ = Posix.close(socket)
+    -1
+}
+
+/// Whether there is a desktop to open a window on.
+pub fn desktop_there() -> bool needs { Services, std.Unsafe } {
+    if environment(c"WAYLAND_DISPLAY").is_empty() && !environment(c"DISPLAY").is_empty() { return true }
+    let socket = compositor_socket()
+    if socket < 0 { return false }
+    let _ = Posix.close(socket)
+    true
+}
+
+/// Where each output is, how large and what it is called, asked over the compositor's socket in the protocol's own words, because neither
+/// the toolkit nor the portal says. Nothing when it does not answer.
+fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Services, std.Unsafe } {
+    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) = ([], [], [], [])
+    let socket = compositor_socket()
     if socket < 0 { return none }
     defer { let _ = Posix.close(socket) }
-    if Posix.connect(socket, address, 110) != 0 { return none }
     let deadline = now_ns() + ANSWER_NS
     let ask = std.bytes.Bytes.new()
     let (get_registry, sync): (u32, u32) = (1, 0)
