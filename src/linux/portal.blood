@@ -204,6 +204,21 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
     }
 }
 
+const MONITOR: u32 = 1
+const WINDOWS: u32 = 2
+
+/// Asked for a type it does not offer, a portal shares the whole screen without a word.
+fn Desk.windows_offered(d: Desk) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } { (d.offers("AvailableSourceTypes")? & WINDOWS) != 0 }
+
+/// Whether a window can be shared by itself. True where the portal cannot be asked: the take says then what is wrong.
+pub fn shares_windows() -> bool needs { Services, std.Unsafe } {
+    try {
+        let d = Desk.open()?
+        defer d.close()
+        d.windows_offered()?
+    } catch { bloodcast.Fault { .. } => true }
+}
+
 /// The number that `key` of the portal's screen cast interface holds, or 0.
 fn Desk.offers(d: Desk, key: str) -> u32 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     provide { std.mem.Arena } {
@@ -255,7 +270,8 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64, hide_pointer: bool 
     Gio.drop_value(handle)
     Gio.drop_value(opened)
     errdefer close_session(d.bus, session)
-    let types: u32 = if kind is .Window { 2 } else { 1 }
+    if kind is .Window && !d.windows_offered()? { fail bloodcast.Fault { why: bloodcast.SCREENS_ONLY.clone() } }
+    let types: u32 = if kind is .Window { WINDOWS } else { 1 }
     // Portals older than version 4 have no tokens.
     let kept = if remember is .Some(token) && d.offers("version")? >= 4 {
         "'persist_mode': <uint32 2>, ${if token.is_empty() { "" } else { "'restore_token': <${quoted(token)}>, " }}"
@@ -271,6 +287,14 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64, hide_pointer: bool 
     let stream = Gio.child(streams, 0)
     let id = Gio.child(stream, 0)
     let about = Gio.child(stream, 1)
+    // A portal told to pick without asking hands over a whole screen for a window, and says so here alone.
+    let kind_at = Gio.lookup(about, c"source_type", 0)
+    let shared = if kind_at == 0 { 0 } else { Gio.number(kind_at) }
+    if kind_at != 0 { Gio.drop_value(kind_at) }
+    if kind is .Window && shared == MONITOR {
+        for v in [about, id, stream, streams] { Gio.drop_value(v) }
+        fail bloodcast.Fault { why: bloodcast.SCREENS_ONLY.clone() }
+    }
     let node = Gio.number(id)
     let (x, y) = pair_in(about, c"position")
     let (w, h) = pair_in(about, c"size")
