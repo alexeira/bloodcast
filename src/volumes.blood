@@ -1,0 +1,166 @@
+/// How loud one sound track is in a stretch of the recording. The track's own volume still counts: a stretch
+/// multiplies it. Like the paces, stretches know nothing of cuts and splits.
+namespace bloodcast
+
+/// A stretch of one track heard at `gain` times the track's volume, or not at all.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Volume { pub start: f64, pub end: f64, pub gain: f64 = 1.0, pub sound: bool = true }
+
+/// What the stretch multiplies the track's sound by.
+pub fn Volume.level(v: Volume) -> f64 { if v.sound { v.gain } else { 0.0 } }
+
+/// The stretches as they count: on the grid of the cuts, in order, none empty or over another, none that changes
+/// nothing, and neighbors alike made one.
+pub fn tidy_volumes(volumes: Vec<Volume>) -> Vec<Volume> {
+    let sorted: Vec<Volume> = []
+    for v in volumes {
+        let a = on_cut_grid(v.start)
+        let b = on_cut_grid(v.end)
+        sorted.push(Volume { start: std.num.min<f64>(a, b), end: std.num.max<f64>(a, b), gain: clamp(v.gain, 0.0, LOUDEST_GAIN), sound: v.sound })
+    }
+    sorted.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    let out: Vec<Volume> = []
+    for v in sorted {
+        let n = out.len()
+        let next = v
+        if n > 0 { next.start = std.num.max<f64>(next.start, out[n - 1].end) }
+        if next.end <= next.start || next.gain == 1.0 && next.sound { continue }
+        if n > 0 && next.start <= out[n - 1].end && out[n - 1].gain == next.gain && out[n - 1].sound == next.sound { out[n - 1].end = next.end } else { out.push(next) }
+    }
+    out
+}
+
+/// The volume at the recording's moment `t`, as tidy `volumes` have it. Its ends mean nothing.
+pub fn volume_at(volumes: Vec<Volume>, t: f64) -> Volume {
+    for v in volumes {
+        if t >= v.start && t < v.end { return v }
+    }
+    Volume { start: t, end: t }
+}
+
+/// `volumes` with all from `start` to `end` at `gain`, heard or not.
+pub fn set_volume(volumes: Vec<Volume>, start: f64, end: f64, gain: f64, sound: bool) -> Vec<Volume> {
+    let a = on_cut_grid(start)
+    let b = on_cut_grid(end)
+    let out: Vec<Volume> = []
+    for v in tidy_volumes(volumes) {
+        if v.start < a { out.push(Volume { start: v.start, end: std.num.min<f64>(v.end, a), gain: v.gain, sound: v.sound }) }
+        if v.end > b { out.push(Volume { start: std.num.max<f64>(v.start, b), end: v.end, gain: v.gain, sound: v.sound }) }
+    }
+    out.push(Volume { start: a, end: b, gain, sound })
+    tidy_volumes(out)
+}
+
+/// What tidy `volumes` multiply a track by at `t` seconds of the recording, each change drawn out in a straight line
+/// from `ramp` before it to `ramp` after it. Nothing before `low` or after `high` is looked at.
+pub fn piece_gain(volumes: Vec<Volume>, t: f64, ramp: f64, low: f64, high: f64) -> f64 {
+    let a = std.num.max<f64>(t - ramp, low)
+    let b = std.num.min<f64>(t + ramp, high)
+    if b <= a { return volume_at(volumes, t).level() }
+    // The mean of the steps over that window.
+    let gain = 1.0
+    for v in volumes {
+        if v.start >= b { break }
+        let inside = std.num.min<f64>(v.end, b) - std.num.max<f64>(v.start, a)
+        if inside > 0.0 { gain += inside / (b - a) * (v.level() - 1.0) }
+    }
+    std.num.max<f64>(gain, 0.0)
+}
+
+/// A change of one track's loudness in the preview, in seconds of the video.
+@derive(Copy, Eq, Show)
+pub struct VolumeRamp { pub start: f64, pub end: f64, pub from: f64, pub to: f64 }
+
+/// The same loudness as `SoundSlot.gain` gives, for a player that takes ramps rather than samples: what the track is
+/// multiplied by at the start of `kept`, and every change after it. It fades out and in at every join, and each ramp
+/// lasts `long` seconds where there is room. No two ramps overlap.
+pub fn volume_ramps(kept: Kept, volumes: Vec<Volume>, long: f64) -> (f64, Vec<VolumeRamp>) {
+    let first = 1.0
+    let out: Vec<VolumeRamp> = []
+    for i in 0..kept.pieces.len() {
+        let p = kept.pieces[i]
+        let end = p.at + p.lasts()
+        // A short piece gives each of its joins half of itself at most.
+        let join = std.num.min<f64>(long, p.lasts() / 2.0)
+        let head = if i > 0 { p.at + join } else { p.at }
+        let tail = if i + 1 < kept.pieces.len() { end - join } else { end }
+        // Where the loudness may change between the joins of this piece, and then its end.
+        let marks: Vec<f64> = []
+        for v in volumes {
+            for edge in [v.start, v.end] {
+                let at = p.at + (edge - p.from) / p.rate
+                if at > head && at < tail && (marks.is_empty() || at > marks[marks.len() - 1]) { marks.push(at) }
+            }
+        }
+        marks.push(tail)
+        let here = head
+        let level = 0.0
+        let done = p.at
+        for k in 0..marks.len() {
+            let next = volume_at(volumes, p.from + ((here + marks[k]) / 2.0 - p.at) * p.rate).level()
+            if k == 0 {
+                if i == 0 { first = next } else { out.push(VolumeRamp { start: p.at, end: head, from: 0.0, to: next }) }
+                done = head
+            } else if next != level {
+                let until = std.num.min<f64>(here + long / 2.0, tail)
+                out.push(VolumeRamp { start: std.num.max<f64>(here - long / 2.0, done), end: until, from: level, to: next })
+                done = until
+            }
+            level = next
+            here = marks[k]
+        }
+        if i + 1 < kept.pieces.len() { out.push(VolumeRamp { start: tail, end, from: level, to: 0.0 }) }
+    }
+    (first, out)
+}
+
+/// Where any track's volume changes: the timeline is divided there too.
+fn Project.volume_edges(p: Project) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for t in p.tracks {
+        for v in t.volumes {
+            out.push(v.start)
+            out.push(v.end)
+        }
+    }
+    out
+}
+
+/// The splits, and where a track's volume changes without one.
+pub fn Project.dividers(p: Project) -> Vec<f64> {
+    let out = p.splits.clone()
+    for t in p.volume_edges() {
+        if (out.find_index { other => std.f64.abs(other - t) < 0.000001 }) is .None { out.push(t) }
+    }
+    out
+}
+
+/// Writes the project as the oldest format that keeps all of it: whatever changes volumes says so here.
+fn Project.stamp(mut p: Project) { p.version = if (p.tracks.find_index { t => !t.volumes.is_empty() }) is .Some(_) { PROJECT_VERSION } else { 1 } }
+
+/// Plays `piece` of the track at `i` at `gain`, heard or not, and leaves every other track and stretch as it was.
+/// Like a pace, a piece that reaches a trim takes what lies past it.
+pub fn Project.set_piece_volume(mut p: Project, i: u64, piece: Piece, gain: f64, sound: bool) {
+    let (start, end) = reaching(p.from, p.to, p.take.duration, p.cuts, piece)
+    p.tracks[i].volumes = set_volume(p.tracks[i].volumes, start, end, gain, sound)
+    p.stamp()
+}
+
+/// Has every track play from `start` to `end` as it does at the moment `at`: what a drag uncovers plays as the
+/// piece beside it.
+pub fn Project.carry_volumes(mut p: Project, at: f64, start: f64, end: f64) {
+    for i in 0..p.tracks.len() {
+        if p.tracks[i].volumes.is_empty() { continue }
+        let v = volume_at(p.tracks[i].volumes, at)
+        p.tracks[i].volumes = set_volume(p.tracks[i].volumes, start, end, v.gain, v.sound)
+    }
+    p.stamp()
+}
+
+pub fn Project.kept_volumes(p: Project) -> Vec<Vec<Volume>> { [t.volumes.clone() for t in p.tracks] }
+
+/// Puts back the volumes that `kept_volumes` gave.
+pub fn Project.put_volumes(mut p: Project, volumes: Vec<Vec<Volume>>) {
+    for i in 0..std.num.min<u64>(p.tracks.len(), volumes.len()) { p.tracks[i].volumes = volumes[i].clone() }
+    p.stamp()
+}

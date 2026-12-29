@@ -1,0 +1,35 @@
+namespace bloodcast.mac
+
+/// The mean loudness of a tenth of a second of the mix from `at` seconds.
+fn loudness(samples: std.ffi.MutPtr<f32>, at: f64) -> f64 needs { std.Unsafe } {
+    let first = (at * RATE.to_f64()).to_u64()
+    let sum = 0.0
+    for i in first..first + 4_800 { sum += std.f64.abs(samples.read_at(i * 2).to_f64()) }
+    sum / 4_800.0
+}
+
+test "the mix of a tone is as loud as the piece says inside it, and as the track outside" {
+    provide { std.sys.Host, std.Unsafe, Mac, Audio, Cinema, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-piece-volume")?.keep()
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        // Three seconds of a square wave at 0.5.
+        for i in 0..300u64 {
+            fill(data, true)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+        let track = bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE, volumes: [bloodcast.Volume { start: 1.0, end: 2.0, gain: 0.25 }] }
+        let total = 3 * RATE
+        let voice = Voice.open(dir, track, bloodcast.kept_pieces(0.0, 3.0, []).slot(0))? ?? fail bloodcast.Fault { why: "no sound" }
+        let read = Mac.calloc(total * 2, 4)
+        voice.add(read, 0, total)
+        let samples = std.ffi.MutPtr.from_raw<f32>(read)
+        let as_track = loudness(samples, 0.5)
+        assert as_track > 0.4
+        assert std.f64.abs(loudness(samples, 1.45) / as_track - 0.25) < 0.02 && std.f64.abs(loudness(samples, 2.5) / as_track - 1.0) < 0.02
+        Mac.free(read)
+        voice.close()
+    }
+}

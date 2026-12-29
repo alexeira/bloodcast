@@ -63,6 +63,8 @@ pub enum Edit {
         mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
     }
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// One sound track in one stretch of the recording: `gain` times the track's volume, or silent.
+    TrackVolume { kind: TrackKind, start: f64, end: f64, gain: f64 = 1.0, sound: bool = true }
     /// Takes out every pause of `min` seconds or more, leaving `air` seconds on each side.
     RemoveSilences { min: f64 = SILENCE_PAUSE, air: f64 = SILENCE_AIR }
     /// Cuts the words `from` through `to - 1` of all the captions' words, without clipping their neighbours.
@@ -398,6 +400,12 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
+        .TrackVolume { kind, start, end, gain, sound } => {
+            if kind is .Camera { refuse("the camera has no sound")? }
+            let i = p.tracks.find_index { t => t.kind == kind } ?? fail Fault { why: "nothing like that was recorded: get_recording lists the tracks there are" }
+            let s = stretch_of(start, end, long)?
+            p.set_piece_volume(i, s, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound)
+        }
         .RemoveSilences { min, air } => {
             let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?
             let airing = asked_within("air", .Some(air), SILENCE_AIR, LEAST_AIR, MOST_AIR)?
@@ -496,6 +504,7 @@ pub fn Project.edited_by_with(p: Project, edits: Vec<Edit>, images: Vec<u64> = [
     let out = p.clone()
     out.cuts = cuts_in_force(out.from, out.to, out.cuts)
     out.paces = tidy_paces(out.paces)
+    for i in 0..out.tracks.len() { out.tracks[i].volumes = tidy_volumes(out.tracks[i].volumes) }
     let left = images.clone()
     let uses = styles.clone()
     let notes: Vec<str> = []
