@@ -29,7 +29,7 @@ pub enum StopKeys { Unasked, Asking, Given, None }
 /// Each word has one writer: `wanted`, `busy` and `shot_heard` the interface's, `shot_told` counts the screenshots the
 /// app has taken on, and the rest the thread's.
 @derive(Copy) @repr(C)
-struct BellCell { wanted: u64, state: u64, words: u64, context: u64, pressed: u64, told: u64, shot_words: u64, shot_pressed: u64, shot_told: u64, busy: u64, shot_heard: u64, spanish: u64 }
+struct BellCell { wanted: u64, state: u64, words: u64, context: u64, pressed: u64, told: u64, shot_words: u64, shot_pressed: u64, shot_told: u64, busy: u64, shot_heard: u64, screens_only: u64, spanish: u64 }
 
 const BELL_WANTED: u64 = 0
 const BELL_STATE: u64 = 8
@@ -42,8 +42,9 @@ const BELL_SHOT_PRESSED: u64 = 56
 const BELL_SHOT_TOLD: u64 = 64
 const BELL_BUSY: u64 = 72
 const BELL_SHOT_HEARD: u64 = 80
+const BELL_SCREENS_ONLY: u64 = 88
 /// Whether the keys are asked for in Spanish: the desktop shows what each does.
-const BELL_SPANISH: u64 = 88
+const BELL_SPANISH: u64 = 96
 
 pub struct StopBell { priv at: u64, priv pressed: u64 = 0, priv told: u64 = 0, priv shot_pressed: u64 = 0, priv shot_told: u64 = 0 }
 
@@ -170,6 +171,8 @@ fn bell_thread(at: u64) -> u64 {
             // Holding the name is how `bloodcast stop` and `bloodcast shot` know that there is someone to tell.
             let _ = bus_name(d.bus, c"RequestName", c"('dev.bloodcast.app', uint32 4)")
             poke64(at + BELL_CONTEXT, d.context)
+            // Asked here, where the interface does not wait for the answer.
+            try { if !d.windows_offered()? { poke64(at + BELL_SCREENS_ONLY, 1) } } catch { bloodcast.Fault { .. } => {} }
             // For as long as the app is open.
             while peek64(at + BELL_CONTEXT) != 0 {
                 if peek64(at + BELL_WANTED) != 0 && peek64(at + BELL_STATE) == 0 {
@@ -212,6 +215,8 @@ pub fn StopBell.again(b: StopBell) needs { std.Unsafe } {
     poke64(b.at + BELL_WANTED, 0)
     poke64(b.at + BELL_STATE, 0)
 }
+
+pub fn StopBell.screens_only(b: StopBell) -> bool needs { std.Unsafe } { peek64(b.at + BELL_SCREENS_ONLY) != 0 }
 
 /// Says whether a screenshot would be refused now, which is what the next call is answered by.
 pub fn StopBell.busy(b: StopBell, on: bool) needs { std.Unsafe } {
