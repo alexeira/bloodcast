@@ -199,13 +199,16 @@ fn remove_shot_dir(dir: str) needs { std.sys.Fs } {
     if dir.len() > 0 { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
 }
 
-/// Where the files of shots in hand are.
-fn shots_root() -> str needs { Native, std.sys.Env } {
-    if std.os.target() is .Linux { bloodcast.linux.shots_dir() } else { std.path.join(temporary_dir(), "Bloodcast Shots") }
+/// Where the files of shots in hand are. None where there is no folder that only this user can read.
+fn shots_root() -> Option<str> needs { Native, std.sys.Env } {
+    if std.os.target() is .Linux {
+        let dir = bloodcast.linux.shots_dir()
+        if dir.is_empty() { .None } else { .Some(dir) }
+    } else { .Some(std.path.join(temporary_dir(), "Bloodcast Shots")) }
 }
 
-fn fresh_shot_dir() -> str needs { Native, std.sys.Env, std.sys.Fs } {
-    let root = shots_root()
+fn fresh_shot_dir() -> Option<str> needs { Native, std.sys.Env, std.sys.Fs } {
+    let root = shots_root() ?? return .None
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => {} }
     let base = std.path.join(root, "${this_process_id()} ${stamp_now()} ${now_ns()} ${std.sync.next_unique_id()}")
     let dir = base.clone()
@@ -215,7 +218,7 @@ fn fresh_shot_dir() -> str needs { Native, std.sys.Env, std.sys.Fs } {
         n += 1
     }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
-    dir
+    .Some(dir)
 }
 
 /// Where the chosen shot backdrop pictures are kept beside the settings.
@@ -226,7 +229,7 @@ pub fn State.shot_backdrop_dir(s: State) -> str needs { Native, std.sys.Env } {
 
 /// Removes what earlier runs left under the shots folder, keeping every live other copy.
 pub fn shot_clean_leftovers() needs { Native, std.sys.Env, std.sys.Fs } {
-    shot_clean_leftovers_in(shots_root())
+    if shots_root() is .Some(root) { shot_clean_leftovers_in(root) }
 }
 
 pub fn shot_clean_leftovers_in(root: str) needs { Native, std.sys.Fs } {
@@ -509,13 +512,21 @@ pub fn State.shot_aim_end(mut s: State) {
     s.dirty = true
 }
 
+/// Whether a screenshot asked for now is not taken.
+pub fn State.shot_refused(s: State) -> bool {
+    s.screen is .Counting | .Recording || s.shot_in_hand() || s.frozen is .Some(_) || s.asking is .Some(_)
+}
+
 /// Where the system's dialog picks, a shot is asked for at once: there is nothing of ours to point at. An area is cut
 /// from a picture of a whole screen. `remembered` takes the screen shared the last time, as the shortcut does.
 pub fn State.shot_ask(mut s: State, kind: SourceKind, remembered: bool = false) needs { Native, std.sys.Env, std.sys.Fs } {
-    if s.screen is .Counting | .Recording || s.shot_in_hand() || s.frozen is .Some(_) || s.asking is .Some(_) { return }
-    s.menu = .Shut
-    s.tray = false
-    if s.sheet is .Some(_) { s.shut_sheet() }
+    if s.shot_refused() { return }
+    // With Bloodcast shown in screenshots, what is open is what may be wanted in the picture.
+    if !s.settings.show_app {
+        s.menu = .Shut
+        s.tray = false
+        if s.sheet is .Some(_) { s.shut_sheet() }
+    }
     if s.screen is .Edit { s.play(false) }
     s.notice = ""
     s.shot_drop(.Fresh)
@@ -528,9 +539,14 @@ pub fn State.shot_ask(mut s: State, kind: SourceKind, remembered: bool = false) 
 /// capture instead, which Wayland has no way to ask for.
 pub fn State.shot_hides(s: State) -> bool { system_picks() && !s.touring && !s.settings.show_app && s.shot.fresh.job_kind is .Take }
 
-/// Whether the screen is to be changed now, while a picture of it is awaited.
+/// Whether the screen is to be changed now, while its first picture is awaited: a shot's, or a recording's. Not on a
+/// turn that opens a panel, whose place the toolkit is told just before.
 fn State.stirs(s: State) -> bool {
-    system_picks() && !s.touring && s.shot.fresh.job is .Some(_) && s.shot.fresh.job_kind is .Take && (s.time * 3.0).to_u64() % 2 == 0
+    let shot = s.shot.fresh.job is .Some(_) && s.shot.fresh.job_kind is .Take
+    let recording = s.asking is .Some(_) && !s.agreed && s.frozen is .None
+    if !system_picks() || s.touring || !(shot || recording) { return false }
+    for (w, _) in s.perches { if !s.standing.contains(w) { return false } }
+    (s.time * 3.0).to_u64() % 2 == 0
 }
 
 /// Whether a panel of ours is still open.
@@ -559,7 +575,10 @@ pub fn State.shot_take(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 /// Puts a new shot in the fresh slot and has `source` taken.
 fn State.shot_begin(mut s: State, source: Source, cut: bool) needs { Native, std.sys.Env, std.sys.Fs } {
     let name = source.name.clone()
-    let dir = fresh_shot_dir()
+    let .Some(dir) = fresh_shot_dir() else {
+        s.notice = "the folder for pictures of the screen is open to others"
+        return
+    }
     let look = s.settings.shot_look
     let now = ShotNow {
         shot: Shot { file: "", w: std.num.max<u64>(64, source.w * 2), h: std.num.max<u64>(64, source.h * 2), scale: 2.0, name: name.clone() }
@@ -604,6 +623,9 @@ fn State.shot_picked(mut s: State, mut slot: ShotSlot, chosen: Option<Patch>) ne
     slot.cut = false
     slot.job_kind = .None
     let n = match slot.now { .Some(was) => was.clone(), .None => return }
+    // The whole screen is kept no longer than it takes to cut the area from it, or to give that up.
+    let whole = n.shot.file.clone()
+    defer { let _ = try std.sys.Fs.remove(whole) }
     let .Some(cut) = chosen else {
         s.shot_release(mut slot)
         s.shot_card_down()
@@ -772,7 +794,8 @@ fn State.shot_job_failed(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: Sho
 fn State.shot_step(mut s: State, at: ShotAt, mut slot: ShotSlot) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
     let changed = false
     let waiting = slot.wait.clone()
-    if waiting is .Some(source) && (!s.shot_hides() || !s.panels_standing()) {
+    // Told by the slot, which is out of the desk while it is stepped: `shot_hides` would not see it.
+    if waiting is .Some(source) && (s.settings.show_app || !s.panels_standing()) {
         slot.wait = .None
         if !s.shot_start(mut slot, source.clone()) { return true }
     }
@@ -886,7 +909,7 @@ pub fn State.turn_shot(mut s: State) -> bool needs { Native, std.sys.Env, std.sy
     }
     if s.shot_card_shows() {
         // While choosing over it the card cannot be reached, so it waits.
-        if s.shot.card_over || s.shot.aim is .Some(_) {
+        if s.shot.card_over || s.shot.aim is .Some(_) || s.frozen is .Some(_) {
             // `dt` is capped for animation and a still loop wakes seldom, so the real time is counted.
             s.shot.card_out += std.num.max<f64>(0.0, s.time - s.shot.card_timed)
         } else if s.time >= s.shot.card_out {
@@ -917,7 +940,8 @@ pub fn State.shot_leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } 
 
 /// Opens the card's shot in the shot editor. A recording's editor is left as always, saved.
 fn State.shot_open_edit(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
-    if s.screen is .Counting | .Recording || s.screen is .Edit && s.job is .Some(_) { return }
+    // The countdown of a recording being asked for would take the editor away.
+    if s.screen is .Counting | .Recording || s.asking is .Some(_) || s.screen is .Edit && s.job is .Some(_) { return }
     let slot = s.shot_lift(.Fresh)
     if slot.preview is .None { s.shot_preview_open(.Fresh, mut slot) }
     if slot.now is .None {
