@@ -61,7 +61,7 @@ pub struct Chore {
     priv started_ns: i64
     /// A recording whose system dialog nobody has answered yet.
     pub asking: bool = false
-    /// Whether captions changed by hand may go.
+    /// Whether what is there may go: captions changed by hand, or an earlier render beside the recording.
     priv replace: bool = false
     priv recorder: Vec<Recorder> = []
     priv job: Vec<Job> = []
@@ -609,7 +609,7 @@ fn Pilot.render(mut p: Pilot, asked: TakesRender) -> Told needs { Native, std.sy
     let job = Job.start(cast.project, cast.dir, render_part(out), Render { short: size, fps: fps, codec: asked.codec })
     let together = cast.project.most_texts_together()
     let note = if together > MOST_TEXTS { "$together texts are on screen at once: only the first $MOST_TEXTS are drawn" } else { "" }
-    p.follow(Chore { id: "", kind: .Render, about: cast.dir.clone(), out, result: ChoreResult { note }, started_ns: now_ns(), job: [job] })
+    p.follow(Chore { id: "", kind: .Render, about: cast.dir.clone(), out, result: ChoreResult { note }, started_ns: now_ns(), replace: asked.output is .None, job: [job] })
 }
 fn Pilot.download(mut p: Pilot, model: str) -> Told needs { Native } fails { Fault } {
     p.need_models()
@@ -767,9 +767,12 @@ fn Chore.move_on(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
                 c.end_render()
                 c.share = 1.0
                 c.result.recording = cast_name(c.about)
-                c.result.file = c.out.clone()
                 c.state = .Done
-                try { std.sys.Fs.rename(render_part(c.out), c.out)? } catch { std.sys.IoError { .. } => c.fail_with(not_replaced(c.out, render_part(c.out))) }
+                try {
+                    let (file, note) = keep_render(render_part(c.out), c.out, c.replace)?
+                    c.result.file = file
+                    if !note.is_empty() { c.result.note = if c.result.note.is_empty() { note } else { "${c.result.note}. $note" } }
+                } catch { std.sys.IoError { .. } => c.fail_with(not_replaced(c.out, render_part(c.out))) }
             }
         }
         .Transcription => match c.hearing[0].look() {

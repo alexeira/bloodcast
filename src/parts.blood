@@ -2,9 +2,15 @@
 /// Bloodcast that render the same recording at once never write in the same file.
 namespace bloodcast
 
+/// Where the ending of the file `name` begins, or its length when it has none.
+fn ending_at(name: str) -> u64 {
+    let at = name.rfind(".") ?? return name.len()
+    if name[at..].contains("/") { name.len() } else { at }
+}
+
 /// `out` as it is called while the process `pid` writes it: `Demo 1080p.mp4` is `Demo 1080p 4321.mp4.part`.
 pub fn part_named(out: str, pid: i64) -> str {
-    let at = out.len() - 4
+    let at = ending_at(out)
     "${out[0..at]} $pid${out[at..]}.part"
 }
 
@@ -12,6 +18,59 @@ pub fn render_part(out: str) -> str needs { Native } { part_named(out, this_proc
 
 /// What to say when `part` is whole and cannot take the place of `out`, as when a player on Windows has it open.
 pub fn not_replaced(out: str, part: str) -> str { "could not write $out: another program may have it open. the render is in $part" }
+
+/// `out` as the `n`th file of its name: `Demo.mp4`, then `Demo 2.mp4`.
+pub fn numbered_name(out: str, n: u64) -> str {
+    if n < 2 { return out.clone() }
+    let at = ending_at(out)
+    "${out[0..at]} $n${out[at..]}"
+}
+
+/// Gives the whole render `part` its name, and tells the file it became and what there is to say of that. With `replace`
+/// it goes over what is at `out`. Without, what is there stays, and the render takes the next free name beside it.
+pub fn keep_render(part: str, out: str, replace: bool) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if replace {
+        std.sys.Fs.rename(part, out)?
+        return (out.clone(), "")
+    }
+    let n: u64 = 1
+    loop {
+        let name = numbered_name(out, n)
+        if move_to_new(part, name)? {
+            let note = if n == 1 { "" } else { "$out appeared while the video was rendering and was left as it is. The video is $name." }
+            return (name, note)
+        }
+        n += 1
+    }
+}
+
+/// Moves `part` to `name` unless something is there, and says whether it did. A link is made or refused in one step.
+fn move_to_new(part: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(name))? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return false
+        std.sys.IoError { .. } => return claim_and_move(part, name)?
+    }
+    let _ = try std.sys.Fs.remove(part)
+    true
+}
+
+/// The same where a disk has no links, such as exFAT: the name is taken with an empty file, and the render goes over that.
+fn claim_and_move(part: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let claim = std.sys.Fs.open(name, std.sys.OpenHow.CreateNew)?
+        std.sys.Fs.close(move claim)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => return false
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() }
+    }
+    try { std.sys.Fs.rename(part, name)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try std.sys.Fs.remove(name)
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    true
+}
 
 /// The video or the GIF that `part` is to be.
 pub fn render_whole(part: str) -> str {
@@ -34,8 +93,9 @@ pub fn clear_render_parts(out: str) needs { Native, std.sys.Fs } {
 pub fn render_parts(out: str) -> Vec<(str, i64)> needs { std.sys.Fs } {
     let folder = std.path.parent(out) ?? "."
     let name = base_name(out)
-    let lead = "${name[0..name.len() - 4]} "
-    let tail = "${name[name.len() - 4..]}.part"
+    let at = ending_at(name)
+    let lead = "${name[0..at]} "
+    let tail = "${name[at..]}.part"
     let found: Vec<(str, i64)> = []
     for e in std.sys.Fs.list(folder) ?? [] {
         if e.name.len() <= lead.len() + tail.len() || !e.name.starts_with(lead) || !e.name.ends_with(tail) { continue }

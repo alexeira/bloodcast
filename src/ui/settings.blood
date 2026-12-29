@@ -1,6 +1,9 @@
 /// What the app remembers between launches, and the folder recordings go to.
 namespace bloodcast
 
+/// The format of the settings file. One written with a later one is not ours to write over.
+pub const SETTINGS_VERSION: u64 = 1
+
 /// The keys that take a shot: held together, they start one.
 @derive(Eq, Show, Copy, std.Json)
 pub struct ShotKey {
@@ -18,6 +21,7 @@ pub struct ShotKey {
 
 @derive(Eq, Show, std.Json)
 pub struct Settings {
+    pub version: u64 = SETTINGS_VERSION
     /// Where new recordings go. Empty means the default folder.
     pub folder: str = ""
     pub countdown: u64 = 3
@@ -82,6 +86,39 @@ pub fn Settings.load(path: str) -> Settings needs { std.sys.Fs } {
     }
     if (waits.find_index { n => n == s.countdown }) is .None { s.countdown = 3 }
     s
+}
+
+/// Only the format of a settings file, which is read before the rest of it.
+@derive(std.Json)
+struct Written { version: u64 = 1 }
+
+/// Renames a settings file at `path` that this Bloodcast cannot take in, so that the next save writes over nothing.
+/// Gives what to tell the person, empty when the file is fine or missing, and whether `path` may be written: not when
+/// the file could not be moved.
+pub fn Settings.set_aside(path: str) -> (str, bool) needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return ("", true) }
+    let kind = try {
+        let text = std.sys.Fs.read_text(path)?
+        if std.json.decode<Written>(text)?.version > SETTINGS_VERSION { "newer" } else {
+            let _ = std.json.decode<Settings>(text)?
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => "damaged"
+    }
+    if kind.is_empty() { return ("", true) }
+    let what = if kind == "newer" { "a newer Bloodcast saved the settings" } else { "the settings could not be read" }
+    let folder = std.path.parent(path) ?? "."
+    let name = "settings.$kind.json"
+    let n: u64 = 2
+    while (std.sys.Fs.exists(std.path.join(folder, name)) ?? false) {
+        name = "settings.$kind $n.json"
+        n += 1
+    }
+    try { std.sys.Fs.rename(path, std.path.join(folder, name))? } catch {
+        std.sys.IoError { .. } => return ("$what. they were left alone.", false)
+    }
+    ("$what. kept as $name.", true)
 }
 
 pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {

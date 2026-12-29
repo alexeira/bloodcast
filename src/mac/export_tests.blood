@@ -172,3 +172,45 @@ test "the preview goes on with the sound where the movie of a recovered recordin
         }
     }
 }
+
+test "an export leaves what was there until its video is whole" {
+    provide { std.sys.Host, std.Unsafe } { provide { Services } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-export-over")?.keep()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let out = "$dir/out.mp4"
+        std.sys.write_text(out, "what was there")?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        // There is no recording yet, so the render fails.
+        let failed = try { let _ = bloodcast.export_to(p, dir, out, bloodcast.Render { short: 360 }) { _ => true }?; false } catch { bloodcast.Fault { .. } => true }
+        assert failed
+        assert std.sys.Fs.read_text(out)? == "what was there" && bloodcast.render_parts(out).is_empty()
+        still_recording(dir)?
+        let (made, note) = bloodcast.export_to(p, dir, out, bloodcast.Render { short: 360 }) { _ => true }?
+        assert made.frames == 600 && note.is_empty() && std.sys.Fs.stat(out)?.len > 1000 && bloodcast.render_parts(out).is_empty()
+        // A file that appears during the render stays, and the video goes beside it.
+        let later = "$dir/later.mp4"
+        let (_, said) = bloodcast.export_to(p, dir, later, bloodcast.Render { short: 360 }) { _ =>
+            let _ = try std.sys.write_text(later, "appeared")
+            true
+        }?
+        assert std.sys.Fs.read_text(later)? == "appeared" && said.contains("$dir/later 2.mp4")
+        assert std.sys.Fs.stat("$dir/later 2.mp4")?.len > 1000
+        // Whole, but with no way to its place: it stays where the message says.
+        let taken = "$dir/taken.mp4"
+        std.sys.write_text(taken, "a file at first")?
+        let why = try {
+            let _ = bloodcast.export_to(p, dir, taken, bloodcast.Render { short: 360 }) { _ =>
+                let _ = try std.sys.Fs.remove(taken)
+                let _ = try std.sys.Fs.make_dir_all("$taken/in the way")
+                true
+            }?
+            ""
+        } catch { bloodcast.Fault { why } => why.clone() }
+        let parts = bloodcast.render_parts(taken)
+        assert parts.len() == 1 && why.contains(parts[0].0) && std.sys.Fs.stat(parts[0].0)?.len > 1000
+    } }
+}
