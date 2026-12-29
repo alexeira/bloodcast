@@ -1,0 +1,68 @@
+namespace bloodcast
+
+fn choosing_state() -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, touring: true }
+    s.screens = [Screenful { id: 1, spot: Spot { w: 1920.0, h: 1080.0 } }]
+    s.sheet_zooms = [1.0]
+    s.allowed = true
+    s
+}
+
+fn asked(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+/// The second display of two, at one and a half pixels a point.
+fn second_frame() -> Frozen { Frozen { file: "frame.png", w: 2400, h: 1350, scale: 1.5, spot: Spot { x: 1920.0, y: 0.0, w: 1600.0, h: 900.0 } } }
+
+fn drag(mut s: State, from: (f64, f64), to: (f64, f64)) needs { Native, std.sys.Env, std.sys.Fs } {
+    asked(mut s, .Veil { touch: .Down, x: from.0, y: from.1 })
+    asked(mut s, .Veil { touch: .Move, x: to.0, y: to.1 })
+    asked(mut s, .Veil { touch: .Up, x: to.0, y: to.1 })
+}
+
+test "an area dragged on a frozen frame comes back in its pixels, and the desktop as it was" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = choosing_state()?
+        s.pick_on_frozen(second_frame(), .Recording)
+        assert s.take_pick(.Recording) is .None
+        drag(mut s, (100.0, 100.0), (501.0, 401.0))
+        asked(mut s, .Record)
+        assert s.frozen is .None && s.pick is .None && s.target is .None && s.screens.len() == 1 && s.screens[0].spot.w == 1920.0
+        assert s.take_pick(.Shot) is .None
+        assert s.take_pick(.Recording) == .Some(.Some(Patch { x: 150, y: 150, w: 602, h: 452 }))
+        assert s.take_pick(.Recording) is .None
+    } } }
+
+test "Escape and a window that is closed give the choice up" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = choosing_state()?
+        s.pick_on_frozen(second_frame(), .Recording)
+        drag(mut s, (100.0, 100.0), (500.0, 400.0))
+        asked(mut s, .Back)
+        assert s.frozen is .None && s.screens[0].spot.w == 1920.0
+        assert s.take_pick(.Recording) == .Some(.None)
+    } } }
+
+test "a second frame is refused while one is being chosen on, and its asker is told" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = choosing_state()?
+        s.pick_on_frozen(second_frame(), .Recording)
+        s.pick_on_frozen(Frozen { file: "other.png", w: 800, h: 600, scale: 1.0, spot: Spot { w: 800.0, h: 600.0 } }, .Shot)
+        assert s.take_pick(.Shot) == .Some(.None)
+        asked(mut s, .Back)
+        assert s.screens[0].spot.w == 1920.0 && s.pick is .None
+    } } }
+
+test "the keys for a shot and for recording wait while an area is being chosen" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = choosing_state()?
+        s.pick_on_frozen(second_frame(), .Recording)
+        asked(mut s, .ShotHotkey)
+        asked(mut s, .Toggle)
+        assert s.frozen is .Some(f) && f.frame.w == 2400 && s.shot.aim is .None && s.asking is .None
+        asked(mut s, .Back)
+        assert s.screens[0].spot.w == 1920.0
+    } } }

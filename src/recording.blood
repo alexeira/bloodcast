@@ -212,6 +212,44 @@ pub struct Screenful { pub id: u32, pub spot: Spot, pub free: Spot = Spot {} }
 
 fn even(x: f64) -> u64 { x.to_u64() / 2 * 2 }
 
+/// A frame of the screen the system gave, held still, and where it came from.
+pub struct Frozen {
+    /// The frame as a PNG.
+    pub file: str
+    pub w: u64
+    pub h: u64
+    /// Pixels per point.
+    pub scale: f64
+    /// The display it is of, in points on the desktop.
+    pub spot: Spot
+}
+
+/// What an area is chosen for on a frozen frame.
+@derive(Copy, Eq, Show)
+pub enum PickFor { Recording, Shot }
+
+/// A part of a frame, in its pixels.
+@derive(Copy, Eq, Show) @repr(C)
+pub struct Patch { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+/// The pixels of a frame `w` by `h` that `area` covers, which is in points from the frame's top left. With `evenly`, its
+/// sides are even, as an encoder takes them.
+pub fn patch_of(area: Spot, w: u64, h: u64, scale: f64, evenly: bool) -> Patch {
+    let on = Spot { w: w.to_f64() / scale, h: h.to_f64() / scale }
+    let left = std.f64.round(clamp(area.x * scale, 0.0, w.to_f64()))
+    let top = std.f64.round(clamp(area.y * scale, 0.0, h.to_f64()))
+    let wide = std.f64.round(clamp(std.f64.min(area.x + area.w, on.w) * scale - left, 0.0, w.to_f64() - left)).to_u64()
+    let high = std.f64.round(clamp(std.f64.min(area.y + area.h, on.h) * scale - top, 0.0, h.to_f64() - top)).to_u64()
+    let keep: u64 = if evenly { 2 } else { 1 }
+    Patch { x: left.to_u64(), y: top.to_u64(), w: wide / keep * keep, h: high / keep * keep }
+}
+
+/// The part of `cut` that a picture `w` by `h` has: a screen may shrink while it is recorded.
+pub fn Patch.within(c: Patch, w: u64, h: u64) -> Patch {
+    let (x, y) = (std.num.min<u64>(c.x, w), std.num.min<u64>(c.y, h))
+    Patch { x, y, w: std.num.min<u64>(c.w, w - x), h: std.num.min<u64>(c.h, h - y) }
+}
+
 /// The part of display `on` that `area` covers, moved to whole pixels and even sizes so that no pixel is resampled.
 pub fn whole_pixels(area: Spot, on: Spot, scale: f64) -> (f64, f64, f64, f64) {
     let left = clamp(std.f64.round((area.x - on.x) * scale), 0.0, on.w * scale)

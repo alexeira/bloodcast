@@ -80,10 +80,24 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
     // The sheet lays out in its own display's points, which Windows may scale apart from the main one's.
     let k = s.sheet_zoom(n)
     let (w, h) = ((d.w * k).to_f32(), (d.h * k).to_f32())
+    // A frozen frame lies whole and in proportion in whatever window the compositor gave it.
+    let (ox, oy) = (0.0f32, 0.0f32)
+    if s.frozen is .Some(_) {
+        w = v.width()
+        h = v.height()
+        k = std.num.min<f64>(w.to_f64() / d.w, h.to_f64() / d.h)
+        ox = (w - (d.w * k).to_f32()) / 2.0
+        oy = (h - (d.h * k).to_f32()) / 2.0
+    }
     v.stack("veil", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
         let dark = ui.Color.from_rgb(0x000000, 0.52)
+        if s.frozen is .Some(_) {
+            let (pw, ph) = ((d.w * k).to_f32(), (d.h * k).to_f32())
+            fill(mut v, "ground", 0.0, 0.0, w, h, rgb(0x000000))
+            put(mut v, "frame", ox, oy, pw, ph) { v => picture(mut v, "p", S_FROZEN, pw, ph) }
+        }
         if s.target is .Some(t) {
-            let hole = ui.Rect.new(((t.spot.x - d.x) * k).to_f32(), ((t.spot.y - d.y) * k).to_f32(), (t.spot.w * k).to_f32(), (t.spot.h * k).to_f32())
+            let hole = ui.Rect.new(((t.spot.x - d.x) * k).to_f32() + ox, ((t.spot.y - d.y) * k).to_f32() + oy, (t.spot.w * k).to_f32(), (t.spot.h * k).to_f32())
             around(mut v, w, h, hole, dark)
             let free = t.kind is .Area
             let edge = v.style(ui.Style { bg: .Some(if free { ui.Color.clear() } else { ui.Color.from_rgb(0x2a050c, 0.80) }), border_w: if s.locked { 3.0 } else { 1.5 }, border: .Some(rgb(RED)) })
@@ -94,7 +108,7 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 put(mut v, "tint", l, t0, r - l, b - t0) { v => v.rect("r", ui.Box { w: .Fixed(r - l), h: .Fixed(b - t0), style: edge }) }
                 if free { put(mut v, "corners", l, t0, r - l, b - t0) { v => corners(mut v, "c", r - l, b - t0, 22.0, 5.0, WHITE) } }
             }
-            let (x, y) = (((s.drop_x.x - d.x) * k).to_f32(), ((s.drop_y.x - d.y) * k).to_f32())
+            let (x, y) = (((s.drop_x.x - d.x) * k).to_f32() + ox, ((s.drop_y.x - d.y) * k).to_f32() + oy)
             if s.display_of(t.spot) != n {} else if !(s.reach is .None) {
                 let words = "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}"
                 let (cx, cy) = (hole.x + hole.w / 2.0, hole.y + hole.h / 2.0)
@@ -114,14 +128,23 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
             if s.shot.aim is .Some(_) && s.pick == .Some(.Window) && n == 0 { mid(mut v, "other", w / 2.0, 40.0, "Click a window. Space chooses an area.", 13.0, SOFT) }
             if s.pick == .Some(.Area) {
                 let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
-                let (x, y) = if s.bar_cover() is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
-                mid(mut v, "ask", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() - 12.0, if s.shooting() { "Drag over the part to capture." } else { "Drag over the part to record." }, 17.0, WHITE)
-                if s.shot.aim is .Some(_) { mid(mut v, "other", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() + 16.0, "Space chooses a window.", 13.0, SOFT) }
+                let cover: Option<Spot> = if s.frozen is .Some(_) { .None } else { s.bar_cover() }
+                let (x, y) = if cover is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
+                let (x, y) = (((x - d.x) * k).to_f32() + ox, ((y - d.y) * k).to_f32() + oy)
+                let shot = if s.frozen is .Some(f) { f.what is .Shot } else { s.shooting() }
+                let ask = if shot { "Drag over the part to capture." } else { "Drag over the part to record." }
+                // Where the picture could not be put over its own screen, it says whose it is.
+                let other = if s.frozen is .Some(f) { f.elsewhere } else { false }
+                // The words lie on the frame itself, which may be any colour.
+                if s.frozen is .Some(_) { fill(mut v, "under", x - 190.0, y - 22.0, 380.0, if other { 62.0 } else { 42.0 }, ui.Color.from_rgb(VOID, 0.86)) }
+                mid(mut v, "ask", x, y - 12.0, ask, 17.0, WHITE)
+                if other { mid(mut v, "whose", x, y + 16.0, "This is your other screen, ${d.w.to_u64()}×${d.h.to_u64()}.", 13.0, SOFT) }
+                if s.shot.aim is .Some(_) { mid(mut v, "other", x, y + 16.0, "Space chooses a window.", 13.0, SOFT) }
             }
         }
     }
     v.on_input { move e =>
-        let (x, y) = (e.x.to_f64() / k + d.x, e.y.to_f64() / k + d.y)
+        let (x, y) = ((e.x - ox).to_f64() / k + d.x, (e.y - oy).to_f64() / k + d.y)
         match e.kind {
             .Down { .. } => .Send(.Veil { touch: .Down, x, y })
             .Move => .Send(.Veil { touch: .Move, x, y })
@@ -135,7 +158,7 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
 /// What the drop says a press will do. The shortcut's choice names the key that changes what is chosen.
 fn State.drop_words(s: State, kind: SourceKind) -> str {
     let aimed = s.shot.aim is .Some(_)
-    if s.near_on { return if s.shooting() { "Press to take the picture.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
+    if s.near_on { return if s.shooting() { "Press to take the picture.".clone() } else if stop_keys().is_empty() { "Press to record.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
     if !s.locked && kind is .Window { return if aimed { "Click to keep it. Space: area.".clone() } else { "Click the window to keep it.".clone() } }
     if aimed { return if kind is .Window { "Press the drop. Space: area.".clone() } else { "Press the drop. Space: window.".clone() } }
     if s.shooting() { "Press the drop to take the picture.".clone() } else { "Press the drop to record.".clone() }
@@ -912,6 +935,7 @@ pub fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
         .Menu => draw_menu(s, mut v)
         .Devices => draw_devices(s, mut v)
         .Veil(n) => { draw_veil(s, n, mut v); choosing_keys(s, mut v) }
+        .Frozen => { draw_veil(s, 0, mut v); choosing_keys(s, mut v) }
         .Ring => draw_ring(s, mut v)
         .Welcome => draw_welcome(s, mut v)
         .Bubble => draw_bubble(s, mut v)

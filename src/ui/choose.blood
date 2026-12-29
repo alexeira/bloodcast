@@ -9,6 +9,90 @@ const DROP_WIDE: f64 = 360.0
 const DROP_TALL: f64 = 290.0
 const DROP_REACH: f64 = 62.0
 
+const S_FROZEN: u32 = 80
+
+/// A frozen frame on which an area is being chosen, and what the choice of sources was before it. While it is up the
+/// desktop's points are those of the frame, from its top left.
+pub struct Freeze {
+    pub frame: Frozen
+    pub what: PickFor
+    /// Whether the window that shows it has its picture, and whether that window is on another display than the frame's.
+    pub pictured: bool = false
+    pub elsewhere: bool = false
+    priv screens: Vec<Screenful>
+    priv zooms: Vec<f64>
+    priv pick: Option<SourceKind>
+    priv target: Option<Target>
+    priv locked: bool
+}
+
+/// Shows `f` over the display it came from and lets the user drag an area. `take_pick` says what they chose.
+pub fn State.pick_on_frozen(mut s: State, move f: Frozen, what: PickFor) {
+    // One at a time: a second would take the first one's screens for those of the desktop. Who asked for the other kind
+    // is told that it was given up.
+    if s.frozen is .Some(old) {
+        if old.what != what { s.picked = .Some((what, .None)) }
+        return
+    }
+    let spot = Spot { w: f.spot.w, h: f.spot.h }
+    if s.picked is .Some((asked, _)) && asked == what { s.picked = .None }
+    s.menu = .Shut
+    s.tray = false
+    let freeze = Freeze {
+        frame: move f, what
+        screens: std.mem.replace(mut s.screens, [Screenful { id: 0, spot, free: Spot {} }])
+        zooms: std.mem.replace(mut s.sheet_zooms, [1.0])
+        pick: std.mem.replace(mut s.pick, .Some(.Area))
+        target: std.mem.replace(mut s.target, .None)
+        locked: s.locked
+    }
+    s.frozen = .Some(move freeze)
+    s.locked = false
+    s.near_on = false
+    s.reach = .None
+    s.over_area = .None
+    let last = s.area
+    s.set_area(last)
+}
+
+/// Takes the frozen frame down, with `cut` as what was chosen on it.
+fn State.end_pick(mut s: State, cut: Option<Patch>) {
+    let .Some(f) = std.mem.replace(mut s.frozen, .None) else { return }
+    let Freeze { frame: _, what, pictured: _, elsewhere: _, screens, zooms, pick, target, locked } = move f
+    s.picked = .Some((what, cut))
+    s.screens = move screens
+    s.sheet_zooms = move zooms
+    s.pick = pick
+    s.target = move target
+    s.locked = locked
+    s.near_on = false
+    s.reach = .None
+    s.over_area = .None
+    // The frame had the keyboard, and its closing is not leaving the app.
+    s.app_in_front = false
+    s.dirty = true
+}
+
+/// Keeps the area dragged on the frozen frame.
+fn State.confirm_pick(mut s: State) {
+    let .Some(t) = s.target else { return }
+    let .Some(f) = s.frozen else { return }
+    let cut = patch_of(t.spot, f.frame.w, f.frame.h, f.frame.scale, f.what is .Recording)
+    s.end_pick(.Some(cut))
+}
+
+/// Whether an area is being asked of the system or chosen on a frame: what else would ask for the screen waits.
+pub fn State.area_in_hand(s: State) -> bool { s.frozen is .Some(_) || s.asking is .Some(_) && s.asking_for is .Area && !s.agreed }
+
+/// What was chosen on the frozen frame for `what`: `.None` while there is nothing to tell, `.Some(.None)` when it was
+/// given up.
+pub fn State.take_pick(mut s: State, what: PickFor) -> Option<Option<Patch>> {
+    let .Some((asked, cut)) = s.picked else { return .None }
+    if asked != what { return .None }
+    s.picked = .None
+    .Some(cut)
+}
+
 /// Starts pointing at sources of one kind, or stops when it is already doing that.
 fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
     if s.shot.tour_screen { s.allowed = true } else { s.allowed = screen_allowed() }
@@ -150,6 +234,7 @@ pub fn State.drop_home(s: State, spot: Spot) -> (f64, f64) {
 /// The drop and its words at `x`, `y`, kept out from under a bar that was moved onto them.
 fn State.clear_of_bar(s: State, d: Spot, k: f64, x: f64, y: f64) -> (f64, f64) {
     let .Some(cover) = s.bar_cover() else { return (x, y) }
+    if s.frozen is .Some(_) { return (x, y) }
     clear_of(d, cover, x, y, DROP_WORDS / k, DROP.to_f64() / 2.0 / k, DROP_FOOT / k)
 }
 

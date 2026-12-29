@@ -31,7 +31,7 @@ fn State.ask_to_record(mut s: State, kind: SourceKind) needs { Native, std.sys.E
     s.asking_for = kind
     try {
         s.check_folder()
-        let name = if kind is .Window { "Window" } else { "Screen" }
+        let name = match kind { .Window => "Window", .Area => "Area", .Display => "Screen" }
         let dir = fresh_cast(s.settings.root(library_dir()), "${stamp_now()} $name")
         std.sys.Fs.make_dir_all(dir)?
         s.taking = dir.clone()
@@ -54,11 +54,31 @@ fn State.drop_asking(mut s: State) needs { Native, std.sys.Fs } {
         s.taking = ""
     }
     s.agreed = false
+    if s.frozen is .Some(f) && f.what is .Recording { s.end_pick(.None) }
+    s.picked = .None
+}
+
+/// Shows the frame of an area to be recorded, and tells the recording what was dragged on it.
+fn State.hear_area(mut s: State) needs { Native, std.sys.Fs } {
+    if s.take_pick(.Recording) is .Some(cut) {
+        let .Some(c) = cut else { s.drop_asking(); s.pick = .None; return }
+        let taken: Option<Recorder> = .None
+        std.mem.swap(mut taken, mut s.asking)
+        if move taken is .Some(r) {
+            r.crop(c)
+            s.asking = .Some(move r)
+        }
+        return
+    }
+    if s.frozen is .Some(_) { return }
+    let frame = if s.asking is .Some(r) { r.frozen() } else { return }
+    if move frame is .Some(f) { s.pick_on_frozen(move f, .Recording) }
 }
 
 /// Takes in what the user answered to the system.
 fn State.hear_answer(mut s: State) needs { Native, std.sys.Fs } {
     if s.agreed { return }
+    if s.asking_for is .Area { s.hear_area() }
     let answer = if s.asking is .Some(r) { r.heard() } else { return }
     match answer {
         .Waiting => {}
@@ -69,6 +89,8 @@ fn State.hear_answer(mut s: State) needs { Native, std.sys.Fs } {
         }
         .Refused { why } => {
             s.asking = .None
+            s.end_pick(.None)
+            s.picked = .None
             s.give_up(why)
         }
     }
@@ -287,6 +309,7 @@ fn State.set_mode(mut s: State, mode: ShotMode) needs { Native } {
 
 /// The shortcut: stops a recording, records what is pointed at, or starts pointing.
 fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.frozen is .Some(_) || s.asking is .Some(_) { return }
     if s.screen is .Recording { s.end() } else if s.screen is .Home {
         // These keys record, also when the bar was left on SHOT or a shot was being chosen.
         s.shot_aim_end()
@@ -298,6 +321,7 @@ fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, 
 /// Starts the countdown for what is pointed at.
 fn State.count_in(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !s.choosing() { return }
+    if s.frozen is .Some(_) { s.confirm_pick(); return }
     if s.shooting() { s.shot_take(); return }
     let .Some(t) = s.target else { return }
     if t.kind is .Window { bring_forward(t.pid) }
