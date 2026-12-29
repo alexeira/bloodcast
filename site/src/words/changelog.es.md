@@ -8,7 +8,7 @@
 - **Guarda solo las que quieras.** Las capturas guardadas van a una carpeta `Screenshots` junto a tus grabaciones. Las que no guardas se borran.
 - **Capturas más limpias de Bloodcast.** Con «Show Bloodcast in captures» activado, ya no salen el velo ni el marco con los que se elige un área.
 - **El sonido, a la vista y por pista.** Cada pista de la línea de tiempo tiene su nombre, y sus ondas crecen y bajan con el volumen. Haz clic en una para abrir sus controles.
-- **Encuentra antes una grabación.** La bandeja muestra ocho a la vez, con un buscador por nombre o fecha.
+- **Encuentra antes una grabación.** Desplázate por todas tus grabaciones en la bandeja, con más a la vista, o búscalas por nombre o fecha.
 
 ## 0.8.1-alpha
 
