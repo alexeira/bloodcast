@@ -33,7 +33,13 @@ const EMPHASIZED_SYSTEM: u32 = 3
 /// The face of a text at the size of its letters, and the one that writes what it has no letter for.
 /// What neither has, Core Text takes from the system's fonts.
 @derive(Copy)
-pub struct Face { priv font: Obj, priv stand_in: Obj }
+pub struct Face {
+    priv font: Obj
+    priv stand_in: Obj
+    /// Core Text's keys for a line's attributes, looked up once: every measure of a word makes a line.
+    priv font_key: Obj
+    priv colour_key: Obj
+}
 
 /// The font in the app's file `name`, for this program alone: nothing is installed.
 fn own_font(name: str, size: f64) -> Obj needs { Mac, Glyphs } fails { bloodcast.Fault } {
@@ -46,14 +52,14 @@ fn own_font(name: str, size: f64) -> Obj needs { Mac, Glyphs } fails { bloodcast
     fail bloodcast.Fault { why: "the font $name is missing" }
 }
 
-pub fn Face.open(font: bloodcast.TextFont, size: f64) -> Face needs { Mac, Glyphs } fails { bloodcast.Fault } {
+pub fn Face.open(font: bloodcast.TextFont, size: f64) -> Face needs { Mac, Glyphs, std.Unsafe } fails { bloodcast.Fault } {
     let main = if font is .System {
         Glyphs.system_font(EMPHASIZED_SYSTEM, size, .None) ?? fail bloodcast.Fault { why: "there is no system font" }
     } else {
         own_font(bloodcast.font_file(font), size)?
     }
     let stand_in = if font is .MonoCondensed { own_font(bloodcast.font_file(.Mono), size)? } else { NONE }
-    Face { font: main, stand_in }
+    Face { font: main, stand_in, font_key: constant(c"kCTFontAttributeName"), colour_key: constant(c"kCTForegroundColorFromContextAttributeName") }
 }
 
 pub fn Face.close(f: Face) needs { Mac } {
@@ -64,9 +70,8 @@ pub fn Face.close(f: Face) needs { Mac } {
 /// A line of `words`, ready to be measured or drawn. The caller releases it.
 fn Face.line(f: Face, words: str, borrowed: Vec<bloodcast.TextToken>) -> Obj needs { Mac, Glyphs, std.Unsafe } {
     let attributes = Mac.dict_new(Mac.NSMutableDictionary())
-    let font_key = constant(c"kCTFontAttributeName")
-    Mac.dict_set(attributes, f.font, font_key)
-    Mac.dict_set(attributes, yes(true), constant(c"kCTForegroundColorFromContextAttributeName"))
+    Mac.dict_set(attributes, f.font, f.font_key)
+    Mac.dict_set(attributes, yes(true), f.colour_key)
     let plain = Glyphs.attributed(.None, text(words), attributes)
     defer Mac.release(plain)
     if borrowed.is_empty() || f.stand_in == NONE { return Glyphs.line(plain) }
@@ -75,7 +80,7 @@ fn Face.line(f: Face, words: str, borrowed: Vec<bloodcast.TextToken>) -> Obj nee
     for r in borrowed {
         let from = bloodcast.utf16_units(words, r.from)
         let range = CfRange { location: from.cast_signed(), length: (bloodcast.utf16_units(words, r.to) - from).cast_signed() }
-        Glyphs.set_attribute(mixed, range, font_key, f.stand_in)
+        Glyphs.set_attribute(mixed, range, f.font_key, f.stand_in)
     }
     Glyphs.line(mixed)
 }

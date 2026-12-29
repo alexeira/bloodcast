@@ -66,6 +66,11 @@ pub fn position_said(reply: str) -> Option<(f64, f64)> {
 
 /// Where the pointer is on the desktop, as Hyprland says at `path`.
 pub fn hyprland_pointer(path: str) -> Option<(f64, f64)> needs { Services, std.Unsafe } {
+    position_said(hyprland_said(path, "cursorpos") ?? return .None)
+}
+
+/// What Hyprland answers to `question` at `path`.
+fn hyprland_said(path: str, question: str) -> Option<str> needs { Services, std.Unsafe } {
     let unix: i32 = 1
     let stream: i32 = 1
     if path.len() > 107 { return .None }
@@ -77,12 +82,65 @@ pub fn hyprland_pointer(path: str) -> Option<(f64, f64)> needs { Services, std.U
     poke8(address, 1)
     for i in 0..path.len() { poke8(address + 2 + i, path.byte(i)) }
     if Posix.connect(socket, address, 110) != 0 { return .None }
-    let (question, length) = keep("cursorpos")
-    defer Posix.free(question)
-    if Posix.send(socket, question, length, 0x4000) != length.to_i64() { return .None }
-    let room = block(64)
+    let (asked, length) = keep(question)
+    defer Posix.free(asked)
+    if Posix.send(socket, asked, length, 0x4000) != length.to_i64() { return .None }
+    // It closes after its answer, which for the windows is long.
+    let said = std.bytes.Bytes.new()
+    let chunk = std.buf.filled<u8>(4096, 0)
+    let room = block(4096)
     defer Posix.free(room)
-    let got = Posix.read(socket, room, 63)
-    if got <= 0 { return .None }
-    position_said(kept(room, got.to_u64()))
+    loop {
+        let got = Posix.read(socket, room, 4096)
+        if got <= 0 { break }
+        Posix.copy_out(mut std.buf.slice_u8_mut(mut chunk, 0, got.to_u64()), room, got.to_u64())
+        said.push_bytes(std.buf.slice_u8_mut(mut chunk, 0, got.to_u64()))
+    }
+    // Made text once it is whole: a letter of more than one byte may have come in two pieces.
+    let words = std.text.from_utf8_slice(said.view_of()) catch { std.Malformed { .. } => return .None }
+    if words.is_empty() { .None } else { .Some(words.clone()) }
+}
+
+/// A window of the desktop: what Hyprland calls it, and where it is, in points.
+pub struct Placed { pub address: str, pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// The window that is shared, which the portal does not say: the one Hyprland calls `address`, or while that is not
+/// known the only one whose size is `pixels` at its monitor's scale. `clients` and `monitors` are Hyprland's own lists.
+pub fn window_in(clients: str, monitors: str, address: str, pixels: (u64, u64)) -> Option<Placed> {
+    let all = std.json.Value.parse(clients) catch { std.json.Bad { .. } => return .None }
+    let screens = std.json.Value.parse(monitors) catch { std.json.Bad { .. } => return .None }
+    let found: Option<Placed> = .None
+    for i in 0..all.len() {
+        let .Some(one) = all.at_view(i) else { continue }
+        if !(one.get_view("mapped") is .Some(m) && m.as_bool() == .Some(true)) { continue }
+        let called = if one.get_view("address") is .Some(a) { a.as_str() ?? "" } else { "" }
+        let (x, y) = two_of(one, "at") ?? continue
+        let (w, h) = two_of(one, "size") ?? continue
+        if !address.is_empty() {
+            if called != address { continue }
+        } else {
+            let on = if one.get_view("monitor") is .Some(m) { m.as_f64() ?? -1.0 } else { -1.0 }
+            let scale = 0.0
+            for j in 0..screens.len() {
+                let .Some(screen) = screens.at_view(j) else { continue }
+                if screen.get_view("id") is .Some(id) && id.as_f64() == .Some(on) && screen.get_view("scale") is .Some(s) { scale = s.as_f64() ?? 0.0 }
+            }
+            if (w * scale - pixels.0.to_f64()).abs() > 1.0 || (h * scale - pixels.1.to_f64()).abs() > 1.0 { continue }
+            if found is .Some(_) { return .None }
+        }
+        found = .Some(Placed { address: called.clone(), x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() })
+    }
+    found
+}
+
+fn two_of(value: std.json.Value, key: str) -> Option<(f64, f64)> {
+    let .Some(pair) = value.get_view(key) else { return .None }
+    let .Some(a) = pair.at_view(0) else { return .None }
+    let .Some(b) = pair.at_view(1) else { return .None }
+    .Some((a.as_f64() ?? return .None, b.as_f64() ?? return .None))
+}
+
+/// `window_in` of what Hyprland says now at `path`.
+pub fn hyprland_window(path: str, address: str, pixels: (u64, u64)) -> Option<Placed> needs { Services, std.Unsafe } {
+    window_in(hyprland_said(path, "j/clients") ?? return .None, hyprland_said(path, "j/monitors") ?? return .None, address, pixels)
 }
