@@ -147,6 +147,31 @@ fn line_of(s: str, from: u64, to: u64, width: str -> f64, tokens: Vec<TextToken>
     TextLine { words: move words, width: wide, spans }
 }
 
+/// The most bytes of a line that are measured at once before it is known that they are not far more than it holds.
+const MEASURED_WHOLE: u64 = 100
+
+/// The furthest end of a character of `t` that a line starting at `start` has room for, or where `t` starts when it
+/// has room for none. A word that is far longer than a line is measured from short to long, never whole.
+fn reach(s: str, start: u64, t: TextToken, room: f64, width: str -> f64) -> u64 {
+    if t.to - start <= MEASURED_WHOLE && width(s[start..t.to].clone()) <= room { return t.to }
+    let ends: Vec<u64> = [t.from]
+    let fits: u64 = 0
+    loop {
+        let want = ends.len() * 2
+        while ends.len() < want && ends[ends.len() - 1] < t.to { ends.push(character_end(s, ends[ends.len() - 1])) }
+        let last = ends.len() - 1
+        if width(s[start..ends[last]].clone()) > room { break }
+        fits = last
+        if ends[last] >= t.to { return t.to }
+    }
+    let over = ends.len() - 1
+    while over - fits > 1 {
+        let middle = (fits + over) / 2
+        if width(s[start..ends[middle]].clone()) > room { over = middle } else { fits = middle }
+    }
+    ends[fits]
+}
+
 /// Breaks `s` into lines no wider than `room`, at its spaces and new lines, measuring with `width`. A word wider
 /// than a line is broken between its characters.
 pub fn wrap_text(s: str, room: f64, width: str -> f64) -> Vec<TextLine> {
@@ -169,7 +194,8 @@ pub fn wrap_text(s: str, room: f64, width: str -> f64) -> Vec<TextLine> {
         }
         if next >= tokens.len() { break }
         let t = tokens[next]
-        if width(s[start..t.to].clone()) <= room {
+        let end = reach(s, start, t, room, width)
+        if end >= t.to {
             held = t.to
             next += 1
             continue
@@ -182,12 +208,7 @@ pub fn wrap_text(s: str, room: f64, width: str -> f64) -> Vec<TextLine> {
             continue
         }
         // Alone and still too wide.
-        let cut = character_end(s, t.from)
-        while cut < t.to {
-            let more = character_end(s, cut)
-            if width(s[start..more].clone()) > room { break }
-            cut = more
-        }
+        let cut = std.num.max<u64>(end, character_end(s, t.from))
         if cut >= t.to {
             held = t.to
             next += 1

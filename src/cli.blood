@@ -17,15 +17,22 @@ fn area_named(word: str) -> Source needs { Native } fails { Fault } {
     Source { kind: .Area, id: main_display().id, name: "Area", detail: "", w: n[2].to_u64(), h: n[3].to_u64(), area: Spot { x: n[0], y: n[1], w: n[2], h: n[3] } }
 }
 
+/// The shorter side of a picture or a video, as `frame` and `export` take it.
+fn side_named(word: str) -> u64 fails { Fault } {
+    let side = std.num.parse_u64(word) ?? 0
+    if side < 16 || side > 4320 { refuse("the short side is from 16 to 4320 pixels, and not $word")? }
+    side
+}
+
 /// Where `frame` and `export` write. They replace what is there, so never a folder nor anything of the recording in `dir`.
 fn out_path(dir: str, named: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     let out = given_path(named)
     refuse_name(out)?
     let there = std.sys.Fs.stat(out) catch { std.sys.IoError { .. } => return out }
     if there.kind is .Dir { refuse("$out is a folder")? }
-    let folder = std.path.parent(out) ?? ""
-    let holds = std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder })?
-    if std.text.eq_ignore_ascii_case(holds, std.sys.Fs.resolve(dir)?) { refuse("$out is part of the recording, which is not written over")? }
+    // A link is written through, so what counts is where it leads.
+    let holds = std.path.parent(given_path(std.sys.Fs.resolve(out)?)) ?? ""
+    if std.text.eq_ignore_ascii_case(holds, given_path(std.sys.Fs.resolve(dir)?)) { refuse("$out is part of the recording, which is not written over")? }
     out
 }
 
@@ -127,8 +134,10 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
         "record" => {
             let secs = std.num.parse_u64(args[1]) ?? 5
             let dir = given_path(args[2])
+            for file in [MOVIE, PROJECT] {
+                if std.sys.Fs.exists("$dir/$file")? { refuse("$dir already holds a recording")? }
+            }
             std.sys.Fs.make_dir_all(dir)?
-            let _ = try std.sys.Fs.remove("$dir/$MOVIE")
             let inputs = Inputs { shortcuts: false, show_app: false }
             let named: Option<str> = .None
             for i in 3..args.len() {
@@ -176,7 +185,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
             let p = Project.load(dir)?
             say_texts_left_out(p)
             let t = std.num.parse_f64(args[2])?
-            let short = std.num.parse_u64(args[4]) ?? 1080
+            let short = side_named(args[4])?
             let (w, h) = canvas(p.look, p.take, short, p.crop_box())
             let took = still_png(p, dir, t, w, h, out_path(dir, args[3])?)?
             say("${w}×${h} in ${took * 1000.0} ms of GPU")
@@ -186,7 +195,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
             let p = Project.load(dir)?
             say_texts_left_out(p)
             let how = Render {
-                short: std.num.parse_u64(args[3]) ?? 1080
+                short: side_named(args[3])?
                 codec: if args.contains("h264") { .H264 } else { .Hevc }
                 skip: !args.contains("every")
                 fps: if args.contains("120fps") { 120 } else if args.contains("30fps") { 30 } else { 60 }
