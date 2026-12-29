@@ -1,4 +1,4 @@
-import { DMG, INSTALL, RENDERS, REPO, SITE, VERSION, WINDOWS_ZIP } from "../data/app.ts";
+import { DEB, DMG, INSTALL, RENDERS, REPO, SITE, VERSION, WINDOWS_ZIP } from "../data/app.ts";
 import { en } from "../words/en.ts";
 
 const text = `# Bloodcast
@@ -7,7 +7,7 @@ const text = `# Bloodcast
 
 - Version: ${VERSION}, an early alpha
 - Price: free, MIT licence, no account and no telemetry
-- Systems: ${en.graph.systems}. Not for Intel Macs. Linux is on the way
+- Systems: ${en.graph.systems}. Not for Intel Macs, X11 or Linux on ARM
 
 ## What it does
 
@@ -18,6 +18,8 @@ ${en.graph.features.map((line) => `- ${line}`).join("\n")}
 - Mac: \`${INSTALL}\`
 - Mac, disk image: ${DMG}
 - Windows: ${WINDOWS_ZIP}
+- Linux: \`${INSTALL}\`
+- Linux, package for Debian 12, Ubuntu 24.04 and later: ${DEB}
 
 ## Render speed
 
