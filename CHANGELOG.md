@@ -4,10 +4,13 @@
 
 - **Bloodcast on Linux.** Record, edit and render on a 64-bit PC with Wayland, with zooms, covers, marks, captions from your voice, GIF and your agent. Tried on GNOME, KDE Plasma, niri, sway and Hyprland.
 - **One line to install it, or a package.** The same line as on a Mac installs it for you alone and checks its signature, and it updates itself. There is a `.deb` for Debian and Ubuntu.
-- **Your system picks what is recorded.** On Linux its own dialog asks for the screen or the window, every time. There is no AREA, and the bar is in a recording of the whole screen.
+- **Screenshots on Linux too.** Of a screen, a window or an area, with your backdrop, copied at once. Copying takes `wl-clipboard`.
+- **Your system picks what is recorded.** On Linux its own dialog asks for the screen or the window, every time, and an area is dragged on a picture of the screen. The bar is in a recording of the whole screen.
 - **Clicks and shortcuts with your permission.** Linux keeps the mouse and the keyboard from apps. A rule that you install opens the clicks, and another, off unless you want it, the shortcuts.
-- **Stop from any app on Linux.** GNOME and KDE give you a key for it from the settings. Anywhere else, bind one to `bloodcast stop`.
+- **Keys from any app on Linux.** GNOME and KDE give you keys to stop a recording and to take a screenshot. Anywhere else, bind them to `bloodcast stop` and `bloodcast shot`.
 - **A recording cut short can be saved on Linux too.** If the app or the computer goes down in the middle of one, the bar offers to recover it.
+- **Warnings while you record.** On Mac, Windows and Linux, Bloodcast says when your microphone is muted in the system, and ends a recording well, and keeps it, when the disk is almost full.
+- **White covers are white.** A white solid cover came out black since 0.8.1.
 
 ## 0.8.2-alpha
 

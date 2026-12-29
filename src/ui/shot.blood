@@ -57,6 +57,10 @@ pub struct ShotSlot {
     pub copied_ok: bool = false
     pub saved_at: f64 = -1.0
     pub copied_at: f64 = -1.0
+    /// The source still to be taken, once our own windows have gone. Only where the system picks.
+    pub wait: Option<Source> = .None
+    /// The picture is a whole screen, of which an area is to be chosen.
+    pub cut: bool = false
 }
 
 /// The choice the shortcut opens over whatever is on screen, keeping what was being chosen when it did.
@@ -195,8 +199,13 @@ fn remove_shot_dir(dir: str) needs { std.sys.Fs } {
     if dir.len() > 0 { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
 }
 
+/// Where the files of shots in hand are.
+fn shots_root() -> str needs { Native, std.sys.Env } {
+    if std.os.target() is .Linux { bloodcast.linux.shots_dir() } else { std.path.join(temporary_dir(), "Bloodcast Shots") }
+}
+
 fn fresh_shot_dir() -> str needs { Native, std.sys.Env, std.sys.Fs } {
-    let root = std.path.join(temporary_dir(), "Bloodcast Shots")
+    let root = shots_root()
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => {} }
     let base = std.path.join(root, "${this_process_id()} ${stamp_now()} ${now_ns()} ${std.sync.next_unique_id()}")
     let dir = base.clone()
@@ -217,7 +226,7 @@ pub fn State.shot_backdrop_dir(s: State) -> str needs { Native, std.sys.Env } {
 
 /// Removes what earlier runs left under the shots folder, keeping every live other copy.
 pub fn shot_clean_leftovers() needs { Native, std.sys.Env, std.sys.Fs } {
-    shot_clean_leftovers_in(std.path.join(temporary_dir(), "Bloodcast Shots"))
+    shot_clean_leftovers_in(shots_root())
 }
 
 pub fn shot_clean_leftovers_in(root: str) needs { Native, std.sys.Fs } {
@@ -322,7 +331,7 @@ fn State.shot_step_left(mut s: State, mut l: ShotLeft) -> bool needs { Native, s
                 if l.kind is .Save {
                     if s.shot_write_png(l.now.full, l.now.shot.name) is .Some(why) { said = why.clone() }
                 } else if l.kind is .FullCopy | .Copy && !copied && !s.touring {
-                    said = "could not copy the picture"
+                    said = s.shot_copy_failed()
                 }
             }
             .Failed(why) => {
@@ -454,6 +463,10 @@ fn State.aim_at(mut s: State, kind: SourceKind) needs { Native } {
 
 /// The shortcut opens the choice of an area for a shot over whatever is on screen.
 fn State.shot_hotkey(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if system_picks() && !s.touring {
+        s.shot_ask(.Area, true)
+        return
+    }
     if s.screen is .Counting | .Recording || s.shot.aim is .Some(_) { return }
     let aim = ShotAim {
         pick: s.pick, target: s.target.clone(), locked: s.locked, area: s.area, strip_first: s.strip_first
@@ -496,21 +509,43 @@ pub fn State.shot_aim_end(mut s: State) {
     s.dirty = true
 }
 
+/// Where the system's dialog picks, a shot is asked for at once: there is nothing of ours to point at. An area is cut
+/// from a picture of a whole screen. `remembered` takes the screen shared the last time, as the shortcut does.
+pub fn State.shot_ask(mut s: State, kind: SourceKind, remembered: bool = false) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen is .Counting | .Recording || s.shot_in_hand() { return }
+    s.menu = .Shut
+    s.tray = false
+    if s.sheet is .Some(_) { s.shut_sheet() }
+    if s.screen is .Edit { s.play(false) }
+    s.notice = ""
+    s.shot_drop(.Fresh)
+    let name = if kind is .Window { "Window" } else if kind is .Area { "Area" } else { "Screen" }
+    let taken: SourceKind = if kind is .Window { .Window } else { .Display }
+    s.shot_begin(Source { kind: taken, id: 0, name, detail: if remembered { REMEMBERED.clone() } else { "" }, w: 0, h: 0 }, kind is .Area)
+}
+
+/// Whether our own windows are out of the way so as not to be in a picture. The other systems leave them out of the
+/// capture instead, which Wayland has no way to ask for.
+pub fn State.shot_hides(s: State) -> bool { system_picks() && !s.touring && !s.settings.show_app && s.shot.fresh.job_kind is .Take }
+
+/// Whether the screen is to be changed now, while a picture of it is awaited.
+fn State.stirs(s: State) -> bool {
+    system_picks() && !s.touring && s.shot.fresh.job is .Some(_) && s.shot.fresh.job_kind is .Take && (s.time * 3.0).to_u64() % 2 == 0
+}
+
+/// Whether a panel of ours is still open.
+fn State.panels_standing(s: State) -> bool {
+    for w in s.standing { if !(w is .Main | .Stir) { return true } }
+    false
+}
+
 /// Confirms the choice of a shot: takes the picture at once.
 pub fn State.shot_take(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !s.choosing() { return }
     let .Some(t) = s.target else { return }
     let source = Source { kind: t.kind, id: t.id, name: t.name.clone(), detail: "", w: t.spot.w.to_u64(), h: t.spot.h.to_u64(), area: t.spot }
-    let name = t.name.clone()
     s.notice = ""
     s.shot_drop(.Fresh)
-    let dir = fresh_shot_dir()
-    let look = s.settings.shot_look
-    let now = ShotNow {
-        shot: Shot { file: "", w: std.num.max<u64>(64, source.w * 2), h: std.num.max<u64>(64, source.h * 2), scale: 2.0, name: name.clone() }
-        dir: dir.clone(), look, full: "$dir/full.png"
-    }
-    let slot = ShotSlot { now: .Some(move now) }
     if s.shot.aim is .Some(_) {
         s.shot_aim_end()
     } else {
@@ -518,6 +553,19 @@ pub fn State.shot_take(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         s.target = .None
         s.locked = false
     }
+    s.shot_begin(source, false)
+}
+
+/// Puts a new shot in the fresh slot and has `source` taken.
+fn State.shot_begin(mut s: State, source: Source, cut: bool) needs { Native, std.sys.Env, std.sys.Fs } {
+    let name = source.name.clone()
+    let dir = fresh_shot_dir()
+    let look = s.settings.shot_look
+    let now = ShotNow {
+        shot: Shot { file: "", w: std.num.max<u64>(64, source.w * 2), h: std.num.max<u64>(64, source.h * 2), scale: 2.0, name: name.clone() }
+        dir: dir.clone(), look, full: "$dir/full.png"
+    }
+    let slot = ShotSlot { now: .Some(move now), cut }
     if s.touring {
         let w = if s.shot.tour_w > 0 { s.shot.tour_w } else { 1280u64 }
         let h = if s.shot.tour_h > 0 { s.shot.tour_h } else { 720u64 }
@@ -533,15 +581,43 @@ pub fn State.shot_take(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         }
         s.shot_preview_open(.Fresh, mut slot)
     } else {
-        let job = try {
-            ShotJob.take(source, dir.clone(), s.settings.show_app)?
-        } catch {
-            Fault { why } => { s.shot_fail_take(.Fresh, mut slot, why); return }
-        }
-        slot.job = .Some(job)
         slot.job_kind = .Take
+        if system_picks() { slot.wait = .Some(source.clone()) } else if !s.shot_start(mut slot, source) { return }
     }
     s.shot_put(.Fresh, move slot)
+}
+
+/// Starts the worker that takes `source`. False when it could not, and the shot is let go of.
+fn State.shot_start(mut s: State, mut slot: ShotSlot, source: Source) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let dir = match slot.now { .Some(n) => n.dir.clone(), .None => return false }
+    let job = try {
+        ShotJob.take(source, dir, s.settings.show_app)?
+    } catch {
+        Fault { why } => { s.shot_fail_take(.Fresh, mut slot, why); return false }
+    }
+    slot.job = .Some(job)
+    true
+}
+
+/// Takes up the area chosen on a frozen screen.
+fn State.shot_picked(mut s: State, mut slot: ShotSlot, chosen: Option<Patch>) needs { Native, std.sys.Env, std.sys.Fs } {
+    slot.cut = false
+    slot.job_kind = .None
+    let n = match slot.now { .Some(was) => was.clone(), .None => return }
+    let .Some(cut) = chosen else {
+        s.shot_release(mut slot)
+        s.shot_card_down()
+        return
+    }
+    let file = "${n.dir}/area.png"
+    try {
+        if std.os.target() is .Linux { bloodcast.linux.crop_picture(n.shot.file.clone(), file.clone(), cut.x, cut.y, cut.w, cut.h)? }
+    } catch {
+        Fault { why } => { s.shot_fail_take(.Fresh, mut slot, why.clone()); return }
+    }
+    n.shot = Shot { file, w: cut.w, h: cut.h, scale: n.shot.scale, name: "Area" }
+    slot.now = .Some(move n)
+    s.shot_preview_open(.Fresh, mut slot)
 }
 
 /// Starts the preview worker for the card or the shot editor.
@@ -615,6 +691,10 @@ fn State.shot_run_wait(mut s: State, mut slot: ShotSlot) needs { Native, std.sys
     s.notice = said
 }
 
+fn State.shot_copy_failed(s: State) -> str {
+    if !s.copies_files && std.os.target() is .Linux { bloodcast.linux.NO_WL_COPY.clone() } else { "could not copy the picture" }
+}
+
 fn shot_composed(mut slot: ShotSlot, full: (u64, u64)) {
     if slot.now is .Some(was) {
         let n = was.clone()
@@ -635,14 +715,20 @@ fn State.shot_job_done(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJ
                     slot.now = .Some(move n)
                 }
             }
-            s.shot_preview_open(at, mut slot)
+            if slot.cut && shot is .Some(sh) {
+                // In hand until the area is chosen.
+                slot.job_kind = .Take
+                s.pick_on_frozen(Frozen { file: sh.file.clone(), w: sh.w, h: sh.h, scale: sh.scale, spot: sh.spot }, .Shot)
+            } else {
+                s.shot_preview_open(at, mut slot)
+            }
         }
         .FullCopy | .TourFull => {
             shot_composed(mut slot, full)
             if kind is .TourFull || copied {
                 slot.copied_ok = true
             } else {
-                s.notice = "could not copy the picture"
+                s.notice = s.shot_copy_failed()
             }
             s.shot_run_wait(mut slot)
         }
@@ -660,7 +746,7 @@ fn State.shot_job_done(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJ
                 slot.copied_at = s.time
                 slot.copied_ok = true
             } else {
-                s.notice = "could not copy the picture"
+                s.notice = s.shot_copy_failed()
             }
             s.shot_run_wait(mut slot)
         }
@@ -669,6 +755,12 @@ fn State.shot_job_done(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJ
 }
 
 fn State.shot_job_failed(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJobKind, why: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    if kind is .Take && why == bloodcast.linux.NOTHING_CHOSEN {
+        // The system's dialog was closed: back to the bar, with nothing to say.
+        s.shot_release(mut slot)
+        s.shot_card_down()
+        return
+    }
     match kind {
         .Take | .TourFull => s.shot_fail_take(at, mut slot, why)
         .FullCopy | .Save | .Copy => { slot.save_wanted = false; slot.copy_wanted = false; s.shot_fail_job(why) }
@@ -679,6 +771,15 @@ fn State.shot_job_failed(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: Sho
 /// Polls what one shot is doing and moves it on.
 fn State.shot_step(mut s: State, at: ShotAt, mut slot: ShotSlot) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
     let changed = false
+    let waiting = slot.wait.clone()
+    if waiting is .Some(source) && (!s.shot_hides() || !s.panels_standing()) {
+        slot.wait = .None
+        if !s.shot_start(mut slot, source.clone()) { return true }
+    }
+    if slot.cut && slot.job is .None && slot.wait is .None && slot.job_kind is .Take && s.take_pick(.Shot) is .Some(chosen) {
+        s.shot_picked(mut slot, chosen)
+        changed = true
+    }
     let job = std.mem.replace(mut slot.job, .None)
     if job is .Some(j) {
         let now = ShotJob.state(j)
@@ -1149,6 +1250,11 @@ pub fn State.shot_key_note_words(s: State) -> Option<str> {
 
 /// Puts straight pixels into a window slot, in the order the platform reads back.
 pub fn upload_pixels(mut w: ui.Window, slot: u32, mut px: buf<u8>, ww: u64, hh: u64) -> bool needs { ui.WindowHost } {
+    // The toolkit has no slots for outside pictures on Linux.
+    if std.os.target() is .Linux {
+        let _ = w.replace_image(bloodcast.linux.slot_image(slot), std.buf.slice_u8_mut(mut px, 0, ww * hh * 4), ww, hh)
+        return true
+    }
     if ui.ExternalSlot.new(slot) is .Some(s) {
         let order: ui.PixelOrder = if std.os.target() is .Windows { .Rgba8 } else { .Bgra8 }
         return w.upload_external(s, std.buf.slice_u8_mut(mut px, 0, ww * hh * 4), ww, hh, order)

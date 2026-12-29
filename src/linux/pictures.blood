@@ -50,3 +50,19 @@ pub fn multiply(pixels: u64, count: u64) needs { std.Unsafe } {
         poke32(pixels + i * 4, out)
     }
 }
+
+@target(os: "linux")
+pub shareable extern service PictureFiles {
+    fn wrap(pixels: u64, space: i32, has_alpha: i32, bits: i32, w: i32, h: i32, row: i32, freed: u64, data: u64) -> u64 = "gdk_pixbuf_new_from_data";
+    fn save(picture: u64, path: std.ffi.CStr, kind: std.ffi.CStr, keys: u64, values: u64, mut error: u64) -> i32 = "gdk_pixbuf_savev";
+}
+
+/// Writes `pixels`, straight RGBA in rows of `w`, as a PNG at `path`.
+pub fn write_png(path: str, pixels: u64, w: u64, h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let picture = PictureFiles.wrap(pixels, 0, 1, 8, w.to_i32(), h.to_i32(), (w * 4).to_i32(), 0, 0)
+    if picture == 0 { fail bloodcast.Fault { why: "no memory for the picture" } }
+    defer Gio.drop_object(picture)
+    let error: u64 = 0
+    let done = provide { std.mem.Arena } { PictureFiles.save(picture, std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, c"png", 0, 0, mut error) }
+    if done == 0 { fail bloodcast.Fault { why: "could not write $path: ${error_words(error)}" } }
+}

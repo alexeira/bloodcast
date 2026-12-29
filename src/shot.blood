@@ -4,7 +4,11 @@ namespace bloodcast
 
 /// A picture just taken: the raw file, and its size in pixels, and points-to-pixels scale of its screen.
 @derive(Eq, Show, std.Json)
-pub struct Shot { pub file: str, pub w: u64, pub h: u64, pub scale: f64, pub name: str }
+pub struct Shot {
+    pub file: str, pub w: u64, pub h: u64, pub scale: f64, pub name: str
+    /// Where on the desktop it was, in points, where Linux says.
+    pub spot: Spot = Spot {}
+}
 
 /// Where a shot's picture lies on its canvas.
 @derive(Copy, Eq, Show)
@@ -67,25 +71,25 @@ pub fn shot_texture_problem(w: u64, h: u64, allowed: u64) -> Option<str> {
     } else { .None }
 }
 
-/// Where `takes_shots` says no, there is nothing under these calls either.
-const NO_SHOTS: str = "screenshots do not work on Linux yet"
+/// A source carries this in `detail` when Linux may take the screen that was shared the last time, without asking.
+pub const REMEMBERED: str = "remembered"
 
 /// Takes `source` (display, window or area, as `Recorder.start` receives it) as a PNG in `dir`. `show_app` lets Bloodcast's windows in.
-pub fn take_shot(source: Source, dir: str, show_app: bool) -> Shot needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { bloodcast.win.take_shot(source, dir, show_app)? } else if std.os.target() is .Linux { fail Fault { why: NO_SHOTS.clone() } } else { bloodcast.mac.take_shot(source, dir, show_app)? }
+pub fn take_shot(source: Source, dir: str, show_app: bool) -> Shot needs { Native, std.sys.Fs } fails { Fault } {
+    if std.os.target() is .Windows { bloodcast.win.take_shot(source, dir, show_app)? } else if std.os.target() is .Linux { bloodcast.linux.take_shot(source, dir)? } else { bloodcast.mac.take_shot(source, dir, show_app)? }
 }
 
 /// Draws `shot` with `look` (background, padding, radius, shadow) into the PNG `out`. The picture itself is not scaled down:
 /// the canvas grows around it. `most` limits the long side for a preview; None is full size. `backdrop_dir` holds
 /// backdrop pictures the look can name. Returns the size written.
 pub fn compose_shot(shot: Shot, look: Look, out: str, most: Option<u64>, backdrop_dir: str = "") -> (u64, u64) needs { Native } fails { Fault } {
-    if std.os.target() is .Windows { bloodcast.win.compose_shot(shot, look, out, most, backdrop_dir)? } else if std.os.target() is .Linux { fail Fault { why: NO_SHOTS.clone() } } else { bloodcast.mac.compose_shot(shot, look, out, most, backdrop_dir)? }
+    if std.os.target() is .Windows { bloodcast.win.compose_shot(shot, look, out, most, backdrop_dir)? } else if std.os.target() is .Linux { bloodcast.linux.compose_shot(shot, look, out, most, backdrop_dir)? } else { bloodcast.mac.compose_shot(shot, look, out, most, backdrop_dir)? }
 }
 
 /// Puts the PNG at `file` on the clipboard as an image that chats, documents and editors can paste.
 pub fn copy_image(file: str) needs { Native, std.sys.Fs } fails { Fault } {
     if !(std.sys.Fs.exists(file) ?? false) { fail Fault { why: "the picture $file is gone" } }
-    if std.os.target() is .Windows { bloodcast.win.copy_image(file)? } else if std.os.target() is .Linux { fail Fault { why: NO_SHOTS.clone() } } else { bloodcast.mac.copy_image(file)? }
+    if std.os.target() is .Windows { bloodcast.win.copy_image(file)? } else if std.os.target() is .Linux { bloodcast.linux.copy_image(file)? } else { bloodcast.mac.copy_image(file)? }
 }
 
 /// What a `ShotJob` is doing, or what it left.
@@ -100,14 +104,14 @@ pub enum ShotJobState {
 }
 
 /// A picture being taken or composed on a worker thread.
-pub struct ShotJob { priv mac: Vec<bloodcast.mac.ShotJob>, priv win: Vec<bloodcast.win.ShotJob> }
+pub struct ShotJob { priv mac: Vec<bloodcast.mac.ShotJob> = [], priv win: Vec<bloodcast.win.ShotJob> = [], priv linux: Vec<bloodcast.linux.ShotJob> = [] }
 
 /// Starts taking the raw picture only: `take_shot` into `dir`. Never blocks.
 pub fn ShotJob.take(source: Source, dir: str, show_app: bool) -> ShotJob needs { Native } fails { Fault } {
     if std.os.target() is .Windows {
         ShotJob { mac: [], win: [bloodcast.win.ShotJob.take(source, dir, show_app)?] }
     } else if std.os.target() is .Linux {
-        fail Fault { why: NO_SHOTS.clone() }
+        ShotJob { linux: [bloodcast.linux.ShotJob.take(source, dir)?] }
     } else {
         ShotJob { mac: [bloodcast.mac.ShotJob.take(source, dir, show_app)?], win: [] }
     }
@@ -120,7 +124,7 @@ pub fn ShotJob.compose(shot: Shot, look: Look, out: str, most: Option<u64>, back
     if std.os.target() is .Windows {
         ShotJob { mac: [], win: [bloodcast.win.ShotJob.compose(shot, look, out, most, backdrop_dir, copy)?] }
     } else if std.os.target() is .Linux {
-        fail Fault { why: NO_SHOTS.clone() }
+        ShotJob { linux: [bloodcast.linux.ShotJob.compose(shot, look, out, most, backdrop_dir, copy)?] }
     } else {
         ShotJob { mac: [bloodcast.mac.ShotJob.compose(shot, look, out, most, backdrop_dir, copy)?], win: [] }
     }
@@ -128,17 +132,17 @@ pub fn ShotJob.compose(shot: Shot, look: Look, out: str, most: Option<u64>, back
 
 /// Never waits.
 pub fn ShotJob.state(j: ShotJob) -> ShotJobState needs { Native } {
-    if std.os.target() is .Windows { j.win[0].state() } else if std.os.target() is .Linux { .Failed(NO_SHOTS.clone()) } else { j.mac[0].state() }
+    if std.os.target() is .Windows { j.win[0].state() } else if std.os.target() is .Linux { j.linux[0].state() } else { j.mac[0].state() }
 }
 
 /// Asks the worker to stop soon. The job still ends and is closed once.
 pub fn ShotJob.cancel(j: ShotJob) needs { Native } {
-    if std.os.target() is .Windows { j.win[0].cancel() } else if std.os.target() is .Linux {} else { j.mac[0].cancel() }
+    if std.os.target() is .Windows { j.win[0].cancel() } else if std.os.target() is .Linux { j.linux[0].cancel() } else { j.mac[0].cancel() }
 }
 
 /// Lets go of a job without blocking: frees it when finished, or drops a running one that frees itself as it ends.
 pub fn ShotJob.close(j: ShotJob) needs { Native } {
-    if std.os.target() is .Windows { j.win[0].close() } else if std.os.target() is .Linux {} else { j.mac[0].close() }
+    if std.os.target() is .Windows { j.win[0].close() } else if std.os.target() is .Linux { j.linux[0].close() } else { j.mac[0].close() }
 }
 
 /// What the live preview of an edit has drawn.
@@ -153,7 +157,7 @@ pub enum ShotPreviewState {
 /// Composes previews of one picture while its look is edited. Only the newest pending request is drawn: asking
 /// again replaces an older request, and the newest picture always lands in `out` last. The newest picture can also
 /// be read straight back as pixels.
-pub struct ShotPreview { priv mac: Vec<bloodcast.mac.ShotPreview>, priv win: Vec<bloodcast.win.ShotPreview> }
+pub struct ShotPreview { priv mac: Vec<bloodcast.mac.ShotPreview> = [], priv win: Vec<bloodcast.win.ShotPreview> = [], priv linux: Vec<bloodcast.linux.ShotPreview> = [] }
 
 /// Opens a preview worker for `shot`. `backdrop_dir` holds backdrop pictures
 /// the look can name.
@@ -161,7 +165,7 @@ pub fn ShotPreview.open(shot: Shot, backdrop_dir: str = "") -> ShotPreview needs
     if std.os.target() is .Windows {
         ShotPreview { mac: [], win: [bloodcast.win.ShotPreview.open(shot, backdrop_dir)?] }
     } else if std.os.target() is .Linux {
-        fail Fault { why: NO_SHOTS.clone() }
+        ShotPreview { linux: [bloodcast.linux.ShotPreview.open(shot, backdrop_dir)?] }
     } else {
         ShotPreview { mac: [bloodcast.mac.ShotPreview.open(shot, backdrop_dir)?], win: [] }
     }
@@ -169,22 +173,22 @@ pub fn ShotPreview.open(shot: Shot, backdrop_dir: str = "") -> ShotPreview needs
 
 /// Asks for a picture with `look`. A newer ask replaces one not yet drawn; never blocks.
 pub fn ShotPreview.ask(mut p: ShotPreview, look: Look, most: Option<u64>) needs { Native } {
-    if std.os.target() is .Windows { p.win[0].ask(look, most) } else if std.os.target() is .Linux {} else { p.mac[0].ask(look, most) }
+    if std.os.target() is .Windows { p.win[0].ask(look, most) } else if std.os.target() is .Linux { p.linux[0].ask(look, most) } else { p.mac[0].ask(look, most) }
 }
 
 /// Never waits. Stale results show as `.Working` until the latest ask is drawn.
 pub fn ShotPreview.state(p: ShotPreview) -> ShotPreviewState needs { Native } {
-    if std.os.target() is .Windows { p.win[0].state() } else if std.os.target() is .Linux { .Failed(NO_SHOTS.clone()) } else { p.mac[0].state() }
+    if std.os.target() is .Windows { p.win[0].state() } else if std.os.target() is .Linux { p.linux[0].state() } else { p.mac[0].state() }
 }
 
 /// The newest drawn picture as straight pixels, with its width, height and version, or `.None` while none is drawn.
 pub fn ShotPreview.pixels(p: ShotPreview) -> Option<(buf<u8>, u64, u64, u64)> needs { Native } {
-    if std.os.target() is .Windows { p.win[0].pixels() } else if std.os.target() is .Linux { .None } else { p.mac[0].pixels() }
+    if std.os.target() is .Windows { p.win[0].pixels() } else if std.os.target() is .Linux { p.linux[0].pixels() } else { p.mac[0].pixels() }
 }
 
 /// Stops the worker and lets go of it without blocking. Do not ask or poll afterwards.
 pub fn ShotPreview.close(p: ShotPreview) needs { Native } {
-    if std.os.target() is .Windows { p.win[0].close() } else if std.os.target() is .Linux {} else { p.mac[0].close() }
+    if std.os.target() is .Windows { p.win[0].close() } else if std.os.target() is .Linux { p.linux[0].close() } else { p.mac[0].close() }
 }
 
 /// An order for a worker, as JSON between the interface and the thread.

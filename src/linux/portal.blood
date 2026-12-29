@@ -52,6 +52,8 @@ pub struct Granted {
     pub y: i32 = 0
     pub w: i32 = 0
     pub h: i32 = 0
+    /// What `ask_for_stream` takes next time to share the same without asking. Empty unless one was asked for.
+    pub token: str = ""
     priv bus: u64
     priv session: str
     /// Where the portal says that the sharing is over: what is subscribed to, the cell it writes and the context it is
@@ -133,6 +135,21 @@ fn Desk.setting(d: Desk, group: str, key: str) -> Option<u32> needs { Services, 
     }
 }
 
+/// Who holds the portal's name, or nothing when nobody does.
+fn portal_owner(bus: u64) -> str needs { Services, std.Unsafe } {
+    let error: u64 = 0
+    let reply = Gio.call(bus, c"org.freedesktop.DBus", c"/org/freedesktop/DBus", c"org.freedesktop.DBus", c"GetNameOwner", Gio.parse(0, c"('org.freedesktop.portal.Desktop',)", 0, 0, mut error), 0, 0, 2_000, 0, mut error)
+    if reply == 0 {
+        let _ = error_words(error)
+        return ""
+    }
+    let name = Gio.child(reply, 0)
+    let owner = text_at(Gio.text(name, 0))
+    Gio.drop_value(name)
+    Gio.drop_value(reply)
+    owner
+}
+
 /// Asks the portal for `method` and waits for its answer. `arguments` are GVariant text up to where the token
 /// goes, and `closing` is what comes after it: a tuple of one ends in a comma. The user may take as long as they like in the dialog; `stopped` gives up.
 fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: str, stop: u64, closing: str = "})") -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
@@ -152,6 +169,9 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
         let reply = Gio.call(d.bus, PORTAL, DESKTOP, interface, method, values, 0, 0, 30_000, 0, mut error)
         if reply == 0 { fail no_portal(error) }
         Gio.drop_value(reply)
+        // A portal that dies takes the question with it, and no answer would ever come.
+        let asked_of = portal_owner(d.bus)
+        let waited: u64 = 0
         loop {
             while Gio.turn_context(d.context, 0) != 0 {}
             if std.ffi.MutPtr.from_raw<Answer>(cell).read().arrived != 0 { break }
@@ -161,6 +181,10 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
                 let closed = Gio.call(d.bus, PORTAL, path, c"org.freedesktop.portal.Request", c"Close", 0, 0, 0, 5_000, 0, mut error)
                 if closed != 0 { Gio.drop_value(closed) } else { let _ = error_words(error) }
                 fail bloodcast.Fault { why: "cancelled" }
+            }
+            waited += 1
+            if waited % 50 == 0 && portal_owner(d.bus) != asked_of {
+                fail bloodcast.Fault { why: "the system's portal stopped while it was asking" }
             }
             nap(10)
         }
@@ -213,10 +237,12 @@ pub fn pointer_mode(offered: u32, told_elsewhere: bool) -> u32 {
 
 /// Shows the system's dialog for a display or a window and opens what is picked. `stop` is a semaphore that gives up
 /// the wait once it is posted, or 0.
-pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+/// `hide_pointer` keeps it out of the pictures even where nothing else tells where it is. `remember` asks to be let share
+/// the same again: with the token of last time, or empty the first time.
+pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64, hide_pointer: bool = false, remember: Option<str> = .None) -> Granted needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     let d = Desk.open()?
     defer d.close()
-    let pointer = pointer_mode(d.offers("AvailableCursorModes")?, !hyprland_socket().is_empty())
+    let pointer = pointer_mode(d.offers("AvailableCursorModes")?, hide_pointer || !hyprland_socket().is_empty())
     let opened = d.ask(SCREENCAST, c"CreateSession", "({'session_handle_token': <'${d.mark}'>, ", stop, "},)")?
     let handle = Gio.lookup(opened, c"session_handle", 0)
     if handle == 0 { fail bloodcast.Fault { why: "the system did not share the screen" } }
@@ -225,9 +251,16 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { 
     Gio.drop_value(opened)
     errdefer close_session(d.bus, session)
     let types: u32 = if kind is .Window { 2 } else { 1 }
-    Gio.drop_value(d.ask(SCREENCAST, c"SelectSources", "(objectpath '$session', {'types': <uint32 $types>, 'multiple': <false>, 'cursor_mode': <uint32 $pointer>, ", stop)?)
+    // Portals older than version 4 have no tokens.
+    let kept = if remember is .Some(token) && d.offers("version")? >= 4 {
+        "'persist_mode': <uint32 2>, ${if token.is_empty() { "" } else { "'restore_token': <${quoted(token)}>, " }}"
+    } else { "" }
+    Gio.drop_value(d.ask(SCREENCAST, c"SelectSources", "(objectpath '$session', {'types': <uint32 $types>, 'multiple': <false>, 'cursor_mode': <uint32 $pointer>, $kept", stop)?)
     let started = d.ask(SCREENCAST, c"Start", "(objectpath '$session', '', {", stop)?
     defer Gio.drop_value(started)
+    let token_at = Gio.lookup(started, c"restore_token", 0)
+    let token = if token_at == 0 { "" } else { text_at(Gio.text(token_at, 0)) }
+    if token_at != 0 { Gio.drop_value(token_at) }
     let streams = Gio.lookup(started, c"streams", 0)
     if streams == 0 || Gio.count(streams) == 0 { fail bloodcast.Fault { why: "the system shared nothing" } }
     let stream = Gio.child(streams, 0)
@@ -243,7 +276,7 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64) -> Granted needs { 
         let path = std.ffi.CStr.from_str(session) catch { std.Malformed { .. } => c"" }
         Gio.subscribe(d.bus, .Some(PORTAL), c"org.freedesktop.portal.Session", c"Closed", path, 0, 0, Callbacks.answer(), cell, 0)
     }
-    Granted { node, remote, pointer, x, y, w, h, bus: Gio.hold_object(d.bus), session, ends, cell, context: Gio.hold_context(d.context) }
+    Granted { node, remote, pointer, x, y, w, h, token, bus: Gio.hold_object(d.bus), session, ends, cell, context: Gio.hold_context(d.context) }
 }
 
 /// The PipeWire connection on which only the shared stream can be seen.
