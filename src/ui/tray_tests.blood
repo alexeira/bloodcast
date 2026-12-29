@@ -62,21 +62,48 @@ test "one to three recordings keep the size of a card, at the left, in one row" 
     } } }
 }
 
-test "the eight pictures of the tray have a slot each, below the window pictures" {
+/// Paints what the tray asks for, as the loop does, and says how many pictures that took.
+fn paint_all(mut s: State) -> u64 {
+    let n: u64 = 0
+    while s.tray_next_thumb() is .Some((slot, i)) {
+        assert slot < THUMBS && n < TRAY
+        s.thumb_painted(slot, s.casts[i])
+        n += 1
+    }
+    for k in 0..s.tray_shown() {
+        let .Some(i) = s.tray_cast_index(k) else { assert false; return n }
+        assert s.thumb_slot(s.casts[i]) is .Some(_)
+    }
+    n
+}
+
+test "a picture stays with its recording through a search, a scroll and a closed tray" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
-        let s = open_tray(20, 0.8)?
-        for first in 0..4u64 {
-            s.lib.first_row = first
-            s.tray_forget_thumbs()
-            let slots: Vec<u64> = []
-            while s.tray_next_thumb() is .Some((slot, i)) {
-                assert slot < TRAY && !slots.contains(slot)
-                slots.push(slot)
-                s.lib.thumbs[slot] = s.thumb_key(s.casts[i].dir)
-            }
-            assert slots.len() == 8
+        let s = open_tray(12, 0.8)?
+        assert paint_all(mut s) == 8
+        let name = cast_words(s.casts[1].name).0
+        for n in 1..name.len() + 1 {
+            if !name.is_char_boundary(n) { continue }
+            s.tray_keep(.TraySearch, name[0..n].clone())
+            let _ = paint_all(mut s)
         }
-        assert S_THUMB + TRAY.to_u32() <= S_WINDOW && S_BACKDROP_IMAGE < S_THUMB
+        assert s.lib.thumbs.len() <= 12
+        s.clear_tray_search()
+        assert s.tray_next_thumb() is .None
+        s.close_tray()
+        s.tray = true
+        assert s.tray_next_thumb() is .None
+        // One edited since is painted again, and no other.
+        s.casts[0].saved_ns += 1
+        assert paint_all(mut s) == 1
+        // With more recordings than slots, those in view never lose theirs to each other.
+        let many = open_tray(40, 0.8)?
+        for first in [0u64, 2, 4, 6, 8, 3, 0] {
+            many.lib.first_row = first
+            let _ = paint_all(mut many)
+        }
+        assert many.lib.thumbs.len() == THUMBS
+        assert S_THUMB + THUMBS.to_u32() <= S_WINDOW && S_BACKDROP_IMAGE < S_THUMB
     } } }
 }
 

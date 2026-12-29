@@ -228,22 +228,27 @@ fn State.paint_welcome(mut s: State, mut w: ui.Window) needs { Native, ui.Window
 /// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
 fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, std.sys.Fs } fails { Fault } {
     let .Some((slot, i)) = s.tray_next_thumb() else { return }
-    let dir = s.casts[i].dir.clone()
     let (wide, high) = (px(s.card_w(), 2.0), px(s.card_pic_h(), 2.0))
-    let painted = s.thumb_key(dir)
+    let cast = s.casts[i].clone()
+    let dir = cast.dir.clone()
     // A tour invents its recordings; give their tiles a plain ground.
     if s.touring && !(std.sys.Fs.exists("$dir/$PROJECT") ?? false) {
         let u = Uniforms { out_w: wide.to_f32(), out_h: high.to_f32(), background: (i % 6).to_f32(), has_video: 0.0 }
         s.painter.backdrop(mut w, S_THUMB + slot.to_u32(), wide, high, u)?
-        s.lib.thumbs[slot] = painted
+        s.thumb_painted(slot, cast)
         return
     }
     // A folder that is not a whole recording keeps an empty tile.
-    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.lib.thumbs[slot] = painted.clone(); return } }
+    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+        // The slot may still hold the picture of another recording.
+        if ui.ExternalSlot.new(S_THUMB + slot.to_u32()) is .Some(e) { w.clear_external(e) }
+        s.thumb_painted(slot, cast)
+        return
+    } }
     let first = p.kept().pieces[0].from
     let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, p.crop_box(), [], [], 1.0, p.marks, first)
     if p.mark_problem() is .Some(_) { u.has_video = 0.0 }
-    s.lib.thumbs[slot] = painted
+    s.thumb_painted(slot, cast)
     s.painter.still(mut w, S_THUMB + slot.to_u32(), wide, high, dir, first, p.take.duration, u)?
 }
 
@@ -305,7 +310,7 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native, std.sys.Env, std.sys.
             s.lib.pretend = true
             s.lib.query = ""
             s.lib.first_row = 0
-            s.lib.thumbs = empty_thumbs()
+            s.tray_forget_thumbs()
             s.lib.notice = ""
             s.lib.rename = .None
             s.lib.trash = .None
@@ -669,6 +674,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }
+        if r.find_slot(.Bar) is .None && !s.lib.thumbs.is_empty() { s.tray_forget_thumbs() }
         if s.shot_card_shows() && !s.shot.card_uploaded && r.find_slot(.Card) is .Some(_) {
             let p = std.mem.replace(mut s.shot.fresh.preview, .None)
             if p is .Some(pr) {
