@@ -116,6 +116,7 @@ stays in the recording: put it back afterwards if the person did not ask for it.
 
 **From nothing to a video.** `list_sources`, `start_recording`, `stop_recording`, whose result names the recording, already
 with a zoom for each burst of clicks. Then edit, look and render.
+On Linux the system's dialog asks a person what to share as a recording starts: `get_job` says `waiting` until they answer.
 
 ## Tools
 
@@ -248,13 +249,13 @@ Downloads a speech model from Hugging Face, from 80 to 580 MB. The only tool tha
 
 *only reads, needs `--allow-recording` in a server*
 
-The displays, windows, microphones and cameras that can be recorded now.
+The displays, windows, microphones and cameras that can be recorded now. On Linux there is only Screen and Window: a person picks which one in the system's dialog as the recording starts, so their ids choose nothing more.
 
 ### start_recording
 
 *starts a job, needs `--allow-recording` in a server*
 
-Starts filming a display, a window or an area at once, without a countdown or anything on screen that says so: tell the person before. Ends with stop_recording, after `seconds`, or when this session does, and is kept in all three.
+Starts filming a display, a window or an area at once, without a countdown or anything on screen that says so: tell the person before. Ends with stop_recording, after `seconds`, or when this session does, and is kept in all three. On Linux the system's own dialog first asks a person what to share, whatever id is given: the job says it is waiting until they answer, so do not record there with nobody at the computer.
 
 - `display` (integer): Its id. The main display when no source is named
 - `window` (integer): Its id, as list_sources gives it

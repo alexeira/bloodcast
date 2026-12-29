@@ -21,6 +21,9 @@ pub struct ChoreView {
     pub state: ChoreState
     pub progress: Option<f64> = .None
     pub seconds: f64 = 0.0
+    /// What a person has to do before the job goes on.
+    @std.Json(omit_empty: true)
+    pub waiting: str = ""
     @std.Json(omit_empty: true)
     pub error: str = ""
     pub result: Option<ChoreResult> = .None
@@ -56,6 +59,8 @@ pub struct Chore {
     pub inputs: Inputs = Inputs {}
     pub most: Option<f64> = .None
     priv started_ns: i64
+    /// A recording whose system dialog nobody has answered yet.
+    pub asking: bool = false
     /// Whether captions changed by hand may go.
     priv replace: bool = false
     priv recorder: Vec<Recorder> = []
@@ -182,7 +187,7 @@ fn Chore.over(c: Chore) -> bool { !(c.state is .Running | .Paused) }
 
 fn Chore.view(c: Chore) -> ChoreView {
     ChoreView {
-        job: c.id.clone(), kind: c.kind.word(), state: c.state, progress: if c.kind is .Recording { .None } else { .Some(to_milliseconds(c.share)) }
+        job: c.id.clone(), kind: c.kind.word(), state: c.state, waiting: if c.asking && !c.over() { WAITING_FOR_PERSON } else { "" }, progress: if c.kind is .Recording { .None } else { .Some(to_milliseconds(c.share)) }
         seconds: to_milliseconds(c.seconds), error: c.why.clone(), result: if c.state is .Done { .Some(c.result.clone()) } else { .None }
     }
 }
@@ -496,6 +501,7 @@ fn Pilot.answer(mut p: Pilot, name: str, arguments: str) -> Told needs { Native,
         "pause_recording" => {
             let on = taken<TakesPause>(arguments)?.paused
             let i = p.filming()?
+            if p.chores[i].asking { refuse(WAITING_FOR_PERSON)? }
             p.chores[i].recorder[0].hold(on)
             p.chores[i].state = if on { .Paused } else { .Running }
             tell(p.chores[i].view())
@@ -648,15 +654,18 @@ fn Pilot.film(mut p: Pilot, asked: TakesSource) -> Told needs { Native, std.sys.
     let name = safe_name(if asked.name.is_empty() { "${stamp_now()} ${source.name}" } else { asked.name.clone() })
     let dir = fresh_cast(Settings.load(settings_file()).root(library_dir()), if name.is_empty() { stamp_now() } else { name })
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { path, .. } => fail Fault { why: "could not write to $path" } }
-    let recorder = Recorder.start(source, dir, inputs) catch {
+    // Where the system asks, its dialog is up until a person answers: the job says so instead of holding the answer back.
+    let asking = system_picks()
+    let recorder = try { if asking { Recorder.ask(source, dir, inputs)? } else { Recorder.start(source, dir, inputs)? } } catch {
         Fault { why } => {
             let _ = try remove_cast(dir)
             fail Fault { why: why.clone() }
         }
     }
-    p.follow(Chore { id: "", kind: .Recording, about: dir, inputs, most: asked.seconds, started_ns: now_ns(), recorder: [recorder] })
+    p.follow(Chore { id: "", kind: .Recording, about: dir, inputs, most: asked.seconds, started_ns: now_ns(), asking, recorder: [recorder] })
 }
 
+const WAITING_FOR_PERSON: str = "waiting for a person to choose what to share in the system's dialog"
 const SHARING_STOPPED: str = "the system stopped sharing the screen, so the recording ended. what was recorded is here."
 
 /// What a finished recording is told with: why it ended before it was asked to, when it did, and then `rest`.
@@ -670,6 +679,11 @@ pub fn film_note(over: bool, short: bool, rest: Vec<str>) -> str {
 
 /// Ends a recording and keeps it, as the app would.
 fn Chore.finish_filming(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
+    // Nothing was filmed, so there is nothing to keep.
+    if c.asking {
+        c.discard()
+        return
+    }
     c.seconds = c.recorder[0].elapsed()
     let over = c.recorder[0].over()
     try {
@@ -698,12 +712,34 @@ fn Chore.discard(mut c: Chore) needs { Native, std.sys.Fs } {
     try { remove_cast(c.about)? } catch { std.sys.IoError { path, .. } => c.fail_with("could not delete $path") }
 }
 
+/// Takes in what the person answered to the system's dialog.
+fn Chore.hear_answer(mut c: Chore) needs { Native, std.sys.Fs } {
+    c.seconds = 0.0
+    match c.recorder[0].heard() {
+        .Waiting => {}
+        .Agreed => {
+            c.recorder[0].go()
+            c.asking = false
+        }
+        .Refused { why } => {
+            c.recorder = []
+            c.asking = false
+            let _ = try remove_cast(c.about)
+            c.fail_with(if why.is_empty() { "nothing was chosen to record" } else { why.clone() })
+        }
+    }
+}
+
 /// Moves one job on, without waiting for it.
 fn Chore.move_on(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
     if c.over() { return }
     c.seconds = (now_ns() - c.started_ns).to_f64() / 1_000_000_000.0
     match c.kind {
         .Recording => {
+            if c.asking {
+                c.hear_answer()
+                return
+            }
             c.recorder[0].jot(c.about)
             c.seconds = c.recorder[0].elapsed()
             let enough = if c.most is .Some(most) { c.seconds >= most } else { false }

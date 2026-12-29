@@ -3,7 +3,7 @@
 # Bloodcast
 
 A native screen recorder for macOS, Windows and Linux that moves the camera for you, written in [Blood](https://blood-lang.org).
-Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
+Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer (on Linux, once [a rule](#linux) lets it see your clicks). Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
 **[bloodcast.alexeira.com](https://bloodcast.alexeira.com)**: see it, and record a take right on the page. [En español](https://bloodcast.alexeira.com/es/).
@@ -25,10 +25,18 @@ curl -fsSL https://raw.githubusercontent.com/alexeira/bloodcast/main/install.sh 
 [Read it first](install.sh) if you like: it checks the signature of the release and moves the app to Applications. macOS
 asks for the screen recording permission the first time. Allow it, then open the app again.
 
-On 64-bit Windows 11, download [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip),
-extract all of it to a folder of yours, as Documents, and open `Bloodcast.exe`. It is not signed: More info → Run anyway.
+On 64-bit Windows 11, paste this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/alexeira/bloodcast/main/install.ps1 | iex
+```
+
+[Read it first](install.ps1) if you like: it checks the signature of the release, puts the app in `%LOCALAPPDATA%\Programs\Bloodcast`
+for you alone and adds it to the start menu.
 
 ### Linux
+
+**It comes with 0.9.0, which is not out yet.** Until then there is nothing to download here.
 
 On a 64-bit PC with Wayland, the same line as on a Mac installs it for you alone, under `~/.local`, and checks its signature:
 
@@ -63,15 +71,15 @@ sudo cp ~/.local/share/bloodcast/app/linux/70-bloodcast.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger -s input
 ```
 
-**Keys from any app.** On GNOME and KDE turn on Keys from any app in the settings, under Recording, and your desktop gives
-keys to stop a recording and to take a screenshot, Ctrl+Shift+2 and Ctrl+Shift+1 if they are free. Anywhere else, bind keys of
-your desktop to `bloodcast stop` and `bloodcast shot`.
+**Keys from any app.** On GNOME and KDE turn on Keys from any app in the settings, under Recording, and your desktop asks
+whether to give keys to stop a recording and to take a screenshot, Ctrl+Shift+2 and Ctrl+Shift+1 if they are free. Anywhere
+else, or if you refuse, bind keys of your desktop to `bloodcast stop` and `bloodcast shot`.
 
 **Shortcuts on screen** take one more rule, `71-bloodcast-shortcuts.rules`, installed the same way. Think before you do: with it
 **any program you run can read everything you type**, passwords too. Bloodcast keeps only the shortcuts, but it cannot answer for the
 rest. Delete the file from `/etc/udev/rules.d` and restart to close the keyboard again.
 
-What Wayland does not let an app do: the bar and the camera are in a recording of the whole screen, as nothing can leave them out, and
+What Wayland does not let an app do: the bar is in a recording of the whole screen, as nothing can leave it out, and
 the system asks what to record or to take every time. A screenshot hides Bloodcast's windows first, and its key remembers the
 screen you gave it where the desktop allows. Copying a picture takes `wl-clipboard`. On GNOME the bar opens in the middle and is moved as any window. sway does not say where the
 pointer is: it comes inside the picture as it is, and zooms there are aimed by hand.
@@ -81,11 +89,15 @@ To take it away: `~/.local/share/bloodcast/app/install.sh --remove`.
 </details>
 
 <details>
-<summary>A disk image for the Mac, and updates</summary>
+<summary>A disk image for the Mac, a zip for Windows, and updates</summary>
 
 [Bloodcast.dmg](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast.dmg) works too. The alpha is not
 notarized by Apple, so macOS blocks it the first time you open it this way: allow it in System Settings → Privacy &
 Security → Open Anyway.
+
+On Windows, [Bloodcast-windows.zip](https://github.com/alexeira/bloodcast/releases/latest/download/Bloodcast-windows.zip) works too: extract all
+of it to a folder of yours, as Documents, and open `Bloodcast.exe`. It is not signed: More info → Run anyway. To take away the one that
+the line installs, run `$env:BLOODCAST_REMOVE = 1` and then the same line.
 
 When there is a newer version the bar shows UPDATE. One click downloads it, and RESTART or quitting installs it. Every
 update is checked against a key inside the app before anything is replaced. The settings can install them on their own,
@@ -113,7 +125,7 @@ touch ~/.config/bloodcast/skip-update-check
   closes in the middle of a recording, it offers to recover it, on a Mac, on Windows and on Linux.
 - **Takes screenshots** of a screen, a window or an area, with a backdrop, margin, corners and shadow
   of your choice, copied at once and saved when you want.
-- **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
+- **Follows you.** Clicks become zooms (on Linux with [a rule](#linux) for the mouse), and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
   each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
 - **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, or select
   words in the transcript and cut there; filler words are found for you, and nothing goes until you choose it. Write over

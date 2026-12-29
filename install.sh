@@ -153,6 +153,7 @@ main() {
   "Linux x86_64")
     description=update-linux-x86_64.json pack=Bloodcast-linux-x86_64.tar.gz
     command -v openssl >/dev/null || stop "openssl is needed to check the signature. install it and try again."
+    [ "$(curl -sIL -o /dev/null -w '%{http_code}' "$feed/$description")" != 404 ] || stop "there is no release of bloodcast for Linux yet."
     ;;
   *) stop "bloodcast runs on Macs with Apple silicon and on 64-bit Linux. for Windows, see https://github.com/alexeira/bloodcast" ;;
   esac

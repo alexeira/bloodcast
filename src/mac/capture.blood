@@ -77,6 +77,9 @@ pub struct Recorder {
     priv lens: Option<Lens> = .None
     priv keys: Option<Keys> = .None
     priv room: std.ffi.MutPtr<bloodcast.Watch>
+    /// CoreAudio's number for the microphone being recorded, or 0.
+    priv mic: u32
+    priv muted: std.ffi.MutPtr<bloodcast.Watch>
     /// How much of the trail is in the journal, and how much there was when it was last looked at.
     priv told: Trodden = Trodden {}
     priv seen: Trodden = Trodden {}
@@ -609,8 +612,11 @@ pub fn Recorder.start_on(source: bloodcast.Source, dir: str, inputs: bloodcast.I
     Mac.source_resume(timer)
     let room = std.ffi.MutPtr.from_raw<bloodcast.Watch>(Mac.calloc(1, std.mem.size_of<bloodcast.Watch>()))
     room.write(bloodcast.Watch {})
+    let mic = if inputs.mic is .Some(id) && booth.has_mic() { input_device(id) } else { 0 }
+    let muted = std.ffi.MutPtr.from_raw<bloodcast.Watch>(Mac.calloc(1, std.mem.size_of<bloodcast.Watch>()))
+    muted.write(bloodcast.Watch {})
     Recorder {
-        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, keys: if Keys.on(keys) { .Some(keys) } else { .None }, room, dir: dir.clone(), name: source.name.clone(), w, h
+        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, keys: if Keys.on(keys) { .Some(keys) } else { .None }, room, mic, muted, dir: dir.clone(), name: source.name.clone(), w, h
         scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
     }
 }
@@ -693,6 +699,9 @@ pub fn Recorder.over(r: Recorder) -> bool needs { Mac, Depot, std.Unsafe } {
     short
 }
 
+/// Whether the microphone being recorded is muted in the system.
+pub fn Recorder.muted(r: Recorder) -> bool needs { Mac, Audio, std.Unsafe } { muted_now(r.mic, r.muted) }
+
 /// Seconds recorded so far: held time does not count.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth.holds().place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0 }
 
@@ -724,6 +733,7 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
         Mac.free(r.trail.raw())
         Mac.free(r.film.raw())
         Mac.free(r.room.raw())
+        Mac.free(r.muted.raw())
         Mac.release(r.stream)
         Mac.release(r.output)
         Mac.release(Obj { raw: film.input })
