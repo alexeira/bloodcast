@@ -362,6 +362,8 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(40), .Tick) }
         return
     }
+    // With its only panel gone nothing else turns the loop, and it is opened again on a turn.
+    if s.gone is .Some(_) { sh.every("gone", std.time.millis(200), .Tick) }
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
     if s.welcomed_for() is .Some(_) && s.screen is .Home && !s.shot_hides() {
@@ -378,7 +380,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             origin: .Some(origin_of(s.bar_window(), main.h))
             focus: .Activating, visible: s.bar_shows() && s.panel_ready(s.bar_up)
         } })
-        sh.on_close(.Quit)
+        sh.on_close(panel_gone(.Bar, .Quit))
         }
         if s.bar_shows() && s.strip_shows() {
             sh.window_with(.Strip, window_title("Bloodcast windows"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
@@ -435,7 +437,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             origin: .Some(origin_of(s.bar_window(), main.h))
             visible: s.panel_ready(s.hud_up)
         } })
-        sh.on_close(.Shut)
+        sh.on_close(panel_gone(.Hud, .Shut))
     }
     if s.wants(.Bubble) && s.stands(.Bubble) {
         let side = BUBBLE.to_f32()
@@ -567,6 +569,10 @@ fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
     found ?? (false, false)
 }
 
+/// What the close of a panel asks for. Where panels hold to an edge nobody can close one by hand: the compositor does,
+/// as the display it is on goes away, and it is opened again on another.
+fn panel_gone(win: Win, by_hand: Msg) -> Msg needs { Native } { if std.os.target() is .Linux && places_panels() { .PanelGone(win) } else { by_hand } }
+
 /// How long quitting waits for screenshots still being saved or copied.
 const SHOT_QUIT_WAIT_MS: u64 = 5_000
 
@@ -677,6 +683,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         keys_on = s.settings.stop_anywhere
         if s.settings.stop_anywhere { bell.want() }
         bell.busy(s.shot_refused())
+        if bell.screens_only() != s.screens_only { s.screens_only = !s.screens_only; r.invalidate(.Bar) }
         let rang = bell.rang()
         if rang == .Stop && s.screen is .Recording { s.end() }
         if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }
@@ -710,6 +717,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
         }
         s.standing = [r.slot_id(i) for i in 0..r.open_count()]
+        if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
         s.choose_perch()
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w =>
