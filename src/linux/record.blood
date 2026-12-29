@@ -51,8 +51,11 @@ struct Trail {
     /// Where it was last, as fractions of the picture.
     x: f64 = -1.0
     y: f64 = -1.0
-    /// The part of the screen that is recorded, as fractions of it: what the pointer is told of is made fractions of that.
-    part: bloodcast.Spot = bloodcast.Spot { w: 1.0, h: 1.0 }
+    /// The part of the screen that is recorded, in its pixels, when it is not all of it, and how large the last picture
+    /// was: a screen may change size while it is recorded, and the part keeps its pixels.
+    cut: Option<bloodcast.Patch> = .None
+    wide: u64 = 0
+    high: u64 = 0
     /// Its last picture is the empty one.
     bare: bool = false
 }
@@ -67,6 +70,8 @@ pub fn stream_scale(pixels: u64, points: i32) -> f64 {
 /// Notes what a buffer says of the pointer, in a picture `w` by `h`.
 fn Trail.note(mut t: Trail, holds: bloodcast.Holds, look: Look) {
     if look.w == 0 || look.h == 0 { return }
+    t.wide = look.w
+    t.high = look.h
     if look.shape is .Some(shape) {
         t.bare = shape.w <= 1 && shape.h <= 1
         t.wears(holds, look.at_ns, shape)
@@ -82,12 +87,19 @@ fn Trail.note(mut t: Trail, holds: bloodcast.Holds, look: Look) {
     t.moved(holds, look.at_ns, px, py)
 }
 
-/// A place given as fractions of the screen, as fractions of what is recorded of it.
-fn Trail.in_part(t: Trail, x: f64, y: f64) -> (f64, f64) { ((x - t.part.x) / t.part.w, (y - t.part.y) / t.part.h) }
+/// A place given as fractions of the screen, as fractions of what is recorded of it, as the movie draws it.
+fn Trail.in_part(t: Trail, x: f64, y: f64) -> (f64, f64) {
+    let .Some(cut) = t.cut else { return (x, y) }
+    let (w, h) = (t.wide, t.high)
+    let part = cut.within(w, h)
+    ((x * w.to_f64() - part.x.to_f64()) / cut.w.to_f64(), (y * h.to_f64() - part.y.to_f64()) / cut.h.to_f64())
+}
 
 /// Records only `cut` of a screen `w` by `h` from now on. Outside of it the pointer is as it is outside a display.
 fn Trail.crop(mut t: Trail, cut: bloodcast.Patch, w: u64, h: u64) {
-    t.part = bloodcast.Spot { x: cut.x.to_f64() / w.to_f64(), y: cut.y.to_f64() / h.to_f64(), w: cut.w.to_f64() / w.to_f64(), h: cut.h.to_f64() / h.to_f64() }
+    t.cut = .Some(cut)
+    t.wide = w
+    t.high = h
     if t.x != -1.0 || t.y != -1.0 {
         let (x, y) = t.in_part(t.x, t.y)
         t.x = x
@@ -128,7 +140,7 @@ fn Trail.wears(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, shape: Shape) {
 
 fn Trail.click(mut t: Trail, holds: bloodcast.Holds, at_ns: i64) {
     let (ticks, held) = bloodcast.recorded_ticks(holds, at_ns / 100)
-    if !held && t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0 { t.clicks.push(bloodcast.Point { ticks, x: t.x, y: t.y }) }
+    if !held && t.x >= 0.0 && t.x < 1.0 && t.y >= 0.0 && t.y < 1.0 { t.clicks.push(bloodcast.Point { ticks, x: t.x, y: t.y }) }
 }
 
 fn Trail.stroke(mut t: Trail, holds: bloodcast.Holds, keyboard: Keyboard, s: Stroke) needs { Services, std.Unsafe } {
@@ -191,6 +203,10 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let c = cell.read()
     if short_of_room(o.dir) { fail bloodcast.Fault { why: bloodcast.NO_ROOM_TO_START.clone() } }
     let granted = ask_for_stream(if o.window { .Window } else { .Display }, c.stop)?
+    if !o.window && granted.w > 0 && points_at(granted.x.to_i64(), granted.y.to_i64()) is .Some((wide, high)) {
+        granted.w = wide
+        granted.h = high
+    }
     defer granted.close()
     let capture = Capture.open(granted)?
     defer capture.close()
@@ -198,8 +214,12 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let cut: Option<bloodcast.Patch> = .None
     // It is a picture of the whole screen, so it goes however this ends.
     defer { if o.pick != 0 { let _ = try std.sys.Fs.remove(o.frozen) } }
+    // The picture a movie of an area starts with.
+    let first: Option<Look> = .None
     if o.pick != 0 {
-        cut = .Some(choose_on_frame(o.pick, o.frozen, capture, granted, c.stop, mut trail, o.gate)?)
+        let (part, frame) = choose_on_frame(o.pick, o.frozen, capture, granted, c.stop, mut trail, o.gate)?
+        cut = .Some(part)
+        first = .Some(move frame)
         let _ = try std.sys.Fs.remove(o.frozen)
     }
     // The sound starts first, so that it covers the first frame.
@@ -246,7 +266,9 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         if was_held && !held_now && trail.x >= 0.0 { trail.moved(holds, now_ns(), trail.x, trail.y) }
         was_held = held_now
         if start != 0 { holes.look(here - start) }
-        while capture.next() is .Some(look) {
+        loop {
+            let next = if first is .Some(_) { std.mem.replace(mut first, .None) } else { capture.next() }
+            let .Some(look) = next else { break }
             let keep_it = false
             trail.note(holds, look)
             if look.picture != 0 && (end == 0 || look.at_ns / 100 <= end) {
@@ -410,6 +432,10 @@ fn end_thread(cell: std.ffi.MutPtr<Cell>, thread: u64) -> Outcome needs { Posix,
 /// Asks the user what to share, to record it into the existing folder `dir`. It comes back at once: `heard` says what
 /// they answered, and nothing is kept until `go`.
 pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    // A frame of the screen is only written where no one else can read it.
+    let chooses = source.kind is .Area && source.area.w <= 0.0
+    let folder = if chooses { shots_dir() } else { "" }
+    if chooses && folder.is_empty() { fail bloodcast.Fault { why: "the folder for pictures of the screen is open to others" } }
     let gate = block(std.mem.size_of<bloodcast.Gate>())
     std.ffi.MutPtr.from_raw<bloodcast.Gate>(gate).write(bloodcast.Gate { turn: 0, holds: [bloodcast.Holds {}; 2] })
     let asked_ns = now_ns()
@@ -423,8 +449,8 @@ pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs
         0
     } } }
     // An area not given by its numbers is chosen on a frame.
-    let pick = if source.kind is .Area && source.area.w <= 0.0 { pick_cell() } else { 0 }
-    let frame = if pick == 0 { "" } else { "${shots_dir()}/${this_process_id()} area ${now_ns()}.png" }
+    let pick = if chooses { pick_cell() } else { 0 }
+    let frame = if pick == 0 { "" } else { "$folder/${this_process_id()} area ${now_ns()}.png" }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket()
         pick, frozen: frame.clone(), ax: source.area.x, ay: source.area.y, aw: source.area.w, ah: source.area.h
