@@ -61,6 +61,8 @@ pub struct ShotSlot {
     pub wait: Option<Source> = .None
     /// The picture is a whole screen, of which an area is to be chosen.
     pub cut: bool = false
+    /// When the take in hand was started.
+    pub asked_at: f64 = 0.0
 }
 
 /// The choice the shortcut opens over whatever is on screen, keeping what was being chosen when it did.
@@ -123,6 +125,9 @@ const SHOT_PANEL_PAD: f32 = 18.0
 const SHOT_PICTURE_MOST: u64 = 1400
 const CARD_PICTURE_MOST: u64 = 760
 const FLASH: f64 = 2.5
+/// How long a take waits for the system before it is given up: a compositor that fails to share may never answer, and
+/// our windows would stay hidden for good. Nothing tells that from a person who is still choosing, so it is long.
+const ANSWER_LIMIT: f64 = 300.0
 
 pub fn shot_key_id() -> ui.Id {
     ui.Id.root().child("sheet").child("panel").child("body").child("content").child("shot-key")
@@ -435,7 +440,7 @@ fn State.shot_fail_job(mut s: State, why: str) {
 /// From the shortcut until the picture is taken.
 pub fn State.shot_in_hand(s: State) -> bool { s.shot.aim is .Some(_) || s.shot.fresh.job_kind is .Take }
 
-pub fn State.shooting(s: State) -> bool { s.shot.aim is .Some(_) || s.shot.mode is .Shot }
+pub fn State.shooting(s: State) -> bool { s.shot.aim is .Some(_) || s.shot.mode is .Shot || (if s.frozen is .Some(f) { f.what is .Shot } else { false }) }
 
 /// Whether a source is being chosen: on Home, or over anything for a shot the shortcut asked for.
 pub fn State.choosing(s: State) -> bool { s.pick is .Some(_) && (s.screen is .Home || s.shot.aim is .Some(_) || s.frozen is .Some(_)) }
@@ -615,6 +620,7 @@ fn State.shot_start(mut s: State, mut slot: ShotSlot, source: Source) -> bool ne
         Fault { why } => { s.shot_fail_take(.Fresh, mut slot, why); return false }
     }
     slot.job = .Some(job)
+    slot.asked_at = s.time
     true
 }
 
@@ -784,7 +790,7 @@ fn State.shot_job_failed(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: Sho
         return
     }
     match kind {
-        .Take | .TourFull => s.shot_fail_take(at, mut slot, why)
+        .Take | .TourFull => s.shot_fail_take(at, mut slot, if why == "cancelled" { "the system did not answer" } else { why })
         .FullCopy | .Save | .Copy => { slot.save_wanted = false; slot.copy_wanted = false; s.shot_fail_job(why) }
         .None => {}
     }
@@ -807,7 +813,10 @@ fn State.shot_step(mut s: State, at: ShotAt, mut slot: ShotSlot) -> bool needs {
     if job is .Some(j) {
         let now = ShotJob.state(j)
         match now {
-            .Running { .. } => { slot.job = .Some(j) }
+            .Running { .. } => {
+                if system_picks() && slot.job_kind is .Take && s.time - slot.asked_at > ANSWER_LIMIT { ShotJob.cancel(j) }
+                slot.job = .Some(j)
+            }
             .Done { shot, preview: _, full, copied } => {
                 ShotJob.close(j)
                 let kind = slot.job_kind

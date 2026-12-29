@@ -60,6 +60,12 @@ struct Trail {
     bare: bool = false
 }
 
+/// `points` of a screen whose picture was `before` pixels across and is now `after`, at the same scale.
+pub fn sized_with(points: i32, before: u64, after: u64) -> i32 {
+    if before == 0 { return points }
+    (points.to_f64() * after.to_f64() / before.to_f64()).round().to_i32()
+}
+
 /// How many pixels of the stream make a point. niri says that every window is one point wide, which tells nothing.
 pub fn stream_scale(pixels: u64, points: i32) -> f64 {
     if points <= 1 { return 1.0 }
@@ -250,6 +256,9 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let dropped: u64 = 0
     let holes = bloodcast.Holes {}
     let polled: i64 = 0
+    // Where the screen is and how large in points, for a pointer that is asked of Hyprland, and the picture that was for.
+    let spot = (granted.x, granted.y, granted.w, granted.h)
+    let picture: (u64, u64) = (0, 0)
     let weighed = opened
     let was_held = true
     // A picture came during a hold and nothing newer has reached the movie.
@@ -333,10 +342,20 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             stale = .None
         }
         let now = now_ns()
-        if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && granted.w > 0 && now - polled > 8_000_000 {
+        if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && spot.2 > 0 && now - polled > 8_000_000 {
             polled = now
+            // After a change of resolution the screen is another size in points, as its picture is in pixels.
+            if picture != (trail.wide, trail.high) && picture.0 != 0 {
+                if screen_of(granted.screen, .None, true) is .Some(now_at) {
+                    spot = now_at
+                } else {
+                    spot.2 = sized_with(spot.2, picture.0, trail.wide)
+                    spot.3 = sized_with(spot.3, picture.1, trail.high)
+                }
+            }
+            picture = (trail.wide, trail.high)
             if hyprland_pointer(o.hyprland) is .Some((x, y)) {
-                let (px, py) = trail.in_part((x - granted.x.to_f64()) / granted.w.to_f64(), (y - granted.y.to_f64()) / granted.h.to_f64())
+                let (px, py) = trail.in_part((x - spot.0.to_f64()) / spot.2.to_f64(), (y - spot.1.to_f64()) / spot.3.to_f64())
                 trail.moved(holds, now, px, py)
             }
         }

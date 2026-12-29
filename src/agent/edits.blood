@@ -102,6 +102,8 @@ const BACKGROUNDS: u64 = 7
 const IMAGE_BACKGROUND: u64 = 7
 pub const LOUDEST_GAIN: f64 = 4.0
 const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
+/// How far a time may be from a trim or the end of the recording and still be it: they are told to the millisecond.
+const AS_TOLD: f64 = 0.001001
 
 fn refuse(why: str) fails { Fault } { fail Fault { why: why.clone() } }
 
@@ -297,7 +299,9 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             let paces = paced_piece(p.from, p.to, long, p.cuts, p.paces, s, asked_within("rate", .Some(rate), 1.0, SLOWEST, FASTEST)?, sound)
             let length = kept_pieces(p.from, p.to, p.cuts, paces).length()
             if length < LEAST_KEPT - 0.000001 && length < p.kept().length() { refuse(KEEP_SOME)? }
+            let before = p.divisions()
             p.paces = paces
+            if p.divisions() > MAX_SPLITS && p.divisions() > before { refuse(SPLITS_FULL)? }
         }
         .AddZoom { start, end, scale, x, y } => p.place_zoom(aimed(Zoom { start, end, scale: p.zoom_scale() }, scale, x, y, .None)?)?
         .ChangeZoom { index, start, end, scale, x, y, follow } => {
@@ -404,10 +408,14 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             if kind is .Camera { refuse("the camera has no sound")? }
             let i = p.tracks.find_index { t => t.kind == kind } ?? fail Fault { why: "nothing like that was recorded: get_recording lists the tracks there are" }
             let s = stretch_of(start, end, long)?
-            // One that ends with the recording covers its last moment, which may fall between two steps of the grid.
-            let until = if s.end >= long - 0.000001 { std.f64.ceil(long * CUT_HZ) / CUT_HZ } else { on_cut_grid(s.end) }
-            if until <= on_cut_grid(s.start) { refuse("$start to $end is shorter than a frame: a stretch of volume lasts at least 1/60 s")? }
-            if !p.set_volume_between(i, s.start, until, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound) { refuse(SPLITS_FULL)? }
+            // Trims and the recording's end are not on the grid: an end that is one of them covers it whole.
+            let (begin, until) = (on_cut_grid(s.start), on_cut_grid(s.end))
+            for edge in [p.from, p.to, long] {
+                if std.f64.abs(s.start - edge) <= AS_TOLD { begin = grid_below(edge) }
+                if std.f64.abs(s.end - edge) <= AS_TOLD { until = grid_above(edge) }
+            }
+            if until <= begin { refuse("$start to $end is shorter than a frame: a stretch of volume lasts at least 1/60 s")? }
+            if !p.set_volume_between(i, begin, until, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound) { refuse(SPLITS_FULL)? }
         }
         .RemoveSilences { min, air } => {
             let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?

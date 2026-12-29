@@ -615,6 +615,27 @@ test "track_volume refuses to divide the timeline more than it can show" {
     assert why_not(p, silences_asked(MAX_SPLITS / 2 + 1)).contains(SPLITS_FULL)
 }
 
+test "track_volume up to a trim or the end, as they are told, leaves nothing of them out" {
+    let p = talk()
+    p.take.duration = 10.0054
+    p.from = 3.010
+    p.to = 8.004
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }, Track { kind: .SystemAudio, file: SOUND_FILE }]
+    let q = p.edited_by(edits_of(r#"[{"op":"track_volume","kind":"Microphone","start":3.01,"end":8.004,"sound":false},{"op":"track_volume","kind":"SystemAudio","start":0,"end":10.005,"sound":false}]"#)?)?
+    for t in [3.01f64, 8.0039] { assert volume_at(q.tracks[0].volumes, t).level() == 0.0 }
+    assert volume_at(q.tracks[1].volumes, 10.0053).level() == 0.0
+    // No further than the step of the grid that holds them.
+    assert q.tracks[0].volumes == [Volume { start: 3.0, end: 481.0 / 60.0, sound: false }]
+}
+
+test "a trim taken away never brings more divisions than the timeline shows" {
+    let p = talk()
+    p.take.duration = 200.0
+    p.to = 0.5
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    assert why_not(p, silences_asked(MAX_SPLITS / 2 + 1)).contains(SPLITS_FULL)
+}
+
 test "a recording job says that it waits for a person until the system's dialog is answered" {
     let job = Chore { id: "recording-1", kind: .Recording, about: "", started_ns: 0, asking: true }
     assert job.view().waiting.contains("person")
