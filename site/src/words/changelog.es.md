@@ -9,6 +9,24 @@
 - **Detén la grabación desde cualquier app en Linux.** GNOME y KDE te dan una tecla desde los ajustes. En los demás, asigna una a `bloodcast stop`.
 - **También en Linux se recupera una grabación que se cortó.** Si la app o el equipo se apagan a mitad de una, la barra te ofrece recuperarla.
 
+## 0.8.2-alpha
+
+- **Capturas de pantalla.** Elige `SHOT` en la barra y luego una pantalla, una ventana o un área. La imagen recibe tu fondo y se copia al momento, lista para pegar.
+- **A tu manera.** Ponle detrás un patrón, un color o una imagen tuya, y ajusta el margen, las esquinas y la sombra. La siguiente empieza con el mismo aspecto.
+- **Con su propio atajo.** Shift+Cmd+1 en Mac y Ctrl+Shift+1 en Windows abren la elección de un área encima de lo que estés haciendo, y después de la foto sigues ahí. Con Espacio pasas a una ventana y vuelves. Cambia las teclas en los ajustes, en General.
+- **Guarda solo las que quieras.** Las capturas guardadas van a una carpeta `Screenshots` junto a tus grabaciones. Las que no guardas se borran.
+- **Capturas más limpias de Bloodcast.** Con «Show Bloodcast in captures» activado, ya no salen el velo ni el marco con los que se elige un área.
+- **El sonido, a la vista y por pista.** Cada pista de la línea de tiempo tiene su nombre, y sus ondas crecen y bajan con el volumen. Haz clic en una para abrir sus controles.
+- **Encuentra antes una grabación.** La bandeja muestra ocho a la vez, con un buscador por nombre o fecha.
+
+## 0.8.1-alpha
+
+- **Recupera también en Windows una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla la próxima vez que la abras.
+- **Las zonas tapadas vuelven a cambiar de tamaño.** Arrastra cualquier esquina o lado sobre la imagen, o los extremos de su barra en la línea de tiempo.
+- **Píxeles más finos.** Ahora los cuadros son pequeños, y lo que hay debajo queda igual de oculto que antes.
+- **Zonas lisas de tu color.** Empiezan en rojo. Las que ya tenías eran casi negras y también pasan a rojo, hasta que elijas otro color.
+- **Las zonas tapadas entran y salen con suavidad.** Aparecen justo antes de su momento y se van justo después, y en medio lo ocultan todo.
+
 ## 0.8.0-alpha
 
 - **Recupera una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla, con su imagen, sonido, puntero y clics. De momento, solo en Mac.

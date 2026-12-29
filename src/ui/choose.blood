@@ -11,7 +11,7 @@ const DROP_REACH: f64 = 62.0
 
 /// Starts pointing at sources of one kind, or stops when it is already doing that.
 fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
-    s.allowed = screen_allowed()
+    if s.shot.tour_screen { s.allowed = true } else { s.allowed = screen_allowed() }
     s.tray = false
     s.notice = ""
     s.target = .None
@@ -19,8 +19,12 @@ fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
     s.near_on = false
     if !s.allowed || s.pick == .Some(kind) { s.pick = .None; return }
     s.pick = .Some(kind)
-    s.screens = screens()
-    s.sheet_zooms = [display_zoom(d.id) for d in s.screens]
+    if !s.shot.tour_screen {
+        s.screens = screens()
+        s.sheet_zooms = [display_zoom(d.id) for d in s.screens]
+    } else if s.sheet_zooms.len() == 0 {
+        s.sheet_zooms = [1.0]
+    }
     s.reach = .None
     s.over_area = .None
     if kind is .Area {
@@ -29,6 +33,7 @@ fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
         return
     }
     s.look_around()
+    if s.touring { return }
     let (x, y) = pointer_now() ?? return
     s.point_at(x, y)
 }
@@ -36,7 +41,7 @@ fn State.choose(mut s: State, kind: SourceKind) needs { Native } {
 /// Reads the desktop again. Windows come and go while the user is choosing.
 fn State.look_around(mut s: State) needs { Native } {
     // A tour names invented windows, so that none of the real ones get into a picture.
-    if !s.touring { s.windows = windows_now() }
+    if !s.touring { s.windows = windows_now(s.shooting() && s.settings.show_app) }
     s.seen_at = s.time
 }
 
@@ -180,7 +185,7 @@ pub fn State.point_at(mut s: State, x: f64, y: f64) {
 
 /// The pointer touched the sheet at `x`, `y` on the desktop.
 fn State.veil(mut s: State, touch: Touch, x: f64, y: f64, mut cmds: ui.Cmds<Msg>) {
-    if !(s.screen is .Home) { return }
+    if !s.choosing() { return }
     match touch {
         .Down => if s.on_drop(x, y) { cmds.send(.Record) } else if s.pick == .Some(.Area) {
             s.near_on = false

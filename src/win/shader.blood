@@ -191,13 +191,15 @@ uint2 cell_tile(float index) {
     return uint2(i % CELLS_W, i / CELLS_W);
 }
 
-int cover_at(float2 whole, float pad) {
+// The cover that wins at `whole`, among those that hide or, when `fading`, among those coming or going.
+int cover_at(float2 whole, float pad, bool fading) {
     int n = clamp(int(mark_meta.x + 0.5), 0, 16);
     float2 src = float2(src_w, src_h);
     float2 px = whole * src;
     int best = -1;
     float best_cell = 0.0;
     for (int i = 0; i < n; i++) {
+        if ((cell_xy[i].y < 1.0) != fading) continue;
         float4 a = marks[i * 2], b = marks[i * 2 + 1];
         float2 lo = float2(a.y, a.z) * src;
         float2 hi = float2(a.y + a.w, a.z + b.x) * src;
@@ -217,19 +219,28 @@ float3 cover_cell_read(float off, float cols, float rows, float x, float y) {
     return cells.Load(int3(int(idx % CELLS_W), int(idx / CELLS_W), 0)).rgb;
 }
 
+float3 solid_colour(float packed_rgb) {
+    uint c = uint(packed_rgb + 0.5);
+    return float3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0;
+}
+
 float3 cover_colour(float2 whole, int index) {
     float4 a = marks[index * 2], b = marks[index * 2 + 1];
     float4 g = cell_xy[index];
     float kind = a.x;
-    if (kind > 1.5) { return float3(0.035, 0.032, 0.038); }
+    if (kind > 1.5) { return solid_colour(b.y); }
     float2 src = float2(src_w, src_h);
     float2 lo = float2(a.y, a.z) * src;
     float2 px = whole * src;
     float cell = cell_size[index / 4][index % 4];
     float cols = max(g.z, 1.0), rows = max(g.w, 1.0);
     float2 rel = (px - lo) / cell;
+    float shade = 0.0;
     if (kind > 0.5) {
-        return cover_cell_read(g.x, cols, rows, floor(rel.x), floor(rel.y));
+        // Each square takes the blurred colour at its middle and a shade of its own that depends on its place alone.
+        float2 square = floor(rel * b.z);
+        rel = (square + 0.5) / b.z;
+        shade = (hash(square + float2(17.0, 43.0)) - 0.5) * 0.13;
     }
     // The same cell colours, interpolated between cell centres, so blur holds no more detail.
     float2 u = clamp(rel - 0.5, float2(0.0, 0.0), float2(cols - 1.0, rows - 1.0));
@@ -239,7 +250,7 @@ float3 cover_colour(float2 whole, int index) {
     float3 c10 = cover_cell_read(g.x, cols, rows, base.x + 1.0, base.y);
     float3 c01 = cover_cell_read(g.x, cols, rows, base.x, base.y + 1.0);
     float3 c11 = cover_cell_read(g.x, cols, rows, base.x + 1.0, base.y + 1.0);
-    return lerp(lerp(c00, c10, frac.x), lerp(c01, c11, frac.x), frac.y);
+    return saturate(lerp(lerp(c00, c10, frac.x), lerp(c01, c11, frac.x), frac.y) + shade);
 }
 
 [numthreads(16, 16, 1)]
@@ -255,7 +266,7 @@ void paint_cells(uint3 id : SV_DispatchThreadID) {
         uint cols = uint(g.z + 0.5);
         uint rows = uint(g.w + 0.5);
         if (idx < off || idx >= off + cols * rows) continue;
-        if (a.x > 1.5) { out_cells[id.xy] = float4(0.035, 0.032, 0.038, 1.0); return; }
+        if (a.x > 1.5) { out_cells[id.xy] = float4(solid_colour(b.y), 1.0); return; }
         uint local = idx - off;
         uint cx = local % cols;
         uint cy = local / cols;
@@ -296,28 +307,15 @@ float sharp(float2 uv, float2 size) {
     return s;
 }
 
-float3 recording(float2 px) {
+float3 uncovered(float2 px, float2 uv, float2 old, float travel, float scale, float pad) {
     float2 src = float2(src_w, src_h), size = float2(card_w, card_h);
-    float2 uv = (px - float2(card_x, card_y)) / size;
-    float2 old = (px - float2(was_x, was_y)) / float2(was_w, was_h);
-    float travel = length((uv - old) * size);
-    if (crop_w < 0.999999 || crop_h < 0.999999 || crop_x > 0.000001 || crop_y > 0.000001) {
-        float2 crop_lo = float2(crop_x, crop_y), crop_wh = float2(crop_w, crop_h);
-        uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
-        old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
-    }
-    float scale = card_w / max(src_w * crop_w, 1.0);
-    float pad = max(4.0, 2.0 / max(scale, 0.0001));
-    // `uv` and `at` are already places of the whole recording, with the crop applied, as the covers are.
-    int hit = cover_at(uv, pad);
-    if (hit >= 0) { return cover_colour(uv, hit); }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + seed) - 0.5;
         float3 sum = float3(0.0, 0.0, 0.0);
         for (int i = 0; i < n; i++) {
             float2 at = lerp(uv, old, (float(i) + 0.5 + jitter) / float(n));
-            int covered = cover_at(at, pad);
+            int covered = cover_at(at, pad, false);
             if (covered >= 0) { sum += cover_colour(at, covered); }
             else { sum += to_rgb(read_luma(at), chroma.SampleLevel(bilinear, at, 0.0)); }
         }
@@ -335,6 +333,32 @@ float3 recording(float2 px) {
     return to_rgb(y / float(n * n), c);
 }
 
+
+float3 recording(float2 px) {
+    float2 src = float2(src_w, src_h), size = float2(card_w, card_h);
+    float2 uv = (px - float2(card_x, card_y)) / size;
+    float2 old = (px - float2(was_x, was_y)) / float2(was_w, was_h);
+    float travel = length((uv - old) * size);
+    if (crop_w < 0.999999 || crop_h < 0.999999 || crop_x > 0.000001 || crop_y > 0.000001) {
+        float2 crop_lo = float2(crop_x, crop_y), crop_wh = float2(crop_w, crop_h);
+        uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+        old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+    }
+    float scale = card_w / max(src_w * crop_w, 1.0);
+    float pad = max(4.0, 2.0 / max(scale, 0.0001));
+    // `uv` and `at` are already places of the whole recording, with the crop applied, as the covers are.
+    int hit = cover_at(uv, pad, false);
+    float3 rgb;
+    if (hit >= 0) { rgb = cover_colour(uv, hit); } else { rgb = uncovered(px, uv, old, travel, scale, pad); }
+    int soft = cover_at(uv, pad, true);
+    if (soft >= 0) {
+        // One that will lose to the cover already there stays under it all along.
+        bool under = false;
+        if (hit >= 0) { under = marks[hit * 2].x > 1.5 || (marks[soft * 2].x < 1.5 && cell_size[soft / 4][soft % 4] <= cell_size[hit / 4][hit % 4]); }
+        if (!under) { rgb = lerp(rgb, cover_colour(uv, soft), cell_xy[soft].y); }
+    }
+    return rgb;
+}
 
 // HLSL reads a bare global `const` as a uniform; static folds 0.90 into the shader.
 static const float SPLASH_STRENGTH = 0.90;
@@ -1202,5 +1226,48 @@ void capture_to_nv12(uint3 id : SV_DispatchThreadID) {
         if (at.x < uint(src_w) && at.y < uint(src_h)) { rgb[i] = back.Load(int3(at, 0)).rgb; }
     }
     write_block(id.xy, rgb);
+}
+float4 shot_picture(float2 local) {
+    float2 src = float2(src_w, src_h);
+    float2 size = float2(card_w, card_h);
+    float k = size.x / max(src.x, 1.0);
+    if (k > 0.999 && k < 1.001 && abs(size.y / max(src.y, 1.0) - k) < 0.002) {
+        float2 texel = clamp(floor(local * src / size), float2(0.0, 0.0), src - 1.0);
+        return picture.Load(int3(int2(texel), 0));
+    }
+    float2 uv = local / size;
+    float lod = max(-log2(clamp(k, 0.0001, 1.0)), 0.0);
+    return picture.SampleLevel(bilinear, uv, lod);
+}
+
+float3 compose_shot(float2 px) {
+    float2 half_size = 0.5 * float2(card_w, card_h);
+    float2 center = float2(card_x, card_y) + half_size;
+    float edge = rounded(px, center, half_size, radius);
+    float cover = saturate(0.5 - edge);
+    float2 size = float2(card_w, card_h);
+    float2 local = px - float2(card_x, card_y);
+    float3 rgb = back.Load(int3(int2(px), 0)).rgb;
+    float4 pic = float4(0.0, 0.0, 0.0, 0.0);
+    if (cover > 0.0) { pic = shot_picture(local); }
+    if (cover < 1.0 && shadow > 0.0) {
+        float shape = 1.0;
+        if (cover > 0.0) { shape = pic.a; }
+        else { shape = shot_picture(clamp(local, float2(0.5, 0.5), size - 0.5)).a; }
+        float reach = min(out_w, out_h) * 0.055;
+        float wide_edge = rounded(px, center + float2(0, reach * 0.42), half_size, radius + reach * 0.2);
+        float close_edge = rounded(px, center + float2(0, reach * 0.06), half_size, radius);
+        float k = 0.52 * exp(-max(wide_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(close_edge, 0.0) / (reach * 0.10));
+        rgb *= 1.0 - saturate(k * shadow * shape);
+    }
+    if (cover > 0.0) {
+        rgb = rgb * (1.0 - cover * pic.a) + pic.rgb * cover;
+    }
+    return saturate(rgb);
+}
+
+[numthreads(16, 16, 1)]
+void to_bgra_shot(uint3 id : SV_DispatchThreadID) {
+    out_rgb[id.xy] = float4(compose_shot(float2(id.xy) + 0.5), 1.0);
 }
 "##

@@ -26,11 +26,12 @@ pub struct Uniforms {
     trail: [[f32; 4]; 16] = [[0.0; 4]; 16]
     /// Trail count (0 means the old single-sample pointer), plain-tile flag, current press, spare.
     trail_meta: [f32; 4] = [0.0; 4]
-    /// Up to sixteen covers showing now: each two float4s (kind, x, y, w) and (h, start, end, strength).
+    /// Up to sixteen covers showing now: each two float4s (kind, x, y, w) and
+    /// (h, colour as 0xRRGGBB, mosaic squares along a cell, strength).
     marks: [[f32; 4]; 32] = [[0.0; 4]; 32]
     /// How many covers are handed over, the recording time they were chosen for, and the cell texture rows used.
     mark_meta: [f32; 4] = [0.0; 4]
-    /// For each cover: its first cell in the cell texture, columns and rows.
+    /// For each cover: its first cell in the cell texture, how much of it shows, columns and rows.
     cell_xy: [[f32; 4]; 16] = [[0.0; 4]; 16]
     /// The side of each cover's cells in whole source pixels.
     cell_size: [f32; 16] = [0.0; 16]
@@ -254,17 +255,20 @@ pub fn uniforms(look: Look, take: Take, w: f64, h: f64, now: Pose, was: Pose, cu
     let n: u64 = 0
     let at_cells: u64 = 0
     let (wide, high) = (take.w.to_f64(), take.h.to_f64())
-    for show in active {
-        let m = show.mark
-        if !m.kind.is_cover() || n >= MOST_MARKS { continue }
-        u.marks[n * 2] = [mark_kind_code(m.kind), m.x.to_f32(), m.y.to_f32(), m.w.to_f32()]
-        u.marks[n * 2 + 1] = [m.h.to_f32(), m.start.to_f32(), m.end.to_f32(), m.strength.to_f32()]
-        let cell = mark_cell_px(m, wide, high)
-        let (cols, rows) = mark_cells(m, wide, high)
-        u.cell_size[n] = cell.to_f32()
-        u.cell_xy[n] = [at_cells.to_f32(), 0.0, cols.to_f32(), rows.to_f32()]
-        at_cells += cols * rows
-        n += 1
+    // Those that hide come first: one still fading must never take the place of one that is due.
+    for whole in [true, false] {
+        for show in active {
+            let m = show.mark
+            if !m.kind.is_cover() || (show.alpha >= 1.0) != whole || n >= MOST_MARKS { continue }
+            u.marks[n * 2] = [mark_kind_code(m.kind), m.x.to_f32(), m.y.to_f32(), m.w.to_f32()]
+            u.marks[n * 2 + 1] = [m.h.to_f32(), m.color.to_f32(), mark_tiles(m, wide, high).to_f32(), m.strength.to_f32()]
+            let cell = mark_cell_px(m, wide, high)
+            let (cols, rows) = mark_cells(m, wide, high)
+            u.cell_size[n] = cell.to_f32()
+            u.cell_xy[n] = [at_cells.to_f32(), show.alpha.to_f32(), cols.to_f32(), rows.to_f32()]
+            at_cells += cols * rows
+            n += 1
+        }
     }
     let pn: u64 = 0
     for show in active {

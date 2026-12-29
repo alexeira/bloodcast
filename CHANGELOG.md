@@ -9,6 +9,24 @@
 - **Stop from any app on Linux.** GNOME and KDE give you a key for it from the settings. Anywhere else, bind one to `bloodcast stop`.
 - **A recording cut short can be saved on Linux too.** If the app or the computer goes down in the middle of one, the bar offers to recover it.
 
+## 0.8.2-alpha
+
+- **Screenshots.** Choose `SHOT` in the bar, then a screen, a window or an area. The picture gets your backdrop and is copied at once, ready to paste.
+- **Dress it your way.** Put a pattern, a colour or an image of yours behind it, and set the margin, the corners and the shadow. The next one starts with the same look.
+- **A shortcut for it.** Shift+Cmd+1 on a Mac and Ctrl+Shift+1 on Windows open the choice of an area over whatever you are doing, and leave you there after the picture. Space changes to a window and back. Change the keys in the settings, under General.
+- **Save when you want.** Saved screenshots go to a `Screenshots` folder beside your recordings. Those you do not save are removed.
+- **Cleaner captures of Bloodcast.** With "Show Bloodcast in captures" on, the veil and the frame that choose an area no longer appear in them.
+- **Sound you can see and pick.** Each track on the timeline has its name, and its waves grow and shrink with its volume. Click one to open its controls.
+- **Find a recording faster.** The tray shows eight at once, with a search by name or date.
+
+## 0.8.1-alpha
+
+- **A recording cut short can be saved on Windows too.** If the app closes in the middle of one, the bar offers to recover it the next time you open it.
+- **Covers can be resized again.** Drag any corner or side on the picture, or the ends of its bar on the timeline.
+- **Finer pixels.** The squares are small now, and what is under them is as hidden as before.
+- **Solid covers in your colour.** They start in red. Those you already had were almost black and turn red too, until you choose another colour.
+- **Covers come and go softly.** They fade in just before their time and out just after it, and hide everything in between.
+
 ## 0.8.0-alpha
 
 - **A recording cut short can be saved.** If the app closes in the middle of one, the bar offers to recover it, with its picture, sound, pointer and clicks. On a Mac for now.

@@ -163,7 +163,57 @@ fn keep_picture(gpu: Gpu, aim: Aim, taken: Image, frame: ScreenFrame) -> (u64, u
     valid
 }
 
-fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+/// What the journal was told of the recording so far.
+@derive(Copy)
+struct Told { points: u64 = 0, clicks: u64 = 0, looks: u64 = 0, shapes: u64 = 0, shortcuts: u64 = 0 }
+
+fn noted_points(points: Vec<bloodcast.Point>, from: u64, to: u64, start: i64) -> Vec<bloodcast.Sample> {
+    let out: Vec<bloodcast.Sample> = []
+    let lo = std.num.min<u64>(from, points.len())
+    let hi = std.num.min<u64>(to, points.len())
+    for i in lo..hi {
+        let p = points[i]
+        out.push(bloodcast.Sample { t: (p.ticks - start).to_f64() / 10_000_000.0, x: p.x, y: p.y })
+    }
+    out
+}
+
+fn noted_looks(looks: Vec<bloodcast.CursorChange>, from: u64, to: u64, zero: f64) -> Vec<bloodcast.CursorChange> {
+    let out: Vec<bloodcast.CursorChange> = []
+    let lo = std.num.min<u64>(from, looks.len())
+    let hi = std.num.min<u64>(to, looks.len())
+    for i in lo..hi {
+        let l = looks[i]
+        out.push(bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor })
+    }
+    out
+}
+
+/// Notes what is new of the recording in `dir`, so that a kill leaves a journal to recover from.
+fn Pointer.jot(mut p: Pointer, keys: Keys, dir: str, tracks: Vec<bloodcast.Track>, start: i64, told: Told) -> (bloodcast.Jotted, Told)
+    needs { Services, std.sys.Fs, std.Unsafe } {
+    let zero = start.to_f64() / 10_000_000.0
+    let after = Told { points: p.points.len(), clicks: p.clicks.len(), looks: p.looks.len(), shapes: p.shapes.len(), shortcuts: told.shortcuts }
+    let cursors: Vec<bloodcast.Cursor> = []
+    for i in told.shapes..p.shapes.len() {
+        let s = p.shapes[i]
+        let _ = write_png("$dir/cursor-$i.png", s.pixels, s.w, s.h, BGRA_PIXELS, 4) catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+        cursors.push(s.look)
+    }
+    let all = Keys.every(keys, start)
+    let shortcuts: Vec<bloodcast.Shortcut> = []
+    let first = std.num.min<u64>(told.shortcuts, all.len())
+    for i in first..all.len() { shortcuts.push(all[i].clone()) }
+    after.shortcuts = all.len()
+    let news = bloodcast.Jotted {
+        samples: noted_points(p.points, told.points, after.points, start)
+        clicks: noted_points(p.clicks, told.clicks, after.clicks, start)
+        cursors, looks: noted_looks(p.looks, told.looks, after.looks, zero), shortcuts, tracks: [t.clone() for t in tracks]
+    }
+    (news, after)
+}
+
+fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let aim = aim_of(o)?
@@ -171,10 +221,11 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
     let converter = Converter.new(gpu)?
     defer converter.close()
-    let movie = Movie.open(gpu, "${o.dir}/${bloodcast.MOVIE}", Format {
+    let movie = Movie.open_fragmented(gpu, "${o.dir}/${bloodcast.MOVIE}", Format {
         w, h, fps: FRAMES_PER_SECOND, codec: .H264, bits: std.num.max<u64>(w * h * 12, 12_000_000), keyframes: 30
     })?
-    defer movie.close()
+    let movie_closed = false
+    defer { if !movie_closed { movie.close() } }
     let taken = image(gpu, w, h, BGRA8, false)?
     defer release_image(taken)
     let high_resolution: u32 = 2
@@ -227,6 +278,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     // A picture came during a hold and nothing newer has reached the movie.
     let stale = false
     let valid = (0u64, 0u64)
+    let told = Told {}
+    let last_note_ns: i64 = 0
     loop {
         if end == 0 && Kernel.wait(c.stop, 0) == 0 {
             end = now_ticks()
@@ -278,6 +331,19 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             pointer.poll(aim, holds)
             next_poll = now + POLL_TICKS
         }
+        if start != 0 && end == 0 && (last_note_ns == 0 || now_ns() - last_note_ns >= bloodcast.JOT_NS) {
+            let first = last_note_ns == 0
+            last_note_ns = now_ns()
+            let tracks = booth.so_far(start * 100)
+            if reel.so_far(start * 100) is .Some(t) { tracks.push(t) }
+            let (news, after) = pointer.jot(keys, o.dir.clone(), tracks, start, told)
+
+            told = after
+            let head: Option<bloodcast.JournalHead> = if first {
+                .Some(bloodcast.JournalHead { name: o.name.clone(), w, h, scale: aim.scale, mac: false })
+            } else { .None }
+            bloodcast.note_down(o.dir, head, news)
+        }
         if end != 0 && now - end >= LATE_FRAME_MARGIN { break }
         if start == 0 && !held_now && !stale && now - opened > 50_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
         let two_milliseconds: i64 = -20_000
@@ -290,11 +356,14 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let length = std.num.max<i64>(stopped - start, last + bloodcast.FRAME_TICKS)
     dropped += holes.show(length)
     movie.finish(length)?
+    movie_closed = true
+    movie.close()
+    if !drop_mfra("${o.dir}/${bloodcast.MOVIE}") { say_error("bloodcast: the index of a recording could not be taken out\n") }
     let duration = length.to_f64() / 10_000_000.0
     let shortcuts = Keys.take(keys, start)
     let cursors = save_shapes(pointer.shapes, o.dir)?
     let zero = start.to_f64() / 10_000_000.0
-    let looks = [bloodcast.CursorChange { t: l.t - zero, cursor: l.cursor } for l in pointer.looks]
+    let looks = noted_looks(pointer.looks, 0, pointer.looks.len(), zero)
     let take = bloodcast.Take {
         name: o.name.clone(), w, h, scale: aim.scale, duration
         frames: movie.written, dropped
@@ -325,7 +394,7 @@ pub fn kept(at: u64, length: u64) -> str needs { std.Unsafe } {
 @c_fn("bloodcast_win_record")
 fn record_thread(at: u64) -> u32 {
     provide { std.Unsafe } {
-        provide { Services } {
+        provide { std.sys.Host, Services } {
             let cell = std.ffi.MutPtr.from_raw<Cell>(at)
             let first = cell.read()
             let outcome = try {

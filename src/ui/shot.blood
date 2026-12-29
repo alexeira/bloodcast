@@ -1,0 +1,1333 @@
+/// Screenshots: the mode, the floating card, the edit screen, the look kept for the next shot and the
+/// keys that take one.
+namespace bloodcast
+
+@derive(Copy, Eq, Show)
+pub enum ShotMode { Record, Shot }
+
+@derive(Copy, Eq, Show)
+pub enum ShotJobKind { None, Take, FullCopy, TourFull, Save, Copy }
+
+/// A shot just taken, its folder of files, its look and what is being saved or copied.
+pub struct ShotNow {
+    pub shot: Shot
+    pub dir: str
+    pub look: Look = Look {}
+    pub version: u64 = 0
+    pub preview_w: u64 = 0
+    pub preview_h: u64 = 0
+    pub full: str
+    pub full_w: u64 = 0
+    pub full_h: u64 = 0
+    /// The look version the finished picture in `full` was drawn with; `.None` while there is none.
+    pub full_version: Option<u64> = .None
+}
+
+/// A shot let go of while its worker was still busy or something asked of it was still to be done.
+pub struct ShotLeft {
+    pub now: ShotNow
+    pub job: Option<ShotJob>
+    pub kind: ShotJobKind
+    pub job_version: u64
+    pub save: bool
+    pub copy: bool
+    pub gone: bool = false
+}
+
+/// What the row of the screenshot shortcut has to say about the keys.
+@derive(Copy, Eq, Show)
+pub enum ShotKeyNote { None, Refused, Unregistered }
+
+/// Which of the two shots that can be alive: the one just taken, whose card shows, or the one open in the
+/// shot editor.
+@derive(Copy, Eq, Show)
+pub enum ShotAt { Fresh, Edited }
+
+/// One shot alive, what its workers are doing for it and what was asked of it.
+pub struct ShotSlot {
+    pub now: Option<ShotNow> = .None
+    pub job: Option<ShotJob> = .None
+    pub job_kind: ShotJobKind = .None
+    pub job_version: u64 = 0
+    pub preview: Option<ShotPreview> = .None
+    pub preview_busy: bool = false
+    pub preview_version: Option<u64> = .None
+    pub save_wanted: bool = false
+    pub copy_wanted: bool = false
+    pub copied_ok: bool = false
+    pub saved_at: f64 = -1.0
+    pub copied_at: f64 = -1.0
+}
+
+/// The choice the shortcut opens over whatever is on screen, keeping what was being chosen when it did.
+pub struct ShotAim {
+    pub pick: Option<SourceKind> = .None
+    pub target: Option<Target> = .None
+    pub locked: bool = false
+    pub area: Spot = Spot {}
+    pub strip_first: u64 = 0
+    /// An editor had the keyboard, which goes back to it.
+    pub front: bool = false
+}
+
+pub struct ShotDesk {
+    pub mode: ShotMode = .Record
+    pub aim: Option<ShotAim> = .None
+    pub fresh: ShotSlot = ShotSlot {}
+    pub edited: ShotSlot = ShotSlot {}
+    pub card: bool = false
+    pub card_up: bool = false
+    pub card_over: bool = false
+    pub card_out: f64 = 0.0
+    pub card_timed: f64 = 0.0
+    pub card_uploaded: bool = false
+    pub card_seen: u64 = 0
+    pub finishing: Vec<ShotLeft> = []
+    pub edit_seen: u64 = 0
+    pub edit_uploaded: u64 = 0
+    pub look_stale: bool = false
+    pub look_touched: f64 = 0.0
+    pub waiting: bool = false
+    pub key_note: ShotKeyNote = .None
+    pub refuse_next: bool = false
+    pub key_apply: bool = false
+    pub key_trial: Option<ShotKey> = .None
+    /// A tour's invented display and shot picture.
+    pub tour_screen: bool = false
+    pub tour_w: u64 = 0
+    pub tour_h: u64 = 0
+}
+
+/// Where the card rests: above the bar, at the right of the main display.
+pub fn card_placement(main: Spot, cw: f32, ch: f32) -> Spot {
+    Spot { x: main.x + main.w - 24.0 - cw.to_f64(), y: main.y + main.h - 206.0 - ch.to_f64(), w: cw.to_f64(), h: ch.to_f64() }
+}
+
+const S_SHOT_EDIT: u32 = 62
+const S_SHOT_CARD: u32 = 63
+const CARD_W: f32 = 400.0
+const CARD_PAD: f32 = 14.0
+const CARD_PIC_MAX_W: f32 = 372.0
+const CARD_PIC_MAX_H: f32 = 236.0
+const CARD_HEAD: f32 = 24.0
+const CARD_GAP1: f32 = 10.0
+const CARD_GAP2: f32 = 12.0
+const CARD_ACTS: f32 = 36.0
+const CARD_LEAVE: f64 = 8.0
+const SHOT_PANEL_W: f32 = 300.0
+const SHOT_PANEL_PAD: f32 = 18.0
+const SHOT_PICTURE_MOST: u64 = 1400
+const CARD_PICTURE_MOST: u64 = 760
+const FLASH: f64 = 2.5
+
+pub fn shot_key_id() -> ui.Id {
+    ui.Id.root().child("sheet").child("panel").child("body").child("content").child("shot-key")
+}
+
+fn key_name(key: u32) -> str {
+    if key >= ui.tokens.KEY_F1 && key < ui.tokens.KEY_F1 + 35u32 { return "F${(key - ui.tokens.KEY_F1 + 1u32).to_u64()}" }
+    match key {
+        32u32 => "space".clone()
+        ui.tokens.KEY_TAB => "tab".clone()
+        ui.tokens.KEY_ENTER => "enter".clone()
+        ui.tokens.KEY_ESCAPE => "esc".clone()
+        ui.tokens.KEY_BACKSPACE => "backspace".clone()
+        ui.tokens.KEY_DELETE => "delete".clone()
+        ui.tokens.KEY_LEFT => "left".clone()
+        ui.tokens.KEY_RIGHT => "right".clone()
+        ui.tokens.KEY_UP => "up".clone()
+        ui.tokens.KEY_DOWN => "down".clone()
+        ui.tokens.KEY_PAGE_UP => "pageup".clone()
+        ui.tokens.KEY_PAGE_DOWN => "pagedown".clone()
+        ui.tokens.KEY_HOME => "home".clone()
+        ui.tokens.KEY_END => "end".clone()
+        _ => if key >= 33u32 && key < 127u32 { std.text.from_scalar(key) } else { "key".clone() }
+    }
+}
+
+/// `shift cmd 1`, with the system's words for the primary key, as `stop_keys` says them.
+pub fn ShotKey.words(k: ShotKey) -> str {
+    let out = ""
+    if std.os.target() is .Windows {
+        if k.cmd { out.push("ctrl ") }
+        if k.ctrl { out.push("win ") }
+        if k.opt { out.push("alt ") }
+        if k.shift { out.push("shift ") }
+    } else {
+        if k.shift { out.push("shift ") }
+        if k.opt { out.push("opt ") }
+        if k.cmd { out.push("cmd ") }
+        if k.ctrl { out.push("ctrl ") }
+    }
+    out.push(key_name(k.key))
+    out
+}
+
+fn State.working_shot_look(s: State) -> Look {
+    match s.shot.edited.now {
+        .Some(n) => n.look
+        .None => s.settings.shot_look
+    }
+}
+
+fn fit_in(pw: f64, ph: f64, wide: f32, high: f32) -> (f32, f32) {
+    if pw <= 0.0 || ph <= 0.0 { return (wide, high) }
+    let k = std.num.min<f64>(wide.to_f64() / pw, high.to_f64() / ph)
+    (std.num.max<f32>(1.0, std.f32.floor((pw * k).to_f32())), std.num.max<f32>(1.0, std.f32.floor((ph * k).to_f32())))
+}
+
+fn card_picture(s: State) -> (f32, f32) {
+    let (pw, ph) = match s.shot.fresh.now {
+        .Some(n) => if n.preview_w > 0 && n.preview_h > 0 { (n.preview_w.to_f64(), n.preview_h.to_f64()) } else { (16.0f64, 9.0f64) }
+        .None => (16.0f64, 9.0f64)
+    }
+    fit_in(pw, ph, CARD_PIC_MAX_W, CARD_PIC_MAX_H)
+}
+
+pub fn State.card_size(s: State) -> (f32, f32) {
+    let (_, ph) = card_picture(s)
+    (CARD_W, CARD_PAD * 2.0 + CARD_HEAD + CARD_GAP1 + ph + CARD_GAP2 + CARD_ACTS)
+}
+
+pub fn State.shot_card_shows(s: State) -> bool { s.shot.card && s.shot.fresh.now is .Some(_) && !(s.screen is .Counting | .Recording) }
+
+fn remove_shot_dir(dir: str) needs { std.sys.Fs } {
+    if dir.len() > 0 { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+}
+
+fn fresh_shot_dir() -> str needs { Native, std.sys.Env, std.sys.Fs } {
+    let root = std.path.join(temporary_dir(), "Bloodcast Shots")
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => {} }
+    let base = std.path.join(root, "${this_process_id()} ${stamp_now()} ${now_ns()} ${std.sync.next_unique_id()}")
+    let dir = base.clone()
+    let n: u64 = 2
+    while (std.sys.Fs.exists(dir) ?? false) {
+        dir = "$base $n"
+        n += 1
+    }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+    dir
+}
+
+/// Where the chosen shot backdrop pictures are kept beside the settings.
+pub fn State.shot_backdrop_dir(s: State) -> str needs { Native, std.sys.Env } {
+    if s.settings_file.len() > 0 { return std.path.parent(s.settings_file) ?? std.path.join(temporary_dir(), "Bloodcast Shot Backdrop") }
+    std.path.join(temporary_dir(), "Bloodcast Shot Backdrop")
+}
+
+/// Removes what earlier runs left under the shots folder, keeping every live other copy.
+pub fn shot_clean_leftovers() needs { Native, std.sys.Env, std.sys.Fs } {
+    shot_clean_leftovers_in(std.path.join(temporary_dir(), "Bloodcast Shots"))
+}
+
+pub fn shot_clean_leftovers_in(root: str) needs { Native, std.sys.Fs } {
+    let list = std.sys.Fs.list(root) ?? return
+    let me = this_process_id()
+    for e in list {
+        let token = e.name.split(" ")[0]
+        let owner = std.num.parse_i64(token) ?? -1
+        if owner == me { continue }
+        if owner > 0 && process_running(owner) { continue }
+        let path = std.path.join(root, e.name)
+        try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Writes `bytes` to a new PNG named after `stem` in `folder`. The file is created exclusively, so a shot
+/// saved at the same moment by another running copy is never written over.
+fn write_new_png(folder: str, stem: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let file = if n == 1 { "$folder/$stem.png" } else { "$folder/$stem $n.png" }
+        let fd = std.sys.Fs.open(file, .CreateNew) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .Exists) { fail std.sys.IoError { kind, path: path.clone() } }
+                n += 1
+                continue
+            }
+        }
+        let written = try std.sys.Fs.write_all(fd, bytes)
+        let closed = try std.sys.Fs.close(move fd)
+        if written.is_err() || closed.is_err() { let _ = try std.sys.Fs.remove(file) }
+        written?
+        closed?
+        return
+    }
+}
+
+fn State.shot_lift(mut s: State, at: ShotAt) -> ShotSlot {
+    match at {
+        .Fresh => std.mem.replace(mut s.shot.fresh, ShotSlot {})
+        .Edited => std.mem.replace(mut s.shot.edited, ShotSlot {})
+    }
+}
+
+fn State.shot_put(mut s: State, at: ShotAt, move slot: ShotSlot) {
+    match at {
+        .Fresh => { s.shot.fresh = move slot }
+        .Edited => { s.shot.edited = move slot }
+    }
+}
+
+/// Lets go of the shot in `slot`, leaving it empty. Its folder goes once its worker has ended and what was
+/// asked of it is done.
+fn State.shot_release(mut s: State, mut slot: ShotSlot) needs { Native, std.sys.Env, std.sys.Fs } {
+    if slot.preview is .Some(p) { ShotPreview.close(p); slot.preview = .None }
+    if slot.now is .Some(n) {
+        let job = std.mem.replace(mut slot.job, .None)
+        let left = ShotLeft {
+            now: n.clone(), job, kind: slot.job_kind, job_version: slot.job_version
+            save: slot.save_wanted, copy: slot.copy_wanted
+        }
+        if !left.owes() && left.job is .Some(j) { ShotJob.cancel(j) }
+        s.shot.finishing.push(move left)
+    }
+    let _ = std.mem.replace(mut slot, ShotSlot {})
+    let _ = s.shot_turn_finishing()
+}
+
+fn State.shot_card_down(mut s: State) {
+    s.shot.card = false
+    s.shot.card_up = false
+    s.shot.card_over = false
+    s.shot.card_uploaded = false
+    s.shot.card_seen = 0
+}
+
+fn State.shot_drop(mut s: State, at: ShotAt) needs { Native, std.sys.Env, std.sys.Fs } {
+    let slot = s.shot_lift(at)
+    s.shot_release(mut slot)
+    if at is .Fresh { s.shot_card_down() }
+}
+
+/// Lets go of every shot.
+fn State.shot_discard(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.shot_drop(.Fresh)
+    s.shot_drop(.Edited)
+}
+
+/// Whether a save or a copy that was asked for is still to be done.
+fn ShotLeft.owes(l: ShotLeft) -> bool {
+    l.save || l.copy || l.job is .Some(_) && l.kind is .Save | .Copy | .FullCopy
+}
+
+/// Moves one shot that was let go of a step on. True when it had something to say.
+fn State.shot_step_left(mut s: State, mut l: ShotLeft) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let said = ""
+    if l.job is .Some(j) {
+        match ShotJob.state(j) {
+            .Running { .. } => return false
+            .Done { copied, .. } => {
+                l.now.full_version = .Some(l.job_version)
+                if l.kind is .Save {
+                    if s.shot_write_png(l.now.full, l.now.shot.name) is .Some(why) { said = why.clone() }
+                } else if l.kind is .FullCopy | .Copy && !copied && !s.touring {
+                    said = "could not copy the picture"
+                }
+            }
+            .Failed(why) => {
+                if l.kind is .Save { said = "could not save the screenshot: $why" }
+                if l.kind is .FullCopy | .Copy { said = "could not copy the screenshot: $why" }
+            }
+        }
+        ShotJob.close(j)
+        l.job = .None
+        l.kind = .None
+    }
+    let ready = l.now.full_version == .Some(l.now.version)
+    if ready && l.save {
+        l.save = false
+        if s.shot_write_png(l.now.full, l.now.shot.name) is .Some(why) { said = why.clone() }
+    }
+    if ready && l.copy {
+        l.copy = false
+        if !s.touring {
+            try { copy_image(l.now.full)? } catch { Fault { why } => { said = why.clone() } }
+        }
+    }
+    if l.save || l.copy {
+        if l.save {
+            l.save = false
+            l.kind = .Save
+        } else {
+            l.copy = false
+            l.kind = .Copy
+        }
+        l.job_version = l.now.version
+        l.now.full_version = .None
+        try {
+            l.job = .Some(ShotJob.compose(l.now.shot, l.now.look, l.now.full, .None, s.shot_backdrop_dir(), l.kind is .Copy && !s.touring)?)
+        } catch {
+            Fault { why } => {
+                said = why.clone()
+                l.save = false
+                l.copy = false
+                l.kind = .None
+            }
+        }
+    }
+    if l.job is .None && !l.save && !l.copy {
+        // Windows refuses while a worker still has a file open; it is tried again on a later turn.
+        l.gone = try {
+            std.sys.Fs.remove_tree(l.now.dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => !(std.sys.Fs.exists(l.now.dir) ?? true)
+        }
+    }
+    if said.is_empty() { return false }
+    s.notice = said
+    true
+}
+
+fn State.shot_turn_finishing(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.shot.finishing.is_empty() { return false }
+    let all = std.mem.replace(mut s.shot.finishing, [])
+    let changed = false
+    for l in mut all { if s.shot_step_left(mut l) { changed = true } }
+    all.retain({ l => !l.gone })
+    s.shot.finishing = move all
+    changed
+}
+
+/// Lets go of the shot and waits, for `limit_ms` at most, for the workers of shots and what was asked of them.
+pub fn State.shot_settle(mut s: State, limit_ms: u64) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.shot_discard()
+    let until = now_ns() + limit_ms.to_i64() * 1_000_000
+    while now_ns() < until {
+        let busy = false
+        for l in s.shot.finishing { if l.job is .Some(_) { busy = true } }
+        if !busy { return }
+        nap(10)
+        let _ = s.shot_turn_finishing()
+    }
+}
+
+/// A failing shot touches only itself: a recording, its countdown or the other shot carry on.
+fn State.shot_fail_take(mut s: State, at: ShotAt, mut slot: ShotSlot, why: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.shot_release(mut slot)
+    s.notice = why.clone()
+    if at is .Fresh {
+        s.shot_card_down()
+    } else if s.screen is .ShotEdit {
+        s.screen = .Home
+        s.refocus = true
+    }
+}
+
+fn State.shot_fail_job(mut s: State, why: str) {
+    s.notice = why.clone()
+}
+
+/// Whether a choice confirmed now takes a picture and records nothing.
+/// From the shortcut until the picture is taken.
+pub fn State.shot_in_hand(s: State) -> bool { s.shot.aim is .Some(_) || s.shot.fresh.job_kind is .Take }
+
+pub fn State.shooting(s: State) -> bool { s.shot.aim is .Some(_) || s.shot.mode is .Shot }
+
+/// Whether a source is being chosen: on Home, or over anything for a shot the shortcut asked for.
+pub fn State.choosing(s: State) -> bool { s.pick is .Some(_) && (s.screen is .Home || s.shot.aim is .Some(_)) }
+
+/// What the bar and its strip show as chosen, which the shortcut's choice leaves as it was.
+pub fn State.bar_pick(s: State) -> Option<SourceKind> {
+    match s.shot.aim {
+        .Some(a) => a.pick
+        .None => s.pick
+    }
+}
+
+pub fn State.bar_target(s: State) -> Option<Target> {
+    match s.shot.aim {
+        .Some(a) => a.target.clone()
+        .None => s.target.clone()
+    }
+}
+
+/// Chooses among sources of `kind` and touches nothing else that is on screen.
+fn State.aim_at(mut s: State, kind: SourceKind) needs { Native } {
+    let (tray, notice) = (s.tray, s.notice.clone())
+    s.pick = .None
+    s.choose(kind)
+    s.tray = tray
+    s.notice = notice
+}
+
+/// The shortcut opens the choice of an area for a shot over whatever is on screen.
+fn State.shot_hotkey(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen is .Counting | .Recording || s.shot.aim is .Some(_) { return }
+    let aim = ShotAim {
+        pick: s.pick, target: s.target.clone(), locked: s.locked, area: s.area, strip_first: s.strip_first
+        front: s.screen is .Edit | .ShotEdit && s.win.focused
+    }
+    s.aim_at(.Area)
+    if s.pick is .None {
+        s.pick = aim.pick
+        s.target = aim.target.clone()
+        s.locked = aim.locked
+        if !(s.screen is .Home) { s.notice = "allow Bloodcast to record the screen from its bar first" }
+        return
+    }
+    s.shot.aim = .Some(move aim)
+    if s.screen is .Edit { s.play(false) }
+}
+
+/// Goes from an area to a window and back, where no bar is there to ask.
+fn State.shot_aim_other(mut s: State) needs { Native } {
+    if s.shot.aim is .None { return }
+    let next: SourceKind = if s.pick == .Some(.Area) { .Window } else { .Area }
+    s.aim_at(next)
+}
+
+/// Puts away the shortcut's choice and goes back to what was being chosen before it.
+pub fn State.shot_aim_end(mut s: State) {
+    let .Some(a) = std.mem.replace(mut s.shot.aim, .None) else { return }
+    // An area dragged for a picture is remembered, unless a recording's choice was waiting on the old one.
+    if a.pick == .Some(.Area) { s.area = a.area }
+    s.pick = a.pick
+    s.target = a.target.clone()
+    s.locked = a.locked
+    s.strip_first = a.strip_first
+    s.near_on = false
+    s.reach = .None
+    s.over_area = .None
+    // The veil may have had the keyboard, and its closing is not leaving the app.
+    s.app_in_front = false
+    if a.front { s.refocus = true }
+    s.dirty = true
+}
+
+/// Confirms the choice of a shot: takes the picture at once.
+pub fn State.shot_take(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if !s.choosing() { return }
+    let .Some(t) = s.target else { return }
+    let source = Source { kind: t.kind, id: t.id, name: t.name.clone(), detail: "", w: t.spot.w.to_u64(), h: t.spot.h.to_u64(), area: t.spot }
+    let name = t.name.clone()
+    s.notice = ""
+    s.shot_drop(.Fresh)
+    let dir = fresh_shot_dir()
+    let look = s.settings.shot_look
+    let now = ShotNow {
+        shot: Shot { file: "", w: std.num.max<u64>(64, source.w * 2), h: std.num.max<u64>(64, source.h * 2), scale: 2.0, name: name.clone() }
+        dir: dir.clone(), look, full: "$dir/full.png"
+    }
+    let slot = ShotSlot { now: .Some(move now) }
+    if s.shot.aim is .Some(_) {
+        s.shot_aim_end()
+    } else {
+        s.pick = .None
+        s.target = .None
+        s.locked = false
+    }
+    if s.touring {
+        let w = if s.shot.tour_w > 0 { s.shot.tour_w } else { 1280u64 }
+        let h = if s.shot.tour_h > 0 { s.shot.tour_h } else { 720u64 }
+        let file = "$dir/shot.png"
+        if !synthetic_shot_png(file, w, h) {
+            s.shot_fail_take(.Fresh, mut slot, "could not write the test shot")
+            return
+        }
+        if slot.now is .Some(was) {
+            let n = was.clone()
+            n.shot = Shot { file, w, h, scale: 2.0, name: name.clone() }
+            slot.now = .Some(move n)
+        }
+        s.shot_preview_open(.Fresh, mut slot)
+    } else {
+        let job = try {
+            ShotJob.take(source, dir.clone(), s.settings.show_app)?
+        } catch {
+            Fault { why } => { s.shot_fail_take(.Fresh, mut slot, why); return }
+        }
+        slot.job = .Some(job)
+        slot.job_kind = .Take
+    }
+    s.shot_put(.Fresh, move slot)
+}
+
+/// Starts the preview worker for the card or the shot editor.
+fn State.shot_preview_open(mut s: State, at: ShotAt, mut slot: ShotSlot) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(n) = slot.now else { return }
+    if slot.preview is .Some(old) { ShotPreview.close(old); slot.preview = .None }
+    let p = try {
+        ShotPreview.open(n.shot, s.shot_backdrop_dir())?
+    } catch {
+        Fault { why } => { s.shot_fail_take(at, mut slot, why); return }
+    }
+    slot.preview = .Some(p)
+    slot.preview_busy = true
+    slot.preview_version = .None
+    if at is .Fresh { s.shot.card_seen = 0 }
+}
+
+/// Starts composing the full picture into `full`, which is not ready again until the job says so.
+fn State.shot_full_start(mut s: State, mut slot: ShotSlot, copy: bool, kind: ShotJobKind) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(n) = slot.now else { return }
+    let job = try {
+        ShotJob.compose(n.shot, n.look, n.full, .None, s.shot_backdrop_dir(), copy)?
+    } catch {
+        Fault { why } => { s.shot_fail_job(why); return }
+    }
+    slot.job = .Some(job)
+    slot.job_kind = kind
+    slot.job_version = n.version
+    if slot.now is .Some(was) {
+        let next = was.clone()
+        next.full_version = .None
+        slot.now = .Some(move next)
+    }
+}
+
+fn State.shot_show_card(mut s: State, mut slot: ShotSlot, preview: (u64, u64)) needs { Native, std.sys.Env, std.sys.Fs } {
+    if slot.now is .Some(was) {
+        let n = was.clone()
+        n.preview_w = preview.0
+        n.preview_h = preview.1
+        slot.now = .Some(move n)
+    }
+    s.shot.card = true
+    s.shot.card_up = false
+    s.shot.card_over = false
+    s.shot.card_uploaded = false
+    s.shot.card_out = s.time + CARD_LEAVE
+    s.shot.card_timed = s.time
+    slot.saved_at = -1.0
+    slot.copied_at = -1.0
+    slot.copied_ok = false
+    if slot.job is .None {
+        if s.touring { s.shot_full_start(mut slot, false, .TourFull) } else { s.shot_full_start(mut slot, true, .FullCopy) }
+    }
+}
+
+/// Runs a Save and a Copy asked for while the full picture was still being made.
+fn State.shot_run_wait(mut s: State, mut slot: ShotSlot) needs { Native, std.sys.Env, std.sys.Fs } {
+    // One that worked clears the notice, which must not take with it why another did not.
+    let said = s.notice.clone()
+    if slot.job is .None && slot.save_wanted {
+        slot.save_wanted = false
+        s.shot_save_slot(mut slot)
+        if !s.notice.is_empty() { said = s.notice.clone() }
+    }
+    if slot.job is .None && slot.copy_wanted {
+        slot.copy_wanted = false
+        s.shot_copy_slot(mut slot)
+        if !s.notice.is_empty() { said = s.notice.clone() }
+    }
+    s.notice = said
+}
+
+fn shot_composed(mut slot: ShotSlot, full: (u64, u64)) {
+    if slot.now is .Some(was) {
+        let n = was.clone()
+        n.full_w = full.0
+        n.full_h = full.1
+        n.full_version = .Some(slot.job_version)
+        slot.now = .Some(move n)
+    }
+}
+
+fn State.shot_job_done(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJobKind, shot: Option<Shot>, full: (u64, u64), copied: bool) needs { Native, std.sys.Env, std.sys.Fs } {
+    match kind {
+        .Take => {
+            if shot is .Some(sh) {
+                if slot.now is .Some(was) {
+                    let n = was.clone()
+                    n.shot = sh.clone()
+                    slot.now = .Some(move n)
+                }
+            }
+            s.shot_preview_open(at, mut slot)
+        }
+        .FullCopy | .TourFull => {
+            shot_composed(mut slot, full)
+            if kind is .TourFull || copied {
+                slot.copied_ok = true
+            } else {
+                s.notice = "could not copy the picture"
+            }
+            s.shot_run_wait(mut slot)
+        }
+        .Save => {
+            shot_composed(mut slot, full)
+            if slot.now is .Some(n) { s.shot_save_file(mut slot, n.full) }
+            s.shot_run_wait(mut slot)
+        }
+        .Copy => {
+            shot_composed(mut slot, full)
+            if s.touring {
+                if slot.now is .Some(n) { s.shot_copy_file(mut slot, n.full) }
+            } else if copied {
+                s.notice = ""
+                slot.copied_at = s.time
+                slot.copied_ok = true
+            } else {
+                s.notice = "could not copy the picture"
+            }
+            s.shot_run_wait(mut slot)
+        }
+        .None => {}
+    }
+}
+
+fn State.shot_job_failed(mut s: State, at: ShotAt, mut slot: ShotSlot, kind: ShotJobKind, why: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    match kind {
+        .Take | .TourFull => s.shot_fail_take(at, mut slot, why)
+        .FullCopy | .Save | .Copy => { slot.save_wanted = false; slot.copy_wanted = false; s.shot_fail_job(why) }
+        .None => {}
+    }
+}
+
+/// Polls what one shot is doing and moves it on.
+fn State.shot_step(mut s: State, at: ShotAt, mut slot: ShotSlot) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let changed = false
+    let job = std.mem.replace(mut slot.job, .None)
+    if job is .Some(j) {
+        let now = ShotJob.state(j)
+        match now {
+            .Running { .. } => { slot.job = .Some(j) }
+            .Done { shot, preview: _, full, copied } => {
+                ShotJob.close(j)
+                let kind = slot.job_kind
+                slot.job_kind = .None
+                s.shot_job_done(at, mut slot, kind, shot, full, copied)
+                changed = true
+            }
+            .Failed(why) => {
+                ShotJob.close(j)
+                let kind = slot.job_kind
+                slot.job_kind = .None
+                s.shot_job_failed(at, mut slot, kind, why.clone())
+                changed = true
+            }
+        }
+    }
+    let editing = at is .Edited
+    let watched = if editing { s.screen is .ShotEdit } else { !(s.screen is .Counting | .Recording) && !s.shot.card && slot.now is .Some(_) }
+    // Asked only when the worker is free and its last picture was taken: a drag would otherwise replace every ask before it is seen.
+    let free = false
+    if watched {
+        let p = std.mem.replace(mut slot.preview, .None)
+        if p is .Some(pr) {
+            let st = ShotPreview.state(pr)
+            slot.preview = .Some(pr)
+            match st {
+                .Idle => { free = true }
+                .Working => { slot.preview_busy = true }
+                .Ready { w, h, version } => {
+                    free = version <= (if editing { s.shot.edit_seen } else { s.shot.card_seen })
+                    slot.preview_busy = if slot.now is .Some(n) { slot.preview_version != .Some(n.version) } else { false }
+                    if editing {
+                        if version > s.shot.edit_seen {
+                            s.shot.edit_seen = version
+                            if slot.now is .Some(was) {
+                                let n = was.clone()
+                                n.preview_w = w
+                                n.preview_h = h
+                                slot.now = .Some(move n)
+                            }
+                            changed = true
+                        }
+                    } else if version > s.shot.card_seen {
+                        s.shot.card_seen = version
+                        s.shot_show_card(mut slot, (w, h))
+                        changed = true
+                    }
+                }
+                .Failed(why) => {
+                    slot.preview_busy = false
+                    if editing {
+                        // The worker takes the next look as if this one had been drawn.
+                        free = true
+                        if s.notice != why { s.notice = why.clone(); changed = true }
+                    } else {
+                        s.shot_fail_take(at, mut slot, why.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    if free && slot.now is .Some(n) && slot.preview_version != .Some(n.version) {
+        let p = std.mem.replace(mut slot.preview, .None)
+        if p is .Some(pr) {
+            let most: Option<u64> = if editing { .Some(SHOT_PICTURE_MOST) } else { .Some(CARD_PICTURE_MOST) }
+            ShotPreview.ask(mut pr, n.look, most)
+            slot.preview = .Some(pr)
+            slot.preview_version = .Some(n.version)
+            slot.preview_busy = true
+            changed = true
+        }
+    }
+    if slot.saved_at >= 0.0 && s.time - slot.saved_at >= FLASH { slot.saved_at = -1.0; changed = true }
+    if slot.copied_at >= 0.0 && s.time - slot.copied_at >= FLASH { slot.copied_at = -1.0; changed = true }
+    changed
+}
+
+fn State.shot_turn_slot(mut s: State, at: ShotAt) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let slot = s.shot_lift(at)
+    let changed = s.shot_step(at, mut slot)
+    s.shot_put(at, move slot)
+    changed
+}
+
+/// Polls whatever the shots are doing, keeps the card's time and the settings when a look is let go.
+pub fn State.turn_shot(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let fresh = s.shot_turn_slot(.Fresh)
+    let edited = s.shot_turn_slot(.Edited)
+    let changed = fresh || edited
+    if s.shot.look_stale && s.time - s.shot.look_touched > 0.4 {
+        s.keep()
+        s.shot.look_stale = false
+    }
+    if !s.touring && s.shot_card_shows() {
+        let (cw, ch) = s.card_size()
+        let spot = card_placement(main_display().spot, cw, ch)
+        if pointer_now() is .Some((px, py)) { s.shot.card_over = spot.holds(px, py) }
+    }
+    if s.shot_card_shows() {
+        // While choosing over it the card cannot be reached, so it waits.
+        if s.shot.card_over || s.shot.aim is .Some(_) {
+            // `dt` is capped for animation and a still loop wakes seldom, so the real time is counted.
+            s.shot.card_out += std.num.max<f64>(0.0, s.time - s.shot.card_timed)
+        } else if s.time >= s.shot.card_out {
+            s.shot_close_card()
+            changed = true
+        }
+    }
+    s.shot.card_timed = s.time
+    if s.shot_turn_finishing() { changed = true }
+    changed
+}
+
+pub fn State.shot_close_card(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.shot_drop(.Fresh)
+}
+
+/// Leaves the shot editor for the bar, letting go of its files.
+pub fn State.shot_leave(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    s.shot_aim_end()
+    if s.shot.look_stale { s.keep(); s.shot.look_stale = false }
+    s.shot_drop(.Edited)
+    s.screen = .Home
+    s.pick = .None
+    s.target = .None
+    s.refocus = true
+    s.dirty = true
+}
+
+/// Opens the card's shot in the shot editor. A recording's editor is left as always, saved.
+fn State.shot_open_edit(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen is .Counting | .Recording || s.screen is .Edit && s.job is .Some(_) { return }
+    let slot = s.shot_lift(.Fresh)
+    if slot.preview is .None { s.shot_preview_open(.Fresh, mut slot) }
+    if slot.now is .None {
+        s.shot_put(.Fresh, move slot)
+        return
+    }
+    if s.screen is .Edit { s.leave() }
+    s.shot_drop(.Edited)
+    slot.preview_busy = true
+    slot.preview_version = .None
+    s.shot_put(.Edited, move slot)
+    s.shot_card_down()
+    s.shot.edit_seen = 0
+    s.shot.edit_uploaded = 0
+    s.notice = ""
+    s.tray = false
+    s.sheet = .None
+    s.menu = .Shut
+    s.list = .None
+    s.pick = .None
+    s.target = .None
+    s.screen = .ShotEdit
+    s.swatches = false
+    s.dirty = true
+}
+
+fn State.shot_look_changed(mut s: State, swatches: bool) {
+    s.notice = ""
+    if s.shot.edited.now is .Some(was) {
+        let n = was.clone()
+        n.version += 1
+        s.settings.shot_look = n.look
+        s.shot.edited.now = .Some(move n)
+    }
+    s.shot.look_stale = true
+    s.shot.look_touched = s.time
+    if swatches { s.swatches = false }
+    if s.shot.edited.preview is .Some(_) { s.shot.edited.preview_busy = true }
+    s.dirty = true
+}
+
+pub fn State.shot_backdrop(mut s: State, i: u64) needs { Native, std.sys.Fs } {
+    if i > 7 || s.screen != .ShotEdit { return }
+    if s.shot.edited.now is .Some(was) {
+        if was.look.background == i { return }
+        if i == 7 && was.look.image == 0 { return }
+        let n = was.clone()
+        n.look.background = i
+        s.shot.edited.now = .Some(move n)
+        s.shot_look_changed(true)
+    }
+}
+
+/// Copies the chosen picture beside the settings as a kept shot backdrop and selects it.
+pub fn State.shot_take_image(mut s: State, src: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.screen != .ShotEdit { return }
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => { s.notice = "could not read that image"; return }
+    }
+    if !image_ok(src) { s.notice = "that file is not an image"; return }
+    let dir = s.shot_backdrop_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => { s.notice = "could not keep that image"; return }
+    }
+    let current = match s.shot.edited.now { .Some(n) => n.look.image, .None => s.settings.shot_look.image }
+    let next = next_backdrop(dir, current)
+    let dest = backdrop_path(dir, next)
+    try { std.sys.Fs.write_atomic(dest, bytes)? } catch {
+        std.sys.IoError { .. } => { s.notice = "could not keep that image"; return }
+    }
+    s.notice = ""
+    if s.shot.edited.now is .Some(was) {
+        let n = was.clone()
+        n.look.image = next
+        n.look.background = 7
+        s.shot.edited.now = .Some(move n)
+        s.shot_look_changed(true)
+        s.keep()
+        s.shot.look_stale = false
+        // One still being drawn for Save or Copy keeps the picture it was asked with.
+        if current > 0 && s.shot.edited.job is .None && s.shot.fresh.job is .None && s.shot.finishing.is_empty() && !(s.shot.fresh.now is .Some(f) && f.look.image == current) { let _ = try std.sys.Fs.remove(backdrop_path(dir, current)) }
+    }
+}
+
+/// A tour writes an invented picture where a kept shot backdrop lives.
+fn State.shot_tour_image(mut s: State, w: u64, h: u64) needs { Native, std.sys.Env, std.sys.Fs } {
+    let dir = s.shot_backdrop_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => { s.notice = "could not keep that image"; return }
+    }
+    let current = match s.shot.edited.now { .Some(n) => n.look.image, .None => s.settings.shot_look.image }
+    let next = next_backdrop(dir, current)
+    if !synthetic_shot_png(backdrop_path(dir, next), w, h) { s.notice = "could not write the test image"; return }
+    if s.shot.edited.now is .Some(was) {
+        let n = was.clone()
+        n.look.image = next
+        n.look.background = 7
+        s.shot.edited.now = .Some(move n)
+        s.shot_look_changed(true)
+    } else {
+        s.settings.shot_look.image = next
+        s.settings.shot_look.background = 7
+        if s.shot.fresh.now is .Some(was) {
+            let n = was.clone()
+            n.look.image = next
+            n.look.background = 7
+            n.version += 1
+            s.shot.fresh.now = .Some(move n)
+        }
+        s.keep()
+    }
+    s.swatches = false
+    s.dirty = true
+}
+
+pub fn State.shot_turn(mut s: State, knob: Knob, share: f64) needs { Native, std.sys.Fs } {
+    if s.screen != .ShotEdit { return }
+    if s.shot.edited.now is .Some(was) {
+        let n = was.clone()
+        match knob {
+            .Padding => n.look.padding = clamp(share, 0.0, 1.0) * 0.2
+            .Radius => n.look.radius = clamp(share, 0.0, 1.0) * 0.06
+            .Shadow => n.look.shadow = clamp(share, 0.0, 1.0)
+            _ => return
+        }
+        s.shot.edited.now = .Some(move n)
+        s.shot_look_changed(false)
+    }
+}
+
+fn State.shot_materialise(mut s: State) {
+    if s.shot.edited.now is .Some(was) {
+        let n = was.clone()
+        if !n.look.colours {
+            n.look.ground = default_ground(n.look.background)
+            n.look.ink = default_ink(n.look.background)
+            n.look.colours = true
+            s.shot.edited.now = .Some(move n)
+        }
+    }
+}
+
+pub fn State.shot_ground_colour(mut s: State, color: u32) {
+    if s.screen != .ShotEdit { return }
+    if s.shot.edited.now is .Some(was) {
+        if was.look.background >= 7 { return }
+        s.shot_materialise()
+        if s.shot.edited.now is .Some(was2) {
+            let n = was2.clone()
+            n.look.ground = color
+            s.shot.edited.now = .Some(move n)
+            s.shot_look_changed(true)
+        }
+    }
+}
+
+pub fn State.shot_ink_colour(mut s: State, color: u32) {
+    if s.screen != .ShotEdit { return }
+    if s.shot.edited.now is .Some(was) {
+        if was.look.background >= 7 { return }
+        s.shot_materialise()
+        if s.shot.edited.now is .Some(was2) {
+            let n = was2.clone()
+            n.look.ink = color
+            s.shot.edited.now = .Some(move n)
+            s.shot_look_changed(true)
+        }
+    }
+}
+
+pub fn State.shot_original_colours(mut s: State) {
+    if s.screen != .ShotEdit { return }
+    if s.shot.edited.now is .Some(was) {
+        if was.look.background >= 7 { return }
+        let n = was.clone()
+        n.look.colours = false
+        s.shot.edited.now = .Some(move n)
+        s.shot_look_changed(true)
+    }
+}
+
+pub fn State.shot_let_go(mut s: State) needs { std.sys.Fs } {
+    if s.shot.look_stale { s.keep(); s.shot.look_stale = false }
+}
+
+/// Writes the composed picture at `src` into Screenshots, or says why it could not.
+fn State.shot_write_png(s: State, src: str, source: str) -> Option<str> needs { Native, std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Fs.exists(src) ?? false) { return .Some("the picture is gone") }
+    let folder = std.path.join(s.settings.root(library_dir()), "Screenshots")
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { path, .. } => return .Some("could not read $path")
+    }
+    let clean = source.replace("/", "-").replace("\\", "-")
+    let name = if clean.is_empty() { "Screenshot".clone() } else { clean }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        write_new_png(folder, "${stamp_now()} $name", bytes)?
+    } catch {
+        std.sys.IoError { path, .. } => return .Some("could not write to $path")
+    }
+    .None
+}
+
+fn State.shot_save_file(mut s: State, mut slot: ShotSlot, src: str) needs { Native, std.sys.Env, std.sys.Fs } {
+    let source = match slot.now { .Some(n) => n.shot.name.clone(), .None => "".clone() }
+    if s.shot_write_png(src, source) is .Some(why) {
+        s.notice = why.clone()
+        return
+    }
+    s.notice = ""
+    slot.saved_at = s.time
+}
+
+fn State.shot_copy_file(mut s: State, mut slot: ShotSlot, src: str) needs { Native, std.sys.Fs } {
+    if s.touring {
+        s.notice = ""
+        slot.copied_at = s.time
+        slot.copied_ok = true
+        return
+    }
+    try {
+        copy_image(src)?
+        s.notice = ""
+        slot.copied_at = s.time
+        slot.copied_ok = true
+    } catch {
+        Fault { why } => { s.notice = why.clone() }
+    }
+}
+
+fn State.shot_save_slot(mut s: State, mut slot: ShotSlot) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(n) = slot.now else { return }
+    if n.full_version == .Some(n.version) && (std.sys.Fs.exists(n.full) ?? false) {
+        s.shot_save_file(mut slot, n.full)
+        return
+    }
+    if slot.job is .Some(_) { slot.save_wanted = true; return }
+    s.shot_full_start(mut slot, false, .Save)
+}
+
+fn State.shot_copy_slot(mut s: State, mut slot: ShotSlot) needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(n) = slot.now else { return }
+    if n.full_version == .Some(n.version) && (std.sys.Fs.exists(n.full) ?? false) {
+        s.shot_copy_file(mut slot, n.full)
+        return
+    }
+    if slot.job is .Some(_) { slot.copy_wanted = true; return }
+    s.shot_full_start(mut slot, !s.touring, .Copy)
+}
+
+fn State.shot_save(mut s: State, at: ShotAt) needs { Native, std.sys.Env, std.sys.Fs } {
+    let slot = s.shot_lift(at)
+    s.shot_save_slot(mut slot)
+    s.shot_put(at, move slot)
+}
+
+fn State.shot_copy(mut s: State, at: ShotAt) needs { Native, std.sys.Env, std.sys.Fs } {
+    let slot = s.shot_lift(at)
+    s.shot_copy_slot(mut slot)
+    s.shot_put(at, move slot)
+}
+
+fn State.shot_key_take(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    if !s.shot.waiting { return }
+    if key is .Escape {
+        s.shot.waiting = false
+        cmds.focus(ui.Id.none())
+        return
+    }
+    if key is .Hotkey { return }
+    if !(mods.cmd || mods.shift || mods.opt || mods.ctrl) { return }
+    let .Some(chord) = ui.KeyChord.from_key_in(key, mods) else { return }
+    let next = ShotKey { key: chord.key_code, cmd: mods.cmd, shift: mods.shift, opt: mods.opt, ctrl: mods.ctrl }
+    s.shot.waiting = false
+    cmds.focus(ui.Id.none())
+    if next == s.settings.shot_key { return }
+    if s.touring {
+        if s.shot.refuse_next {
+            s.shot.refuse_next = false
+            s.shot.key_note = .Refused
+        } else {
+            s.settings.shot_key = next
+            s.shot.key_note = .None
+            s.keep()
+        }
+        return
+    }
+    s.shot.key_trial = .Some(next)
+    s.shot.key_apply = true
+    s.shot.key_note = .None
+}
+
+pub fn State.shot_key_edit(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.shot.waiting = true
+    s.shot.key_note = .None
+    cmds.focus(shot_key_id())
+}
+
+pub fn State.shot_key_cancel(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.shot.waiting = false
+    cmds.focus(ui.Id.none())
+}
+
+/// What the system said to the chosen keys at start, or on a later try of them.
+pub fn State.shot_keys_started(mut s: State, ok: bool) {
+    if !ok { s.shot.key_note = .Unregistered } else if s.shot.key_note is .Unregistered { s.shot.key_note = .None }
+}
+
+/// Keeps `trial` when the system took it; `old_ok` says whether the keys before it could be had again.
+pub fn State.shot_keys_tried(mut s: State, trial: ShotKey, ok: bool, old_ok: bool) needs { std.sys.Fs } {
+    s.shot.key_trial = .None
+    if ok {
+        s.settings.shot_key = trial
+        s.shot.key_note = .None
+        s.keep()
+    } else {
+        s.shot.key_note = if old_ok { .Refused } else { .Unregistered }
+    }
+}
+
+pub fn State.shot_key_note_words(s: State) -> Option<str> {
+    match s.shot.key_note {
+        .None => .None
+        .Refused => .Some("The system refused those keys. ${s.settings.shot_key.words()} still takes a shot.")
+        .Unregistered => .Some("The keys ${s.settings.shot_key.words()} could not be registered, so they take no shot. Choose others.")
+    }
+}
+
+/// Puts straight pixels into a window slot, in the order the platform reads back.
+pub fn upload_pixels(mut w: ui.Window, slot: u32, mut px: buf<u8>, ww: u64, hh: u64) -> bool needs { ui.WindowHost } {
+    if ui.ExternalSlot.new(slot) is .Some(s) {
+        let order: ui.PixelOrder = if std.os.target() is .Windows { .Rgba8 } else { .Bgra8 }
+        return w.upload_external(s, std.buf.slice_u8_mut(mut px, 0, ww * hh * 4), ww, hh, order)
+    }
+    false
+}
+
+/// The floating card of a shot just taken.
+fn draw_card(s: State, mut v: ui.View<Msg>) {
+    let (cw, ch) = s.card_size()
+    let border = if s.shot.card_over { SOFT } else { EDGE }
+    let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: WINDOW_ROUND, border_w: 1.0, border: .Some(rgb(border)), clip_children: true })
+    v.col("card", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: ground }) { v =>
+        v.col(GROUND, ui.Box { w: .Fixed(cw), h: .Fixed(ch), pad: ui.Insets.all(CARD_PAD) }) { v =>
+            let inside = cw - 2.0 * CARD_PAD
+            v.row("head", ui.Box { w: .Fixed(inside), h: .Fixed(CARD_HEAD), align: .Center }) { v =>
+                say_in(mut v, "t", if s.shot.fresh.copied_ok { "Copied to the clipboard" } else { "Screenshot" }, 12.0, if s.shot.card_over { WHITE } else { SOFT })
+                v.space()
+                let hot = v.is_hovered(v.scope_id().child("close"))
+                v.stack("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { v =>
+                    v.on_click(.ShotCardClose)
+                    v.canvas_static("i", ui.Size { w: 24.0, h: 24.0 }) { c => draw_icon(mut c, .Close, 2.0, tone(false, hot)) }
+                }
+            }
+            v.spacer("g1", .Fill, .Fixed(CARD_GAP1))
+            let (pw, ph) = card_picture(s)
+            v.row("pic", ui.Box { w: .Fixed(inside), h: .Fixed(ph), align: .Center, justify: .Center }) { v => picture(mut v, "p", S_SHOT_CARD, pw, ph) }
+            v.spacer("g2", .Fill, .Fixed(CARD_GAP2))
+            v.row("acts", ui.Box { w: .Fixed(inside), h: .Fixed(CARD_ACTS), align: .Center, gap: 16.0 }) { v =>
+                // A rendering editor cannot be left.
+                stamp_button(mut v, "edit", "EDIT", 12.0, !(s.screen is .Edit && s.job is .Some(_)), .ShotEdit, 76.0, 32.0)
+                v.space()
+                if s.shot.fresh.saved_at >= 0.0 { say_in(mut v, "saved", "Saved", 13.0, EMBER) } else { link(mut v, "save", "Save", 13.0, .ShotSave(.Fresh)) }
+                if s.shot.fresh.copied_at >= 0.0 { say_in(mut v, "copied", "Copied", 13.0, EMBER) } else { link(mut v, "copy", "Copy", 13.0, .ShotCopy(.Fresh)) }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Move => .Send(.CardOver(true))
+                .Leave => .Send(.CardOver(false))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+pub fn State.shot_stage_size(s: State) -> (f32, f32) {
+    let room_w = std.num.max<f32>(s.win.w - SHOT_PANEL_W - 48.0, 80.0)
+    let room_h = std.num.max<f32>(s.win.h - TOP - 32.0, 80.0)
+    let (pw, ph) = match s.shot.edited.now {
+        .Some(n) => if n.preview_w > 0 && n.preview_h > 0 { (n.preview_w.to_f64(), n.preview_h.to_f64()) } else { (16.0f64, 9.0f64) }
+        .None => (16.0f64, 9.0f64)
+    }
+    fit_in(pw, ph, room_w, room_h)
+}
+
+/// Paints the look's backdrop swatches for the shot editor.
+pub fn State.paint_shot(mut s: State, mut w: ui.Window) needs { Native, std.sys.Env, ui.WindowHost } fails { Fault } {
+    if !s.swatches {
+        let (wide, high) = (px(72.0, s.win.scale), px(42.0, s.win.scale))
+        let take = Take { name: "", w: 1600, h: 900, scale: 1.0, duration: 1.0, frames: 1, dropped: 0, samples: [], clicks: [], cursors: [], looks: [] }
+        let base = s.working_shot_look()
+        for i in 0..7u64 {
+            let sw = Look { background: i, colours: base.colours, ground: base.ground, ink: base.ink, shadow: 0.0, ..Look {} }
+            let u = uniforms(sw, take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, .None, [], [], 1.0, [], 0.0)
+            u.has_video = 0.0
+            s.painter.backdrop(mut w, S_SWATCH + i.to_u32(), wide, high, u)?
+        }
+        if base.image > 0 {
+            let sw = Look { background: 7, image: base.image, colours: base.colours, ground: base.ground, ink: base.ink, shadow: 0.0, ..Look {} }
+            let u = uniforms(sw, take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, .None, [], [], 1.0, [], 0.0)
+            u.has_video = 0.0
+            s.painter.backdrop(mut w, S_BACKDROP_IMAGE, wide, high, u, s.shot_backdrop_dir())?
+        }
+        s.swatches = true
+    }
+    s.dirty = false
+}
+
+fn draw_shot_edit(s: State, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)) })
+    let inner = SHOT_PANEL_W - 2.0 * SHOT_PANEL_PAD
+    v.stack("window", ui.Box { h: .Fill }) { v =>
+        v.col("edit", ui.Box { h: .Fill, style: ground }) { v =>
+            let name = match s.shot.edited.now { .Some(n) => n.shot.name.clone(), .None => "Screenshot".clone() }
+            v.row("top", ui.Box { h: .Fixed(TOP), align: .Center, gap: 16.0, pad: header_pad() }) { v =>
+                v.row("back", ui.Box { w: .Hug, align: .Center }) { v =>
+                    v.on_click(.Home)
+                    logo(mut v, 19.0)
+                }
+                say_in(mut v, "name", cut(name, 36), 13.0, DIM)
+                v.space()
+                if s.notice.len() > 0 { say_in(mut v, "notice", sentence(s.notice), 13.0, ERROR) }
+                link(mut v, "leave", "Back", 13.0, .Home)
+            }
+            v.row("mid", ui.Box { h: .Fill }) { v =>
+                v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                    let (pw, ph) = s.shot_stage_size()
+                    v.stack("frame", ui.Box { w: .Fixed(pw), h: .Fixed(ph) }) { v =>
+                        picture(mut v, "p", S_SHOT_EDIT, pw, ph)
+                    }
+                }
+                v.col("side", ui.Box { w: .Fixed(SHOT_PANEL_W), h: .Fill, gap: 8.0, pad: ui.Insets { left: SHOT_PANEL_PAD, top: 6.0, right: SHOT_PANEL_PAD, bottom: 14.0 } }) { v =>
+                    v.row("head", ui.Box { w: .Fixed(inner), h: .Fixed(32.0), align: .Center }) { v =>
+                        let st = ink(mut v, COND, 13.0, SOFT)
+                        v.text("t", "LOOK", st)
+                        v.space()
+                        v.row("look-acts", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { v =>
+                            if s.shot.edited.copied_at >= 0.0 { say_in(mut v, "copied", "Copied", 13.0, EMBER) } else { link(mut v, "copy", "Copy", 13.0, .ShotCopy(.Edited)) }
+                            stamp_button(mut v, "save", "SAVE", 12.0, true, .ShotSave(.Edited), 84.0, 32.0)
+                        }
+                    }
+                    let l2 = s.working_shot_look()
+                    v.row("bd-head", ui.Box { w: .Fixed(inner), align: .Center }) { v =>
+                        say_in(mut v, "bd-l", "Backdrop", 13.0, SOFT)
+                        v.space()
+                        if s.shot.edited.saved_at >= 0.0 { say_in(mut v, "saved", "Saved to Screenshots", 12.0, EMBER) }
+                    }
+                    let cell = (inner - 24.0) / 4.0
+                    let tall = cell * 0.6
+                    for row in 0..2u64 {
+                        v.row_at("bd", row, ui.Box { w: .Fixed(inner), gap: 8.0 }) { v =>
+                            for col in 0..4u64 {
+                                let i = row * 4 + col
+                                if i >= 8 { continue }
+                                let image_cell = i == 7
+                                let on = if image_cell { l2.background == 7 && l2.image > 0 } else { l2.background == i }
+                                let hot = v.is_hovered(v.id_at("b", i))
+                                let pick: Msg = if image_cell { if l2.image == 0 { .ShotBackdropImage } else { .ShotBackdrop(7) } } else { .ShotBackdrop(i) }
+                                v.col_at("b", i, ui.Box { w: .Fixed(cell), gap: 3.0 }) { v =>
+                                    v.on_click(move pick)
+                                    let frame = v.style(ui.Style { border_w: if on { 2.0 } else { 1.0 }, border: .Some(rgb(edge_tone(on, hot))) })
+                                    v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
+                                        if image_cell {
+                                            if l2.image > 0 { picture(mut v, "p", S_BACKDROP_IMAGE, cell, tall) } else {
+                                                v.col("ph", ui.Box { w: .Fixed(cell), h: .Fixed(tall), align: .Center, justify: .Center }) { v => say_in(mut v, "t", "IMAGE", 11.0, DIM) }
+                                            }
+                                        } else { picture(mut v, "p", S_SWATCH + i.to_u32(), cell, tall) }
+                                        v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
+                                    }
+                                    say_in(mut v, "n", if image_cell { "Image" } else { BACKDROPS[i] }, 12.0, tone(on, hot, true, DIM))
+                                }
+                            }
+                        }
+                    }
+                    if l2.image > 0 {
+                        v.row("another", ui.Box { w: .Fixed(inner), align: .Center }) { v =>
+                            say_in(mut v, "n", "Image ${l2.image}", 12.0, DIM)
+                            v.space()
+                            link(mut v, "pick", "Choose another image", 12.0, .ShotBackdropImage)
+                        }
+                    }
+                    if !(l2.background == 7) {
+                        v.row("ground", ui.Box { w: .Fixed(inner), align: .Center }) { v =>
+                            say_in(mut v, "l", "Ground", 12.0, SOFT)
+                            v.space()
+                            link(mut v, "original", "Original colours", 12.0, .OriginalColours, l2.colours)
+                        }
+                        draw_colours(s, mut v, "groundc", .Ground, l2.ground_here(), inner)
+                        if !(l2.background == 6) {
+                            v.row("ink", ui.Box { w: .Fixed(inner), align: .Center }) { v => say_in(mut v, "l", "Ink", 12.0, SOFT) }
+                            draw_colours(s, mut v, "inkc", .Ink, l2.ink_here(), inner)
+                        }
+                    }
+                    let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+                    v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+                    let l = s.working_shot_look()
+                    dial(mut v, "pad", "Margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", inner, (l.padding / 0.2).to_f32(), .LetGo) { x => .ShotTurn { knob: .Padding, share: x } }
+                    dial(mut v, "rad", "Corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", inner, (l.radius / 0.06).to_f32(), .LetGo) { x => .ShotTurn { knob: .Radius, share: x } }
+                    dial(mut v, "sha", "Shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", inner, l.shadow.to_f32(), .LetGo) { x => .ShotTurn { knob: .Shadow, share: x } }
+                }
+            }
+        }
+    }
+    draw_colour_overlay(s, mut v)
+    if s.shot.aim is .Some(_) {
+        choosing_keys(s, mut v)
+        return
+    }
+    v.key(.Escape, ui.Mods {}, .Home)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Home)
+}

@@ -1,0 +1,341 @@
+namespace bloodcast.win
+
+fn shot_u16(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+fn shot_u32(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn shot_close(r: u32, g: u32, b: u32, want_r: u32, want_g: u32, want_b: u32) -> bool {
+    r <= want_r + 2 && r + 2 >= want_r && g <= want_g + 2 && g + 2 >= want_g && b <= want_b + 2 && b + 2 >= want_b
+}
+
+/// The red, green and blue of a pixel of WIC's premultiplied RGBA pixels.
+fn shot_rgba_at(pixels: u64, w: u64, x: u64, y: u64) -> (u32, u32, u32) needs { std.Unsafe } {
+    let word = peek32(pixels + (y * w + x) * 4)
+    (word & 255, (word >> 8) & 255, (word >> 16) & 255)
+}
+
+test "an area is mapped from main-display points to the monitor's real pixels and held inside it" {
+    let bounds = Rect { x: 0, y: 0, w: 2560, h: 1440 }
+    let r = area_crop(bloodcast.Spot { x: 100.0, y: 50.0, w: 300.0, h: 200.0 }, bounds, 2.0, 2560, 1440)
+    assert r.left == 200 && r.top == 100 && r.w == 600 && r.h == 400
+    let clipped = area_crop(bloodcast.Spot { x: -100.0, y: -50.0, w: 300.0, h: 200.0 }, bounds, 2.0, 2560, 1440)
+    assert clipped.left == 0 && clipped.top == 0 && clipped.w == 400 && clipped.h == 300
+    let past = area_crop(bloodcast.Spot { x: 1200.0, y: 1000.0, w: 500.0, h: 500.0 }, bounds, 2.0, 2560, 1440)
+    assert past.left == 2400 && past.top == 1440 && past.w == 160 && past.h == 0
+    let side = Rect { x: 1920, y: 0, w: 1664, h: 1120 }
+    let other = area_crop(bloodcast.Spot { x: 1300.0, y: 100.0, w: 200.0, h: 100.0 }, side, 1.5, 1664, 1120)
+    assert other.left == 30 && other.top == 150 && other.w == 300 && other.h == 150
+}
+
+test "the texture limit follows the device's feature level" {
+    assert max_texture_for_level(0xb100) == 16384 && max_texture_for_level(0xb000) == 16384
+    assert max_texture_for_level(0xa100) == 8192 && max_texture_for_level(0xa000) == 8192
+    assert max_texture_for_level(0x9300) == 4096
+}
+
+test "a DIB header is laid out as Windows reads it, with and without alpha" {
+    let v5 = dib_header(200, 100, true)
+    assert v5.len() == 124
+    assert shot_u32(v5, 0) == 124 && shot_u32(v5, 4) == 200 && shot_u32(v5, 8) == 100
+    assert shot_u16(v5, 12) == 1 && shot_u16(v5, 14) == 32
+    assert shot_u32(v5, 16) == 3 && shot_u32(v5, 20) == 80_000
+    assert shot_u32(v5, 40) == 0x00FF_0000 && shot_u32(v5, 44) == 0x0000_FF00
+    assert shot_u32(v5, 48) == 0x0000_00FF && shot_u32(v5, 52) == 0xFF00_0000
+    assert shot_u32(v5, 56) == 0x7352_4742
+    let dib = dib_header(200, 100, false)
+    assert dib.len() == 40
+    assert shot_u32(dib, 0) == 40 && shot_u32(dib, 4) == 200 && shot_u32(dib, 8) == 100
+    assert shot_u16(dib, 12) == 1 && shot_u16(dib, 14) == 32
+    assert shot_u32(dib, 16) == 0 && shot_u32(dib, 20) == 80_000
+}
+
+test "a composed shot keeps its picture's exact colours, straight edges and sharp one-pixel lines" {
+    // Needs the imaging component and the graphics card, so it says something only on Windows.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-test"
+                std.sys.Fs.make_dir_all(dir)?
+                let pic = "$dir/pic.png"
+                let pixels = block(200 * 100 * 4)
+                for y in 0..100u64 {
+                    for x in 0..200u64 {
+                        let value: u32 = if x == 50 || y == 50 { 0xFF00_0000 } else { 0xFF28_78C8 }
+                        poke32(pixels + (y * 200 + x) * 4, value)
+                    }
+                }
+                write_png(pic, pixels, 200, 100, BGRA_PIXELS, 4)?
+                Kernel.free(pixels)
+                let look = bloodcast.Look { background: 0, padding: 0.1, radius: 0.0, shadow: 0.0 }
+                let shot = bloodcast.Shot { file: pic.clone(), w: 200, h: 100, scale: 2.0, name: "test" }
+                let out = "$dir/out.png"
+                let (w, h) = compose_shot(shot.clone(), look, out, .None)?
+                let b = bloodcast.shot_box(200, 100, look, .None)
+                assert w == b.w && h == b.h && w == 226 && h == 126
+                let (read, rw, rh) = read_png(out)?
+                defer Kernel.free(read)
+                assert rw == 226 && rh == 126
+                let cx = b.card_x.to_u64()
+                let cy = b.card_y.to_u64()
+                let flat = shot_rgba_at(read, rw, cx + 10, cy + 10)
+                assert shot_close(flat.0, flat.1, flat.2, 40, 120, 200)
+                let before = shot_rgba_at(read, rw, cx - 1, cy + 10)
+                assert !shot_close(before.0, before.1, before.2, 40, 120, 200)
+                let line = shot_rgba_at(read, rw, cx + 50, cy + 20)
+                assert shot_close(line.0, line.1, line.2, 0, 0, 0)
+                let left = shot_rgba_at(read, rw, cx + 49, cy + 20)
+                let right = shot_rgba_at(read, rw, cx + 51, cy + 20)
+                assert shot_close(left.0, left.1, left.2, 40, 120, 200)
+                assert shot_close(right.0, right.1, right.2, 40, 120, 200)
+                let cross = shot_rgba_at(read, rw, cx + 20, cy + 50)
+                let above = shot_rgba_at(read, rw, cx + 20, cy + 49)
+                assert shot_close(cross.0, cross.1, cross.2, 0, 0, 0)
+                assert shot_close(above.0, above.1, above.2, 40, 120, 200)
+                let (bgra, bw, bh) = read_png_bgra(pic)?
+                defer Kernel.free(bgra)
+                assert bw == 200 && bh == 100 && peek32(bgra) == 0xFF28_78C8
+                let (mw, mh) = compose_shot(shot.clone(), look, "$dir/small.png", .Some(113))?
+                assert mw == 113 && mh == 63
+                let why = try {
+                    let _ = compose_shot(bloodcast.Shot { file: pic, w: 20000, h: 100, scale: 1.0, name: "big" }, look, "$dir/big.png", .None)?
+                    "it was composed"
+                } catch {
+                    bloodcast.Fault { why } => why.clone()
+                }
+                assert why.contains("texture") && why.contains("16384")
+            }
+        }
+    }
+}
+
+/// A red picture with its four corners cut off transparent, as a window's rounded corners are.
+fn shot_cut_png(path: str, w: u64, h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let pixels = Kernel.calloc(w * h, 4)
+    for y in 0..h {
+        for x in 0..w {
+            let corner = (x < 10 || x >= w - 10) && (y < 10 || y >= h - 10)
+            poke32(pixels + (y * w + x) * 4, if corner { 0u32 } else { 0xFFFF_0000 })
+        }
+    }
+    write_png(path, pixels, w, h, BGRA_PIXELS, 4)?
+    Kernel.free(pixels)
+}
+
+test "a zero-padding look fills every edge with the picture, full and scaled" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-zero-pad"
+                std.sys.Fs.make_dir_all(dir)?
+                let pic = "$dir/pic.png"
+                let pixels = block(100 * 60 * 4)
+                for i in 0..100u64 * 60 {
+                    poke32(pixels + i * 4, 0xFFFF_0000)
+                }
+                write_png(pic, pixels, 100, 60, BGRA_PIXELS, 4)?
+                Kernel.free(pixels)
+                let look = bloodcast.Look { background: 3, padding: 0.0, radius: 0.0, shadow: 0.8 }
+                let shot = bloodcast.Shot { file: pic.clone(), w: 100, h: 60, scale: 1.0, name: "test" }
+                let cases: Vec<(str, Option<u64>, u64, u64)> = [
+                    ("$dir/full.png", Option.None, 100u64, 60u64)
+                    ("$dir/small.png", Option.Some(50u64), 50u64, 30u64)
+                ]
+                for (out, most, w, h) in cases {
+                    let (made_w, made_h) = compose_shot(shot.clone(), look, out, most)?
+                    assert made_w == w && made_h == h
+                    let (read, rw, rh) = read_png(out)?
+                    defer Kernel.free(read)
+                    assert rw == w && rh == h
+                    for x in 0..w {
+                        let top = shot_rgba_at(read, rw, x, 0)
+                        let bottom = shot_rgba_at(read, rw, x, h - 1)
+                        assert shot_close(top.0, top.1, top.2, 255, 0, 0) && shot_close(bottom.0, bottom.1, bottom.2, 255, 0, 0)
+                    }
+                    for y in 0..h {
+                        let left = shot_rgba_at(read, rw, 0, y)
+                        let right = shot_rgba_at(read, rw, w - 1, y)
+                        assert shot_close(left.0, left.1, left.2, 255, 0, 0) && shot_close(right.0, right.1, right.2, 255, 0, 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "transparent corners show the backdrop, and the shadow follows the visible shape" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-alpha"
+                std.sys.Fs.make_dir_all(dir)?
+                let pic = "$dir/cut.png"
+                shot_cut_png(pic, 60, 40)?
+                let (bgra, _, _) = read_png_bgra(pic)?
+                defer Kernel.free(bgra)
+                assert peek32(bgra) >> 24 == 0 && peek32(bgra + (20 * 60 + 30) * 4) == 0xFFFF_0000
+                let shot = bloodcast.Shot { file: pic.clone(), w: 60, h: 40, scale: 1.0, name: "test" }
+                let flat = bloodcast.Look { background: 3, padding: 0.2, radius: 0.0, shadow: 0.0 }
+                let b = bloodcast.shot_box(60, 40, flat, .None)
+                assert compose_shot(shot.clone(), flat, "$dir/flat-out.png", .None)? == (b.w, b.h)
+                let (read, rw, _) = read_png("$dir/flat-out.png")?
+                defer Kernel.free(read)
+                let cx = b.card_x.to_u64()
+                let cy = b.card_y.to_u64()
+                let middle = shot_rgba_at(read, rw, cx + 30, cy + 20)
+                assert shot_close(middle.0, middle.1, middle.2, 255, 0, 0)
+                let corner = shot_rgba_at(read, rw, cx + 2, cy + 2)
+                assert corner.0 > 180 && corner.1 > 180 && corner.2 > 180
+                let shaded = bloodcast.Look { background: 3, padding: 0.2, radius: 0.0, shadow: 0.8 }
+                assert compose_shot(shot, shaded, "$dir/shaded.png", .None)? == (b.w, b.h)
+                let (dark, dw, _) = read_png("$dir/shaded.png")?
+                defer Kernel.free(dark)
+                let under_corner = shot_rgba_at(dark, dw, cx + 2, cy + 40)
+                let under_edge = shot_rgba_at(dark, dw, cx + 30, cy + 40)
+                assert under_corner.0 > under_edge.0 + 10 && under_corner.1 > under_edge.1 + 10 && under_corner.2 > under_edge.2 + 10
+            }
+        }
+    }
+}
+
+test "copying an image puts PNG and DIBs on the clipboard" {
+    // Touches the machine's clipboard, so only on CI.
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, Services } {
+                if std.sys.Env.var("CI") is .Some(_) {
+                    let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-clipboard"
+                    std.sys.Fs.make_dir_all(dir)?
+                    let pic = "$dir/clip.png"
+                    let pixels = block(20 * 10 * 4)
+                    for i in 0..20u64 * 10 {
+                        poke32(pixels + i * 4, 0xFF28_78C8)
+                    }
+                    write_png(pic, pixels, 20, 10, BGRA_PIXELS, 4)?
+                    Kernel.free(pixels)
+                    let class = wide("STATIC")
+                    let title = wide("Bloodcast shot clipboard test")
+                    let popup: u32 = 0x8000_0000
+                    let window = User.create_window(0, class, title, popup, 0, 0, 1, 1, 0, 0, 0, 0)
+                    if window == 0 {
+                        Kernel.free(class)
+                        Kernel.free(title)
+                        assert false
+                    } else {
+                        defer {
+                            let _ = User.destroy_window(window)
+                            Kernel.free(class)
+                            Kernel.free(title)
+                        }
+                        copy_image(pic.clone())?
+                        let name = wide("PNG")
+                        let format = Board.register_format(name)
+                        Kernel.free(name)
+                        assert format != 0
+                        assert Board.is_format_available(format) != 0
+                        assert Board.is_format_available(17) != 0 && Board.is_format_available(8) != 0
+                        let opened = false
+                        for _ in 0..10u64 {
+                            if Board.open_clipboard(window) != 0 { opened = true; break }
+                            Kernel.sleep(10)
+                        }
+                        assert opened
+                        let png = Board.get_clipboard_data(format)
+                        let v5 = Board.get_clipboard_data(17)
+                        let dib = Board.get_clipboard_data(8)
+                        assert png != 0 && v5 != 0 && dib != 0
+                        let png_at = Board.global_lock(png)
+                        assert peek8(png_at) == 0x89 && peek8(png_at + 1) == 0x50
+                        let _ = Board.global_unlock(png)
+                        let v5_at = Board.global_lock(v5)
+                        assert peek32(v5_at) == 124
+                        let _ = Board.global_unlock(v5)
+                        let dib_at = Board.global_lock(dib)
+                        assert peek32(dib_at) == 40
+                        let _ = Board.global_unlock(dib)
+                        let _ = Board.empty_clipboard()
+                        let _ = Board.close_clipboard()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a compose job writes the picture off the interface thread" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, bloodcast.mac.Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-job"
+                std.sys.Fs.make_dir_all(dir)?
+                let pic = "$dir/pic.png"
+                let pixels = block(100 * 60 * 4)
+                for i in 0..100u64 * 60 { poke32(pixels + i * 4, 0xFFFF_0000) }
+                write_png(pic, pixels, 100, 60, BGRA_PIXELS, 4)?
+                Kernel.free(pixels)
+                let out = "$dir/job.png"
+                let j = bloodcast.ShotJob.compose(
+                    bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" },
+                    bloodcast.Look { padding: 0.05, radius: 0.0, shadow: 0.0 }, out.clone(), Option.Some(100u64))?
+                let done = false
+                for _ in 0..3000u64 {
+                    match j.state() {
+                        .Done { preview, full, copied, .. } => {
+                            assert preview == (0, 0) && full == (100, 62) && !copied
+                            done = true
+                            break
+                        }
+                        .Failed(why) => { dbg(why); assert false; break }
+                        .Running { .. } => {}
+                    }
+                    Kernel.sleep(5)
+                }
+                assert done
+                j.close()
+                assert std.sys.Fs.exists(out) ?? false
+            }
+        }
+    }
+}
+
+test "a newer preview ask replaces an older one and its picture lands last" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.sys.Host, bloodcast.mac.Services } {
+                let dir = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-shot-preview"
+                std.sys.Fs.make_dir_all(dir)?
+                let pic = "$dir/pic.png"
+                let pixels = block(100 * 60 * 4)
+                for i in 0..100u64 * 60 { poke32(pixels + i * 4, 0xFFFF_0000) }
+                write_png(pic, pixels, 100, 60, BGRA_PIXELS, 4)?
+                Kernel.free(pixels)
+                let p = bloodcast.ShotPreview.open(bloodcast.Shot { file: pic, w: 100, h: 60, scale: 1.0, name: "test" })?
+                p.ask(bloodcast.Look { padding: 0.0, radius: 0.0, shadow: 0.0 }, Option.None)
+                p.ask(bloodcast.Look { padding: 0.1, radius: 0.0, shadow: 0.0 }, Option.None)
+                let ready = false
+                for _ in 0..3000u64 {
+                    match p.state() {
+                        .Ready { w, h, version } => {
+                            assert w == 116 && h == 76 && version == 2
+                            ready = true
+                            break
+                        }
+                        .Failed(why) => { dbg(why); assert false; break }
+                        _ => {}
+                    }
+                    Kernel.sleep(5)
+                }
+                assert ready
+                if p.pixels() is .Some((px, pw, ph, ver)) {
+                    assert pw == 116 && ph == 76 && ver == 2
+                    let bytes = std.buf.slice_u8(px, 0, pw * ph * 4)
+                    assert bytes.len() == pw * ph * 4
+                    let lit: u64 = 0
+                    for b in bytes { if b != 0u8 { lit += 1 } }
+                    assert lit > 0
+                } else { assert false }
+                p.close()
+            }
+        }
+    }
+}

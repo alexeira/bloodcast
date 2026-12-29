@@ -184,13 +184,15 @@ static uint2 cell_tile(float index) {
     return uint2(i % CELLS_W, i / CELLS_W);
 }
 
-static int cover_at(constant Frame &f, float2 whole, float pad) {
+// The cover that wins at `whole`, among those that hide or, when `fading`, among those coming or going.
+static int cover_at(constant Frame &f, float2 whole, float pad, bool fading) {
     int n = clamp(int(f.mark_meta.x + 0.5), 0, 16);
     float2 src = float2(f.src_w, f.src_h);
     float2 px = whole * src;
     int best = -1;
     float best_cell = 0.0;
     for (int i = 0; i < n; i++) {
+        if ((f.cell_xy[i].y < 1.0) != fading) continue;
         float4 a = f.marks[i * 2], b = f.marks[i * 2 + 1];
         float2 lo = float2(a.y, a.z) * src;
         float2 hi = float2(a.y + a.w, a.z + b.x) * src;
@@ -210,19 +212,28 @@ static float3 cover_cell_read(texture2d<float, access::read> cells, float off, f
     return cells.read(cell_tile(float(idx))).rgb;
 }
 
+static float3 solid_colour(float packed_rgb) {
+    uint c = uint(packed_rgb + 0.5);
+    return float3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0;
+}
+
 static float3 cover_colour(texture2d<float, access::read> cells, constant Frame &f, float2 whole, int index) {
-    float4 a = f.marks[index * 2];
+    float4 a = f.marks[index * 2], b = f.marks[index * 2 + 1];
     float4 g = f.cell_xy[index];
     float kind = a.x;
-    if (kind > 1.5) { return float3(0.035, 0.032, 0.038); }
+    if (kind > 1.5) { return solid_colour(b.y); }
     float2 src = float2(f.src_w, f.src_h);
     float2 lo = float2(a.y, a.z) * src;
     float2 px = whole * src;
     float cell = f.cell_size[index];
     float cols = max(g.z, 1.0), rows = max(g.w, 1.0);
     float2 rel = (px - lo) / cell;
+    float shade = 0.0;
     if (kind > 0.5) {
-        return cover_cell_read(cells, g.x, cols, rows, floor(rel.x), floor(rel.y));
+        // Each square takes the blurred colour at its middle and a shade of its own that depends on its place alone.
+        float2 square = floor(rel * b.z);
+        rel = (square + 0.5) / b.z;
+        shade = (hash(square + float2(17.0, 43.0)) - 0.5) * 0.13;
     }
     // The same cell colours, interpolated between cell centres, so blur holds no more detail.
     float2 u = clamp(rel - 0.5, float2(0.0, 0.0), float2(cols - 1.0, rows - 1.0));
@@ -232,7 +243,7 @@ static float3 cover_colour(texture2d<float, access::read> cells, constant Frame 
     float3 c10 = cover_cell_read(cells, g.x, cols, rows, base.x + 1.0, base.y);
     float3 c01 = cover_cell_read(cells, g.x, cols, rows, base.x, base.y + 1.0);
     float3 c11 = cover_cell_read(cells, g.x, cols, rows, base.x + 1.0, base.y + 1.0);
-    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+    return saturate(mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y) + shade);
 }
 
 kernel void paint_cells(texture2d<float, access::write> out [[texture(0)]],
@@ -251,7 +262,7 @@ kernel void paint_cells(texture2d<float, access::write> out [[texture(0)]],
         uint cols = uint(g.z + 0.5);
         uint rows = uint(g.w + 0.5);
         if (idx < off || idx >= off + cols * rows) continue;
-        if (a.x > 1.5) { out.write(float4(0.035, 0.032, 0.038, 1.0), id); return; }
+        if (a.x > 1.5) { out.write(float4(solid_colour(b.y), 1.0), id); return; }
         uint local = idx - off;
         uint cx = local % cols;
         uint cy = local / cols;
@@ -292,28 +303,15 @@ static float sharp(texture2d<float> t, float2 uv, float2 size) {
     return s;
 }
 
-static float3 recording(texture2d<float> luma, texture2d<float> chroma, texture2d<float, access::read> cells, constant Frame &f, float2 px) {
+static float3 uncovered(texture2d<float> luma, texture2d<float> chroma, texture2d<float, access::read> cells, constant Frame &f, float2 px, float2 uv, float2 old, float travel, float scale, float pad) {
     float2 src = float2(f.src_w, f.src_h), size = float2(f.card_w, f.card_h);
-    float2 uv = (px - float2(f.card_x, f.card_y)) / size;
-    float2 old = (px - float2(f.was_x, f.was_y)) / float2(f.was_w, f.was_h);
-    float travel = length((uv - old) * size);
-    if (f.crop_w < 0.999999 || f.crop_h < 0.999999 || f.crop_x > 0.000001 || f.crop_y > 0.000001) {
-        float2 crop_lo = float2(f.crop_x, f.crop_y), crop_wh = float2(f.crop_w, f.crop_h);
-        uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
-        old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
-    }
-    float scale = f.card_w / max(f.src_w * f.crop_w, 1.0);
-    float pad = max(4.0, 2.0 / max(scale, 0.0001));
-    // `uv` and `at` are already places of the whole recording, with the crop applied, as the covers are.
-    int hit = cover_at(f, uv, pad);
-    if (hit >= 0) { return cover_colour(cells, f, uv, hit); }
     if (travel > 1.2) {
         int n = min(int(travel * 0.5) + 2, 14);
         float jitter = hash(px + f.seed) - 0.5;
         float3 sum = 0.0;
         for (int i = 0; i < n; i++) {
             float2 at = mix(uv, old, (float(i) + 0.5 + jitter) / float(n));
-            int covered = cover_at(f, at, pad);
+            int covered = cover_at(f, at, pad, false);
             if (covered >= 0) { sum += cover_colour(cells, f, at, covered); }
             else { sum += to_rgb(luma.sample(smooth, at).r, chroma.sample(smooth, at).rg); }
         }
@@ -329,6 +327,28 @@ static float3 recording(texture2d<float> luma, texture2d<float> chroma, texture2
         y += luma.sample(smooth, uv + ((float2(i, j) + 0.5) / float(n) - 0.5) / size).r;
     }
     return to_rgb(y / float(n * n), c);
+}
+
+static float3 recording(texture2d<float> luma, texture2d<float> chroma, texture2d<float, access::read> cells, constant Frame &f, float2 px) {
+    float2 src = float2(f.src_w, f.src_h), size = float2(f.card_w, f.card_h);
+    float2 uv = (px - float2(f.card_x, f.card_y)) / size;
+    float2 old = (px - float2(f.was_x, f.was_y)) / float2(f.was_w, f.was_h);
+    float travel = length((uv - old) * size);
+    if (f.crop_w < 0.999999 || f.crop_h < 0.999999 || f.crop_x > 0.000001 || f.crop_y > 0.000001) {
+        float2 crop_lo = float2(f.crop_x, f.crop_y), crop_wh = float2(f.crop_w, f.crop_h);
+        uv = clamp(crop_lo + uv * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+        old = clamp(crop_lo + old * crop_wh, crop_lo + float2(0.5, 0.5) / src, crop_lo + crop_wh - float2(0.5, 0.5) / src);
+    }
+    float scale = f.card_w / max(f.src_w * f.crop_w, 1.0);
+    float pad = max(4.0, 2.0 / max(scale, 0.0001));
+    // `uv` and `at` are already places of the whole recording, with the crop applied, as the covers are.
+    int hit = cover_at(f, uv, pad, false);
+    float3 rgb = hit >= 0 ? cover_colour(cells, f, uv, hit) : uncovered(luma, chroma, cells, f, px, uv, old, travel, scale, pad);
+    int soft = cover_at(f, uv, pad, true);
+    // One that will lose to the cover already there stays under it all along.
+    bool under = soft >= 0 && hit >= 0 && (f.marks[hit * 2].x > 1.5 || (f.marks[soft * 2].x < 1.5 && f.cell_size[soft] <= f.cell_size[hit]));
+    if (soft >= 0 && !under) { rgb = mix(rgb, cover_colour(cells, f, uv, soft), f.cell_xy[soft].y); }
+    return rgb;
 }
 
 
@@ -1179,5 +1199,46 @@ kernel void to_nv12(texture2d<float> luma [[texture(0)]], texture2d<float> chrom
     sum *= 0.25;
     float y = dot(sum, float3(0.2126, 0.7152, 0.0722));
     out_c.write(float4((128.0 + 224.0 * float2((sum.b - y) / 1.8556, (sum.r - y) / 1.5748)) / 255.0, 0, 0), id);
+}
+static float4 shot_picture(texture2d<float> picture, constant Frame &f, float2 local) {
+    float2 src = float2(f.src_w, f.src_h);
+    float2 size = float2(f.card_w, f.card_h);
+    float k = size.x / max(src.x, 1.0);
+    if (k > 0.999 && k < 1.001 && abs(size.y / max(src.y, 1.0) - k) < 0.002) {
+        float2 texel = clamp(floor(local * src / size), float2(0.0, 0.0), src - 1.0);
+        return picture.sample(smooth, (texel + 0.5) / src);
+    }
+    float2 uv = local / size;
+    float lod = max(-log2(clamp(k, 0.0001, 1.0)), 0.0);
+    return picture.sample(image_sampler, uv, level(lod));
+}
+
+kernel void to_bgra_shot(texture2d<float> back [[texture(0)]], texture2d<float> picture [[texture(1)]],
+                         texture2d<float, access::write> out [[texture(2)]],
+                         constant Frame &f [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    float2 px = float2(id) + 0.5;
+    float2 half_size = 0.5 * float2(f.card_w, f.card_h);
+    float2 center = float2(f.card_x, f.card_y) + half_size;
+    float edge = rounded(px, center, half_size, f.radius);
+    float cover = saturate(0.5 - edge);
+    float2 size = float2(f.card_w, f.card_h);
+    float2 local = px - float2(f.card_x, f.card_y);
+    float3 rgb = back.read(id).rgb;
+    float4 pic = float4(0.0);
+    if (cover > 0.0) { pic = shot_picture(picture, f, local); }
+    if (cover < 1.0 && f.shadow > 0.0) {
+        float shape = 1.0;
+        if (cover > 0.0) { shape = pic.a; }
+        else { shape = shot_picture(picture, f, clamp(local, float2(0.5, 0.5), size - 0.5)).a; }
+        float reach = min(f.out_w, f.out_h) * 0.055;
+        float far_edge = rounded(px, center + float2(0, reach * 0.42), half_size, f.radius + reach * 0.2);
+        float near = rounded(px, center + float2(0, reach * 0.06), half_size, f.radius);
+        float k = 0.52 * exp(-max(far_edge, 0.0) / (reach * 0.62)) + 0.20 * exp(-max(near, 0.0) / (reach * 0.10));
+        rgb *= 1.0 - saturate(k * f.shadow * shape);
+    }
+    if (cover > 0.0) {
+        rgb = rgb * (1.0 - cover * pic.a) + pic.rgb * cover;
+    }
+    out.write(float4(saturate(rgb), 1.0), id);
 }
 "##

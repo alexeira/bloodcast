@@ -1,20 +1,17 @@
 /// The recordings on disk, and the tray that shows them.
 namespace bloodcast
 
-/// How many recordings the tray shows at once: two rows of three.
-const TRAY: u64 = 6
+/// How many recordings the tray shows at once: two rows of four.
+const TRAY: u64 = 8
 const TRAY_ROWS: u64 = 2
-const TRAY_COLS: u64 = 3
+const TRAY_COLS: u64 = 4
 /// Points of wheel travel that scroll the tray by one row.
 const TRAY_NOTCH: f32 = 48.0
-/// The width of the three columns and the room between them.
-pub const TRAY_W: f32 = 538.0
-/// The width of the search field, after its label.
-pub const TRAY_FIND_W: f32 = 502.0
 /// How long an unfinished render beside a recording is taken as still running.
 pub const PART_LIVE_NS: i64 = 120_000_000_000
 
-fn empty_thumbs() -> [str; 6] { ["", "", "", "", "", ""] }
+/// How many pictures of recordings are kept: those in view, and those a search or the wheel took out of it.
+const THUMBS: u64 = 20
 
 /// What the tray remembers between frames: the search, how far it has scrolled, what is being renamed
 /// or sent to the Trash, the last notice, and which visible thumbnails are painted.
@@ -22,8 +19,11 @@ pub struct LibraryUi {
     pub query: str = ""
     pub first_row: u64 = 0
     pub wheel: f32 = 0.0
-    /// The cast folder painted into each visible thumbnail slot.
-    pub thumbs: [str; 6] = ["", "", "", "", "", ""]
+    /// What is painted into each image slot, as `thumb_key` says it. A picture stays in its slot wherever its
+    /// recording is shown.
+    pub thumbs: Vec<str> = []
+    /// The slot painted longest ago.
+    pub thumb_oldest: u64 = 0
     /// The cast folder being renamed, and the words in its field.
     pub rename: Option<str> = .None
     pub rename_text: str = ""
@@ -44,6 +44,11 @@ fn filmed_ns(dir: str) -> i64 needs { std.sys.Fs } {
     s.modified.ns
 }
 
+fn saved_ns(dir: str) -> i64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat("$dir/$PROJECT") catch { std.sys.IoError { .. } => return 0 }
+    s.modified.ns
+}
+
 /// The recordings on disk, newest first: those of the chosen folder and those of the default one.
 fn casts(folder: str) -> Vec<Cast> needs { std.sys.Env, std.sys.Fs } {
     let roots: Vec<str> = [library_dir()]
@@ -58,7 +63,7 @@ fn casts_in(roots: Vec<str>) -> Vec<Cast> needs { std.sys.Fs } {
         for e in list {
             if !e.name.ends_with(".cast") { continue }
             let dir = std.path.join(root, e.name)
-            dated.push((filmed_ns(dir), Cast { name: "${e.name[0..e.name.len() - 5]}", dir: dir.clone() }))
+            dated.push((filmed_ns(dir), Cast { name: "${e.name[0..e.name.len() - 5]}", dir: dir.clone(), saved_ns: saved_ns(dir) }))
         }
     }
     dated.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.name.cmp(a.1.name) } }
@@ -69,8 +74,7 @@ fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if s.lib.pretend { return }
     s.check_folder()
     // The folder of a recording that has not begun is not one yet.
-    s.casts = [Cast { name: c.name.clone(), dir: c.dir.clone() } for c in casts(s.settings.folder) if s.asking is .None || c.dir != s.taking]
-    s.lib.thumbs = empty_thumbs()
+    s.casts = [c.clone() for c in casts(s.settings.folder) if s.asking is .None || c.dir != s.taking]
     if s.lib.rename is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.tray_rename_cancel_quiet() }
     if s.lib.trash is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.lib.trash = .None }
     s.lib.first_row = s.tray_first_row()
@@ -97,7 +101,6 @@ fn State.toggle_tray(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.lib.query = ""
         s.lib.first_row = 0
         s.lib.wheel = 0.0
-        s.lib.thumbs = empty_thumbs()
         s.lib.rename = .None
         s.lib.rename_text = ""
         s.lib.trash = .None
@@ -245,7 +248,7 @@ pub fn State.tray_visible_rows(s: State) -> u64 { std.num.min<u64>(s.tray_rows()
 
 pub fn State.tray_scrolls(s: State) -> bool { s.tray_rows() > TRAY_ROWS }
 
-/// How many matching recordings the visible rows show, at most six.
+/// How many matching recordings the visible rows show, at most `TRAY`.
 pub fn State.tray_shown(s: State) -> u64 {
     let n = s.tray_match_count()
     let first = s.tray_first_row()
@@ -267,16 +270,41 @@ pub fn State.tray_cast_index(s: State, slot: u64) -> Option<u64> {
     .None
 }
 
-/// The first visible position whose image slot holds another recording, as `(slot, cast index)`.
+/// A painted picture is of its recording as it was saved and at one size: one edited since, or a wider bar with its
+/// wider cards, is painted again.
+pub fn State.thumb_key(s: State, c: Cast) -> str { "${c.dir}\n${c.saved_ns}\n${px(s.card_w(), 2.0)}" }
+
+/// The image slot that holds the picture of `c`.
+pub fn State.thumb_slot(s: State, c: Cast) -> Option<u64> {
+    let key = s.thumb_key(c)
+    s.lib.thumbs.find_index { k => k == key }
+}
+
+/// The first recording in view without a picture, as `(slot, cast index)`. It takes a slot never used, or else the
+/// one painted longest ago whose recording is out of view.
 pub fn State.tray_next_thumb(s: State) -> Option<(u64, u64)> {
-    let first = s.tray_first_row()
     let shown = s.tray_shown()
     for k in 0..shown {
-        let slot = (first * TRAY_COLS + k) % TRAY
         let .Some(idx) = s.tray_cast_index(k) else { continue }
-        if s.lib.thumbs[slot] != s.casts[idx].dir { return .Some((slot, idx)) }
+        if s.thumb_slot(s.casts[idx]) is .Some(_) { continue }
+        if s.lib.thumbs.len() < THUMBS { return .Some((s.lib.thumbs.len(), idx)) }
+        let held: Vec<u64> = []
+        for j in 0..shown {
+            if s.tray_cast_index(j) is .Some(i) && s.thumb_slot(s.casts[i]) is .Some(slot) { held.push(slot) }
+        }
+        for n in 0..THUMBS {
+            let slot = (s.lib.thumb_oldest + n) % THUMBS
+            if !held.contains(slot) { return .Some((slot, idx)) }
+        }
     }
     .None
+}
+
+/// Notes that `slot`, as `tray_next_thumb` gave it, now holds the picture of `c`.
+pub fn State.thumb_painted(mut s: State, slot: u64, c: Cast) {
+    let key = s.thumb_key(c)
+    if slot < s.lib.thumbs.len() { s.lib.thumbs[slot] = key } else { s.lib.thumbs.push(key) }
+    s.lib.thumb_oldest = (slot + 1) % THUMBS
 }
 
 /// The visible slot of the cast in `dir`, if it is on screen.
@@ -295,15 +323,19 @@ pub fn State.rename_field_id(s: State, dir: str) -> Option<ui.Id> {
     .Some(ui.key("bar").child("tray").child("r").index(row).child("t").index(slot).child("rename"))
 }
 
-/// Forgets painted thumbnails, so that the visible ones are made again.
-fn State.tray_forget_thumbs(mut s: State) { s.lib.thumbs = empty_thumbs() }
+fn search_field_id() -> ui.Id { ui.key("bar").child("tray").child("find").child("search") }
+
+/// Forgets every picture: the window that held them is gone.
+fn State.tray_forget_thumbs(mut s: State) {
+    s.lib.thumbs = []
+    s.lib.thumb_oldest = 0
+}
 
 fn State.clear_tray_search(mut s: State) {
     s.lib.query = ""
     s.lib.first_row = 0
     s.lib.wheel = 0.0
     s.lib.notice = ""
-    s.tray_forget_thumbs()
     if s.desk.typing && s.desk.entry.field is .TraySearch { s.desk.entry.place(0, false) }
 }
 
@@ -312,7 +344,6 @@ pub fn State.tray_query_changed(mut s: State) {
     s.lib.first_row = 0
     s.lib.wheel = 0.0
     s.lib.notice = ""
-    s.tray_forget_thumbs()
 }
 
 /// A wheel turn over the tray: whole rows, never past the first or the last.
@@ -348,7 +379,6 @@ pub fn State.close_tray(mut s: State) {
     s.lib.rename_text = ""
     s.lib.trash = .None
     s.lib.notice = ""
-    s.lib.thumbs = empty_thumbs()
     s.tray = false
 }
 

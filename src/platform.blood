@@ -52,6 +52,8 @@ pub fn window_title(title: str) -> str { if std.os.target() is .Linux { "Bloodca
 pub fn panels_stay() -> bool { std.os.target() is .Linux }
 /// Whether a recording can be held and taken up again here.
 pub fn can_pause() -> bool { true }
+/// Whether screenshots can be taken here. Where not, nothing offers them.
+pub fn takes_shots() -> bool { !(std.os.target() is .Linux) }
 /// The keys of the shortcut that stops a recording, as they are read out.
 pub fn stop_keys() -> str { if std.os.target() is .Windows { "ctrl shift 2" } else if std.os.target() is .Linux { "" } else { "shift cmd 2" } }
 /// Whether a file can be put on the clipboard, and not only words.
@@ -79,6 +81,10 @@ pub fn file_manager() -> str { if std.os.target() is .Windows { "Explorer" } els
 pub fn slot_image(slot: u32) -> ui.ImageId {
     if std.os.target() is .Linux { return bloodcast.linux.slot_image(slot) }
     if ui.ExternalSlot.new(slot) is .Some(s) { ui.ImageId.external(s) } else { ui.ImageId.none() }
+}
+/// Forgets the picture that `w` holds for `slot`.
+pub fn clear_slot(mut w: ui.Window, slot: u32) needs { ui.WindowHost } {
+    if std.os.target() is .Linux { w.release_image(slot_image(slot)) } else if ui.ExternalSlot.new(slot) is .Some(s) { w.clear_external(s) }
 }
 
 /// Where a window of ours goes: at `x`, with its foot `rise` above the foot of the main display,
@@ -140,8 +146,8 @@ pub fn sources() -> Vec<Source> needs { Native } fails { Fault } {
     if std.os.target() is .Windows { bloodcast.win.sources()? } else if std.os.target() is .Linux { bloodcast.linux.sources() } else { bloodcast.mac.sources()? }
 }
 /// The app windows on the desktop, frontmost first, without our own.
-pub fn windows_now() -> Vec<Seen> needs { Native } {
-    if std.os.target() is .Windows { bloodcast.win.windows_now() } else if std.os.target() is .Linux { [] } else { bloodcast.mac.windows_now() }
+pub fn windows_now(show_app: bool) -> Vec<Seen> needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.windows_now(show_app) } else if std.os.target() is .Linux { [] } else { bloodcast.mac.windows_now(show_app) }
 }
 /// The displays in use, the main one first.
 pub fn screens() -> Vec<Screenful> needs { Native } {
@@ -312,7 +318,12 @@ pub fn Recorder.news(mut r: Recorder) -> Jotted needs { Native } {
 }
 /// How long the movie or the sound in the file `path` lasts. 0 when it cannot be read.
 pub fn media_seconds(path: str) -> f64 needs { Native } {
-    if std.os.target() is .Windows { 0.0 } else if std.os.target() is .Linux { bloodcast.linux.media_seconds(path) } else { bloodcast.mac.media_seconds(path) }
+    if std.os.target() is .Windows { bloodcast.win.media_seconds(path) } else if std.os.target() is .Linux { bloodcast.linux.media_seconds(path) } else { bloodcast.mac.media_seconds(path) }
+}
+
+/// Takes out of a file cut short what its end left half done. False while another program holds it.
+pub fn mend_recorded(path: str) -> bool needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.drop_mfra(path) } else { true }
 }
 
 /// The peaks of the sound file `file` in the recording `dir`, read now. `.None` when it cannot be read.
@@ -511,9 +522,9 @@ pub fn Painter.load_mark(mut p: Painter, path: str) needs { Native } fails { Fau
 pub fn Painter.show_mark(mut p: Painter, mut w: ui.Window, slot: u32) needs { Native, ui.WindowHost } {
     if std.os.target() is .Windows { p.win[0].show_mark(mut w, slot) } else if std.os.target() is .Linux { p.linux[0].show_mark(mut w, slot) } else { p.mac[0].show_mark(mut w, slot) }
 }
-pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: Uniforms)
+pub fn Painter.backdrop(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: Uniforms, dir: str = "")
     needs { Native, ui.WindowHost } fails { Fault } {
-    if std.os.target() is .Windows { p.win[0].backdrop(mut w, slot, wide, high, u)? } else if std.os.target() is .Linux { p.linux[0].backdrop(mut w, slot, wide, high, u)? } else { p.mac[0].backdrop(mut w, slot, wide, high, u)? }
+    if std.os.target() is .Windows { p.win[0].backdrop(mut w, slot, wide, high, u, dir)? } else if std.os.target() is .Linux { p.linux[0].backdrop(mut w, slot, wide, high, u, dir)? } else { p.mac[0].backdrop(mut w, slot, wide, high, u, dir)? }
 }
 /// One selector tile: a flat dark ground with the pointer and one splash on it.
 pub fn Painter.tile(mut p: Painter, mut w: ui.Window, slot: u32, wide: u64, high: u64, u: Uniforms, cursor: u64, active: bool)
@@ -766,6 +777,139 @@ pub fn tell_to_stop() -> bool needs { Native } fails { Fault } {
 pub fn register_stop_hotkey(mut w: ui.Window) -> bool needs { ui.WindowHost } {
     if std.os.target() is .Windows { w.register_hotkey(1, 0x32, ui.Mods { cmd: true, shift: true }) } else if std.os.target() is .Linux { false } else { bloodcast.mac.register_stop_hotkey(mut w) }
 }
+
+/// The system's code for a key of a shortcut, or `.None` for one it has none for. Code 0 is the Mac's A key.
+pub fn shot_key_code(key: u32) -> Option<u32> {
+    let none = std.u32.MAX
+    let code: u32 = if std.os.target() is .Windows {
+        if key >= ui.tokens.KEY_F1 && key < ui.tokens.KEY_F1 + 12u32 {
+            0x70u32 + (key - ui.tokens.KEY_F1)
+        } else if key >= 97u32 && key <= 122u32 {
+            key - 32u32
+        } else {
+            match key {
+                32u32 => 0x20u32
+                ui.tokens.KEY_TAB => 0x09u32
+                ui.tokens.KEY_ENTER => 0x0Du32
+                ui.tokens.KEY_ESCAPE => 0x1Bu32
+                ui.tokens.KEY_BACKSPACE => 0x08u32
+                ui.tokens.KEY_DELETE => 0x2Eu32
+                ui.tokens.KEY_LEFT => 0x25u32
+                ui.tokens.KEY_RIGHT => 0x27u32
+                ui.tokens.KEY_UP => 0x26u32
+                ui.tokens.KEY_DOWN => 0x28u32
+                ui.tokens.KEY_PAGE_UP => 0x21u32
+                ui.tokens.KEY_PAGE_DOWN => 0x22u32
+                ui.tokens.KEY_HOME => 0x24u32
+                ui.tokens.KEY_END => 0x23u32
+                45u32 => 0xBDu32
+                61u32 => 0xBBu32
+                91u32 => 0xDBu32
+                93u32 => 0xDDu32
+                92u32 => 0xDCu32
+                59u32 => 0xBAu32
+                39u32 => 0xDEu32
+                44u32 => 0xBCu32
+                46u32 => 0xBEu32
+                47u32 => 0xBFu32
+                96u32 => 0xC0u32
+                _ => if key >= 48u32 && key <= 57u32 { key } else { none }
+            }
+        }
+    } else {
+        if key >= ui.tokens.KEY_F1 && key < ui.tokens.KEY_F1 + 12u32 {
+            match key - ui.tokens.KEY_F1 {
+                0u32 => 122u32
+                1u32 => 120u32
+                2u32 => 99u32
+                3u32 => 118u32
+                4u32 => 96u32
+                5u32 => 97u32
+                6u32 => 98u32
+                7u32 => 100u32
+                8u32 => 101u32
+                9u32 => 109u32
+                10u32 => 103u32
+                _ => 111u32
+            }
+        } else {
+            match key {
+                32u32 => 49u32
+                ui.tokens.KEY_TAB => 48u32
+                ui.tokens.KEY_ENTER => 36u32
+                ui.tokens.KEY_ESCAPE => 53u32
+                ui.tokens.KEY_BACKSPACE => 51u32
+                ui.tokens.KEY_DELETE => 117u32
+                ui.tokens.KEY_LEFT => 123u32
+                ui.tokens.KEY_RIGHT => 124u32
+                ui.tokens.KEY_UP => 126u32
+                ui.tokens.KEY_DOWN => 125u32
+                ui.tokens.KEY_PAGE_UP => 116u32
+                ui.tokens.KEY_PAGE_DOWN => 121u32
+                ui.tokens.KEY_HOME => 115u32
+                ui.tokens.KEY_END => 119u32
+                97u32 => 0u32
+                98u32 => 11u32
+                99u32 => 8u32
+                100u32 => 2u32
+                101u32 => 14u32
+                102u32 => 3u32
+                103u32 => 5u32
+                104u32 => 4u32
+                105u32 => 34u32
+                106u32 => 38u32
+                107u32 => 40u32
+                108u32 => 37u32
+                109u32 => 46u32
+                110u32 => 45u32
+                111u32 => 31u32
+                112u32 => 35u32
+                113u32 => 12u32
+                114u32 => 15u32
+                115u32 => 1u32
+                116u32 => 17u32
+                117u32 => 32u32
+                118u32 => 9u32
+                119u32 => 13u32
+                120u32 => 7u32
+                121u32 => 16u32
+                122u32 => 6u32
+                48u32 => 29u32
+                49u32 => 18u32
+                50u32 => 19u32
+                51u32 => 20u32
+                52u32 => 21u32
+                53u32 => 23u32
+                54u32 => 22u32
+                55u32 => 26u32
+                56u32 => 28u32
+                57u32 => 25u32
+                45u32 => 27u32
+                61u32 => 24u32
+                91u32 => 33u32
+                93u32 => 30u32
+                92u32 => 42u32
+                59u32 => 41u32
+                39u32 => 39u32
+                44u32 => 43u32
+                46u32 => 47u32
+                47u32 => 44u32
+                96u32 => 50u32
+                _ => none
+            }
+        }
+    }
+    if code == none { .None } else { .Some(code) }
+}
+
+/// Registers the screenshot shortcut (id 2) as `chord`, or releases it when its key is 0.
+pub fn register_shot_hotkey(mut w: ui.Window, chord: ShotKey) -> bool needs { ui.WindowHost } {
+    if chord.key == 0u32 { return w.unregister_hotkey(2) }
+    let mods = ui.Mods { cmd: chord.cmd, shift: chord.shift, opt: chord.opt, ctrl: chord.ctrl }
+    let .Some(code) = shot_key_code(chord.key) else { return false }
+    w.register_hotkey(2, code, mods)
+}
+
 /// Rounds one of our panels and sets how high it floats. False while it has no window yet, and
 /// always on Windows, where a sheet or panel opened later would cover it unless this keeps being asked.
 pub fn dress_panel(title: str, level: i64, radius: f64) -> bool needs { Native } {
@@ -853,6 +997,13 @@ pub fn models_override() -> Option<str> needs { Native } {
 /// A folder for files that do not last, which no other user of the computer reads.
 pub fn temporary_dir() -> str needs { Native, std.sys.Env } {
     if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? "." } else if std.os.target() is .Linux { bloodcast.linux.temporary_dir() } else { bloodcast.mac.temporary_dir() }
+}
+/// This process id, and whether a process is still alive.
+pub fn this_process_id() -> i64 needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.this_process_id() } else if std.os.target() is .Linux { bloodcast.linux.this_process_id() } else { bloodcast.mac.this_process_id() }
+}
+pub fn process_running(pid: i64) -> bool needs { Native } {
+    if std.os.target() is .Windows { bloodcast.win.process_running(pid) } else if std.os.target() is .Linux { bloodcast.linux.process_running(pid) } else { bloodcast.mac.process_running(pid) }
 }
 pub fn nap(milliseconds: u32) needs { Native } {
     if std.os.target() is .Windows { bloodcast.win.nap(milliseconds) } else if std.os.target() is .Linux { bloodcast.linux.nap(milliseconds) } else { bloodcast.mac.nap(milliseconds) }

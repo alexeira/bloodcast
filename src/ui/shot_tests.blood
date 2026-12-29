@@ -1,0 +1,837 @@
+namespace bloodcast
+
+fn shot_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.001 }
+
+fn shot_root(prefix: str) -> str needs { std.sys.Host, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?.keep()
+}
+
+fn shot_state(root: str) -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, touring: true, settings_file: "$root/settings.json" }
+    s.settings.folder = root.clone()
+    s.shot.tour_screen = true
+    s.shot.tour_w = 320
+    s.shot.tour_h = 180
+    s.allowed = true
+    let spot = Spot { x: 0.0, y: 0.0, w: 640.0, h: 360.0 }
+    s.screens = [Screenful { id: 1u32, spot }]
+    s.sheet_zooms = [1.0]
+    s.main_screen = spot
+    s.carry.displays = [Screenful { id: 1u32, spot }]
+    s.carry.zooms = [1.0]
+    s
+}
+
+fn shot_send(mut s: State, msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg.clone(), mut cmds)
+}
+
+fn shot_aim(mut s: State) {
+    let spot = s.screens[0].spot
+    s.pick = .Some(.Display)
+    s.target = .Some(Target { kind: .Display, id: 1, pid: 0, name: "Entire screen".clone(), spot })
+}
+
+fn shot_confirm(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    shot_aim(mut s)
+    s.shot.mode = .Shot
+    s.count_in()
+}
+
+/// Waits for the job chain of a tour's shot to show the card, or to fail.
+fn shot_card_ready(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    shot_confirm(mut s)
+    if s.screen is .Counting { return false }
+    let n: u64 = 0
+    while n < 1000u64 {
+        s.turn_shot()
+        if s.shot.card { return true }
+        if s.shot.fresh.now is .None { return false }
+        nap(5)
+        n += 1
+    }
+    false
+}
+
+fn shot_edit_ready(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let n: u64 = 0
+    while n < 1000u64 {
+        s.turn_shot()
+        if !s.shot.edited.preview_busy && s.shot.edit_seen > 0 { return true }
+        if !s.shot.edited.preview_busy && s.notice.len() > 0 { return false }
+        nap(5)
+        n += 1
+    }
+    false
+}
+
+/// Turns until the shots let go of have done what was asked of them and removed their folders.
+fn shot_finished(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    for _ in 0..1000u64 {
+        let _ = s.turn_shot()
+        if s.shot.finishing.is_empty() { return true }
+        nap(5)
+    }
+    false
+}
+
+fn shot_saved(root: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("$root/Screenshots") {
+        .Ok(list) => list.len()
+        .Err(_) => 0
+    }
+}
+
+fn shot_job_idle(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    let n: u64 = 0
+    while (s.shot.fresh.job is .Some(_) || s.shot.edited.job is .Some(_)) && n < 1000u64 {
+        s.turn_shot()
+        nap(5)
+        n += 1
+    }
+    let _ = s.turn_shot()
+}
+
+test "a shot takes the picture at once, shows the card, and the card leaves its files when closed" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-take")?
+        let s = shot_state(root)?
+        assert shot_card_ready(mut s)
+        assert s.screen is .Home && s.pick is .None && s.notice.is_empty() && s.shot.card
+        let .Some(n) = s.shot.fresh.now else { assert false; return }
+        assert n.preview_w > 0 && (std.sys.Fs.exists(n.shot.file) ?? false)
+        assert shot_near(s.bar_width().to_f64(), 728.5)
+        let dir = n.dir.clone()
+        assert std.sys.Fs.exists(dir) ?? false
+        shot_send(mut s, .ShotCardClose)
+        assert !s.shot.card && s.shot.fresh.now is .None && s.shot.fresh.job is .None
+        assert shot_finished(mut s)
+        assert !(std.sys.Fs.exists(dir) ?? false)
+        s.shot_discard()
+    } } }
+
+test "the card waits eight seconds, pauses while the pointer is on it, and then goes" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-card")?)?
+        assert shot_card_ready(mut s)
+        s.shot.card_over = false
+        s.time = s.shot.card_out - 0.1
+        s.dt = 0.05
+        s.turn_shot()
+        assert s.shot.card
+        s.shot.card_over = true
+        let before = s.shot.card_out
+        s.time = before + 3.0
+        s.dt = 3.5
+        s.turn_shot()
+        assert s.shot.card && s.shot.card_out > s.time
+        s.shot.card_over = false
+        s.time = s.shot.card_out + 0.01
+        s.turn_shot()
+        assert !s.shot.card && s.shot.fresh.now is .None
+        s.shot_discard()
+    } } }
+
+test "a newer shot replaces the card and removes the first one's folder" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-replace")?)?
+        assert shot_card_ready(mut s)
+        let first = match s.shot.fresh.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+        let first_file = match s.shot.fresh.now { .Some(n) => n.shot.file.clone(), .None => "".clone() }
+        assert std.sys.Fs.exists(first_file) ?? false
+        std.sys.Fs.write("$first/old-marker", [1, 2, 3])?
+        assert shot_card_ready(mut s)
+        let second = match s.shot.fresh.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+        assert std.sys.Fs.exists(second) ?? false && !(std.sys.Fs.exists("$second/old-marker") ?? false)
+        s.shot_discard()
+    } } }
+
+test "the edit screen keeps its look in settings and the next shot wears it" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-edit")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        let dir = match s.shot.fresh.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+        shot_send(mut s, .ShotEdit)
+        assert s.screen is .ShotEdit && s.shot.edited.preview is .Some(_) && !s.shot.card
+        assert shot_edit_ready(mut s)
+        let seen = s.shot.edit_seen
+        let before = match s.shot.edited.now { .Some(n) => (n.preview_w, n.preview_h), .None => (0u64, 0u64) }
+        shot_send(mut s, .ShotBackdrop(1))
+        assert s.settings.shot_look.background == 1
+        shot_send(mut s, .GroundColour(0x123456u32))
+        assert s.settings.shot_look.colours && s.settings.shot_look.ground == 0x123456u32
+        shot_send(mut s, .OriginalColours)
+        assert !s.settings.shot_look.colours
+        shot_send(mut s, .ShotTurn { knob: .Padding, share: 0.5 })
+        assert shot_near(s.settings.shot_look.padding, 0.1) && s.shot.edited.preview_busy
+        assert shot_edit_ready(mut s) && s.shot.edit_seen > seen
+        let after = match s.shot.edited.now { .Some(n) => (n.preview_w, n.preview_h), .None => (0u64, 0u64) }
+        assert after != before
+        shot_send(mut s, .LetGo)
+        assert Settings.load("$root/settings.json").shot_look == s.settings.shot_look
+        shot_send(mut s, .Home)
+        assert s.screen is .Home && s.shot.edited.now is .None && s.shot.fresh.now is .None
+        assert shot_finished(mut s) && !(std.sys.Fs.exists(dir) ?? false)
+        assert shot_card_ready(mut s)
+        let .Some(n) = s.shot.fresh.now else { assert false; return }
+        assert n.look.background == 1 && shot_near(n.look.padding, 0.1)
+        s.shot_discard()
+    } } }
+
+test "save writes a new PNG in Screenshots each time, and never overwrites" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-save")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        s.shot.card_out = 30.0
+        s.time = 10.0
+        shot_send(mut s, .ShotSave(.Fresh))
+        shot_job_idle(mut s)
+        assert s.shot.fresh.saved_at >= 0.0 && s.notice.is_empty()
+        let folder = "$root/Screenshots"
+        let first = std.sys.Fs.list(folder)?
+        assert first.len() == 1 && first[0].name.ends_with(".png")
+        shot_send(mut s, .ShotSave(.Fresh))
+        let second = std.sys.Fs.list(folder)?
+        assert second.len() == 2 && second[0].name != second[1].name
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_send(mut s, .ShotTurn { knob: .Shadow, share: 0.5 })
+        s.time = 11.0
+        shot_send(mut s, .ShotSave(.Edited))
+        shot_job_idle(mut s)
+        assert s.shot.edited.saved_at >= 0.0 && s.notice.is_empty()
+        let third = std.sys.Fs.list(folder)?
+        assert third.len() == 3
+        s.shot_discard()
+    } } }
+
+test "copy in a tour leaves the real clipboard alone and says it copied" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-copy")?)?
+        assert shot_card_ready(mut s)
+        s.time = 4.0
+        shot_send(mut s, .ShotCopy(.Fresh))
+        shot_job_idle(mut s)
+        assert s.shot.fresh.copied_at == 4.0 && s.notice.is_empty()
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_send(mut s, .ShotTurn { knob: .Shadow, share: 0.25 })
+        shot_send(mut s, .ShotCopy(.Edited))
+        shot_job_idle(mut s)
+        assert s.shot.edited.copied_at >= 4.0 && s.notice.is_empty()
+        s.shot_discard()
+    } } }
+
+test "showing a shot error says so in the bar's notice and leaves no card" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-fail")?)?
+        s.shot.tour_w = 5000
+        s.shot.tour_h = 100
+        shot_confirm(mut s)
+        assert !s.shot.card && s.shot.fresh.now is .None && s.screen is .Home
+        assert s.notice.len() > 0 && s.warning().len() > 0
+    } } }
+
+test "the screenshot shortcut changes on the keys pressed, Escape cancels, and a refusal keeps the old ones" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-key")?
+        let s = shot_state(root)?
+        let old = s.settings.shot_key
+        shot_send(mut s, .ShotKeyEdit)
+        assert s.shot.waiting
+        shot_send(mut s, .ShotKey { key: .Escape, mods: ui.Mods {} })
+        assert !s.shot.waiting && s.settings.shot_key == old
+        shot_send(mut s, .ShotKeyEdit)
+        shot_send(mut s, .ShotKey { key: .Char { ch: 50u32 }, mods: ui.Mods {} })
+        assert s.shot.waiting
+        shot_send(mut s, .ShotKey { key: .Char { ch: 50u32 }, mods: ui.Mods { cmd: true, shift: true } })
+        assert !s.shot.waiting && s.settings.shot_key.key == 50u32 && s.settings.shot_key.cmd && s.settings.shot_key.shift
+        assert Settings.load("$root/settings.json").shot_key == s.settings.shot_key
+        let pressed = if std.os.target() is .Windows { "ctrl shift 2" } else { "shift cmd 2" }
+        assert s.settings.shot_key.words() == pressed
+        s.shot.refuse_next = true
+        shot_send(mut s, .ShotKeyEdit)
+        shot_send(mut s, .ShotKey { key: .Char { ch: 51u32 }, mods: ui.Mods { cmd: true, shift: true } })
+        assert !s.shot.waiting && s.shot.key_note is .Refused && s.settings.shot_key.key == 50u32
+    } } }
+
+test "older settings files get the default shot look and shortcut, and the new ones round-trip" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-settings")?
+        let file = "$root/old.json"
+        std.sys.Fs.write(file, std.bytes.of_str("{\"folder\": \"/films\", \"countdown\": 5}"))?
+        let old = Settings.load(file)
+        assert old.shot_look == Look {} && old.shot_key == ShotKey {}
+        assert old.shot_key.cmd && old.shot_key.shift && !old.shot_key.opt && !old.shot_key.ctrl && old.shot_key.key == 49u32
+        let s = Settings { shot_look: Look { background: 3, padding: 0.12, radius: 0.03, shadow: 0.4 }, shot_key: ShotKey { key: 51u32, cmd: true, shift: true, opt: false, ctrl: false } }
+        s.save("$root/new.json")?
+        assert Settings.load("$root/new.json") == s
+    } } }
+
+test "the mode chooses what the bar offers and takes shots without a countdown" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-mode")?)?
+        s.cameras = [Device { id: "built-in", name: "Built in" }]
+        shot_send(mut s, .Mode(.Record))
+        assert shot_near(s.bar_width().to_f64(), 772.5)
+        shot_send(mut s, .Mode(.Shot))
+        assert shot_near(s.bar_width().to_f64(), 772.5)
+        shot_aim(mut s)
+        s.count_in()
+        assert s.screen is .Home && s.shot.fresh.now is .Some(_)
+        shot_send(mut s, .ShotCardClose)
+        s.shot_discard()
+    } } }
+
+test "a shot keeps its own backdrop image beside the settings and falls back when it is gone" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-image")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_send(mut s, .ShotBackdropImage)
+        assert s.asking_image
+        let chosen = "$root/chosen.png"
+        assert synthetic_shot_png(chosen, 64, 48)
+        // An old image is kept while a picture is still being drawn.
+        shot_job_idle(mut s)
+        s.shot_take_image(chosen)
+        let first = backdrop_path(s.shot_backdrop_dir(), s.settings.shot_look.image)
+        s.shot_take_image(chosen)
+        assert !(std.sys.Fs.exists(first) ?? true)
+        assert s.settings.shot_look.background == 7 && s.settings.shot_look.image > 0
+        let image = s.settings.shot_look.image
+        let kept = backdrop_path(s.shot_backdrop_dir(), image)
+        assert kept.starts_with(root) && (std.sys.Fs.exists(kept) ?? false)
+        assert Settings.load("$root/settings.json").shot_look.image == image
+        assert hidden_from_capture("Bloodcast sheet") && hidden_from_capture("Bloodcast marks")
+        assert !hidden_from_capture("Bloodcast controls") && !hidden_from_capture("Bloodcast settings")
+        shot_send(mut s, .Home)
+        assert shot_card_ready(mut s)
+        let .Some(now) = s.shot.fresh.now else { assert false; return }
+        assert now.look.background == 7 && now.look.image == image
+        std.sys.Fs.remove(kept)?
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s) && s.notice.is_empty()
+        s.shot_discard()
+    } } }
+
+test "shot leftovers from dead runs are removed at start and live copies are kept" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-clean")?
+        let shots = "$root/Bloodcast Shots"
+        let dead = "$shots/999999 2026-12-28 1 1"
+        let live = "$shots/${this_process_id()} 2026-12-28 2 2"
+        std.sys.Fs.make_dir_all(dead)?
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.write("$dead/shot.png", [1, 2, 3])?
+        std.sys.Fs.write("$live/shot.png", [4, 5, 6])?
+        shot_clean_leftovers_in(shots)
+        assert !(std.sys.Fs.exists(dead) ?? false)
+        assert (std.sys.Fs.exists("$live/shot.png") ?? false)
+    } } }
+
+test "the preview keeps moving while a dial is dragged without a pause" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-drag")?)?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        let first = s.shot.edit_seen
+        for i in 0..300u64 {
+            shot_send(mut s, .ShotTurn { knob: .Shadow, share: i.to_f32() / 300.0 })
+            s.turn_shot()
+            nap(2)
+        }
+        assert s.shot.edit_seen >= first + 3
+        assert shot_edit_ready(mut s)
+        s.shot_discard()
+    } } }
+
+test "a shot that fails leaves a recording and its countdown alone" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-fail-busy")?)?
+        for screen in [Screen.Counting, Screen.Recording] {
+            assert shot_card_ready(mut s)
+            s.screen = screen
+            let slot = s.shot_lift(.Fresh)
+            s.shot_job_failed(.Fresh, mut slot, .Take, "the window closed")
+            s.shot_put(.Fresh, move slot)
+            assert s.screen == screen && s.notice == "the window closed" && s.shot.fresh.now is .None
+            s.screen = .Home
+        }
+        assert shot_finished(mut s)
+    } } }
+
+test "a save and a copy asked for while the picture is being made both happen" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-both")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        s.time = 3.0
+        shot_send(mut s, .ShotSave(.Fresh))
+        shot_send(mut s, .ShotCopy(.Fresh))
+        shot_job_idle(mut s)
+        assert shot_saved(root) == 1 && s.shot.fresh.copied_at == 3.0 && s.notice.is_empty()
+        s.shot_discard()
+    } } }
+
+test "a save still pending when the shot is let go is done before its folder goes" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-leave-save")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        let first = match s.shot.fresh.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+        shot_send(mut s, .ShotSave(.Fresh))
+        shot_send(mut s, .ShotCardClose)
+        assert s.shot.fresh.now is .None
+        assert shot_finished(mut s)
+        assert shot_saved(root) == 1 && !(std.sys.Fs.exists(first) ?? true)
+
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_job_idle(mut s)
+        shot_send(mut s, .ShotTurn { knob: .Padding, share: 0.5 })
+        shot_send(mut s, .ShotSave(.Edited))
+        shot_send(mut s, .Home)
+        assert shot_finished(mut s)
+        assert shot_saved(root) == 2
+    } } }
+
+test "quitting waits for a save still being made" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-quit")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotSave(.Fresh))
+        s.shot_settle(5_000)
+        assert shot_saved(root) == 1 && s.shot.finishing.is_empty()
+    } } }
+
+test "a save that fails after the shot was let go says so" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-leave-fail")?
+        let s = shot_state(root.clone())?
+        std.sys.Fs.write("$root/Screenshots", [1])?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotSave(.Fresh))
+        shot_send(mut s, .ShotCardClose)
+        assert shot_finished(mut s)
+        assert s.notice.starts_with("could not write to ")
+    } } }
+
+test "a folder that cannot be removed is tried again" {
+    // Permissions stand in for Windows refusing to delete a file a worker has open.
+    if std.os.target() is .MacOs {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let s = shot_state(shot_root("bloodcast-shot-refused")?)?
+            assert shot_card_ready(mut s)
+            shot_job_idle(mut s)
+            let dir = match s.shot.fresh.now { .Some(n) => n.dir.clone(), .None => "".clone() }
+            std.sys.Fs.create_dir_mode("$dir/held", 0o700)?
+            std.sys.Fs.write("$dir/held/file", [1])?
+            let lock = std.sys.command("chmod")
+            lock.args = ["500", "$dir/held"]
+            let _ = std.sys.Process.run(lock)?
+            shot_send(mut s, .ShotCardClose)
+            let _ = s.turn_shot()
+            assert s.shot.finishing.len() == 1 && (std.sys.Fs.exists(dir) ?? false)
+            let open = std.sys.command("chmod")
+            open.args = ["700", "$dir/held"]
+            let _ = std.sys.Process.run(open)?
+            assert shot_finished(mut s) && !(std.sys.Fs.exists(dir) ?? true)
+        } }
+    }
+}
+
+test "a picture is used only once its composition has been reported finished" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-ready")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        // The worker has written the file, and the interface has not yet heard from it.
+        let job = std.mem.replace(mut s.shot.fresh.job, .None)
+        if job is .Some(j) {
+            while ShotJob.state(j) is .Running { .. } { nap(5) }
+            s.shot.fresh.job = .Some(j)
+        }
+        assert s.shot.fresh.job is .Some(_)
+        shot_send(mut s, .ShotSave(.Fresh))
+        assert shot_saved(root) == 0
+        shot_job_idle(mut s)
+        assert shot_saved(root) == 1
+        s.shot_discard()
+    } } }
+
+test "a saved shot never writes over a file that is there" {
+    provide { std.Unsafe, std.sys.Host } {
+        let root = shot_root("bloodcast-shot-exclusive")?
+        std.sys.Fs.write("$root/name.png", [1])?
+        // A link to nothing is what a check for the file does not see, as it does not see another copy's save.
+        if std.os.target() is .MacOs { std.sys.Fs.symlink("$root/nowhere", "$root/name 2.png")? }
+        write_new_png(root, "name", [2, 3])?
+        assert std.sys.Fs.read("$root/name.png")? == [1u8]
+        let made = if std.os.target() is .MacOs { "$root/name 3.png" } else { "$root/name 2.png" }
+        assert std.sys.Fs.read(made)? == [2u8, 3u8]
+        assert !(std.sys.Fs.exists("$root/nowhere") ?? true)
+    }
+}
+
+test "a preview that failed to draw is asked again for the next look" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-preview-fail")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        if s.shot.edited.preview is .Some(p) { ShotPreview.close(p) }
+        s.shot.edited.preview = .Some(ShotPreview.open(Shot { file: "$root/none.png", w: 320, h: 180, scale: 1.0, name: "test" })?)
+        for _ in 0..1000u64 {
+            let _ = s.turn_shot()
+            if !s.notice.is_empty() { break }
+            nap(5)
+        }
+        assert !s.notice.is_empty()
+        shot_send(mut s, .ShotTurn { knob: .Shadow, share: 0.75 })
+        let _ = s.turn_shot()
+        let .Some(n) = s.shot.edited.now else { assert false; return }
+        assert s.shot.edited.preview_version == .Some(n.version)
+        s.shot_discard()
+    } } }
+
+test "the recording shortcut records, also from SHOT with something chosen" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-toggle")?)?
+        shot_aim(mut s)
+        s.shot.mode = .Shot
+        shot_send(mut s, .Toggle)
+        assert s.shot.mode is .Record
+        shot_send(mut s, .Record)
+        assert s.screen is .Counting && s.shot.fresh.now is .None
+    } } }
+
+test "the A key can be a shortcut" {
+    assert shot_key_code(97u32) == .Some(if std.os.target() is .Windows { 65u32 } else { 0u32 })
+    assert shot_key_code(233u32) is .None
+}
+
+test "keys refused and keys never registered are told apart, and a later success clears it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-note")?)?
+        let old = s.settings.shot_key
+        let next = ShotKey { key: 51u32, cmd: true, shift: true, opt: false, ctrl: false }
+        s.shot_keys_started(false)
+        assert s.shot_key_note_words() is .Some(never) && never.contains("could not be registered")
+        s.shot_keys_started(true)
+        assert s.shot_key_note_words() is .None
+        s.shot_keys_tried(next, false, true)
+        assert s.settings.shot_key == old
+        assert s.shot_key_note_words() is .Some(kept) && kept.contains("still takes a shot")
+        s.shot_keys_started(true)
+        assert s.shot.key_note is .Refused
+        s.shot_keys_tried(next, false, false)
+        assert s.shot.key_note is .Unregistered
+        s.shot_keys_tried(next, true, false)
+        assert s.settings.shot_key == next && s.shot.key_note is .None
+    } } }
+
+test "the card gets back all the time the pointer was on it, however seldom it was looked at" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-still")?)?
+        assert shot_card_ready(mut s)
+        s.time = 100.0
+        s.shot.card_out = 104.0
+        let _ = s.turn_shot()
+        s.shot.card_over = true
+        s.time = 120.0
+        s.dt = 0.1
+        let _ = s.turn_shot()
+        s.shot.card_over = false
+        let _ = s.turn_shot()
+        assert s.shot.card
+        s.time = 123.9
+        let _ = s.turn_shot()
+        assert s.shot.card
+        s.time = 124.0
+        let _ = s.turn_shot()
+        assert !s.shot.card
+        assert shot_finished(mut s)
+    } } }
+
+/// Presses the drop of whatever is chosen, as a click on it does.
+fn shot_press(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
+    shot_aim_at_display(mut s)
+    shot_send(mut s, .Record)
+}
+
+/// Chooses the whole display, as pointing at it would.
+fn shot_aim_at_display(mut s: State) {
+    let spot = s.screens[0].spot
+    s.target = .Some(Target { kind: .Display, id: 1, pid: 0, name: "Entire screen".clone(), spot })
+}
+
+/// A recording's editor open and playing.
+fn shot_recording_editor(mut s: State, root: str) needs { Native, std.sys.Fs } {
+    s.edit(Project.blank(), root.clone())
+    s.screen = .Edit
+    s.play(true)
+}
+
+/// Waits for a shot taken with the shortcut to show its card.
+fn shot_card_comes(mut s: State) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    for _ in 0..1000u64 {
+        let _ = s.turn_shot()
+        if s.shot.card { return true }
+        if s.shot.fresh.now is .None { return false }
+        nap(5)
+    }
+    false
+}
+
+test "the screenshot shortcut changes nothing on screen, and Escape goes back with nothing lost" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-keep")?)?
+        s.sheet = .Some(.Recording)
+        s.sheet_up = true
+        s.tray = true
+        s.notice = "kept"
+        shot_send(mut s, .ShotHotkey)
+        assert s.screen is .Home && s.pick is .Some(.Area) && s.choosing() && s.shooting()
+        assert s.shot.mode is .Record && s.sheet is .Some(.Recording) && s.sheet_up && s.tray && s.notice == "kept"
+        assert s.bar_pick() is .None
+        shot_send(mut s, .Back)
+        assert s.pick is .None && !s.choosing() && !s.shooting() && s.sheet is .Some(.Recording) && s.tray
+
+        s.sheet = .None
+        s.tray = false
+        s.menu = .Rows
+        shot_send(mut s, .ShotHotkey)
+        assert s.menu is .Rows && s.pick is .Some(.Area)
+        shot_send(mut s, .Back)
+        assert s.menu is .Rows && s.pick is .None
+
+        // A recording's choice that was waiting is there again, area and all.
+        s.menu = .Shut
+        shot_send(mut s, .Choose(.Window))
+        let spot = Spot { x: 10.0, y: 10.0, w: 200.0, h: 150.0 }
+        s.target = .Some(Target { kind: .Window, id: 7, pid: 0, name: "Notes".clone(), spot })
+        s.locked = true
+        let area = s.area
+        shot_send(mut s, .ShotHotkey)
+        assert s.pick is .Some(.Area) && s.bar_pick() is .Some(.Window)
+        assert s.bar_target() is .Some(kept) && kept.id == 7
+        s.area = Spot { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }
+        shot_send(mut s, .Back)
+        assert s.pick is .Some(.Window) && s.locked
+        assert s.target is .Some(t) && t.id == 7
+
+        // A waiting area keeps its own size; with none waiting the one just dragged is remembered.
+        assert s.area != area
+        shot_send(mut s, .Back)
+        shot_send(mut s, .Choose(.Area))
+        let waiting = s.area
+        shot_send(mut s, .ShotHotkey)
+        s.area = Spot { x: 0.0, y: 0.0, w: 320.0, h: 220.0 }
+        shot_send(mut s, .Back)
+        assert s.pick is .Some(.Area) && s.area == waiting
+    } } }
+
+test "a shot from a recording's editor pauses it, leaves it there, and the card shows over it" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-over-edit")?
+        let s = shot_state(root.clone())?
+        shot_recording_editor(mut s, root)
+        assert s.player.playing()
+        shot_send(mut s, .ShotHotkey)
+        assert s.screen is .Edit && s.choosing() && s.pick is .Some(.Area) && !s.player.playing()
+        shot_send(mut s, .Back)
+        assert s.screen is .Edit && !s.choosing() && s.dir == root
+        shot_send(mut s, .ShotHotkey)
+        shot_press(mut s)
+        assert s.screen is .Edit && !s.choosing() && s.shot.fresh.now is .Some(_)
+        assert shot_card_comes(mut s)
+        assert s.screen is .Edit && s.shot_card_shows() && s.dir == root
+        shot_send(mut s, .ShotEdit)
+        assert s.screen is .ShotEdit && s.shot.edited.now is .Some(_) && !s.shot_card_shows()
+        assert std.sys.Fs.exists("$root/$PROJECT") ?? false
+        assert shot_edit_ready(mut s)
+        s.shot_discard()
+    } } }
+
+test "a new shot from the screenshot editor leaves the one being edited as it was" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-two")?
+        let s = shot_state(root.clone())?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        shot_send(mut s, .ShotTurn { knob: .Padding, share: 0.5 })
+        assert shot_edit_ready(mut s)
+        let .Some(first) = s.shot.edited.now.clone() else { assert false; return }
+        let seen = s.shot.edit_seen
+        s.shot.tour_w = 200
+        s.shot.tour_h = 200
+        shot_send(mut s, .ShotHotkey)
+        assert s.screen is .ShotEdit && s.choosing()
+        shot_press(mut s)
+        assert shot_card_comes(mut s)
+        assert s.screen is .ShotEdit && s.shot_card_shows()
+        let .Some(edited) = s.shot.edited.now.clone() else { assert false; return }
+        let .Some(fresh) = s.shot.fresh.now.clone() else { assert false; return }
+        assert edited.dir == first.dir && edited.shot.w == 320 && edited.look == first.look && s.shot.edit_seen == seen
+        assert fresh.dir != first.dir && fresh.shot.w == 200
+        assert (std.sys.Fs.exists(first.shot.file) ?? false) && (std.sys.Fs.exists(fresh.shot.file) ?? false)
+
+        shot_send(mut s, .ShotSave(.Fresh))
+        shot_job_idle(mut s)
+        assert s.shot.fresh.saved_at >= 0.0 && s.shot.edited.saved_at < 0.0 && shot_saved(root) == 1
+        shot_send(mut s, .ShotSave(.Edited))
+        shot_job_idle(mut s)
+        assert s.shot.edited.saved_at >= 0.0 && shot_saved(root) == 2
+
+        shot_send(mut s, .ShotEdit)
+        let .Some(opened) = s.shot.edited.now else { assert false; return }
+        assert opened.dir == fresh.dir && s.shot.fresh.now is .None
+        assert shot_finished(mut s) && !(std.sys.Fs.exists(first.dir) ?? true)
+        s.shot_discard()
+    } } }
+
+test "a new shot that fails leaves the screenshot editor alone" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-two-fail")?)?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotEdit)
+        assert shot_edit_ready(mut s)
+        s.shot.tour_w = 5000
+        s.shot.tour_h = 100
+        shot_send(mut s, .ShotHotkey)
+        shot_press(mut s)
+        assert !shot_card_comes(mut s)
+        assert s.screen is .ShotEdit && s.shot.edited.now is .Some(_) && s.notice.len() > 0
+        s.shot_discard()
+    } } }
+
+test "the screenshot shortcut does nothing while recording or counting, and works during a render" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-busy")?
+        let s = shot_state(root.clone())?
+        for screen in [Screen.Counting, Screen.Recording] {
+            s.screen = screen
+            shot_send(mut s, .ShotHotkey)
+            assert s.screen == screen && s.pick is .None && !s.shooting()
+        }
+        shot_recording_editor(mut s, root)
+        s.job = .Some(Job.start(s.project, s.dir, "$root/out.part", s.chosen_render()))
+        shot_send(mut s, .ShotHotkey)
+        assert s.screen is .Edit && s.choosing()
+        shot_press(mut s)
+        assert shot_card_comes(mut s)
+        // A rendering editor cannot be left, so Edit does nothing yet.
+        shot_send(mut s, .ShotEdit)
+        assert s.screen is .Edit && s.shot_card_shows() && s.job is .Some(_)
+        if s.job is .Some(j) { j.cancel() }
+        s.shot_discard()
+    } } }
+
+test "neither the veil taking the keyboard nor the press that chooses closes the menu" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-menu")?)?
+        s.menu = .Rows
+        s.app_in_front = true
+        shot_send(mut s, .ShotHotkey)
+        s.menu_follows_app(false)
+        assert s.menu is .Rows
+        s.app_in_front = true
+        shot_send(mut s, .Veil { touch: .Down, x: 20.0, y: 20.0 })
+        shot_send(mut s, .Veil { touch: .Move, x: 400.0, y: 300.0 })
+        shot_send(mut s, .Veil { touch: .Up, x: 400.0, y: 300.0 })
+        assert s.menu is .Rows && s.target is .Some(t) && t.kind is .Area
+        shot_send(mut s, .Record)
+        s.menu_follows_app(false)
+        assert s.menu is .Rows && s.shot.fresh.now is .Some(_)
+        s.shot_discard()
+    } } }
+
+test "the shortcut's choice goes from an area to a window and back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-other")?)?
+        s.tray = true
+        shot_send(mut s, .ShotOther)
+        assert s.pick is .None
+        shot_send(mut s, .ShotHotkey)
+        shot_send(mut s, .ShotOther)
+        assert s.pick is .Some(.Window) && s.tray && !s.strip_shows()
+        shot_send(mut s, .ShotOther)
+        assert s.pick is .Some(.Area)
+        shot_send(mut s, .Back)
+        assert s.pick is .None
+    } } }
+
+test "the recording shortcut drops the shot's choice and records" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-record-over")?)?
+        shot_send(mut s, .ShotHotkey)
+        shot_aim_at_display(mut s)
+        shot_send(mut s, .Toggle)
+        assert !s.shooting() && s.target is .None && s.shot.fresh.now is .None
+    } } }
+
+test "the card waits while something is being chosen over it" {
+    if !takes_shots() { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-card-aim")?)?
+        assert shot_card_ready(mut s)
+        shot_send(mut s, .ShotHotkey)
+        s.time = s.shot.card_out + 3.0
+        let _ = s.turn_shot()
+        assert s.shot.card && s.shot.card_out > s.time
+        shot_send(mut s, .Back)
+        s.time = s.shot.card_out + 0.01
+        let _ = s.turn_shot()
+        assert !s.shot.card
+        s.shot_discard()
+    } } }
+
+test "our editor and settings can be chosen only when they show in captures, and only for a picture" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        assert own_window_listed("Bloodcast", true) && own_window_listed("Bloodcast settings", true)
+        assert !own_window_listed("Bloodcast", false) && !own_window_listed("Bloodcast settings", false)
+        for title in ["Bloodcast sheet", "Bloodcast marks", "Bloodcast camera", "Bloodcast controls", "Bloodcast shot"] { assert !own_window_listed(title, true) }
+        if !takes_shots() { return }
+        let s = shot_state(shot_root("bloodcast-shot-own")?)?
+        shot_send(mut s, .Mode(.Shot))
+        shot_send(mut s, .Choose(.Window))
+        let spot = Spot { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+        s.target = .Some(Target { kind: .Window, id: 9, pid: this_process_id().to_i32(), name: "Bloodcast".clone(), spot })
+        shot_send(mut s, .Mode(.Record))
+        assert s.target is .None && s.pick is .Some(.Window)
+    } } }

@@ -1,0 +1,513 @@
+namespace bloodcast.win
+
+const RW_W: u64 = 640
+const RW_H: u64 = 360
+const RW_FPS: u64 = 60
+const RW_SECS: u64 = 3
+const RW_FRAMES: u64 = RW_SECS * RW_FPS
+
+/// A synthetic recording movie, fragmented as recordings are or plain as exports and older files are.
+fn rw_movie(gpu: Gpu, path: str, fragmented: bool, frames: u64, indexed: bool = false) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let format = Format { w: RW_W, h: RW_H, fps: RW_FPS, codec: .H264, bits: 4_000_000, keyframes: 30 }
+    let movie = if fragmented { Movie.open_fragmented(gpu, path, format)? } else { Movie.open(gpu, path, format)? }
+    let closed = false
+    defer { if !closed { movie.close() } }
+    for i in 0..frames {
+        let held: Option<FreeFrame> = .None
+        while held is .None {
+            held = movie.frame()?
+            if held is .None { Kernel.sleep(1) }
+        }
+        let blank = held ?? fail bloodcast.Fault { why: "no frame to write" }
+        movie.submit(blank, frame_ticks(i, RW_FPS))?
+    }
+    movie.finish(frame_ticks(frames, RW_FPS))?
+    closed = true
+    movie.close()
+    if fragmented && !indexed { assert_dropped(path)? }
+    true
+}
+
+fn assert_dropped(path: str) needs { Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    if !drop_mfra(path) { fail bloodcast.Fault { why: "the index stayed" } }
+}
+
+/// A synthetic stereo tone, written in the 10 ms packets a device gives.
+fn rw_sound(path: str, fragmented: bool, seconds: u64) -> bool needs { Mf, Com, Kernel, std.Unsafe } fails { bloodcast.Fault } {
+    let frames = seconds * 48_000
+    let data = Kernel.calloc(frames * 2, 4)
+    defer Kernel.free(data)
+    let out = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..frames {
+        let t = i.to_f64() / 48_000.0
+        let v = (0.25 * std.f64.sin(2.0 * 3.141592653589793 * 480.0 * t)).to_f32()
+        out.write_at(i * 2, v)
+        out.write_at(i * 2 + 1, v)
+    }
+    let file = if fragmented { Aac.open_fragmented(path, 2)? } else { Aac.open(path, 2)? }
+    let done: u64 = 0
+    while done < frames {
+        let count = std.num.min<u64>(480, frames - done)
+        file.write(data + done * 2 * 4, count)?
+        done += count
+    }
+    file.finish(path)
+}
+
+fn rw_journal(dir: str, name: str, tracks: Vec<bloodcast.Track>) needs { std.sys.Fs } {
+    let head = bloodcast.JournalHead { name: name.clone(), w: RW_W, h: RW_H, scale: 1.0, mac: false }
+    let news = bloodcast.Jotted {
+        samples: [bloodcast.Sample { t: 0.5, x: 0.2, y: 0.3 }]
+        tracks: [t.clone() for t in tracks]
+    }
+    bloodcast.note_down(dir, .Some(head), news)
+}
+
+fn rw_video_end(gpu: Gpu, path: str) -> f64 needs { Services, std.Unsafe } {
+    let reader = Reader.open_file(gpu, path, RW_W, RW_H, 0.0) catch { bloodcast.Fault { .. } => return 0.0 }
+    defer reader.close()
+    let last: f64 = -1.0
+    loop {
+        let .Some(shot) = reader.ahead else { break }
+        last = shot.t
+        let sample = shot.sample
+        reader.ahead = .None
+        release(sample)
+        let next = reader.pull() catch { bloodcast.Fault { .. } => .None }
+        reader.ahead = next
+    }
+    if last < 0.0 { 0.0 } else { last + 1.0 / RW_FPS.to_f64() }
+}
+
+fn rw_sound_end(path: str) -> f64 needs { Mf, Com, Kernel, std.Unsafe } {
+    let clip = Clip.open(path) catch { bloodcast.Fault { .. } => return 0.0 }
+    defer clip.close()
+    let end: i64 = 0
+    loop {
+        let next = clip.next() catch { bloodcast.Fault { .. } => break }
+        let .Some(p) = next else { break }
+        if p.frames > 0 { end = std.num.max<i64>(end, p.at + p.frames.to_i64()) }
+        clip.done(p)
+    }
+    end.to_f64() / 48_000.0
+}
+
+fn rw_frames(gpu: Gpu, path: str) -> Vec<f64> needs { Services, std.Unsafe } {
+    let reader = Reader.open_file(gpu, path, RW_W, RW_H, 0.0) catch { bloodcast.Fault { .. } => return [] }
+    defer reader.close()
+    let out: Vec<f64> = []
+    loop {
+        let .Some(shot) = reader.ahead else { break }
+        out.push(shot.t)
+        let sample = shot.sample
+        reader.ahead = .None
+        release(sample)
+        let next = reader.pull() catch { bloodcast.Fault { .. } => .None }
+        reader.ahead = next
+    }
+    out
+}
+
+fn rw_project(dir: str) -> bloodcast.Project needs { Mf, Com, Wasapi, Kernel, std.Unsafe } {
+    let p = bloodcast.Project.blank()
+    p.take.name = "synthetic"
+    p.take.w = RW_W
+    p.take.h = RW_H
+    p.take.duration = media_seconds("$dir/${bloodcast.MOVIE}")
+    p.to = p.take.duration
+    p.tracks = [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }]
+    p
+}
+
+test "a fragmented recording cut short recovers its picture and sound near where it ends" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let base = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-recovery-cut-test"
+            let _ = try std.sys.Fs.remove_tree(base)
+            std.sys.Fs.make_dir_all(base)?
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            let gpu = open_gpu()?
+            defer close_gpu(gpu)
+            let full = "$base/full"
+            std.sys.Fs.make_dir_all(full)?
+            assert rw_movie(gpu, "$full/${bloodcast.MOVIE}", true, RW_FRAMES)?
+            assert rw_sound("$full/${bloodcast.SOUND_FILE}", true, RW_SECS)?
+            let full_movie = media_seconds("$full/${bloodcast.MOVIE}")
+            let full_sound = media_seconds("$full/${bloodcast.SOUND_FILE}")
+            assert std.f64.abs(full_movie - RW_SECS.to_f64()) < 0.5
+            assert std.f64.abs(full_sound - RW_SECS.to_f64()) < 0.5
+
+            let cast = "$base/killed.cast"
+            std.sys.Fs.make_dir_all(cast)?
+            let movie_bytes = std.sys.Fs.read("$full/${bloodcast.MOVIE}")?
+            let sound_bytes = std.sys.Fs.read("$full/${bloodcast.SOUND_FILE}")?
+            // An arbitrary byte, not a box boundary.
+            let movie_cut = movie_bytes.len() * 3 / 4 + 7
+            let sound_cut = sound_bytes.len() * 3 / 4 + 3
+            std.sys.Fs.write("$cast/${bloodcast.MOVIE}", movie_bytes.slice(0, movie_cut))?
+            std.sys.Fs.write("$cast/${bloodcast.SOUND_FILE}", sound_bytes.slice(0, sound_cut))?
+            rw_journal(cast, "killed", [bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE }])
+            let written = std.sys.Fs.stat("$cast/${bloodcast.JOURNAL}")?.modified.ns
+            assert !bloodcast.was_cut_short(cast, written + 5_000_000_000)
+            assert bloodcast.was_cut_short(cast, written + 60_000_000_000)
+            let before_movie = std.sys.Fs.read("$cast/${bloodcast.MOVIE}")?
+            let before_sound = std.sys.Fs.read("$cast/${bloodcast.SOUND_FILE}")?
+
+            let v_end = rw_video_end(gpu, "$cast/${bloodcast.MOVIE}")
+            let a_end = rw_sound_end("$cast/${bloodcast.SOUND_FILE}")
+            assert v_end > 0.5 && a_end > 0.5
+            let truth = std.num.max<f64>(v_end, a_end)
+            let (p, _) = bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?
+            assert std.f64.abs(p.take.duration - truth) <= 1.0
+            assert p.take.name == "killed" && p.take.w == RW_W && p.take.h == RW_H
+            assert p.tracks.len() == 1 && p.tracks[0].kind is .SystemAudio
+            assert std.sys.Fs.exists("$cast/${bloodcast.PROJECT}")?
+            assert !(std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}")?)
+            assert !bloodcast.was_cut_short(cast, std.i64.MAX)
+            // The killed files themselves are untouched.
+            assert std.sys.Fs.read("$cast/${bloodcast.MOVIE}")? == before_movie
+            assert std.sys.Fs.read("$cast/${bloodcast.SOUND_FILE}")? == before_sound
+            // Picture and sound reach near the recovered end.
+            assert rw_video_end(gpu, "$cast/${bloodcast.MOVIE}") >= p.take.duration - 1.0
+            assert rw_sound_end("$cast/${bloodcast.SOUND_FILE}") >= p.take.duration - 1.0
+        } }
+    }
+}
+
+test "a recovered file that cannot be read is said so, and an unreadable track is left out" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let base = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-recovery-unreadable-test"
+            let _ = try std.sys.Fs.remove_tree(base)
+            std.sys.Fs.make_dir_all(base)?
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            let gpu = open_gpu()?
+            defer close_gpu(gpu)
+
+            let broken = "$base/broken.cast"
+            std.sys.Fs.make_dir_all(broken)?
+            std.sys.Fs.write("$broken/${bloodcast.MOVIE}", std.bytes.of_str("not a movie"))?
+            rw_journal(broken, "broken", [])
+            let failed = try { bloodcast.recover_cast_with(broken, bloodcast.Camera {}, bloodcast.Styles {}, "")?; false }
+                catch { bloodcast.Fault { why } => !why.is_empty() }
+            assert failed
+            assert std.sys.Fs.exists("$broken/${bloodcast.JOURNAL}")?
+            assert !(std.sys.Fs.exists("$broken/${bloodcast.PROJECT}")?)
+            assert media_seconds("$broken/${bloodcast.MOVIE}") == 0.0
+
+            let partly = "$base/partly.cast"
+            std.sys.Fs.make_dir_all(partly)?
+            assert rw_movie(gpu, "$partly/${bloodcast.MOVIE}", true, RW_FRAMES)?
+            std.sys.Fs.write("$partly/${bloodcast.MIC_FILE}", std.bytes.of_str("not sound"))?
+            rw_journal(partly, "partly", [bloodcast.Track { kind: .Microphone, file: bloodcast.MIC_FILE }])
+            let mic = std.sys.Fs.read("$partly/${bloodcast.MIC_FILE}")?
+            let (p, _) = bloodcast.recover_cast_with(partly, bloodcast.Camera {}, bloodcast.Styles {}, "")?
+            assert p.take.duration > RW_SECS.to_f64() - 0.5
+            assert p.tracks.is_empty()
+            assert std.sys.Fs.read("$partly/${bloodcast.MIC_FILE}")? == mic
+        } }
+    }
+}
+
+test "a finished fragmented recording exports, seeks and measures as a plain one" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let base = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-fragmented-plain-test"
+            let _ = try std.sys.Fs.remove_tree(base)
+            std.sys.Fs.make_dir_all(base)?
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            let gpu = open_gpu()?
+            defer close_gpu(gpu)
+            let _ = Dx.initialize_runtime(1)
+            assert Mf.startup(0x0002_0070, 0) >= 0
+            let exports: Vec<u64> = []
+            let written: Vec<u64> = []
+            let counts: Vec<u64> = []
+            for fragmented in [false, true] {
+                let name = if fragmented { "frag" } else { "plain" }
+                let dir = "$base/$name.cast"
+                std.sys.Fs.make_dir_all(dir)?
+                assert rw_movie(gpu, "$dir/${bloodcast.MOVIE}", fragmented, RW_FRAMES)?
+                assert rw_sound("$dir/${bloodcast.SOUND_FILE}", fragmented, RW_SECS)?
+                let movie_seconds = media_seconds("$dir/${bloodcast.MOVIE}")
+                let sound_seconds = media_seconds("$dir/${bloodcast.SOUND_FILE}")
+                dbg("$name: movie $movie_seconds s, sound $sound_seconds s")
+                let movie_error = std.f64.abs(movie_seconds - RW_SECS.to_f64())
+                assert movie_error < 0.05
+                let sound_error = std.f64.abs(sound_seconds - RW_SECS.to_f64())
+                assert sound_error < 0.15
+                let said = gapless_in("$dir/${bloodcast.SOUND_FILE}")
+                dbg("$name: gapless lead ${said.lead}, valid ${said.valid}, rate ${said.rate}")
+                assert said.lead == 0
+                assert said.valid > RW_SECS * 48_000 * 4 / 5
+                assert peaks_of("$dir/${bloodcast.SOUND_FILE}") is .Some(_)
+                let sound_end = rw_sound_end("$dir/${bloodcast.SOUND_FILE}")
+                let sound_end_error = std.f64.abs(sound_end - RW_SECS.to_f64())
+                assert sound_end_error < 0.15
+                let clip = Clip.open("$dir/${bloodcast.SOUND_FILE}")?
+                defer clip.close()
+                clip.seek(48_000)?
+                let sought = clip.next()?
+                let .Some(piece) = sought else { fail bloodcast.Fault { why: "$name: no sound after seeking to 1 s" } }
+                let sound_seek_error = std.f64.abs(piece.at.to_f64() / 48_000.0 - 1.0)
+                assert sound_seek_error < 0.1
+                clip.done(piece)
+                let times = rw_frames(gpu, "$dir/${bloodcast.MOVIE}")
+                assert times.len() > 0
+                dbg("$name: source frames ${times.len()}, first ${times[0]}, last ${times[times.len() - 1]}")
+                assert times.len() == RW_FRAMES
+                dbg("$name: first source times ${times[0]} ${times[1]} ${times[2]} ${times[3]} ${times[4]}")
+                let first_error = std.f64.abs(times[0])
+                assert first_error < 0.01
+                let last_error = std.f64.abs(times[times.len() - 1] - (RW_SECS.to_f64() - 1.0 / RW_FPS.to_f64()))
+                assert last_error < 0.05
+                let worst = 0.0
+                for i in 1..times.len() {
+                    worst = std.num.max<f64>(worst, std.f64.abs(times[i] - times[i - 1] - 1.0 / RW_FPS.to_f64()))
+                }
+                dbg("$name: worst frame step error $worst")
+                assert worst < 0.01
+                let p = rw_project(dir)
+                let project_error = std.f64.abs(p.take.duration - movie_seconds)
+                assert project_error < 0.000001
+                let made = render(p, dir, "$dir/out.mp4", bloodcast.Render { short: 360, codec: .H264 }) { _ => true }?
+                dbg("$name: project ${p.take.duration} s, render frames ${made.frames}, written ${made.written}")
+                assert made.frames == RW_FRAMES
+                assert made.written > 0
+                let exported = rw_frames(gpu, "$dir/out.mp4")
+                assert exported.len() > 0
+                dbg("$name: exported frames ${exported.len()}, first ${exported[0]}, last ${exported[exported.len() - 1]}")
+                assert exported.len() == made.written
+                // Seeking to the middle of the export lands there.
+                let reader = Reader.open_file(gpu, "$dir/out.mp4", RW_W, RW_H, movie_seconds / 2.0)?
+                let (shot, _) = reader.at(movie_seconds / 2.0)?
+                assert shot is .Some(_)
+                reader.close()
+                let png = "$dir/still.png"
+                let _ = still_png(p, dir, movie_seconds / 2.0, RW_W, RW_H, png)?
+                assert image_ok(png)
+                // The camera file of a fragmented recording is measured and read the same way.
+                std.sys.Fs.write("$dir/${bloodcast.CAMERA_FILE}", std.sys.Fs.read("$dir/${bloodcast.MOVIE}")?)?
+                let camera_shape = shape_of("$dir/${bloodcast.CAMERA_FILE}")?
+                let camera_length_error = std.f64.abs(camera_shape.length - RW_SECS.to_f64())
+                assert camera_length_error < 0.05
+                let roll = Roll.open(gpu, dir, .Some(bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE }))?
+                let (eye, _) = roll.frame(1.0)?
+                assert eye is .Some(_)
+                roll.close()
+                // The player opens and seeks the fragmented recording.
+                let player = Player.open(gpu, dir, RW_W, RW_H, movie_seconds)
+                defer player.close()
+                player.seek(1.0)
+                let waiting = now_ns()
+                while player.settling() && now_ns() - waiting < 4_000_000_000 {
+                    let _ = player.pump()
+                    Kernel.sleep(4)
+                }
+                assert !player.settling() && player.frame() is .Some(_)
+                exports.push(exported.len())
+                written.push(made.written)
+                counts.push(made.frames)
+            }
+            assert exports.len() == 2
+            let export_gap = std.i64.abs(exports[0].to_i64() - exports[1].to_i64())
+            assert export_gap <= 2
+            let written_gap = std.i64.abs(written[0].to_i64() - written[1].to_i64())
+            assert written_gap <= 2
+            let count_gap = std.i64.abs(counts[0].to_i64() - counts[1].to_i64())
+            assert count_gap == 0
+        } }
+    }
+}
+
+/// Quotes one argument as Windows CreateProcess parses it.
+fn rw_quote_arg(arg: str) -> str {
+    if arg.is_empty() { return "\"\"".clone() }
+    let simple = true
+    for c in arg.chars() {
+        if c == ' ' || c == '\t' || c == '"' || c == '\n' { simple = false }
+    }
+    if simple { return arg.clone() }
+    let out = "\""
+    let slashes: u64 = 0
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1
+            continue
+        }
+        if c == '"' {
+            for _ in 0..slashes * 2 + 1 { out.push("\\") }
+            out.push("\"")
+            slashes = 0
+            continue
+        }
+        for _ in 0..slashes { out.push("\\") }
+        slashes = 0
+        out.push_scalar(c)
+    }
+    for _ in 0..slashes * 2 { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+fn rw_command_line(program: str, args: Vec<str>) -> str {
+    let line = rw_quote_arg(program)
+    for a in args { line.push(" "); line.push(rw_quote_arg(a)) }
+    line
+}
+
+fn rw_spawn(program: str, args: Vec<str>) -> u64 needs { Files, Kernel, std.Unsafe } {
+    let line = rw_command_line(program, args)
+    let path = wide(program)
+    defer Kernel.free(path)
+    let words = wide(line)
+    defer Kernel.free(words)
+    let startup = block(104)
+    defer Kernel.free(startup)
+    poke32(startup, 104)
+    let info = block(24)
+    defer Kernel.free(info)
+    let no_window: u32 = 0x0800_0000
+    if Files.create_process(path, words, 0, 0, 0, no_window, 0, 0, startup, info) == 0 { return 0 }
+    let _ = Kernel.close(peek64(info + 8))
+    peek64(info)
+}
+
+test "a fragmented recording left by a killed process recovers its picture and sound" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let program = std.sys.Env.var("BLOODCAST_RECOVERY_CHILD") ?? ""
+            // scripts/check-windows.ps1 builds the program and names it; without it there is no child to kill.
+            if !program.is_empty() {
+                let base = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-recovery-kill-test"
+                let _ = try std.sys.Fs.remove_tree(base)
+                std.sys.Fs.make_dir_all(base)?
+                defer { let _ = try std.sys.Fs.remove_tree(base) }
+                let gpu = open_gpu()?
+                defer close_gpu(gpu)
+                let cast = "$base/killed.cast"
+                std.sys.Fs.make_dir_all(cast)?
+                let process = rw_spawn(program, [cast.clone(), "8"])
+                assert process != 0
+                let waited: u64 = 0
+                while waited < 7_000 {
+                    let has_journal = std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}") ?? false
+                    let bytes = try { std.sys.Fs.stat("$cast/${bloodcast.MOVIE}")?.len } catch { std.sys.IoError { .. } => 0 }
+                    if has_journal && bytes > 50_000 && waited >= 4_000 { break }
+                    Kernel.sleep(100)
+                    waited += 100
+                }
+                let _ = Files.terminate(process, 1)
+                let stopped = Kernel.wait(process, 5000) == 0
+                let _ = Kernel.close(process)
+                assert stopped
+                assert std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}")?
+                let before_movie = std.sys.Fs.read("$cast/${bloodcast.MOVIE}")?
+                let before_sound = std.sys.Fs.read("$cast/${bloodcast.SOUND_FILE}")?
+                assert before_movie.len() > 0 && before_sound.len() > 0
+                let v_end = rw_video_end(gpu, "$cast/${bloodcast.MOVIE}")
+                let a_end = rw_sound_end("$cast/${bloodcast.SOUND_FILE}")
+                assert v_end > 0.5 && a_end > 0.5
+                let truth = std.num.max<f64>(v_end, a_end)
+                let (p, _) = bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?
+                assert p.take.duration > 0.5 && std.f64.abs(p.take.duration - truth) <= 1.0
+                assert p.tracks.len() == 1 && p.tracks[0].kind is .SystemAudio
+                assert std.sys.Fs.exists("$cast/${bloodcast.PROJECT}")?
+                assert !(std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}")?)
+                assert std.sys.Fs.read("$cast/${bloodcast.MOVIE}")? == before_movie
+                assert std.sys.Fs.read("$cast/${bloodcast.SOUND_FILE}")? == before_sound
+            }
+        } }
+    }
+}
+
+test "a pause moves pointer events the same way in a journal and at the end" {
+    let holds = bloodcast.Holds {}
+    holds.hold(true, 1_000_000_000)
+    holds.hold(false, 3_000_000_000)
+    let before = bloodcast.recorded_ticks(holds, 5_000_000).0
+    let after = bloodcast.recorded_ticks(holds, 35_000_000).0
+    assert before == 5_000_000 && after == 15_000_000
+    let points: Vec<bloodcast.Point> = [bloodcast.Point { ticks: before, x: 0.1, y: 0.2 }, bloodcast.Point { ticks: after, x: 0.3, y: 0.4 }]
+    let journaled = noted_points(points, 0, points.len(), before)
+    let ended = bloodcast.samples(points, before, 10.0)
+    assert journaled.len() == 2 && ended.len() == 2
+    let journal_time = journaled[1].t
+    assert std.f64.abs(journal_time - 1.0) < 0.000001
+    let ended_time = ended[1].t
+    assert std.f64.abs(ended_time - 1.0) < 0.000001
+    let looks: Vec<bloodcast.CursorChange> = [bloodcast.CursorChange { t: 1.5, cursor: 1 }]
+    let zero = before.to_f64() / 10_000_000.0
+    let journaled_looks = noted_looks(looks, 0, looks.len(), zero)
+    assert journaled_looks.len() == 1
+    let look_time = journaled_looks[0].t
+    assert std.f64.abs(look_time - 1.0) < 0.000001
+}
+
+test "a journal offers the latest offset it noted for each track" {
+    let head = std.json.encode(bloodcast.JournalHead { name: "offsets", w: 640, h: 360, scale: 1.0, mac: false })
+    let first = std.json.encode(bloodcast.Jotted { tracks: [bloodcast.Track { kind: .Microphone, file: bloodcast.MIC_FILE, offset: 0.0 }] })
+    let second = std.json.encode(bloodcast.Jotted { tracks: [bloodcast.Track { kind: .Microphone, file: bloodcast.MIC_FILE, offset: 0.42 }] })
+    let journal = "$head\n$first\n$second\n"
+    let (_, tracks) = bloodcast.journal_take(journal) ?? fail bloodcast.Fault { why: "journal did not read" }
+    assert tracks.len() == 1
+    assert std.f64.abs(tracks[0].offset - 0.42) < 0.000001
+}
+
+test "the sound and camera threads publish the track offsets a journal carries" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } { provide { Services } {
+            let progress = block(std.mem.size_of<TapeProgress>())
+            poke64(progress, 1_500_000_000)
+            poke64(progress + 16, 1)
+            let booth = Booth { station: 0, thread: 0, progress }
+            let tracks = booth.so_far(1_000_000_000)
+            assert tracks.len() == 1
+            let sound_error = std.f64.abs(tracks[0].offset - 0.5)
+            assert tracks[0].kind is .SystemAudio && sound_error < 0.000001
+            Kernel.free(progress)
+            let spool = block(std.mem.size_of<Spool>())
+            let camera_progress = block(16)
+            poke64(camera_progress, 1_200_000_000)
+            poke64(camera_progress + 8, 5)
+            std.ffi.MutPtr.from_raw<Spool>(spool).write(Spool {
+                glass: 0, path: 0, path_len: 0, gate: 0, ready: 0, stop: 0, end_ns: 0
+                clock: bloodcast.CameraClock {}, kept: 1, progress: camera_progress
+            })
+            let reel = Reel { spool, thread: 1 }
+            let track = reel.so_far(1_000_000_000) ?? fail bloodcast.Fault { why: "no camera offset" }
+            let camera_error = std.f64.abs(track.offset - 0.2)
+            assert track.kind is .Camera && camera_error < 0.000001
+            Kernel.free(camera_progress)
+            Kernel.free(spool)
+        } }
+    }
+}
+
+test "a recording killed before its index was taken out is mended, once no other program holds it" {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+            let cast = "${std.sys.Env.var("TEMP") ?? "."}/bloodcast-recovery-indexed-test.cast"
+            let _ = try std.sys.Fs.remove_tree(cast)
+            std.sys.Fs.make_dir_all(cast)?
+            defer { let _ = try std.sys.Fs.remove_tree(cast) }
+            let gpu = open_gpu()?
+            defer close_gpu(gpu)
+            let movie = "$cast/${bloodcast.MOVIE}"
+            assert rw_movie(gpu, movie, true, RW_FRAMES, true)?
+            rw_journal(cast, "indexed", [])
+            let read: u32 = 0x8000_0000
+            let other = open_file(movie, read)
+            assert other != std.u64.MAX
+            let refused = try { bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?; false }
+                catch { bloodcast.Fault { why } => why.contains("another program") }
+            let _ = Kernel.close(other)
+            assert refused && std.sys.Fs.exists("$cast/${bloodcast.JOURNAL}")?
+            let (p, _) = bloodcast.recover_cast_with(cast, bloodcast.Camera {}, bloodcast.Styles {}, "")?
+            assert std.f64.abs(p.take.duration - RW_SECS.to_f64()) < 0.05
+            let times = rw_frames(gpu, movie)
+            assert times.len() == RW_FRAMES
+            for i in 0..times.len() { assert std.f64.abs(times[i] - i.to_f64() / RW_FPS.to_f64()) < 0.001 }
+        } }
+    }
+}

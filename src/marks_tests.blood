@@ -57,10 +57,10 @@ test "covers are timed in the recording across cuts and speeds" {
     p.to = 20.0
     p.marks = [Mark { kind: .Pixels, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 5.0, end: 6.0, strength: 0.2 }]
     let poses = p.poses()
-    let (before, _) = p.frame(poses, 4.9, 0.0, 1000.0, 1000.0)
+    let (before, _) = p.frame(poses, 4.7, 0.0, 1000.0, 1000.0)
     let (first, _) = p.frame(poses, 5.0, 0.0, 1000.0, 1000.0)
     let (last, _) = p.frame(poses, 6.0, 0.0, 1000.0, 1000.0)
-    let (after, _) = p.frame(poses, 6.1, 0.0, 1000.0, 1000.0)
+    let (after, _) = p.frame(poses, 6.2, 0.0, 1000.0, 1000.0)
     assert before.mark_meta[0] == 0.0 && after.mark_meta[0] == 0.0
     assert first.mark_meta[0] == 1.0 && last.mark_meta[0] == 1.0 && last.mark_meta[1] == 6.0
     assert first.marks[0][0] == 1.0 && close_enough(first.marks[0][1].to_f64(), 0.1) && close_enough(first.marks[1][0].to_f64(), 0.2) && close_enough(first.marks[1][3].to_f64(), 0.2)
@@ -182,7 +182,7 @@ test "a box never pushes a cover out, pointers have their own limit, and spotlig
     assert why.contains("17 marks") && why.contains("16")
 }
 
-test "pointers come in about 0.2 s and leave in about 0.15 s, arrows grow tail to tip, covers do not fade" {
+test "pointers fade inside their stretch and covers outside it, and arrows grow tail to tip" {
     let a = Mark { kind: .Arrow, x: 0.2, y: 0.8, to_x: 0.8, to_y: 0.2, start: 2.0, end: 4.0 }
     assert a.state(2.0).alpha == 0.0 && a.state(2.0).grow == 0.0
     assert close_enough(a.state(2.1).alpha, 0.5) && a.state(2.1).grow > 0.5 && a.state(2.1).grow < 1.0
@@ -195,12 +195,14 @@ test "pointers come in about 0.2 s and leave in about 0.15 s, arrows grow tail t
     assert close_enough(short.state(1.1).alpha, 1.0)
     let cover = Mark { kind: .Blur, x: 0.1, y: 0.1, w: 0.2, h: 0.2, start: 2.0, end: 4.0 }
     assert cover.state(2.0).alpha == 1.0 && cover.state(3.99).alpha == 1.0
+    assert cover.state(4.0).alpha == 1.0 && cover.state(1.8).alpha < 0.0001 && cover.state(4.16).alpha == 0.0
+    assert close_enough(cover.state(1.9).alpha, 0.5) && close_enough(cover.state(4.075).alpha, 0.5)
     assert marks_showing([a, cover], 2.0, 10.0).len() == 1 && marks_showing([a, cover], 2.0, 10.0)[0].mark.kind is .Blur
     assert marks_showing([a, cover], 2.1, 10.0).len() == 2
     assert marks_showing([a, cover], 2.3, 10.0) == marks_showing([a, cover], 2.5, 10.0)
     assert marks_showing([a, cover], 2.1, 10.0) != marks_showing([a, cover], 2.15, 10.0)
     assert marks_showing([a, cover], 4.0, 10.0).len() == 1 && marks_showing([a, cover], 4.0, 10.0)[0].mark.kind is .Blur
-    assert marks_showing([a, cover], 4.001, 10.0).len() == 0
+    assert marks_showing([a, cover], 4.001, 10.0).len() == 1 && marks_showing([a, cover], 4.2, 10.0).len() == 0
 }
 
 test "a mark on a box or arrow follows its content through crop and zoom" {
@@ -215,4 +217,18 @@ test "a mark on a box or arrow follows its content through crop and zoom" {
     assert close_enough(ax, tx) && close_enough(ay, ty) && close_enough(bx, (cx + ((0.1 - 0.25) / 0.5) * cw) / 1000.0) && close_enough(by, (cy + ((0.9 - 0.25) / 0.5) * ch) / 1000.0)
     let (wx, wy) = whole_from_canvas(.Some(c), stage, pose, 1000.0, 1000.0, bx, by)
     assert close_enough(wx, 0.1) && close_enough(wy, 0.9)
+}
+
+test "a cover that is due is drawn before those that fade, however many there are" {
+    let p = Project.blank()
+    p.take.w = 1280
+    p.take.h = 720
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.marks = [Mark { start: 1.0, end: 2.0, x: 0.01 * i.to_f64(), y: 0.0, w: 0.01, h: 0.01 } for i in 0..16u64]
+    p.marks.push(Mark { kind: .Solid, start: 2.05, end: 3.0, x: 0.5, y: 0.5, w: 0.1, h: 0.1, color: 0x123456 })
+    assert p.cover_problem() is .None
+    let (u, _) = p.frame(p.poses(), 2.06, 0.0, 1280.0, 720.0)
+    assert u.mark_meta[0] == 16.0 && u.marks[0][0] == 2.0 && u.cell_xy[0][1] == 1.0
+    assert u.marks[1][1] == 1193046.0 && u.cell_xy[1][1] < 1.0
 }

@@ -8,14 +8,27 @@ const FIELD_TOP: f32 = 3.0
 const FIELD_SIZE: f32 = 13.0
 const FIELD_COLUMN: f32 = 7.8
 const WORD_LINES: u64 = 3
+/// The magnifier of a search field and the room around it.
+const SEARCH_LEAD: f32 = 28.0
+/// The count, up to `999 of 999`, and the clear button.
+const SEARCH_TAIL: f32 = 104.0
+const SEARCH_CLEAR: f32 = 19.0
 const HEX_W: f32 = 80.0
 /// The width of one of the crop's number fields.
 const NUMBER_W: f32 = 120.0
 
 /// The columns a line of `field` has room for.
-pub fn field_room(field: Field) -> u64 {
-    let wide: f32 = if field.is_hex() { HEX_W } else if field.is_crop() { NUMBER_W } else if field is .TraySearch { TRAY_FIND_W } else if field is .TrayName { CAST_W } else { SIDE - 44.0 }
-    ((wide - 2.0 * FIELD_PAD) / FIELD_COLUMN).to_u64()
+pub fn State.field_room(s: State, field: Field) -> u64 {
+    let wide: f32 = if field.is_hex() { HEX_W } else if field.is_crop() { NUMBER_W } else if field is .TraySearch { s.tray_w() } else if field is .TrayName { s.card_w() } else { SIDE - 44.0 }
+    ((wide - field_lead(field) - s.field_tail(field)) / FIELD_COLUMN).to_u64()
+}
+
+/// Where the words of `field` begin: a search has its magnifier before them.
+fn field_lead(field: Field) -> f32 { if field is .TraySearch { SEARCH_LEAD } else { FIELD_PAD } }
+
+/// What `field` keeps free after its words: a search with text has how many it found and the button that clears it.
+fn State.field_tail(s: State, field: Field) -> f32 {
+    if field is .TraySearch && !s.lib.query.is_empty() { SEARCH_TAIL } else { FIELD_PAD }
 }
 
 fn field_lines(field: Field) -> u64 { if field.is_hex() || field.is_crop() || field.is_tray() || field is .StyleName { 1 } else { WORD_LINES } }
@@ -29,26 +42,35 @@ fn State.first_line(s: State, field: Field, rows: Vec<Row>) -> u64 {
 
 /// The byte of `value` at a point of the field that shows it.
 pub fn State.field_point(s: State, field: Field, value: str, x: f32, y: f32) -> u64 {
-    let rows = field_rows(value, field_room(field))
+    let rows = field_rows(value, s.field_room(field))
     let line = std.f32.max((y - FIELD_TOP) / FIELD_LINE, 0.0).to_u64()
     let row = std.num.min<u64>(s.first_line(field, rows) + std.num.min<u64>(line, field_lines(field) - 1), rows.len() - 1)
-    at_column(value, rows[row], (std.f32.max(x - FIELD_PAD, 0.0) / FIELD_COLUMN).to_f64())
+    at_column(value, rows[row], (std.f32.max(x - field_lead(field), 0.0) / FIELD_COLUMN).to_f64())
 }
 
-fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) {
+fn field_h(field: Field) -> f32 { field_lines(field).to_f32() * FIELD_LINE + 2.0 * FIELD_TOP }
+
+/// The height of the tray's search field, that of any field of one line.
+fn search_field_h() -> f32 { field_h(.TraySearch) }
+
+fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) { draw_field_over(s, mut v, key, field, w) { _ => {} } }
+
+/// A field with `over` drawn inside it, so that a press on what that draws is a press on the field.
+fn draw_field_over(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32, over: |mut ui.View<Msg>| -> ()) {
     let focused = s.desk.typing && s.desk.entry.field == field
     let value = s.field_value(field)
-    let rows = field_rows(value, field_room(field))
+    let rows = field_rows(value, s.field_room(field))
     let first = s.first_line(field, rows)
     let lines = field_lines(field)
-    let h = lines.to_f32() * FIELD_LINE + 2.0 * FIELD_TOP
+    let h = field_h(field)
+    let inset = field_lead(field)
     let font = face(MONO, FIELD_SIZE)
     let caret = std.num.min<u64>(s.desk.entry.caret, value.len())
     let anchor = std.num.min<u64>(s.desk.entry.anchor, value.len())
     let (from, to) = (std.num.min<u64>(caret, anchor), std.num.max<u64>(caret, anchor))
     let caret_row = field_row_of(rows, caret)
     let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(if focused { RED } else { EDGE })) })
-    let room = w - 2.0 * FIELD_PAD
+    let room = w - inset - s.field_tail(field)
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
         v.rect("ground", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ground })
         for k in 0..lines {
@@ -60,7 +82,7 @@ fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) {
                 let a = v.measure_text(value[row.from..std.num.max<u64>(from, row.from)].clone(), font)
                 // A selection that goes on to the next line shows past the words of this one.
                 let b = v.measure_text(value[row.from..std.num.min<u64>(to, row.to)].clone(), font) + (if to > row.to { FIELD_COLUMN } else { 0.0 })
-                v.stack_at("held", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => fill(mut v, "r", FIELD_PAD + a, y, std.f32.min(b - a, room - a), FIELD_LINE, ui.Color.from_rgb(RED, 0.55)) }
+                v.stack_at("held", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => fill(mut v, "r", inset + a, y, std.f32.min(b - a, room - a), FIELD_LINE, ui.Color.from_rgb(RED, 0.55)) }
             }
             let words = value[row.from..row.to].clone()
             let here = focused && i == caret_row
@@ -69,16 +91,17 @@ fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) {
             let held = if here { s.desk.entry.composing.clone() } else { "" }
             let held_w = if held.is_empty() { 0.0 } else { v.measure_text(held.clone(), font) }
             if !held.is_empty() { words = "${value[row.from..at]}$held${value[at..row.to]}" }
-            v.row_at("line", k, ui.Box { w: .Fixed(w), h: .Fixed(y + FIELD_LINE), align: .Center, pad: ui.Insets { left: FIELD_PAD, top: y, right: 0.0, bottom: 0.0 } }) { v =>
+            v.row_at("line", k, ui.Box { w: .Fixed(w), h: .Fixed(y + FIELD_LINE), align: .Center, pad: ui.Insets { left: inset, top: y, right: 0.0, bottom: 0.0 } }) { v =>
                 say_in(mut v, "t", words, FIELD_SIZE, WHITE)
             }
             if here {
                 v.stack_at("caret", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
-                    if held_w > 0.0 { fill(mut v, "under", FIELD_PAD + lead, y + FIELD_LINE - 2.0, held_w, 1.0, rgb(SOFT)) }
-                    fill(mut v, "bar", std.f32.min(FIELD_PAD + lead + held_w, w - 2.0), y + 1.0, 1.5, FIELD_LINE - 2.0, rgb(RED))
+                    if held_w > 0.0 { fill(mut v, "under", inset + lead, y + FIELD_LINE - 2.0, held_w, 1.0, rgb(SOFT)) }
+                    fill(mut v, "bar", std.f32.min(inset + lead + held_w, w - 2.0), y + 1.0, 1.5, FIELD_LINE - 2.0, rgb(RED))
                 }
             }
         }
+        over(mut v)
     }
     let pressing = s.desk.pressing && focused
     v.on_input { move e =>
@@ -92,6 +115,31 @@ fn draw_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, w: f32) {
             .Focus => .Send(.FieldFocus(field))
             .Blur => .Send(.FieldBlur(field))
             _ => .Pass
+        }
+    }
+}
+
+/// The one search field: a magnifier, `hint` while it is empty, and with text how many it `found` and a button that
+/// clears it.
+fn search_field(s: State, mut v: ui.View<Msg>, key: str, field: Field, hint: str, found: str, w: f32, clear: Msg) {
+    let h = field_h(field)
+    let typing = s.desk.typing && s.desk.entry.field == field
+    let empty = s.field_value(field).is_empty()
+    let lit = typing || v.hover_within(v.scope_id().child(key))
+    draw_field_over(s, mut v, key, field, w) { v =>
+        v.canvas_static("glass", ui.Size { w: SEARCH_LEAD, h }) { c => magnifier(mut c, 8.0, h / 2.0 - 6.5, 0.75, if lit { SOFT } else { DIM }) }
+        if empty {
+            // After the caret, which stands where the first letter will.
+            v.row("hint", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets { left: SEARCH_LEAD + 3.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { v => say_in(mut v, "t", hint, 12.0, DIM) }
+        } else {
+            v.row("tail", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { v =>
+                say_in(mut v, "found", found, 11.0, DIM)
+                let hot = v.is_hovered(v.scope_id().child("clear"))
+                v.stack("clear", ui.Box { w: .Fixed(SEARCH_CLEAR), h: .Fixed(SEARCH_CLEAR) }) { v =>
+                    v.on_click(clear.clone())
+                    v.canvas_static("i", ui.Size { w: SEARCH_CLEAR, h: SEARCH_CLEAR }) { c => cross(mut c, SEARCH_CLEAR / 2.0, 3.5, tone(false, hot, true, DIM)) }
+                }
+            }
         }
     }
 }
