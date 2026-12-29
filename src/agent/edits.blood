@@ -4,7 +4,7 @@
 namespace bloodcast
 
 /// How a text looks. What is left out stays as it was, or as a new text has it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 pub struct TextStyle {
     pub x: Option<f64> = .None
@@ -24,7 +24,7 @@ pub struct TextStyle {
     pub box_opacity: Option<f64> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 @std.Json(tag: "op", rename_all: "snake_case", deny_unknown_fields)
 pub enum Edit {
     Trim { from: Option<f64> = .None, to: Option<f64> = .None }
@@ -404,7 +404,10 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             if kind is .Camera { refuse("the camera has no sound")? }
             let i = p.tracks.find_index { t => t.kind == kind } ?? fail Fault { why: "nothing like that was recorded: get_recording lists the tracks there are" }
             let s = stretch_of(start, end, long)?
-            p.set_piece_volume(i, s, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound)
+            // One that ends with the recording covers its last moment, which may fall between two steps of the grid.
+            let until = if s.end >= long - 0.000001 { std.f64.ceil(long * CUT_HZ) / CUT_HZ } else { on_cut_grid(s.end) }
+            if until <= on_cut_grid(s.start) { refuse("$start to $end is shorter than a frame: a stretch of volume lasts at least 1/60 s")? }
+            if !p.set_volume_between(i, s.start, until, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound) { refuse(SPLITS_FULL)? }
         }
         .RemoveSilences { min, air } => {
             let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?

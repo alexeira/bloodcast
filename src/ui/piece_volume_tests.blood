@@ -121,3 +121,33 @@ test "a change of volume with no split divides the timeline, so that every piece
         assert s.project.tracks[1].volumes == [Volume { start: 3.0, end: 6.0, gain: 2.0 }]
     } } }
 }
+
+test "a change of volume next to an end or a cut can still be clicked" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        assert s.project.set_volume_between(1, 0.0, 0.05, 1.0, false)
+        s.project.cuts = [Cut { start: 5.0, end: 6.0 }]
+        assert s.project.set_volume_between(1, 6.0, 6.05, 0.5, true)
+        s.select_track_piece(0.02)
+        s.track = .Some(.Microphone)
+        assert s.track_piece() == .Some(Piece { start: 0.0, end: 0.05 })
+        s.select_track_piece(6.02)
+        assert s.track_piece() == .Some(Piece { start: 6.0, end: 6.05 })
+    } } }
+}
+
+test "after an undo that changes the piece, the panel no longer has it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        divide_at(mut s, 3.0)
+        lane_send(mut s, .Nothing)
+        divide_at(mut s, 6.0)
+        lane_send(mut s, .Nothing)
+        click_waves(mut s, 1, 4.0)
+        assert s.track_piece() == .Some(Piece { start: 3.0, end: 6.0 })
+        lane_send(mut s, .Undo)
+        assert s.project.splits == [3.0] && s.track_piece() is .None
+        lane_send(mut s, .TrackPieceOn(false))
+        assert s.project.tracks[1].volumes.is_empty()
+    } } }
+}

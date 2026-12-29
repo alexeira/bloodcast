@@ -92,3 +92,39 @@ test "a recording without volumes is written as before, and one with them as a f
         assert Project.load("/v.cast")?.version == 1
     }
 }
+
+test "a track silent from one end to the other lets nothing out at either" {
+    let silent: Vec<Volume> = [Volume { start: 0.0, end: 10.0, sound: false }]
+    let slot = kept_pieces(0.0, 10.0, []).slot(0)
+    for at in [0i64, 1, 60, 479_879, 479_999, 480_100] { assert slot.gain(at, silent) == 0.0 }
+    // The video's first sample too, when it is trimmed and the stretch is not.
+    assert kept_pieces(3.0, 10.0, []).slot(0).gain(0, [Volume { start: 3.0, end: 4.0, sound: false }]) == 0.0
+}
+
+/// What the preview multiplies by at `t`, along the ramp that `t` is in if it is in one.
+fn previewed(first: f64, ramps: Vec<VolumeRamp>, t: f64) -> f64 {
+    let now = first
+    for r in ramps {
+        if t >= r.end { now = r.to } else if t > r.start { now = r.from + (r.to - r.from) * (t - r.start) / (r.end - r.start) }
+    }
+    now
+}
+
+test "the preview keeps a change of volume that falls inside the fade of a join" {
+    // Four times as fast, with 1 to 2 cut out: the silent tenth of a second lasts 25 ms after the join.
+    let kept = kept_pieces(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }], [Pace { start: 0.0, end: 10.0, rate: 4.0 }])
+    let silent: Vec<Volume> = [Volume { start: 2.0, end: 2.1, sound: false }]
+    let (first, ramps) = volume_ramps(kept, silent, 0.03)
+    let after = kept.slot(1)
+    for t in [0.253f64, 0.256, 0.26] { assert after.gain(mix_sample(t), silent) == 0.0 && previewed(first, ramps, t) == 0.0 }
+    assert volume_near(previewed(first, ramps, 0.32), 1.0)
+    // And one that ends just before a join.
+    let late: Vec<Volume> = [Volume { start: 0.9, end: 0.98, gain: 0.5 }]
+    let (from, near) = volume_ramps(kept_pieces(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }]), late, 0.03)
+    assert volume_near(previewed(from, near, 0.94), 0.5)
+}
+
+test "stretches that overlap, touch or run backwards are tidied" {
+    let tidy = tidy_volumes([Volume { start: 4.0, end: 2.0, gain: 9.0 }, Volume { start: 3.0, end: 5.0, gain: 4.0 }, Volume { start: 6.0, end: 6.001, gain: 0.5 }])
+    assert tidy == [Volume { start: 2.0, end: 5.0, gain: 4.0 }]
+}
