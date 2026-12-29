@@ -172,3 +172,50 @@ test "the preview goes on with the sound where the movie of a recovered recordin
         }
     }
 }
+
+test "the preview's sound is as loud in each piece as the export's, across a join too" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-preview-volume")?.keep()
+        still_recording(dir)?
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        for i in 0..300u64 {
+            fill(data, true)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+        let track = bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE, volumes: [bloodcast.Volume { start: 0.5, end: 1.0, gain: 0.25 }, bloodcast.Volume { start: 2.0, end: 2.5, sound: false }] }
+        let sounds: Vec<bloodcast.Track> = [track]
+        let kept = bloodcast.kept_pieces(0.0, 3.0, [bloodcast.Cut { start: 1.5, end: 2.0 }])
+        let (whole, lanes) = composed(dir, sounds, kept)
+        let err: u64 = 0
+        let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), whole, mut err) ?? fail fault("no reader", .None)
+        let settings = Mac.dict_new(Mac.NSMutableDictionary())
+        Mac.dict_set(settings, int(LINEAR_PCM), constant(c"AVFormatIDKey"))
+        Mac.dict_set(settings, int(RATE), constant(c"AVSampleRateKey"))
+        Mac.dict_set(settings, int(2), constant(c"AVNumberOfChannelsKey"))
+        Mac.dict_set(settings, int(32), constant(c"AVLinearPCMBitDepthKey"))
+        Mac.dict_set(settings, yes(true), constant(c"AVLinearPCMIsFloatKey"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+        let output = Mixer.sound_output(Mac.alloc(Mixer.AVAssetReaderAudioMixOutput()), Cinema.tracks(whole, constant(c"AVMediaTypeAudio")), settings)
+        // The reader's output takes the mix as the player's item does.
+        set_volumes(output, lanes, [bloodcast.SOUND_FILE], sounds, kept)
+        Cinema.reader_add(reader, output)
+        assert Cinema.reader_start(reader)
+        let total = 5 * RATE / 2
+        let voice = Voice { reader, output, gain: 1.0, volumes: [], shift: 0, slot: bloodcast.SoundSlot { last: total.to_i64() } }
+        let read = Mac.calloc(total * 2, 4)
+        voice.add(read, 0, total)
+        let samples = std.ffi.MutPtr.from_raw<f32>(read)
+        let as_track = loudness(samples, 0.2)
+        assert as_track > 0.4
+        // Seconds of the video: the cut takes 0.5 s, so the silent piece starts at the join.
+        for (at, level) in [(0.7f64, 0.25f64), (1.2, 1.0), (1.7, 0.0), (2.2, 1.0)] {
+            assert std.f64.abs(loudness(samples, at) / as_track - level) < 0.02
+        }
+        Mac.free(read)
+        voice.close()
+    }
+}

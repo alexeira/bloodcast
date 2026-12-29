@@ -115,15 +115,20 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 fill(mut v, "plate", cx - 58.0, cy - 15.0, 116.0, 30.0, rgb(VOID))
                 mid(mut v, "size", cx, cy - 11.0, words, 14.0, WHITE)
             } else {
+                // A frozen frame that is shown smaller or larger has its drop as large, which is where a press takes it.
+                let side = if s.frozen is .Some(_) { DROP * k.to_f32() } else { DROP }
+                let under = y + side / 2.0 - DROP / 2.0
                 // Whatever is under the words may be busy, so they bring their own ground.
                 let how = s.drop_words(t.kind)
                 let plate_w = std.f32.max(336.0, text_w(how, MONO, 13.0) + 28.0)
-                fill(mut v, "plate", x - plate_w / 2.0, y + 68.0, plate_w, 80.0, ui.Color.from_rgb(VOID, 0.86))
-                put(mut v, "drop", std.f32.max(x - DROP / 2.0, 0.0), std.f32.max(y - DROP / 2.0, 0.0), DROP, DROP) { v => picture(mut v, "p", S_BLOB, DROP, DROP) }
+                // A frozen frame may be full of words, which show through anything less than solid.
+                let solid: f32 = if s.frozen is .Some(_) { 1.0 } else { 0.86 }
+                fill(mut v, "plate", x - plate_w / 2.0, under + 68.0, plate_w, 80.0, ui.Color.from_rgb(VOID, solid))
+                put(mut v, "drop", std.f32.max(x - side / 2.0, 0.0), std.f32.max(y - side / 2.0, 0.0), side, side) { v => picture(mut v, "p", S_BLOB, side, side) }
                 let name = if t.kind is .Window { t.name.clone() } else { s.lang.heard(t.name) }
-                mid(mut v, "name", x, y + 74.0, cut(name, 40), 17.0, WHITE)
-                mid(mut v, "size", x, y + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
-                mid(mut v, "how", x, y + 122.0, how, 13.0, if s.near_on { WHITE } else { EMBER })
+                mid(mut v, "name", x, under + 74.0, cut(name, 40), 17.0, WHITE)
+                mid(mut v, "size", x, under + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
+                mid(mut v, "how", x, under + 122.0, how, 13.0, if s.near_on { WHITE } else { EMBER })
             }
         } else {
             fill(mut v, "all", 0.0, 0.0, w, h, dark)
@@ -140,7 +145,7 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 let other = if s.frozen is .Some(f) { f.elsewhere } else { false }
                 // The words lie on the frame itself, which may be any colour.
                 let under_w = std.f32.max(380.0, text_w(ask, MONO, 17.0) + 40.0)
-                if s.frozen is .Some(_) { fill(mut v, "under", x - under_w / 2.0, y - 22.0, under_w, if other { 62.0 } else { 42.0 }, ui.Color.from_rgb(VOID, 0.86)) }
+                if s.frozen is .Some(_) { fill(mut v, "under", x - under_w / 2.0, y - 22.0, under_w, if other { 62.0 } else { 42.0 }, rgb(VOID)) }
                 mid(mut v, "ask", x, y - 12.0, ask, 17.0, WHITE)
                 if other {
                     let size = "${d.w.to_u64()}×${d.h.to_u64()}"
@@ -150,8 +155,11 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
             }
         }
     }
+    let frozen = s.frozen is .Some(_)
     v.on_input { move e =>
         let (x, y) = ((e.x - ox).to_f64() / k + d.x, (e.y - oy).to_f64() / k + d.y)
+        // The margins beside a frozen frame are its edges: a drag that starts there has no more than what shows.
+        let (x, y) = if frozen { (clamp(x, d.x, d.x + d.w), clamp(y, d.y, d.y + d.h)) } else { (x, y) }
         match e.kind {
             .Down { .. } => .Send(.Veil { touch: .Down, x, y })
             .Move => .Send(.Veil { touch: .Move, x, y })
@@ -165,16 +173,17 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
 /// What the drop says a press will do. The shortcut's choice names the key that changes what is chosen.
 fn State.drop_words(s: State, kind: SourceKind) -> str {
     let aimed = s.shot.aim is .Some(_)
+    let shot = if s.frozen is .Some(f) { f.what is .Shot } else { s.shooting() }
     let keys = stop_keys()
     let words: view str = if s.near_on {
-        if s.shooting() { s.lang.say("Press to take the picture.") } else if keys.is_empty() { s.lang.say("Press to record.") } else {
+        if shot { s.lang.say("Press to take the picture.") } else if keys.is_empty() { s.lang.say("Press to record.") } else {
             return match s.lang { .En => "Press to record. $keys stops it.", .Es => "Pulsa para grabar. $keys la detiene." }
         }
     } else if !s.locked && kind is .Window {
         if aimed { s.lang.say("Click to keep it. Space: area.") } else { s.lang.say("Click the window to keep it.") }
     } else if aimed {
         if kind is .Window { s.lang.say("Press the drop. Space: area.") } else { s.lang.say("Press the drop. Space: window.") }
-    } else if s.shooting() { s.lang.say("Press the drop to take the picture.") } else { s.lang.say("Press the drop to record.") }
+    } else if shot { s.lang.say("Press the drop to take the picture.") } else { s.lang.say("Press the drop to record.") }
     words.to_owned()
 }
 

@@ -6,14 +6,14 @@ const CUTS_FULL: str = "this video has all the cuts it can hold."
 const SPLITS_FULL: str = "this video has all the splits it can hold."
 const CUT_AGAIN: str = "Cut again where it ends."
 
-/// The splits as the timeline shows them, and where the pace changes without one.
+/// The splits as the timeline shows them, and where the pace or a track's volume changes without one.
 pub fn State.splits(s: State) -> Vec<f64> {
-    marks_in_force(s.project.from, s.project.to, s.project.cuts, s.project.splits, s.project.paces)
+    marks_in_force(s.project.from, s.project.to, s.project.cuts, s.project.splits, s.project.paces, s.project.volume_edges())
 }
 
 fn State.pieces(s: State) -> Vec<Piece> {
     let p = s.project
-    pieces(p.from, p.to, p.cuts, p.splits, p.paces)
+    pieces(p.from, p.to, p.cuts, p.splits, p.paces, p.volume_edges())
 }
 
 /// The piece that is selected. With nothing split nor cut it is the whole video.
@@ -99,8 +99,8 @@ pub fn State.cut_at(mut s: State, t: f64) needs { std.sys.Fs } {
     if s.job is .Some(_) { return }
     s.forgive()
     let p = s.project
-    let .Some(at) = split_at(p.from, p.to, p.cuts, p.splits, t, p.paces) else { return }
-    if s.project.splits.len() >= MAX_SPLITS {
+    let .Some(at) = split_at(p.from, p.to, p.cuts, p.splits, t, p.paces, p.volume_edges()) else { return }
+    if s.project.splits.len() >= MAX_SPLITS || s.project.divisions() >= MAX_SPLITS {
         s.notice = SPLITS_FULL
         return
     }
@@ -123,14 +123,27 @@ pub fn State.hint(s: State) -> str {
     if s.removable_piece() is .None && s.cuts_standing().len() == 1 { CUT_AGAIN } else { "" }
 }
 
-/// Takes the split at `at` away, so that its two pieces are one again, at the speed of the first.
+/// Takes the split at `at` away, so that its two pieces are one again, at the speed and the volumes of the first.
 pub fn State.join_at(mut s: State, at: f64) {
     let paces = tidy_paces(s.project.paces)
     let first = pace_at(paces, at - 0.5 / CUT_HZ)
     let second = pace_at(paces, at + 0.5 / CUT_HZ)
-    if first.rate != second.rate || first.sound != second.sound {
+    let repaced = first.rate != second.rate || first.sound != second.sound
+    let revolumed = (s.project.tracks.find_index { t =>
+        let a = volume_at(t.volumes, at - 0.5 / CUT_HZ)
+        let b = volume_at(t.volumes, at + 0.5 / CUT_HZ)
+        a.gain != b.gain || a.sound != b.sound
+    }) is .Some(_)
+    if repaced || revolumed {
         let .Some(i) = s.pieces().find_index { piece => std.f64.abs(piece.start - at) < SAME_PLACE } else { return }
-        if !s.repace(s.pieces()[i], first.rate, first.sound) { return }
+        let after = s.pieces()[i]
+        if repaced && !s.repace(after, first.rate, first.sound) { return }
+        for k in 0..s.project.tracks.len() {
+            let v = volume_at(s.project.tracks[k].volumes, at - 0.5 / CUT_HZ)
+            let was = volume_at(s.project.tracks[k].volumes, at + 0.5 / CUT_HZ)
+            if v.gain != was.gain || v.sound != was.sound { let _ = s.project.set_piece_volume(k, after, v.gain, v.sound) }
+        }
+        s.audio_changed()
     }
     s.project.splits.retain { t => std.f64.abs(t - at) > SAME_PLACE }
     s.dirty = true
@@ -175,20 +188,24 @@ pub fn State.restore_cut(mut s: State, i: u64) {
 fn State.drop_sliver(mut s: State, i: u64) {
     if i >= s.project.cuts.len() || s.project.cuts[i].end - s.project.cuts[i].start >= 1.5 / CUT_HZ { return }
     let c = s.project.cuts[i]
-    if s.held_cut is .Some(held) { s.project.paces = set_pace(s.project.paces, c.start, c.end, held.pace.rate, held.pace.sound) }
+    if s.held_cut is .Some(held) {
+        s.project.paces = set_pace(s.project.paces, c.start, c.end, held.pace.rate, held.pace.sound)
+        s.project.carry_volumes(held.at, c.start, c.end)
+    }
     s.restore_cut(i)
 }
 
-/// A removed stretch whose edge the hand has, as it was when taken: the paces of then, and that of the piece
-/// whose edge it is, which is what the drag uncovers.
-pub struct HeldCut { pub cut: Cut, pub paces: Vec<Pace>, pub pace: Pace }
+/// A removed stretch whose edge the hand has, as it was when taken: the paces and volumes of then, the pace of
+/// the piece whose edge it is, which is what the drag uncovers, and a moment in that piece.
+pub struct HeldCut { pub cut: Cut, pub paces: Vec<Pace>, pub volumes: Vec<Vec<Volume>>, pub pace: Pace, pub at: f64 }
 
 fn State.hold_cut(mut s: State, i: u64, edge: CutEdge) {
     if i >= s.project.cuts.len() { return }
     let cut = s.project.cuts[i]
     let paces = tidy_paces(s.project.paces)
-    let pace = pace_at(paces, if edge is .Start { cut.start - 0.5 / CUT_HZ } else { cut.end + 0.5 / CUT_HZ })
-    s.held_cut = .Some(HeldCut { cut, paces, pace })
+    let at = if edge is .Start { cut.start - 0.5 / CUT_HZ } else { cut.end + 0.5 / CUT_HZ }
+    let pace = pace_at(paces, at)
+    s.held_cut = .Some(HeldCut { cut, paces, volumes: s.project.kept_volumes(), pace, at })
 }
 
 /// The map along which the held edge is dragged: the recording with nothing cut, the removed stretch at the
@@ -203,19 +220,25 @@ fn State.held_ruler(s: State) -> Kept {
 /// Moves an edge of the removed stretch `i` to `t`; what that uncovers plays as the piece beside it.
 fn State.drag_cut(mut s: State, i: u64, edge: CutEdge, t: f64) {
     s.audio_changed()
-    if s.held_cut is .Some(held) { s.project.paces = held.paces.clone() }
+    if s.held_cut is .Some(held) {
+        s.project.paces = held.paces.clone()
+        s.project.put_volumes(held.volumes)
+    }
     s.project.cuts = drag_cut_edge(s.project.from, s.project.to, s.project.take.duration, s.project.cuts, i, edge, t, s.project.paces)
     if i >= s.project.cuts.len() { return }
     let c = s.project.cuts[i]
     if s.held_cut is .Some(held) {
         let (start, end) = if edge is .Start { (held.cut.start, c.start) } else { (c.end, held.cut.end) }
-        if end - start > SAME_PLACE { s.project.paces = set_pace(s.project.paces, start, end, held.pace.rate, held.pace.sound) }
+        if end - start > SAME_PLACE {
+            s.project.paces = set_pace(s.project.paces, start, end, held.pace.rate, held.pace.sound)
+            s.project.carry_volumes(held.at, start, end)
+        }
     }
 }
 
 /// A pin of the folded timeline in the hand: the project's cuts, splits and paces as they were when it was taken,
 /// the moment it marks, and which of the pieces beside it was selected.
-pub struct HeldPin { pub x: f32, pub grip: Grip, pub cuts: Vec<Cut>, pub splits: Vec<f64>, pub paces: Vec<Pace>, pub side: i32, pub dragging: bool = false }
+pub struct HeldPin { pub x: f32, pub grip: Grip, pub cuts: Vec<Cut>, pub splits: Vec<f64>, pub paces: Vec<Pace>, pub volumes: Vec<Vec<Volume>>, pub side: i32, pub dragging: bool = false }
 
 /// `t` is the moment inside the piece that was selected before the press.
 fn State.hold_pin(mut s: State, x: f32, grip: Grip, t: Option<f64>) {
@@ -232,7 +255,7 @@ fn State.hold_pin(mut s: State, x: f32, grip: Grip, t: Option<f64>) {
             if std.f64.abs(piece.start - to) < SAME_PLACE { side = 1 }
         }
     }
-    s.held_pin = .Some(HeldPin { x, grip, cuts: s.project.cuts.clone(), splits: s.project.splits.clone(), paces: tidy_paces(s.project.paces), side })
+    s.held_pin = .Some(HeldPin { x, grip, cuts: s.project.cuts.clone(), splits: s.project.splits.clone(), paces: tidy_paces(s.project.paces), volumes: s.project.kept_volumes(), side })
     s.edge_hand = .Some(EdgeHand { x, t: from, span: s.shown_length() })
 }
 
@@ -243,6 +266,7 @@ fn State.drag_pin(mut s: State, by: f64) {
     s.project.cuts = held.cuts.clone()
     s.project.splits = held.splits.clone()
     s.project.paces = held.paces.clone()
+    s.project.put_volumes(held.volumes)
     let (at, until) = match held.grip {
         .SplitPin(t) => (t, t)
         .Gone(i) => (held.cuts[i].start, held.cuts[i].end)
@@ -270,6 +294,7 @@ fn State.drag_pin(mut s: State, by: f64) {
     if length < LEAST_KEPT - SAME_PLACE && length < s.project.kept().length() { return s.show_pin(held.grip, until) }
     s.project.paces = paces
     s.project.cuts = move cuts
+    if moved > 0.0 { s.project.carry_volumes(at - 0.5 / CUT_HZ, at, at + moved) } else { s.project.carry_volumes(until + 0.5 / CUT_HZ, until + moved, until) }
     s.audio_changed()
     if held.grip is .SplitPin(t) {
         s.project.splits = [if std.f64.abs(other - t) < SAME_PLACE { on_cut_grid(t + moved) } else { other } for other in held.splits]

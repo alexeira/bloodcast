@@ -63,6 +63,11 @@ fn rgba_of(look: Look, window: bool) -> u64 needs { Posix, std.Unsafe } {
     out
 }
 
+/// Where a frame `w` by `h` of a stream granted at `x`, `y` lies on the desktop, in points.
+pub fn frame_spot(x: i32, y: i32, w: u64, h: u64, scale: f64) -> bloodcast.Spot {
+    bloodcast.Spot { x: x.to_f64(), y: y.to_f64(), w: w.to_f64() / scale, h: h.to_f64() / scale }
+}
+
 /// Takes `source` as a PNG at `$dir/shot.png`. `stop` is a semaphore that gives up once it is posted, or 0.
 pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast.Shot
     needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
@@ -77,6 +82,7 @@ pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast
     let capture = Capture.open(granted)?
     defer capture.close()
     let kept: Option<Look> = .None
+    defer { if kept is .Some(old) { capture.done(old) } }
     let opened = now_ns()
     let first: i64 = 0
     let last: i64 = 0
@@ -101,14 +107,16 @@ pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast
         if capture.failure() is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
         nap(5)
     }
-    let .Some(look) = kept else { fail bloodcast.Fault { why: "the screen sent no frames" } }
-    let (w, h) = (look.w, look.h)
-    let pixels = rgba_of(look, source.kind is .Window)
-    defer Posix.free(pixels)
-    capture.done(look)
-    let file = "$dir/shot.png"
-    write_png(file, pixels, w, h)?
-    bloodcast.Shot { file, w, h, scale: stream_scale(w, granted.w), name: source.name.clone() }
+    if kept is .Some(look) {
+        let (w, h) = (look.w, look.h)
+        let pixels = rgba_of(look, source.kind is .Window)
+        defer Posix.free(pixels)
+        let file = "$dir/shot.png"
+        write_png(file, pixels, w, h)?
+        let scale = stream_scale(w, granted.w)
+        return bloodcast.Shot { file, w, h, scale, name: source.name.clone(), spot: frame_spot(granted.x, granted.y, w, h, scale) }
+    }
+    fail bloodcast.Fault { why: "the screen sent no frames" }
 }
 
 /// Writes to `out` the part of the picture at `file` that starts at `left`, `top` and is `w` by `h` pixels.
@@ -155,8 +163,9 @@ fn Easel.draw(mut e: Easel, look: bloodcast.Look, most: Option<u64>, backdrop_di
     defer haul.close()
     haul.send(target)
     if !haul.arrived(A_SECOND_NS * 10) { fail bloodcast.Fault { why: "the graphics card did not finish the picture" } }
+    let from = haul.open()?
     let pixels = block(b.w * b.h * 4)
-    let _ = Posix.copy(pixels, haul.open()?, b.w * b.h * 4)
+    let _ = Posix.copy(pixels, from, b.w * b.h * 4)
     haul.shut()
     (pixels, b.w, b.h)
 }
@@ -204,7 +213,8 @@ struct ShotCell {
 
 pub struct ShotJob { priv cell: std.ffi.MutPtr<ShotCell> }
 
-fn held(gate: u64) needs { Posix } { let _ = Posix.wait(gate) }
+/// Takes the gate, again when a signal breaks the wait.
+fn held(gate: u64) needs { Posix } { while Posix.wait(gate) != 0 {} }
 fn let_go_of(gate: u64) needs { Posix } { let _ = Posix.post(gate) }
 
 fn new_gate() -> u64 needs { Posix } {
@@ -489,13 +499,22 @@ fn preview_thread(at: u64) -> u64 {
 }
 
 /// Where the pictures of the screen are kept while they are in hand: a folder that only this user can read. Where the
-/// desktop gives no folder of its own, `/tmp` would be shared with everyone.
+/// desktop gives no folder of its own, `/tmp` would be shared with everyone. Empty where it cannot be had so, and nothing can be written there.
 pub fn shots_dir() -> str needs { Services, std.Unsafe } {
     let runtime = environment(c"XDG_RUNTIME_DIR")
     let base = if runtime.starts_with("/") { runtime } else { "${own_dir(c"XDG_CACHE_HOME", ".cache")}/bloodcast" }
     let dir = "$base/Bloodcast Shots"
-    if make_folders(base) {
-        provide { std.mem.Arena } { let _ = Depot.make_folder(std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => c"" }, 0o700) }
+    if make_folders(base) && private_folder(dir) { dir } else { "" }
+}
+
+/// Makes `dir`, or takes the one there is, and leaves it open to this user alone. False for a link, and for what is
+/// somebody else's, whose mode only they can set.
+pub fn private_folder(dir: str) -> bool needs { Services, std.Unsafe } {
+    let target = block(1)
+    defer Posix.free(target)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => c"" }
+        let _ = Depot.make_folder(path, 0o700)
+        Desktop.real_path(path, target, 1) < 0 && Posix.set_mode(path, 0o700) == 0
     }
-    dir
 }

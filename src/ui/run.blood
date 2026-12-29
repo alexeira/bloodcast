@@ -357,9 +357,10 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     // window the toolkit opened first.
     if s.frozen is .Some(f) {
         if !s.standing.contains(.Frozen) { stage_cover(f.frame.spot) }
-        sh.window_with(.Frozen, "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+        sh.window_with(.Frozen, "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: f.frame.spot.w.to_f32(), h: f.frame.spot.h.to_f32() }
-            ignores_mouse: false
+            // An overlay is given no keys at all, and Escape is the way out.
+            focus: .Activating
         } })
         // Closed by the window manager, it is a choice given up: everything of ours is hidden behind it.
         sh.on_close(.Back)
@@ -475,7 +476,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         } })
     }
     // Waiting for our windows to go, and then for the picture.
-    if s.shot.fresh.job_kind is .Take { sh.every("shot", std.time.millis(16), .Tick) }
+    if system_picks() && s.shot.fresh.job_kind is .Take { sh.every("shot", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
@@ -510,6 +511,12 @@ fn State.dress_frozen(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Nati
             if !places_panels() { fill_display(mut w) }
             f.pictured = show_file(mut w, S_FROZEN, f.frame.file)
             seen = f.pictured
+        }
+        // A picture that cannot be shown is not tried for ever: the choice is given up, and said.
+        if !f.pictured {
+            s.frozen = .Some(move f)
+            s.pick_unshown()
+            return
         }
     } else if !places_panels() {
         // Only GNOME says where a window of ours has gone, and only there is it not told where to go.
@@ -607,6 +614,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let heard: f32 = 0.0
     let hotkey = false
     let bell = if touring { StopBell {} } else { StopBell.start() }
+    let keys_on = s.settings.stop_anywhere
     s.copies_files = copies_files()
     let shot_hotkey = false
     let card_dressed = false
@@ -674,7 +682,11 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         s.turn_news()
         s.hear_answer()
         if s.ended_elsewhere() { s.end() }
+        // Turning it off and on asks again after a refusal.
+        if s.settings.stop_anywhere && !keys_on { bell.again() }
+        keys_on = s.settings.stop_anywhere
         if s.settings.stop_anywhere { bell.want() }
+        bell.busy(s.shot_refused())
         let rang = bell.rang()
         if rang == .Stop && s.screen is .Recording { s.end() }
         if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }

@@ -549,9 +549,82 @@ test "an agent is told why a recording ended early, before anything else there i
     assert film_note(true, false, ["style."]).starts_with("the system stopped sharing the screen") && film_note(true, false, ["style."]).ends_with(" style.")
 }
 
+test "track_volume sets one stretch of one track, and refuses what is not there" {
+    let p = talk()
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }, Track { kind: .SystemAudio, file: SOUND_FILE }]
+    let q = p.edited_by(edits_of(r#"[{"op":"track_volume","kind":"Microphone","start":1,"end":2,"sound":false},{"op":"track_volume","kind":"Microphone","start":3,"end":4,"gain":0.5}]"#)?)?
+    assert q.tracks[0].volumes == [Volume { start: 1.0, end: 2.0, sound: false }, Volume { start: 3.0, end: 4.0, gain: 0.5 }]
+    assert q.tracks[1].volumes.is_empty() && q.tracks[0].gain == 1.0
+    assert why_not(p, r#"[{"op":"track_volume","kind":"Camera","start":1,"end":2}]"#).contains("camera has no sound")
+    assert why_not(p, r#"[{"op":"track_volume","kind":"Microphone","start":1,"end":2,"gain":5}]"#).contains("gain goes from 0.0 to 4")
+}
+
+/// What is under each `"op"` key anywhere in `v`: the name a schema derived from a type fixes, or those listed.
+fn ops_in(v: std.json.Value, mut out: Vec<str>) {
+    if v.get_view("op") is .Some(op) {
+        if op.get_view("const") is .Some(c) && c.as_str() is .Some(name) { out.push(name.clone()) }
+        if op.get_view("enum") is .Some(all) {
+            for i in 0..all.len() { if all.at_view(i) is .Some(one) && one.as_str() is .Some(name) { out.push(name.clone()) } }
+        }
+    }
+    match v {
+        .Object { values, .. } => { for i in 0..values.len() { ops_in(values[i], mut out) } }
+        .List { items } => { for i in 0..items.len() { ops_in(items[i], mut out) } }
+        _ => {}
+    }
+}
+
+test "the schema of edit_recording lets through every edit there is" {
+    let known: Vec<str> = []
+    ops_in(Edit.json_schema(), mut known)
+    let tools = agent_tools(true)
+    let i = tools.find_index { t => t.name == "edit_recording" } ?? 0
+    let takes = std.json.Value.parse(tools[i].takes) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let offered: Vec<str> = []
+    ops_in(takes, mut offered)
+    assert known.len() >= 31 && offered.len() == known.len()
+    for name in known { assert offered.contains(name) }
+}
+
+test "track_volume keeps the seconds it was given, whatever is trimmed" {
+    let p = talk()
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    let q = p.edited_by(edits_of(r#"[{"op":"trim","from":3},{"op":"track_volume","kind":"Microphone","start":2,"end":4,"sound":false}]"#)?)?
+    assert q.from == 3.0 && q.tracks[0].volumes == [Volume { start: 2.0, end: 4.0, sound: false }]
+}
+
+test "track_volume refuses a stretch that the frames cannot hold" {
+    let p = talk()
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    assert why_not(p, r#"[{"op":"track_volume","kind":"Microphone","start":1.001,"end":1.002,"sound":false}]"#).contains("shorter than a frame")
+}
+
+/// `count` silent seconds of the microphone, one every other second.
+fn silences_asked(count: u64) -> str {
+    let each = ["{\"op\":\"track_volume\",\"kind\":\"Microphone\",\"sound\":false,\"start\":${2 * i + 1},\"end\":${2 * i + 2}}" for i in 0..count]
+    "[${std.text.join(each, ",")}]"
+}
+
+test "track_volume refuses to divide the timeline more than it can show" {
+    let p = talk()
+    p.take.duration = 200.0
+    p.to = 200.0
+    p.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+    let full = p.edited_by(edits_of(silences_asked(MAX_SPLITS / 2))?)?
+    assert full.divisions() == MAX_SPLITS
+    assert why_not(p, silences_asked(MAX_SPLITS / 2 + 1)).contains(SPLITS_FULL)
+}
+
 test "a recording job says that it waits for a person until the system's dialog is answered" {
     let job = Chore { id: "recording-1", kind: .Recording, about: "", started_ns: 0, asking: true }
     assert job.view().waiting.contains("person")
     job.asking = false
     assert job.view().waiting == ""
+}
+
+test "a terminal is told that a recording waits for a person, and that it records only once it does" {
+    let job = ChoreView { job: "recording-1", kind: "recording", state: .Running, waiting: "waiting for a person" }
+    assert follow_words(job) == "waiting for a person. Ctrl-C gives it up"
+    job.waiting = ""
+    assert follow_words(job) == "recording. Ctrl-C stops it and keeps it"
 }

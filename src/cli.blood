@@ -51,18 +51,26 @@ bloodcast guide                         how agents and scripts use all of this
 bloodcast mcp [--allow-recording]       serves the tools to an agent, over MCP
 bloodcast serve [--port N] [--allow-recording]
                                         serves them over HTTP, to this computer alone
-bloodcast stop                          stops the recording that the app is making. For Linux, to bind to a key
-bloodcast shot                          takes a screenshot with the app that is open. For Linux, to bind to a key
-bloodcast TOOL [--key value]...         uses one tool; TOOL --help says what it takes
+"
+
+const USAGE_LINUX: str = "bloodcast stop                          stops the recording that the app is making, to bind to a key
+bloodcast shot                          takes a screenshot with the app that is open, to bind to a key
+"
+
+const USAGE_TOOL: str = "bloodcast TOOL [--key value]...         uses one tool; TOOL --help says what it takes
 "
 
 fn usage() -> str {
     let out = USAGE
+    if std.os.target() is .Linux { out.push(USAGE_LINUX) }
+    out.push(USAGE_TOOL)
     out.push("\ntools:\n")
     for t in agent_tools(true) { out.push("  ${t.name}: ${t.title}\n") }
     out.push("\nby hand: sources | microphones | cameras | record SECONDS DIR [NAME | area:X,Y,W,H] [sound] [mic] [camera] | frame DIR TIME OUT.png SHORT_SIDE | export DIR OUT.mp4 SHORT_SIDE [h264] [every] [30fps | 120fps] | tour SCRIPT [DIR] | models [list | fetch ID... | remove ID] | transcribe DIR --model FILE [--language CODE]")
     out
 }
+
+fn no_command(word: str) -> Fault { Fault { why: "there is no command $word\n\n${usage()}" } }
 
 fn rest_of(args: Vec<str>) -> Vec<str> { [args[i].clone() for i in 1..args.len()] }
 
@@ -174,13 +182,19 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
             let took = (now_ns() - start).to_f64() / 1_000_000_000.0
             say("${made.frames} frames (${made.written} encoded) in ${took} s: ${made.frames.to_f64() / took} fps, ${p.kept().length() / took}x real time, GPU ${made.gpu} s")
         }
-        "stop" => if !tell_to_stop()? { fail Fault { why: "the app is not open" } }
-        "shot" => if !tell_to_shoot()? { fail Fault { why: "the app is not open" } }
+        "stop" => {
+            if !(std.os.target() is .Linux) { fail no_command(args[0]) }
+            if !tell_to_stop()? { fail Fault { why: "the app is not open" } }
+        }
+        "shot" => {
+            if !(std.os.target() is .Linux) { fail no_command(args[0]) }
+            if !tell_to_shoot()? { fail Fault { why: "the app is not open" } }
+        }
         "tour" => {
             let open: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
             let _ = run_app(open, .Some(args[1].clone()))?
         }
-        _ => fail Fault { why: "there is no command ${args[0]}\n\n${usage()}" }
+        _ => fail no_command(args[0])
     }
 }
 

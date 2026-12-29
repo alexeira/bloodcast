@@ -30,6 +30,7 @@ pub shareable extern service Gio {
     fn drop_object(object: u64) = "g_object_unref";
     fn hold_object(object: u64) -> u64 = "g_object_ref";
     fn drop_error(error: u64) = "g_error_free";
+    fn kind_of(value: u64) -> u64 = "g_variant_get_type_string";
 }
 
 const PORTAL: std.ffi.CStr = c"org.freedesktop.portal.Desktop"
@@ -166,11 +167,12 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
         let error: u64 = 0
         let values = Gio.parse(0, words, 0, 0, mut error)
         if values == 0 { fail no_portal(error) }
+        // A portal that dies takes the question with it, and no answer would ever come.
+        let asked_of = portal_owner(d.bus)
+        if asked_of.is_empty() { fail bloodcast.Fault { why: "the system's portal is not running" } }
         let reply = Gio.call(d.bus, PORTAL, DESKTOP, interface, method, values, 0, 0, 30_000, 0, mut error)
         if reply == 0 { fail no_portal(error) }
         Gio.drop_value(reply)
-        // A portal that dies takes the question with it, and no answer would ever come.
-        let asked_of = portal_owner(d.bus)
         let waited: u64 = 0
         loop {
             while Gio.turn_context(d.context, 0) != 0 {}
@@ -183,8 +185,9 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
                 fail bloodcast.Fault { why: "cancelled" }
             }
             waited += 1
-            if waited % 50 == 0 && portal_owner(d.bus) != asked_of {
-                fail bloodcast.Fault { why: "the system's portal stopped while it was asking" }
+            if waited % 50 == 0 {
+                let owner = portal_owner(d.bus)
+                if owner.is_empty() || owner != asked_of { fail bloodcast.Fault { why: "the system's portal stopped while it was asking" } }
             }
             nap(10)
         }
@@ -269,6 +272,11 @@ pub fn ask_for_stream(kind: bloodcast.SourceKind, stop: u64, hide_pointer: bool 
     let node = Gio.number(id)
     let (x, y) = pair_in(about, c"position")
     let (w, h) = pair_in(about, c"size")
+    // KDE and Hyprland give a screen its size in pixels, which would tell no scale.
+    if !(kind is .Window) && w > 0 && points_at(x.to_i64(), y.to_i64()) is .Some((wide, high)) {
+        w = wide
+        h = high
+    }
     for v in [id, about, stream, streams] { Gio.drop_value(v) }
     let remote = d.remote_of(session)?
     let cell = block(std.mem.size_of<Answer>())

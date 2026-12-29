@@ -1,4 +1,4 @@
-/// The AUDIO panel: each sound track heard or not and how loudly, and taking out the pauses.
+/// The AUDIO panel: each sound track heard or not and how loudly, the same for one piece of it, and taking out the pauses.
 namespace bloodcast
 
 fn gain_words(gain: f64) -> str { "${std.f64.round(gain * 100.0).to_u64()}%" }
@@ -49,7 +49,7 @@ pub fn State.turn_waves(mut s: State) -> bool needs { Native } {
 /// Hears the sound tracks as the project has them now, if that changed.
 pub fn State.turn_sound(mut s: State) needs { Native } {
     if s.screen != .Edit { return }
-    let key = std.text.join(["${t.kind}:${t.enabled}:${t.gain}" for t in s.project.tracks if !(t.kind is .Camera)], ",")
+    let key = std.text.join([std.json.encode(t) for t in s.project.tracks if !(t.kind is .Camera)], ",")
     if key == s.sound_seen { return }
     s.sound_seen = key
     let tracks = s.project.tracks.clone()
@@ -83,6 +83,81 @@ pub fn State.set_audio_full(mut s: State, kind: TrackKind) needs { Native } {
     s.turn_sound()
     s.player.flush_sounds()
     s.dirty = true
+}
+
+/// The piece of the selected track that was clicked, while there is a part of the video to tell it from.
+pub fn State.track_piece(s: State) -> Option<Piece> {
+    let kind = s.track?
+    let t = s.track_moment?
+    let i = s.track_index(kind)?
+    let all = s.pieces()
+    for piece in all {
+        if t < piece.start || t >= piece.end { continue }
+        let v = volume_at(s.project.tracks[i].volumes, t)
+        return if all.len() > 1 || v.gain != 1.0 || !v.sound { .Some(piece) } else { .None }
+    }
+    .None
+}
+
+/// Selects the piece of the track that holds the moment `t`, if any does.
+pub fn State.select_track_piece(mut s: State, t: f64) {
+    s.turned_piece = .None
+    s.track_moment = .None
+    for piece in s.pieces() {
+        // The middle of it stays in it when its edges move.
+        if t >= piece.start && t < piece.end { s.track_moment = .Some((piece.start + piece.end) / 2.0) }
+    }
+}
+
+/// The volume of the selected piece of the selected track.
+pub fn State.piece_volume(s: State) -> Option<Volume> {
+    let piece = s.track_piece()?
+    let i = s.track_index(s.track?)?
+    .Some(volume_at(s.project.tracks[i].volumes, (piece.start + piece.end) / 2.0))
+}
+
+/// Puts `piece` of the selected track at `gain`, heard or not.
+fn State.shape_track_piece(mut s: State, piece: Piece, gain: f64, sound: bool) needs { Native } {
+    let .Some(kind) = s.track else { return }
+    let .Some(i) = s.track_index(kind) else { return }
+    if !s.project.set_piece_volume(i, piece, gain, sound) {
+        s.notice = SPLITS_FULL
+        s.dirty = true
+        return
+    }
+    s.wave_dirty = true
+    s.turn_sound()
+    s.dirty = true
+}
+
+pub fn State.set_track_piece_sound(mut s: State, on: bool) needs { Native } {
+    if s.job is .Some(_) { return }
+    let .Some(piece) = s.track_piece() else { return }
+    let .Some(was) = s.piece_volume() else { return }
+    s.shape_track_piece(piece, was.gain, on)
+    s.player.flush_sounds()
+}
+
+/// The dial of the selected piece, `share` of the way up. It keeps the piece it started on: at 100% the
+/// edges that only its volume made are gone.
+pub fn State.set_track_piece_gain(mut s: State, share: f64) needs { Native } {
+    if s.job is .Some(_) { return }
+    if !s.turning { s.turned_piece = s.track_piece() }
+    let .Some(piece) = s.turned_piece else { return }
+    let .Some(kind) = s.track else { return }
+    let .Some(i) = s.track_index(kind) else { return }
+    let was = volume_at(s.project.tracks[i].volumes, (piece.start + piece.end) / 2.0)
+    s.shape_track_piece(piece, std.f64.round(clamp(share, 0.0, 1.0) * LOUDEST_GAIN * 100.0) / 100.0, was.sound)
+    s.stale = true
+    s.touched = s.time
+}
+
+pub fn State.set_track_piece_full(mut s: State) needs { Native } {
+    if s.job is .Some(_) { return }
+    let .Some(piece) = s.track_piece() else { return }
+    let .Some(was) = s.piece_volume() else { return }
+    s.shape_track_piece(piece, 1.0, was.sound)
+    s.player.flush_sounds()
 }
 
 /// Recomputes the silence plan only when something it depends on changed.
@@ -137,12 +212,33 @@ fn draw_audio_track(t: Track, i: u64, s: State, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
+/// The controls of the piece clicked on a track's waves, or how to get one.
+fn draw_track_piece(s: State, mut v: ui.View<Msg>, w: f32) {
+    let .Some(kind) = s.track else { return }
+    v.col("piece", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+        if s.piece_volume() is .Some(at) {
+            toggle_row(mut v, "name", s.lang.say("This piece"), track_name(kind, s.lang), w, at.sound, true, .TrackPieceOn(!at.sound))
+            dial(mut v, "gain", s.lang.say("Volume"), gain_words(at.gain), w, clamp(at.gain / LOUDEST_GAIN, 0.0, 1.0).to_f32(), .LetGo) { x => .TrackPieceGain(x) }
+            v.row("full", ui.Box { w: .Fixed(w), align: .Center }) { v =>
+                say_in(mut v, "of", s.lang.say("Of the track's volume."), 11.0, MUTED)
+                v.space()
+                if std.f64.abs(at.gain - 1.0) > 0.001 { link(mut v, "hundred", s.lang.say("Back to 100%"), 12.0, .TrackPieceFull) }
+            }
+        } else if s.pieces().len() < 2 {
+            prose(mut v, "split", s.lang.say("Split the video to set the volume of one piece."), 12.0, MUTED, w)
+        }
+        let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+    }
+}
+
 /// The AUDIO panel's body.
 pub fn draw_audio_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     // A new one for each track selected on its lane, so it is at its top, where the tracks are.
     v.stack_at("sound", s.track_picks, ui.Box { w: .Fixed(w), h: .Fill }) { v =>
         v.scroll("audio", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
             v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+                draw_track_piece(s, mut v, w)
                 let tracks = s.sound_tracks()
                 for i in 0..tracks.len() { draw_audio_track(tracks[i], i, s, mut v, w) }
                 if tracks.is_empty() { prose(mut v, "none", s.lang.sentence_of(NO_SOUND_TRACK), 12.0, DIM, w) }
