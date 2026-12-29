@@ -49,10 +49,22 @@ fn State.start_render(mut s: State) needs { Native, std.sys.Fs } {
     let how = s.chosen_render()
     let out = if how.codec is .Gif { gif_beside(s.dir, how.short) } else { beside_cast(s.dir, "${how.short}p.mp4") }
     // Written beside the target and renamed at the end, so cancelling keeps an earlier render.
-    clear_render_parts(out, .Window)
+    clear_render_parts(out)
     s.job_state = .None
     s.job_copied_at = -1.0
     s.job_note = ""
     s.render_open = true
-    s.job = .Some(Job.start(s.project, s.dir, render_part(out, .Window), how))
+    s.job = .Some(Job.start(s.project, s.dir, render_part(out), how))
+}
+
+/// Gives up the render under way as the app ends, with the file it was writing.
+fn State.drop_render(s: State) needs { Native, std.sys.Fs } {
+    let .Some(j) = s.job else { return }
+    j.cancel()
+    // Windows removes no file that is still open. A render that does not end soon must not hold the app back.
+    for _ in 0..100 {
+        if !(j.state() is .Running { .. }) { break }
+        nap(20)
+    }
+    let _ = try std.sys.Fs.remove(j.out)
 }
