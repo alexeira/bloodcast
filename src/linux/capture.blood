@@ -57,7 +57,7 @@ fn pointer_room(side: u32) -> u32 { 28 + 20 + side * side * 4 }
 
 /// What the stream settled on, written by PipeWire's thread while it holds its lock.
 @derive(Copy) @repr(C)
-struct Settled { stream: u64, format: u32, w: u32, h: u32, changes: u32 }
+struct Settled { stream: u64, format: u32, w: u32, h: u32, changes: u32, removed: u32 }
 
 /// What the pictures may come as. A compositor that only shares memory of the graphics card needs the first; one that
 /// has none in rows takes the second.
@@ -112,6 +112,18 @@ fn with_params(params: Vec<Vec<u8>>, use_them: (u64, u32) -> i32) -> i32 needs {
     result
 }
 
+/// The stream takes its buffers back, as when a display changes or goes away: one still held must not be given back.
+@target(os: "linux")
+@c_fn("bloodcast_linux_unbuffered")
+fn on_unbuffered(data: u64, _buffer: u64) {
+    provide { std.Unsafe } {
+        let cell = std.ffi.MutPtr.from_raw<Settled>(data)
+        let s = cell.read()
+        s.removed += 1
+        cell.write(s)
+    }
+}
+
 @target(os: "linux")
 @c_fn("bloodcast_linux_format")
 fn on_format(data: u64, id: u32, param: u64) {
@@ -157,13 +169,15 @@ pub fn Capture.open(g: Granted, seen_through: bool = false) -> Capture needs { S
     if core == 0 { fail bloodcast.Fault { why: "PipeWire did not answer" } }
     let stream = Pipewire.new_stream(core, c"bloodcast", Pipewire.properties(c"media.type=Video media.category=Capture media.role=Screen"))
     let settled = block(std.mem.size_of<Settled>())
-    std.ffi.MutPtr.from_raw<Settled>(settled).write(Settled { stream, format: 0, w: 0, h: 0, changes: 0 })
+    std.ffi.MutPtr.from_raw<Settled>(settled).write(Settled { stream, format: 0, w: 0, h: 0, changes: 0, removed: 0 })
     let hook = block(48)
     let events = block(96)
     let version_and_format_slot: u64 = 40
     // The first field is the version of the structure, 2.
     std.ffi.MutPtr.from_raw<u32>(events).write(2)
     std.ffi.MutPtr.from_raw<std.ffi.CFn<fn(u64, u32, u64) -> ()>>(events + version_and_format_slot).write(Callbacks.format())
+    let removal_slot: u64 = 56
+    std.ffi.MutPtr.from_raw<std.ffi.CFn<fn(u64, u64) -> ()>>(events + removal_slot).write(Callbacks.unbuffered())
     Pipewire.listen(stream, hook, events, settled)
     let input: u32 = 0
     // Without the second, the system may put another stream in the place of a screen that has gone, or none for ever.
@@ -206,6 +220,8 @@ pub struct Look {
     pub away: bool = false
     pub shape: Option<Shape> = .None
     priv buffer: u64
+    /// How many buffers the stream had taken back when this one arrived.
+    priv removed: u32 = 0
     priv mapped: u64 = 0
     priv mapped_length: u64 = 0
     priv card: i32 = -1
@@ -264,7 +280,7 @@ pub fn Capture.next(c: Capture) -> Option<Look> needs { Services, std.Unsafe } {
     if buffer == 0 { return .None }
     let inside = peek64(buffer)
     let now = now_ns()
-    let look = Look { at_ns: now, w: s.w.to_u64(), h: s.h.to_u64(), format: s.format, buffer }
+    let look = Look { at_ns: now, w: s.w.to_u64(), h: s.h.to_u64(), format: s.format, buffer, removed: s.removed }
     let metas = peek64(inside + 8)
     let broken = false
     for i in 0..peek32(inside).to_u64() {
@@ -319,11 +335,22 @@ pub fn Capture.next(c: Capture) -> Option<Look> needs { Services, std.Unsafe } {
     .Some(move look)
 }
 
+/// Whether the picture of a buffer that is still held can be read. The stream takes its buffers back as a display changes
+/// or goes away, and their memory goes with them unless we mapped it ourselves.
+pub fn Capture.holds(c: Capture, look: Look) -> bool needs { Services, std.Unsafe } { look.mapped != 0 || c.same_buffers(look) }
+
+fn Capture.same_buffers(c: Capture, look: Look) -> bool needs { Services, std.Unsafe } {
+    Pipewire.lock(c.turning)
+    defer Pipewire.unlock(c.turning)
+    std.ffi.MutPtr.from_raw<Settled>(c.settled).read().removed == look.removed
+}
+
 pub fn Capture.done(c: Capture, look: Look) needs { Services, std.Unsafe } {
-    if look.card >= 0 { sync(look.card, READ_ENDS) }
+    // The file of a buffer that was taken back may be another's by now.
+    if look.card >= 0 && c.same_buffers(look) { sync(look.card, READ_ENDS) }
     if look.mapped != 0 { let _ = Posix.unmap(look.mapped, look.mapped_length) }
     Pipewire.lock(c.turning)
-    let _ = Pipewire.give_back(c.stream, look.buffer)
+    if std.ffi.MutPtr.from_raw<Settled>(c.settled).read().removed == look.removed { let _ = Pipewire.give_back(c.stream, look.buffer) }
     Pipewire.unlock(c.turning)
 }
 
