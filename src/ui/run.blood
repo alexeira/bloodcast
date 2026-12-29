@@ -347,6 +347,19 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     sh.on_change { info => .Size(info) }
     sh.on_close(.Shut)
     let main = main_display().spot
+    // It takes the whole of one display, and nothing of ours opens beside it: the way it is placed would go to whichever
+    // window the toolkit opened first.
+    if s.frozen is .Some(f) {
+        if !s.standing.contains(.Frozen) { stage_cover(f.frame.spot) }
+        sh.window_with(.Frozen, "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: f.frame.spot.w.to_f32(), h: f.frame.spot.h.to_f32() }
+            ignores_mouse: false
+        } })
+        // Closed by the window manager, it is a choice given up: everything of ours is hidden behind it.
+        sh.on_close(.Back)
+        if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(40), .Tick) }
+        return
+    }
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
     if s.welcomed_for() is .Some(_) && s.screen is .Home && !s.shot_hides() {
@@ -478,6 +491,32 @@ fn State.ringed(s: State) -> bool { s.screen is .Counting | .Recording && (if s.
 fn State.ring_spot(s: State) -> Spot {
     let room = RING.to_f64() / s.sheet_zoom(s.display_of(s.area))
     Spot { x: s.area.x - room, y: s.area.y - room, w: s.area.w + 2.0 * room, h: s.area.h + 2.0 * room }
+}
+
+/// Gives the window of a frozen frame its picture once it is open, and the whole of a display where it could not ask for
+/// that as it opened.
+fn State.dress_frozen(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Native, ui.WindowHost } {
+    if s.touring || r.find_slot(.Frozen) is .None { return }
+    let .Some(f) = std.mem.replace(mut s.frozen, .None) else { return }
+    let seen = false
+    if !f.pictured {
+        let _ = r.with_window(.Frozen) { mut w =>
+            if !places_panels() { fill_display(mut w) }
+            f.pictured = show_file(mut w, S_FROZEN, f.frame.file)
+            seen = f.pictured
+        }
+    } else if !places_panels() {
+        // Only GNOME says where a window of ours has gone, and only there is it not told where to go.
+        let _ = r.with_window(.Frozen) { mut w =>
+            if window_origin(w) is .Some((x, y)) {
+                let elsewhere = x != f.frame.spot.x || y != f.frame.spot.y
+                seen = elsewhere != f.elsewhere
+                f.elsewhere = elsewhere
+            }
+        }
+    }
+    s.frozen = .Some(move f)
+    if seen { r.invalidate(.Frozen) }
 }
 
 /// The keys of what hears a press without being a control: the ground of a panel, and what is around one.
@@ -683,7 +722,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             }
         }
         let rung = rang == .Shortcut && s.settings.stop_anywhere
-        let at: Win = if s.shot.aim is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { match s.screen {
+        let at: Win = if s.frozen is .Some(_) { .Frozen } else if s.shot.aim is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { match s.screen {
             .Counting | .Recording => .Hud
             .Edit => .Main
             .ShotEdit => .Main
@@ -722,13 +761,14 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                         if s.screen is .ShotEdit { s.paint_shot(mut w)? } else { s.paint(mut w, calm)? }
                         if s.sheet is .Some(.News) { s.paint_news(mut w)? }
                     }
-                    .Veil(_) => s.paint_drop(mut w, calm)?
+                    .Veil(_) | .Frozen => s.paint_drop(mut w, calm)?
                     .Ring => {}
                     .Welcome => s.paint_welcome(mut w)?
                     .Bar => if s.tray && s.tray_next_thumb() is .Some(_) { s.paint_thumb(mut w)? }
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }
+        s.dress_frozen(mut r)
         if r.find_slot(.Bar) is .None && !s.lib.thumbs.is_empty() { s.tray_forget_thumbs() }
         if s.shot_card_shows() && !s.shot.card_uploaded && r.find_slot(.Card) is .Some(_) {
             let p = std.mem.replace(mut s.shot.fresh.preview, .None)

@@ -8,7 +8,7 @@ const MAX_SHAPES: u64 = 24
 const TICKS_A_SECOND: f64 = 10_000_000.0
 
 @derive(std.Json)
-struct Order { dir: str, name: str, window: bool, gate: u64, hyprland: str, system: bool, mic: Option<str>, meter: u64, camera: u64, shortcuts: bool }
+struct Order { dir: str, name: str, window: bool, pick: u64, frozen: str, ax: f64, ay: f64, aw: f64, ah: f64, gate: u64, hyprland: str, system: bool, mic: Option<str>, meter: u64, camera: u64, shortcuts: bool }
 
 @derive(std.Json)
 struct Outcome {
@@ -33,6 +33,10 @@ pub struct Recorder {
     /// The camera being recorded, or 0, and what it was asked for by.
     priv camera: u64
     priv camera_id: str
+    /// The frame an area is chosen on, and the cell by which it is chosen, or 0.
+    priv frame: str
+    priv pick: u64
+    priv picked: bool = false
     pub started_ns: i64
 }
 
@@ -47,6 +51,8 @@ struct Trail {
     /// Where it was last, as fractions of the picture.
     x: f64 = -1.0
     y: f64 = -1.0
+    /// The part of the screen that is recorded, as fractions of it: what the pointer is told of is made fractions of that.
+    part: bloodcast.Spot = bloodcast.Spot { w: 1.0, h: 1.0 }
     /// Its last picture is the empty one.
     bare: bool = false
 }
@@ -72,7 +78,29 @@ fn Trail.note(mut t: Trail, holds: bloodcast.Holds, look: Look) {
         t.y = -1.0
         return
     }
-    t.moved(holds, look.at_ns, x.to_f64() / look.w.to_f64(), y.to_f64() / look.h.to_f64())
+    let (px, py) = t.in_part(x.to_f64() / look.w.to_f64(), y.to_f64() / look.h.to_f64())
+    t.moved(holds, look.at_ns, px, py)
+}
+
+/// A place given as fractions of the screen, as fractions of what is recorded of it.
+fn Trail.in_part(t: Trail, x: f64, y: f64) -> (f64, f64) { ((x - t.part.x) / t.part.w, (y - t.part.y) / t.part.h) }
+
+/// Records only `cut` of a screen `w` by `h` from now on. Outside of it the pointer is as it is outside a display.
+fn Trail.crop(mut t: Trail, cut: bloodcast.Patch, w: u64, h: u64) {
+    t.part = bloodcast.Spot { x: cut.x.to_f64() / w.to_f64(), y: cut.y.to_f64() / h.to_f64(), w: cut.w.to_f64() / w.to_f64(), h: cut.h.to_f64() / h.to_f64() }
+    if t.x != -1.0 || t.y != -1.0 {
+        let (x, y) = t.in_part(t.x, t.y)
+        t.x = x
+        t.y = y
+    }
+}
+
+/// Leaves of the picture of `look` only the part `cut`.
+fn Look.keep_part(mut look: Look, cut: bloodcast.Patch) {
+    let part = cut.within(look.w, look.h)
+    if look.picture != 0 { look.picture += part.y * look.stride + part.x * 4 }
+    look.w = part.w
+    look.h = part.h
 }
 
 fn Trail.moved(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, x: f64, y: f64) {
@@ -166,6 +194,14 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     defer granted.close()
     let capture = Capture.open(granted)?
     defer capture.close()
+    let trail = Trail {}
+    let cut: Option<bloodcast.Patch> = .None
+    // It is a picture of the whole screen, so it goes however this ends.
+    defer { if o.pick != 0 { let _ = try std.sys.Fs.remove(o.frozen) } }
+    if o.pick != 0 {
+        cut = .Some(choose_on_frame(o.pick, o.frozen, capture, granted, c.stop, mut trail, o.gate)?)
+        let _ = try std.sys.Fs.remove(o.frozen)
+    }
     // The sound starts first, so that it covers the first frame.
     let decks: Vec<Deck> = []
     if o.system && deck(o.dir, .None) is .Some(d) { decks.push(move d) }
@@ -185,7 +221,6 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     // What was pressed in the system's dialog is no click of the recording.
     let _ = buttons.presses()
 
-    let trail = Trail {}
     let noted = Noted {}
     let movies: Vec<Movie> = []
     defer { for i in 0..movies.len() { movies[i].close() } }
@@ -216,10 +251,21 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             trail.note(holds, look)
             if look.picture != 0 && (end == 0 || look.at_ns / 100 <= end) {
                 if movies.len() == 0 {
-                    w = look.w / 2 * 2
-                    h = look.h / 2 * 2
-                    if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
                     scale = stream_scale(look.w, granted.w)
+                    // An area given by its numbers, as the command line does, is from the desktop's top left.
+                    if cut is .None && o.aw > 0.0 {
+                        let area = bloodcast.Spot { x: o.ax - granted.x.to_f64(), y: o.ay - granted.y.to_f64(), w: o.aw, h: o.ah }
+                        cut = .Some(bloodcast.patch_of(area, look.w, look.h, scale, true))
+                    }
+                    if cut is .Some(part) {
+                        w = part.w
+                        h = part.h
+                        if w >= 16 && h >= 16 { trail.crop(part, look.w, look.h) }
+                    } else {
+                        w = look.w / 2 * 2
+                        h = look.h / 2 * 2
+                    }
+                    if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
                     movies.push(Movie.open("${o.dir}/${bloodcast.MOVIE}", w, h, look.format)?)
                     if granted.pointer == POINTER_HIDDEN {
                         if themed_arrow(scale) is .Some(arrow) { trail.wears(holds, look.at_ns, arrow) }
@@ -229,6 +275,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
                     cell.write(now)
                     let _ = Posix.post(c.ready)
                 }
+                if cut is .Some(part) { look.keep_part(part) }
                 let (seen, held) = bloodcast.recorded_ticks(holds, look.at_ns / 100)
                 if held { keep_it = true } else {
                     if start == 0 { start = seen }
@@ -271,7 +318,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && granted.w > 0 && now - polled > 8_000_000 {
             polled = now
             if hyprland_pointer(o.hyprland) is .Some((x, y)) {
-                trail.moved(holds, now, (x - granted.x.to_f64()) / granted.w.to_f64(), (y - granted.y.to_f64()) / granted.h.to_f64())
+                let (px, py) = trail.in_part((x - granted.x.to_f64()) / granted.w.to_f64(), (y - granted.y.to_f64()) / granted.h.to_f64())
+                trail.moved(holds, now, px, py)
             }
         }
         for at in buttons.presses() { trail.click(holds, at) }
@@ -374,8 +422,12 @@ pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs
         say_error("bloodcast: $why\n")
         0
     } } }
+    // An area not given by its numbers is chosen on a frame.
+    let pick = if source.kind is .Area && source.area.w <= 0.0 { pick_cell() } else { 0 }
+    let frame = if pick == 0 { "" } else { "${shots_dir()}/${this_process_id()} area ${now_ns()}.png" }
     let (order, order_len) = keep(std.json.encode(Order {
         dir: dir.clone(), name: source.name.clone(), window: source.kind is .Window, gate, hyprland: hyprland_socket()
+        pick, frozen: frame.clone(), ax: source.area.x, ay: source.area.y, aw: source.area.w, ah: source.area.h
         system: inputs.sound, mic: inputs.mic.clone(), meter, camera, shortcuts: inputs.shortcuts
     }))
     let cell = std.ffi.MutPtr.from_raw<Cell>(block(std.mem.size_of<Cell>()))
@@ -390,9 +442,23 @@ pub fn Recorder.ask(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs
     Posix.free(id)
     if refused {
         glass_drop(camera, camera_id)
+        free_pick(pick)
         fail bloodcast.Fault { why: "could not start recording" }
     }
-    Recorder { cell, thread, gate, meter, camera, camera_id, started_ns: asked_ns }
+    Recorder { cell, thread, gate, meter, camera, camera_id, frame, pick, started_ns: asked_ns }
+}
+
+/// The frame on which the area is to be chosen, once it is there and until `crop` says which.
+pub fn Recorder.frozen(r: Recorder) -> Option<bloodcast.Frozen> needs { Posix, std.Unsafe } {
+    if r.pick == 0 || r.picked { return .None }
+    frozen_in(r.pick, r.frame)
+}
+
+/// Records `cut` of that frame's screen.
+pub fn Recorder.crop(mut r: Recorder, cut: bloodcast.Patch) needs { Posix, std.Unsafe } {
+    if r.pick == 0 || r.picked { return }
+    r.picked = true
+    choose_patch(r.pick, cut)
 }
 
 /// What the user answered: nothing yet, that it can go, or why it cannot. After a refusal the recorder is gone.
@@ -409,6 +475,7 @@ fn Recorder.let_go(r: Recorder) needs { Services, std.Unsafe } {
     glass_drop(r.camera, r.camera_id)
     Posix.free(r.gate)
     Posix.free(r.meter)
+    free_pick(r.pick)
 }
 
 /// How loud the system and the microphone are now, `0..1` each.

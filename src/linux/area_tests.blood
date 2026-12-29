@@ -1,0 +1,77 @@
+namespace bloodcast.linux
+
+test "the pointer, the clicks and the journal of an area are told from the area's own corner" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-area")?
+        let trail = Trail {}
+        let holds = bloodcast.Holds {}
+        let area = bloodcast.Patch { x: 200, y: 100, w: 600, h: 400 }
+        let look = Look { at_ns: 1_000_000_000, w: 2000, h: 1000, format: BGRX, pointer: .Some((500, 300)), buffer: 0 }
+        // Seen while the area was still being chosen.
+        trail.note(holds, look)
+        trail.crop(area, 2000, 1000)
+        assert std.f64.abs(trail.x - 0.5) < 0.000001 && std.f64.abs(trail.y - 0.5) < 0.000001
+        trail.click(holds, 1_000_000_000)
+        look.at_ns = 2_000_000_000
+        look.pointer = .Some((650, 200))
+        trail.note(holds, look)
+        trail.click(holds, look.at_ns)
+        // Outside of the area, as outside of a display: the way is kept and a click is not.
+        look.at_ns = 3_000_000_000
+        look.pointer = .Some((1400, 900))
+        trail.note(holds, look)
+        trail.click(holds, look.at_ns)
+        assert trail.points.len() >= 2 && trail.clicks.len() == 2
+        assert std.f64.abs(trail.clicks[1].x - 0.75) < 0.000001 && std.f64.abs(trail.clicks[1].y - 0.25) < 0.000001
+        assert trail.x > 1.0 && trail.y > 1.0
+
+        let noted = Noted {}
+        let news = noted.fresh(trail, 10_000_000)
+        let at = dir.keep()
+        bloodcast.note_down(at, .Some(bloodcast.JournalHead { name: "Area", w: area.w, h: area.h, scale: 1.0 }), news)
+        let (take, _) = bloodcast.journal_take(std.sys.Fs.read_text("$at/${bloodcast.JOURNAL}")?) ?? fail bloodcast.Fault { why: "no journal" }
+        assert take.w == 600 && take.h == 400
+        assert take.clicks.len() == 2 && std.f64.abs(take.clicks[1].x - 0.75) < 0.000001
+    }
+}
+
+test "only the area's pixels of a picture are kept" {
+    let look = Look { at_ns: 0, w: 1920, h: 1080, format: BGRX, picture: 1000, stride: 8000, buffer: 0 }
+    look.keep_part(bloodcast.Patch { x: 10, y: 20, w: 600, h: 400 })
+    assert look.picture == 1000 + 20 * 8000 + 40 && look.w == 600 && look.h == 400 && look.stride == 8000
+}
+
+/// An event of `object` with `words`, as the compositor writes one.
+fn event(mut out: std.bytes.Bytes, object: u32, number: u32, words: [u32]) {
+    out.push_u32_le(object)
+    out.push_u32_le(((8 + words.len() * 4).to_u32() << 16) | number)
+    for w in words { out.push_u32_le(w) }
+}
+
+/// The registry's word of a global: its name, its interface and its version.
+fn global(mut out: std.bytes.Bytes, name: u32, interface: str, version: u32) {
+    let length = interface.len() + 1
+    let padded = (length + 3) / 4 * 4
+    out.push_u32_le(REGISTRY)
+    out.push_u32_le((8 + 12 + padded).to_u32() << 16)
+    out.push_u32_le(name)
+    out.push_u32_le(length.to_u32())
+    out.push_str(interface)
+    for _ in interface.len()..padded { out.push_byte(0) }
+    out.push_u32_le(version)
+}
+
+test "the outputs are found by where they are, in the order the registry names them" {
+    let said = std.bytes.Bytes.new()
+    global(mut said, 3, "wl_output", 4)
+    global(mut said, 7, "zxdg_output_manager_v1", 3)
+    global(mut said, 9, "wl_output", 4)
+    let (outputs, manager) = globals_in(said.view_of())
+    assert outputs == [3u32, 9] && manager == .Some((7u32, 3u32))
+    let places = std.bytes.Bytes.new()
+    let logical_position: u32 = 0
+    event(mut places, FIRST_PLACE + 1, logical_position, [1920, 0])
+    event(mut places, FIRST_PLACE, logical_position, [0, 0])
+    let found = places_in(places.view_of(), 2)
+    assert output_of(found, 1920, 0) == 1 && output_of(found, 0, 0) == 0 && output_of(found, 0, 1080) == std.u32.MAX
+}

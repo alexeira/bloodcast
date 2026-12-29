@@ -1,0 +1,268 @@
+/// Choosing an area on a frozen frame: the frame that is shown, the display it goes over, and the way between the screen's
+/// thread and the choice. Wayland tells no program where anything is, so the user drags on a picture of the screen.
+namespace bloodcast.linux
+
+/// What the screen's thread and the one who shows the frame tell each other. The thread writes the first part before it
+/// posts `seen`, and the other the second before it posts `chosen`.
+@derive(Copy) @repr(C)
+pub struct PickCell {
+    pub w: u64
+    pub h: u64
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub scale: f64 = 1.0
+    pub cut: bloodcast.Patch = bloodcast.Patch {}
+    pub seen: u64
+    pub chosen: u64
+}
+
+/// A new cell, which `free_pick` lets go of.
+pub fn pick_cell() -> u64 needs { Posix, std.Unsafe } {
+    let seen = block(SEMAPHORE)
+    let chosen = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(seen, 0, 0)
+    let _ = Posix.new_semaphore(chosen, 0, 0)
+    let at = block(std.mem.size_of<PickCell>())
+    std.ffi.MutPtr.from_raw<PickCell>(at).write(PickCell { w: 0, h: 0, seen, chosen })
+    at
+}
+
+pub fn free_pick(at: u64) needs { Posix, std.Unsafe } {
+    if at == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<PickCell>(at).read()
+    for p in [cell.seen, cell.chosen, at] { Posix.free(p) }
+}
+
+/// The frame held for the choice, once the thread has it.
+pub fn frozen_in(at: u64, file: str) -> Option<bloodcast.Frozen> needs { Posix, std.Unsafe } {
+    let c = std.ffi.MutPtr.from_raw<PickCell>(at).read()
+    if Posix.try_wait(c.seen) != 0 { return .None }
+    let _ = Posix.post(c.seen)
+    .Some(bloodcast.Frozen {
+        file: file.clone(), w: c.w, h: c.h, scale: c.scale
+        spot: bloodcast.Spot { x: c.x.to_f64(), y: c.y.to_f64(), w: c.w.to_f64() / c.scale, h: c.h.to_f64() / c.scale }
+    })
+}
+
+/// Tells the thread what was chosen.
+pub fn choose_patch(at: u64, cut: bloodcast.Patch) needs { Posix, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<PickCell>(at)
+    let c = cell.read()
+    c.cut = cut
+    cell.write(c)
+    let _ = Posix.post(c.chosen)
+}
+
+/// Takes a frame of the screen into `file`, and waits until `choose_patch` says which part of it to keep, or `stop` is
+/// posted. The stream goes on being read, and `trail` notes the pointer's pictures.
+pub fn choose_on_frame(at: u64, file: str, capture: Capture, granted: Granted, stop: u64, mut trail: Trail, gate: u64)
+    -> bloodcast.Patch needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault, std.sys.IoError } {
+    let cell = std.ffi.MutPtr.from_raw<PickCell>(at)
+    let latest: Option<Look> = .None
+    defer { if latest is .Some(old) { capture.done(old) } }
+    let opened = now_ns()
+    let first: i64 = 0
+    let last: i64 = 0
+    let shown = false
+    loop {
+        while capture.next() is .Some(look) {
+            trail.note(bloodcast.holds_at(gate), look)
+            if look.picture == 0 || shown {
+                capture.done(look)
+                continue
+            }
+            last = now_ns()
+            if first == 0 { first = last }
+            if latest is .Some(old) { capture.done(old) }
+            latest = .Some(move look)
+        }
+        if !shown && first != 0 && settled(now_ns() - first, now_ns() - last) {
+            if latest is .Some(frame) {
+                let pixels = rgba_of(frame, false)
+                defer Posix.free(pixels)
+                write_png(file, pixels, frame.w, frame.h)?
+                let c = cell.read()
+                c.w = frame.w
+                c.h = frame.h
+                c.x = granted.x.to_i64()
+                c.y = granted.y.to_i64()
+                c.scale = stream_scale(frame.w, granted.w)
+                cell.write(c)
+                let _ = Posix.post(c.seen)
+                shown = true
+                capture.done(frame)
+            }
+            latest = .None
+        }
+        if Posix.try_wait(cell.read().chosen) == 0 { return cell.read().cut }
+        if Posix.try_wait(stop) == 0 {
+            let _ = Posix.post(stop)
+            fail bloodcast.Fault { why: NOTHING_CHOSEN }
+        }
+        if granted.over() { fail bloodcast.Fault { why: "the system stopped sharing the screen" } }
+        if capture.failure() is .Some(why) { fail bloodcast.Fault { why } }
+        if first == 0 && now_ns() - opened > 5_000_000_000 { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        nap(5)
+    }
+}
+
+/// The messages of the Wayland wire in `bytes`: the object, the number of the event, and where what it says begins and ends.
+fn messages(bytes: [u8]) -> Vec<(u32, u32, u64, u64)> {
+    let out: Vec<(u32, u32, u64, u64)> = []
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        let head = word(bytes, at + 4)
+        let size = (head >> 16).to_u64()
+        if size < 8 || at + size > bytes.len() { break }
+        out.push((word(bytes, at), head & 0xFFFF, at + 8, at + size))
+        at += size
+    }
+    out
+}
+
+const REGISTRY: u32 = 2
+const FIRST_SYNC: u32 = 3
+const MANAGER: u32 = 4
+const LAST_SYNC: u32 = 5
+const FIRST_OUTPUT: u32 = 100
+const FIRST_PLACE: u32 = 200
+
+/// The outputs the registry names, in the order it does, and the name and version of what says where they are.
+pub fn globals_in(bytes: [u8]) -> (Vec<u32>, Option<(u32, u32)>) {
+    let outputs: Vec<u32> = []
+    let manager: Option<(u32, u32)> = .None
+    for (object, event, from, to) in messages(bytes) {
+        if object != REGISTRY || event != 0 || to - from < 12 { continue }
+        let name = word(bytes, from)
+        let length = word(bytes, from + 4).to_u64()
+        let padded = (length + 3) / 4 * 4
+        if length == 0 || from + 12 + padded > to { continue }
+        let interface = std.text.from_utf8_slice(bytes[from + 8..from + 7 + length]) catch { std.Malformed { .. } => continue }
+        if interface == "wl_output" { outputs.push(name) }
+        if interface == "zxdg_output_manager_v1" { manager = .Some((name, word(bytes, from + 8 + padded))) }
+    }
+    (outputs, manager)
+}
+
+/// Where each of `count` outputs is on the desktop, in points, as their logical positions say.
+pub fn places_in(bytes: [u8], count: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = [(std.i64.MIN, std.i64.MIN) for _ in 0..count]
+    for (object, event, from, to) in messages(bytes) {
+        if object < FIRST_PLACE || event != 0 || to - from < 8 { continue }
+        let i = (object - FIRST_PLACE).to_u64()
+        if i < count { let _ = try out.replace(i, (word(bytes, from).cast_signed().to_i64(), word(bytes, from + 4).cast_signed().to_i64())) }
+    }
+    out
+}
+
+/// Which of `places` is at `x`, `y`: the number the toolkit knows that output by, or all ones when none is, which leaves
+/// the choice to the compositor.
+pub fn output_of(places: Vec<(i64, i64)>, x: i64, y: i64) -> u32 {
+    for i in 0..places.len() {
+        if places[i] == (x, y) { return i.to_u32() }
+    }
+    std.u32.MAX
+}
+
+fn say(mut out: std.bytes.Bytes, object: u32, request: u32, words: [u32]) {
+    out.push_u32_le(object)
+    out.push_u32_le(((8 + words.len() * 4).to_u32() << 16) | request)
+    for w in words { out.push_u32_le(w) }
+}
+
+/// Binds the global `name` as `object`.
+fn bind(mut out: std.bytes.Bytes, name: u32, interface: str, version: u32, object: u32) {
+    let length = interface.len() + 1
+    let padded = (length + 3) / 4 * 4
+    out.push_u32_le(REGISTRY)
+    // Opcode 0; the header, the name, the text with its length, the version and the new id.
+    out.push_u32_le((8 + 4 + 4 + padded + 4 + 4).to_u32() << 16)
+    out.push_u32_le(name)
+    out.push_u32_le(length.to_u32())
+    out.push_str(interface)
+    for _ in interface.len()..padded { out.push_byte(0) }
+    out.push_u32_le(version)
+    out.push_u32_le(object)
+}
+
+/// Sends `ask` and reads what comes until the sync `until` is answered.
+fn exchange(socket: i32, ask: std.bytes.Bytes, until: u32) -> std.bytes.Bytes needs { Posix, std.Unsafe } {
+    let room = block(4096)
+    defer Posix.free(room)
+    let got = std.bytes.Bytes.new()
+    for i in 0..ask.len() { poke8(room + i, ask.view_of()[i]) }
+    let no_signal: i32 = 0x4000
+    if Posix.send(socket, room, ask.len(), no_signal) != ask.len().to_i64() { return got }
+    let chunk = std.buf.filled<u8>(4096, 0)
+    loop {
+        let length = Posix.read(socket, room, 4096)
+        if length <= 0 { return got }
+        Posix.copy_out(mut std.buf.slice_u8_mut(mut chunk, 0, length.to_u64()), room, length.to_u64())
+        got.push_bytes(std.buf.slice_u8_mut(mut chunk, 0, length.to_u64()))
+        for (object, _, _, _) in messages(got.view_of()) { if object == until { return got } }
+    }
+}
+
+/// Which output of the compositor's is at `x`, `y` on the desktop. Asked over its socket in the protocol's own words,
+/// because neither the toolkit nor the portal says.
+pub fn output_at(x: i64, y: i64) -> u32 needs { Services, std.Unsafe } {
+    let name = environment(c"WAYLAND_DISPLAY")
+    let display = if name.is_empty() { "wayland-0" } else { name.clone() }
+    let path = if display.starts_with("/") { display } else { "${environment(c"XDG_RUNTIME_DIR")}/$display" }
+    let address = block(112)
+    defer Posix.free(address)
+    if path.len() > 107 { return std.u32.MAX }
+    let unix: u8 = 1
+    poke8(address, unix)
+    for i in 0..path.len() { poke8(address + 2 + i, path.byte(i)) }
+    let stream_closed_on_exec: i32 = 1 | 0x80000
+    let socket = Posix.socket(1, stream_closed_on_exec, 0)
+    if socket < 0 { return std.u32.MAX }
+    defer { let _ = Posix.close(socket) }
+    if Posix.connect(socket, address, 110) != 0 { return std.u32.MAX }
+    let ask = std.bytes.Bytes.new()
+    let (get_registry, sync): (u32, u32) = (1, 0)
+    say(mut ask, 1, get_registry, [REGISTRY])
+    say(mut ask, 1, sync, [FIRST_SYNC])
+    let (outputs, manager) = globals_in(exchange(socket, ask, FIRST_SYNC).view_of())
+    let .Some((manager_name, version)) = manager else { return std.u32.MAX }
+    ask.clear()
+    bind(mut ask, manager_name, "zxdg_output_manager_v1", std.num.min<u32>(version, 3), MANAGER)
+    for i in 0..outputs.len() {
+        bind(mut ask, outputs[i], "wl_output", 1, FIRST_OUTPUT + i.to_u32())
+        let get_xdg_output: u32 = 1
+        say(mut ask, MANAGER, get_xdg_output, [FIRST_PLACE + i.to_u32(), FIRST_OUTPUT + i.to_u32()])
+    }
+    say(mut ask, 1, sync, [LAST_SYNC])
+    output_of(places_in(exchange(socket, ask, LAST_SYNC).view_of(), outputs.len()), x, y)
+}
+
+/// Has the next window to open cover the whole of the output `output`, over everything, with the keyboard. GNOME has no
+/// such windows: there it is made full screen once it is open.
+pub fn stage_cover(output: u32) needs { Services, std.Unsafe } {
+    let (over_everything, all_edges, past_other_panels, keyboard_is_ours): (u32, u32, i32, u32) = (3, 15, -1, 1)
+    let at = block(std.mem.size_of<Place>())
+    std.ffi.MutPtr.from_raw<Place>(at).write(Place { layer: over_everything, anchors: all_edges, top: 0, right: 0, bottom: 0, left: 0, zone: past_other_panels, keyboard: keyboard_is_ours, output })
+    Layers.stage(at, 1)
+    Posix.free(at)
+}
+
+/// Gives `w` the picture in the file at `path` as `slot`.
+pub fn show_file(mut w: ui.Window, slot: u32, path: str) -> bool needs { Services, std.Unsafe, ui.WindowHost } {
+    let p = read_picture(path) catch { bloodcast.Fault { .. } => return false }
+    defer Posix.free(p.pixels)
+    let size = p.w * p.h * 4
+    let pixels = std.buf.filled<u8>(size, 0)
+    Posix.copy_out(mut std.buf.slice_u8_mut(mut pixels, 0, size), p.pixels, size)
+    let _ = w.replace_image(slot_image(slot), std.buf.slice_u8_mut(mut pixels, 0, size), p.w, p.h)
+    true
+}
+
+/// Where the display that the window `host` is on begins, on the desktop.
+pub fn window_origin(host: u64) -> Option<(f64, f64)> needs { Services, std.Unsafe } {
+    let about = block(256)
+    defer Posix.free(about)
+    if host == 0 || Layers.display(host, about, 1) == 0 { return .None }
+    let frame = std.ffi.MutPtr.from_raw<f32>(about)
+    .Some((frame.read_at(0).to_f64(), frame.read_at(1).to_f64()))
+}
