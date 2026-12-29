@@ -7,7 +7,7 @@
 - **Capturas de pantalla también en Linux.** De una pantalla, una ventana o un área, con tu fondo, y copiadas al momento. Para copiar hace falta `wl-clipboard`.
 - **Tu sistema elige qué se graba.** En Linux es su propio diálogo el que pregunta por la pantalla o la ventana, cada vez, y un área se arrastra sobre una imagen de la pantalla. La barra sale en una grabación de la pantalla entera.
 - **Clics y atajos con tu permiso.** Linux no deja que las apps lean el ratón ni el teclado. Una regla que instalas tú abre los clics, y otra, apagada salvo que la quieras, los atajos.
-- **Teclas desde cualquier app en Linux.** GNOME y KDE pueden darte teclas para detener la grabación y para hacer una captura, si lo permites. En los demás, o si no lo permites, asígnalas a `bloodcast stop` y `bloodcast shot`.
+- **Atajos desde cualquier app en Linux.** GNOME y KDE pueden darte atajos para detener la grabación y para hacer una captura, si lo permites. En los demás, o si no lo permites, asigna una tecla a `bloodcast stop` y otra a `bloodcast shot`.
 - **También en Linux se recupera una grabación que se cortó.** Si la app o el equipo se apagan a mitad de una, la barra te ofrece recuperarla.
 - **Avisos mientras grabas.** En Mac, Windows y Linux, Bloodcast avisa si el micrófono está silenciado en el sistema (en Linux, si no llega nada de él), y cuando el disco está casi lleno termina bien la grabación y la conserva.
 - **Las zonas tapadas en blanco salen en blanco.** Una zona lisa blanca salía negra desde la 0.8.1.
