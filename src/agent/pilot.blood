@@ -656,9 +656,21 @@ fn Pilot.film(mut p: Pilot, asked: TakesSource) -> Told needs { Native, std.sys.
     p.follow(Chore { id: "", kind: .Recording, about: dir, inputs, most: asked.seconds, started_ns: now_ns(), recorder: [recorder] })
 }
 
+const SHARING_STOPPED: str = "the system stopped sharing the screen, so the recording ended. what was recorded is here."
+
+/// What a finished recording is told with: why it ended before it was asked to, when it did, and then `rest`.
+/// `over` is that it ended by itself, `short` that its disk is almost full.
+pub fn film_note(over: bool, short: bool, rest: Vec<str>) -> str {
+    let said: Vec<str> = []
+    if short { said.push(NO_ROOM.clone()) } else if over { said.push(SHARING_STOPPED.clone()) }
+    for part in rest { if !part.is_empty() { said.push(part.clone()) } }
+    std.text.join(said, " ")
+}
+
 /// Ends a recording and keeps it, as the app would.
 fn Chore.finish_filming(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } {
     c.seconds = c.recorder[0].elapsed()
+    let over = c.recorder[0].over()
     try {
         let (take, stop, tracks) = c.recorder[0].stop()?
         let absent = unrecorded(c.inputs.missing(tracks))
@@ -667,7 +679,7 @@ fn Chore.finish_filming(mut c: Chore) needs { Native, std.sys.Env, std.sys.Fs } 
         let (p, style_note) = new_recording_project(move take, move tracks, Styles.load(styles_file), c.about.clone(), styles_file, Settings.load(sf).camera_look)
         p.settle(c.about)?
         let base = if absent.is_empty() { stutter(stop) } else { absent }
-        let note = if style_note.is_empty() { base } else if base.is_empty() { style_note } else { "$style_note $base" }
+        let note = film_note(over, short_of_room(c.about), [style_note, base])
         c.result = ChoreResult { recording: cast_name(c.about), revision: revision_of(std.json.encode(p)), file: c.about.clone(), note }
         c.state = .Done
     } catch {
