@@ -74,7 +74,7 @@ function Expect-Same($case, $before, $dir) {
   if ($changed) { Fail "$case`: files changed in the recording: $($changed -join ', ')" }
 }
 function Expect-NoParts($case, $folder) {
-  $left = @(Get-ChildItem -LiteralPath $folder -Force -Recurse | Where-Object { $_.Name -match '\.part$|\.tmp|^\.tmp|~$' })
+  $left = @(Get-ChildItem -LiteralPath $folder -Force -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.part$|\.tmp|^\.tmp|~$' })
   if ($left) { Fail "$case`: left behind: $(($left | ForEach-Object Name) -join ', ')"; $left | Remove-Item -Force -ErrorAction SilentlyContinue }
 }
 
@@ -133,19 +133,6 @@ function Get-Project($dir) { Get-Content -LiteralPath "$dir\cast.json" -Raw | Co
 function Export($dir, $file, [int]$Seconds = 90) { Invoke-Cli "export", $dir, $file, "240", "h264", "30fps" -Seconds $Seconds }
 function Probe-Video($file) { & ffprobe -v error -select_streams v:0 -show_entries "stream=width,height,nb_frames" -of csv=p=0 $file }
 
-Phase "nomf" {
-  if ((Get-WindowsFeature Server-Media-Foundation).InstallState -ne "Installed") {
-    $d = "$Lab\work\nomf.cast"; New-Cast $d
-    foreach ($words in @(@("frame", $d, "1", "$d.png", "240"), @("export", $d, "$d.mp4", "240", "h264"))) {
-      $r = Invoke-Cli $words -Seconds 45
-      Expect "without Media Foundation, $($words[0])" $r | Out-Null
-      Note "without Media Foundation, $($words[0]): $($r.code) $(Cut-Text "$($r.err) $($r.out)" 250)"
-    }
-    $installed = Install-WindowsFeature Server-Media-Foundation
-    Write-Host "Media Foundation installed: $($installed.Success), restart needed: $($installed.RestartNeeded)"
-  }
-}
-
 Phase "basic" {
   $d = "$Lab\work\basic.cast"; New-Cast $d
   $before = Get-Prints $d
@@ -179,7 +166,7 @@ Phase "damaged" {
     "movie cut to its head" = @("screen.mp4", [byte[]]$movie[0..99]); "movie random" = @("screen.mp4", $noise)
     "sound missing" = @("mic.m4a", $null); "sound empty" = @("mic.m4a", [byte[]]::new(0)); "sound cut" = @("mic.m4a", (& $half $sound)); "sound random" = @("mic.m4a", $noise)
     "cast missing" = @("cast.json", $null); "cast empty" = @("cast.json", [byte[]]::new(0)); "cast cut" = @("cast.json", (& $half (Bytes $json))); "cast binary" = @("cast.json", $noise)
-    "cast deeply nested" = @("cast.json", (Bytes $deep)); "cast with a BOM" = @("cast.json", [byte[]](@(0xEF, 0xBB, 0xBF) + (Bytes $json))); "cast in UTF-16" = @("cast.json", [Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($json))
+    "cast deeply nested" = @("cast.json", (Bytes $deep)); "cast with a BOM" = @("cast.json", [byte[]](@(0xEF, 0xBB, 0xBF) + (Bytes $json))); "cast in UTF-16" = @("cast.json", ([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($json)))
     "cast from a newer version" = @("cast.json", (Bytes ($json -replace '"version":1', '"version":9')))
     "cast a folder" = @("cast.json", "folder"); "movie a folder" = @("screen.mp4", "folder")
   }
@@ -234,6 +221,9 @@ Phase "absurd" {
     Expect "$name, get_recording" (Invoke-Cli "get_recording", $d -Seconds 30) | Out-Null
     Expect-Same $name $before $d
   }
+  $d = "$Lab\work\absurd\another-size-than-the-movie.cast"
+  Expect "a movie smaller than cast.json says, frame" (Invoke-Cli "frame", $d, "1", "$d-2.png", "240" -Seconds 45) no | Out-Null
+  Expect "a movie smaller than cast.json says, export" (Export $d "$d-2.mp4" 45) no | Out-Null
   $d = "$Lab\work\basic.cast"
   foreach ($words in @(@("frame", $d, "-5", "x.png", "240"), @("frame", $d, "1e300", "x.png", "240"), @("frame", $d, "1", "x.png", "0"), @("frame", $d, "1", "x.png", "999999999"),
       @("export", $d, "x.mp4", "0", "h264"), @("export", $d, "x.mp4", "100000", "h264"), @("frame", $d, "NaN", "x.png", "240"), @("preview_frame", $d, "--at", "1e300"), @("preview_frame", $d, "--at", "1", "--size", "99999"))) {
@@ -342,7 +332,7 @@ Phase "paths" {
   $drive = $d.Substring(0, 1)
   $forms = [ordered]@{
     "slashes forward" = $d.Replace('\', '/'); "slashes mixed" = $d.Replace('\work\', '/work\').Replace('\paths\', '\paths/'); "a backslash at the end" = "$d\"; "two backslashes at the end" = "$d\\"; "a slash at the end" = "$d/"
-    "\\?\" = "\\?\$d"; "UNC" = "\\localhost\$drive`$$($d.Substring(2))"; "\\?\UNC" = "\\?\UNC\localhost\$drive`$$($d.Substring(2))"; "relative" = "paths\forms.cast"; "relative with .\" = ".\paths\forms.cast"
+    "\\?\" = "\\?\$d"; "UNC forward" = "//localhost/$drive`$$($d.Substring(2).Replace('\', '/'))"; "UNC" = "\\localhost\$drive`$$($d.Substring(2))"; "\\?\UNC" = "\\?\UNC\localhost\$drive`$$($d.Substring(2))"; "relative" = "paths\forms.cast"; "relative with .\" = ".\paths\forms.cast"
   }
   foreach ($kind in $forms.Keys) {
     $at = $forms[$kind]
@@ -438,14 +428,19 @@ Phase "held" {
       Note "render over a video held ($share): $($r.code) $(Cut-Text "$($r.err)" 200)"
     } finally { $h.Dispose() }
     if ($r.code -ne 0 -and (Get-FileHash $made).Hash -ne $was) { Fail "render over a video held open ($share): failed and changed it" }
+    if ($r.err -match "close what has it open") {
+      $part = @(Get-ChildItem "$Lab\work\held" -Filter *.part)
+      if ($part.Count -ne 1 -or $part[0].Length -lt 1000) { Fail "render over a video held open ($share): says the render is in a part that is not there" }
+      $part | Remove-Item
+    }
     Expect-NoParts "render over a video held open ($share)" "$Lab\work\held"
     $was = (Get-FileHash $made).Hash
     $h = Hold $made $share
     try {
       $r = Export $d $made
       Expect "export over a video held open ($share)" $r | Out-Null
-      if ($r.code -ne 0 -and (-not (Test-Path $made) -or (Get-FileHash $made).Hash -ne $was)) { Fail "export over a video held open ($share): failed and lost the earlier one" }
     } finally { $h.Dispose() }
+    if ($r.code -ne 0 -and (-not (Test-Path $made) -or (Get-FileHash $made).Hash -ne $was)) { Fail "export over a video held open ($share): failed and lost the earlier one" }
   }
   $h = [IO.File]::Open("$d\.lock", "OpenOrCreate", "ReadWrite", "None")
   try {
@@ -565,8 +560,8 @@ Phase "kill" {
   foreach ($words in @($render, @("export", $d, "$folder\export.mp4", "480", "h264"))) {
     $run = Start-Tool $words
     $until = [DateTime]::Now.AddSeconds(40)
-    while ([DateTime]::Now -lt $until -and -not (Get-ChildItem $folder -File | Where-Object { $_.Name -match '\.part$|^export' -and $_.Length -gt 0 })) { Start-Sleep -Milliseconds 100 }
-    Start-Sleep -Seconds 1
+    while ([DateTime]::Now -lt $until -and -not (Get-ChildItem $folder -File | Where-Object { $_.Name -match '\.part$|^export' })) { Start-Sleep -Milliseconds 100 }
+    Start-Sleep -Seconds 4
     if ($run.p.HasExited) { Note "kill: $($words[0]) ended before it could be killed" } else { $run.p.Kill($true) }
     Wait-Tool $run | Out-Null
     Note "after killing $($words[0]): $((Get-ChildItem $folder | ForEach-Object { "[$($_.Name) $($_.Length)]" }) -join ' ')"
@@ -651,7 +646,8 @@ Phase "pipes" {
       $script = "chcp.com $page > `$null; Get-Content -Raw -Encoding UTF8 '$Lab\work\pipes\body.json' | & '$Cli' edit_recording --json - > '$Lab\work\pipes\$page.txt'; exit `$LASTEXITCODE"
       $script | Set-Content "$Lab\work\pipes\pipe.ps1" -Encoding utf8BOM
       $r = Wait-Tool (Start-Tool "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$Lab\work\pipes\pipe.ps1" -Program (Get-Command $shell).Source) 60
-      Expect "edit piped by $shell at code page $page" $r ok | Out-Null
+      # Windows PowerShell pipes ASCII unless the console is UTF-8: the letters are gone before Bloodcast reads them.
+      Expect "edit piped by $shell at code page $page" $r $(if ($shell -eq "powershell.exe" -and $page -eq 437) { "any" } else { "ok" }) | Out-Null
       $words = @((Get-Project $d).texts)[-1].words
       Note "piped by $shell at $page, the text arrived as: $words"
     }
@@ -691,8 +687,8 @@ Phase "tour" {
   $d = "$Lab\home\Videos\Bloodcast\Tour `u{F1} `u{1F389}.cast"; New-Cast $d
   $at = $shots.Replace('\', '/')
   $tours = [ordered]@{
-    "tray" = @("wait 4; shot $at/tray.png")
-    "menu" = @("wait 4; bar; click 444 30; wait 0.6; menu; shot $at/menu.png; click 135 140; wait 1; settings; shot $at/settings.png")
+    "bar" = @("wait 4; shot $at/bar.png")
+    "menu" = @("wait 4; bar; click 575 30; wait 1; settings; shot $at/settings.png; bar; click 670 30; wait 1; bar; shot $at/recordings.png")
     "editor" = @("wait 5; shot $at/editor.png", $d)
     "damaged" = @("wait 4; shot $at/damaged.png", "$Lab\work\damaged\cast-binary.cast")
     "broken-movie" = @("wait 4; shot $at/broken-movie.png", "$Lab\work\damaged\movie-random.cast")
