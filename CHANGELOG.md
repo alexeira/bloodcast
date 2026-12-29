@@ -8,6 +8,7 @@
 - **Save when you want.** Saved screenshots go to a `Screenshots` folder beside your recordings. Those you do not save are removed.
 - **Cleaner captures of Bloodcast.** With "Show Bloodcast in captures" on, the veil and the frame that choose an area no longer appear in them.
 - **Sound you can see and pick.** Each track on the timeline has its name, and its waves grow and shrink with its volume. Click one to open its controls.
+- **Find a recording faster.** The tray shows eight at once, with a search by name or date.
 
 ## 0.8.1-alpha
 

@@ -1,0 +1,108 @@
+namespace bloodcast
+
+fn open_tray(n: u64, y: f64) -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, settings_file: "", touring: true }
+    s.carry.displays = [Screenful { id: 1, spot: Spot { w: 1440.0, h: 900.0 } }]
+    s.carry.zooms = [1.0]
+    s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y, main: true })
+    s.casts = pretend_casts(n)
+    s.tray = true
+    s
+}
+
+fn tray_node() -> ui.Id { ui.Id.root().child("bar").child("tray") }
+
+fn close_by(a: f32, b: f32) -> bool { std.f32.abs(a - b) <= 0.6 }
+
+test "four cards fill the bar from its side padding to where RECORDINGS ends, at every width of the bar" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        for (camera, pill) in [(false, false), (true, false), (false, true), (true, true)] {
+            for y in [0.8f64, 0.2] {
+                let s = open_tray(8, y)?
+                if camera { s.cameras = [Device { id: "c1", name: "FaceTime" }] }
+                if pill { s.update.mac.phase = .Available }
+                assert s.pill_shows() == pill
+                let (wide, high) = (s.bar_width(), s.bar_height())
+                let w = ui.Scene.open<Msg>(8192u64, wide, high)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Bar, s, mut v) })
+                let word = w.rect_of(ui.Id.root().child("bar").child("row").child("casts")) ?? fail Fault { why: "no RECORDINGS" }
+                let cards: Vec<ui.Rect> = []
+                for slot in 0..8u64 {
+                    cards.push(w.rect_of(tray_node().child("r").index(slot / 4).child("t").index(slot)) ?? fail Fault { why: "card $slot is not drawn" })
+                }
+                assert close_by(cards[0].x, 19.0) && close_by(cards[3].x + cards[3].w, word.x + word.w)
+                for c in cards { assert close_by(c.w, cards[0].w) }
+                let pic = w.rect_of(tray_node().child("r").index(0).child("t").index(0).child("p")) ?? fail Fault { why: "no picture" }
+                assert close_by(pic.w, cards[0].w) && std.f32.abs(pic.h - pic.w * 9.0 / 16.0) <= 0.5
+                // The space above the field, under it and under the last row is the same, on whichever side of the
+                // bar's row the tray is.
+                let field = w.rect_of(tray_node().child("find").child("search")) ?? fail Fault { why: "no field" }
+                let under = cards[4].y - (cards[0].y + s.card_row_h())
+                assert close_by(cards[0].y - (field.y + field.h), under)
+                if y > 0.5 { assert close_by(field.y, under) } else {
+                    // The bar keeps two points over, its border, at its far end.
+                    assert close_by(high - (cards[4].y + s.card_row_h()), under + 2.0)
+                }
+            }
+        }
+    } } }
+}
+
+test "one to three recordings keep the size of a card, at the left, in one row" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let full = open_tray(8, 0.8)?
+        for n in 1..4u64 {
+            let s = open_tray(n, 0.8)?
+            assert s.tray_visible_rows() == 1 && s.card_w() == full.card_w()
+            assert s.bar_height() == full.bar_height() - s.card_row_h() - TRAY_SPACE
+        }
+    } } }
+}
+
+test "the eight pictures of the tray have a slot each, below the window pictures" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = open_tray(20, 0.8)?
+        for first in 0..4u64 {
+            s.lib.first_row = first
+            s.tray_forget_thumbs()
+            let slots: Vec<u64> = []
+            while s.tray_next_thumb() is .Some((slot, i)) {
+                assert slot < TRAY && !slots.contains(slot)
+                slots.push(slot)
+                s.lib.thumbs[slot] = s.thumb_key(s.casts[i].dir)
+            }
+            assert slots.len() == 8
+        }
+        assert S_THUMB + TRAY.to_u32() <= S_WINDOW && S_BACKDROP_IMAGE < S_THUMB
+    } } }
+}
+
+test "the search field shows its hint while empty, and with text a count and a button that clears it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = open_tray(12, 0.8)?
+        let w = ui.Scene.open<Msg>(8192u64, s.bar_width(), s.bar_height())
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let field = tray_node().child("find").child("search")
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        assert w.rect_of(field.child("hint")) is .Some(_) && w.rect_of(field.child("tail")) is .None
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        s.on(.Typed { field: .TraySearch, text: "safari" }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        assert w.rect_of(field.child("hint")) is .None
+        let bounds = w.rect_of(field) ?? fail Fault { why: "no field" }
+        let found = w.rect_of(field.child("tail").child("found")) ?? fail Fault { why: "no count" }
+        let clear = w.rect_of(field.child("tail").child("clear")) ?? fail Fault { why: "no clear button" }
+        assert found.x + found.w <= clear.x && clear.x + clear.w <= bounds.x + bounds.w
+        let (x, y) = (clear.x + clear.w / 2.0, clear.y + clear.h / 2.0)
+        for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+            w.input_with(mut s, ev, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        }
+        assert s.lib.query == "" && s.tray && s.desk.typing && s.desk.entry.field is .TraySearch
+    } } }
+}

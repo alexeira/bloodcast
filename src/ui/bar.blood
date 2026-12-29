@@ -14,10 +14,19 @@ const LINK_LINE: f32 = SAY_LINE + 8.0
 const NOTICE_H: f32 = NOTICE_PAD - 4.0 + LINK_LINE
 /// Two lines and the space between them.
 const ASK_H: f32 = NOTICE_PAD + 2.0 * SAY_LINE + 4.0
-const CAST_W: f32 = 172.0
-const CAST_H: f32 = 97.0
-const ROW_H: f32 = 145.0
-const EMPTY_H: f32 = 24.0
+/// The space above the tray's search field, under it, between its rows and under the last one. Towards the bar's
+/// row there is none: the row's own empty space is as much.
+const TRAY_SPACE: f32 = 18.0
+/// Between two cards side by side.
+const CARD_GAP: f32 = 11.0
+/// Under a card's picture: its name, then its day or what can be done with it.
+const CARD_NAME_H: f32 = 14.0
+const CARD_ACT_H: f32 = 20.0
+/// What of a card's last line is empty under its words. It hangs out of the row, so that the words are what the
+/// space under a row is measured from.
+const CARD_TAIL: f32 = 5.0
+/// Between the last row and the mark that says how far the tray has scrolled, clear of what hangs out of it.
+const SCROLL_GAP: f32 = 6.0 + CARD_TAIL
 const THUMB_W: f32 = 132.0
 const THUMB_H: f32 = 80.0
 const THUMB_GAP: f32 = 12.0
@@ -41,14 +50,32 @@ pub fn State.bar_height(s: State) -> f32 {
 /// How much the bar grows for the open tray: search, notice, up to two rows of recordings and its mark.
 pub fn State.tray_more_height(s: State) -> f32 {
     let down = s.bar_grows_down()
-    let top: f32 = if down { 0.0 } else { 18.0 }
-    let bottom: f32 = if down { 18.0 } else { 0.0 }
-    let notice: f32 = if s.lib.notice.is_empty() { 0.0 } else { 20.0 }
+    let top: f32 = if down { 0.0 } else { TRAY_SPACE }
+    let bottom: f32 = if down { TRAY_SPACE } else { 0.0 }
+    let notice: f32 = if s.lib.notice.is_empty() { 0.0 } else { SAY_LINE + TRAY_SPACE }
     let rows = s.tray_visible_rows()
-    let mark: f32 = if s.tray_scrolls() { 8.0 } else { 0.0 }
-    let list: f32 = if rows == 0 { EMPTY_H } else { rows.to_f32() * ROW_H + mark }
-    top + 30.0 + 7.0 + notice + list + bottom
+    let mark: f32 = if s.tray_scrolls() { SCROLL_GAP + 2.0 } else { 0.0 }
+    let list: f32 = if rows == 0 { SAY_LINE } else { rows.to_f32() * s.card_row_h() + (rows - 1).to_f32() * TRAY_SPACE + mark }
+    top + search_field_h() + TRAY_SPACE + notice + list + bottom
 }
+
+/// The room at the right of the tray: its cards end where `RECORDINGS` does.
+fn State.tray_right(s: State) -> f32 {
+    // From the settings button: its other half, the space, the rule, the space and the word.
+    s.bar_width() - (s.gear_middle() + 22.0 + 18.0 + 1.0 + 18.0 + tab_w("RECORDINGS", 14.0))
+}
+
+/// From one side padding to the other: what the search field and the four columns fill.
+pub fn State.tray_w(s: State) -> f32 { s.bar_width() - SAY_PAD - s.tray_right() }
+
+pub fn State.card_w(s: State) -> f32 { (s.tray_w() - (TRAY_COLS - 1).to_f32() * CARD_GAP) / TRAY_COLS.to_f32() }
+
+/// The height of a card's picture, 16 by 9.
+fn State.card_pic_h(s: State) -> f32 { std.f32.round(s.card_w() * 9.0 / 16.0) }
+
+fn State.card_h(s: State) -> f32 { s.card_pic_h() + 4.0 + CARD_NAME_H + CARD_ACT_H }
+
+fn State.card_row_h(s: State) -> f32 { s.card_h() - CARD_TAIL }
 
 /// The 44 point buttons between the two separators: what can be recorded here beside the screen, then the settings.
 fn State.bar_buttons(s: State) -> f32 {
@@ -109,35 +136,35 @@ fn tray_wheel(mut v: ui.View<Msg>) {
 }
 
 fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
-    let top: f32 = if down { 0.0 } else { 18.0 }
-    let bottom: f32 = if down { 18.0 } else { 0.0 }
+    let top: f32 = if down { 0.0 } else { TRAY_SPACE }
+    let bottom: f32 = if down { TRAY_SPACE } else { 0.0 }
     v.spacer("top", .Fill, .Fixed(top))
-    v.row("find", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { v =>
-        let label_w = text_w("Search", MONO, 12.0)
-        v.row("lbl", ui.Box { w: .Fixed(label_w), align: .Center }) { v => say_in(mut v, "t", "Search", 12.0, DIM) }
-        // With cards it ends where they do. With none, at the side like everything the bar says.
-        let find_w = if s.casts.len() == 0 { s.bar_width() - 2.0 * SAY_PAD - label_w - 6.0 } else { TRAY_FIND_W }
-        draw_field(s, mut v, "search", .TraySearch, find_w)
+    v.row("find", ui.Box { h: .Fixed(search_field_h()) }) { v =>
+        let found = "${s.tray_match_count()} of ${s.casts.len()}"
+        search_field(s, mut v, "search", .TraySearch, "Search by name or date", found, s.tray_w(), .TraySearchClear)
     }
     tray_wheel(mut v)
-    v.spacer("under", .Fill, .Fixed(7.0))
+    v.spacer("under", .Fill, .Fixed(TRAY_SPACE))
     if !s.lib.notice.is_empty() {
-        v.row("note", ui.Box { h: .Fixed(20.0), align: .Center }) { v =>
+        v.row("note", ui.Box { h: .Fixed(SAY_LINE), align: .Center }) { v =>
             say_in(mut v, "t", cut(sentence(s.lib.notice), 76), 12.0, ERROR)
         }
+        v.spacer("noted", .Fill, .Fixed(TRAY_SPACE))
     }
     let hits = s.tray_hits()
     let first = s.tray_first_row()
     let rows = s.tray_visible_rows()
     if s.casts.len() == 0 {
-        v.row("empty", ui.Box { h: .Fixed(EMPTY_H), align: .Center }) { v => say_in(mut v, "t", "Nothing recorded yet.", 13.0, DIM) }
+        v.row("empty", ui.Box { h: .Fixed(SAY_LINE), align: .Center }) { v => say_in(mut v, "t", "Nothing recorded yet.", 13.0, DIM) }
     } else if hits.len() == 0 {
-        v.row("none", ui.Box { h: .Fixed(EMPTY_H), align: .Center }) { v =>
+        v.row("none", ui.Box { h: .Fixed(SAY_LINE), align: .Center }) { v =>
             say_in(mut v, "t", "No recording matches \"${cut(s.lib.query.trim(), 32)}\".", 13.0, DIM)
         }
     } else {
+        let (wide, high) = (s.card_w(), s.card_pic_h())
         for row in 0..rows {
-            v.row_at("r", row, ui.Box { h: .Fixed(ROW_H), gap: 11.0 }) { v =>
+            if row > 0 { v.spacer("between", .Fill, .Fixed(TRAY_SPACE)) }
+            v.row_at("r", row, ui.Box { h: .Fixed(s.card_row_h()), gap: CARD_GAP }) { v =>
                 for col in 0..TRAY_COLS {
                     let slot = row * TRAY_COLS + col
                     let pos = first * TRAY_COLS + slot
@@ -147,33 +174,34 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
                     let hot = v.hover_within(v.id_at("t", slot))
                     let thumb = pos % TRAY
                     let edge = v.style(ui.Style { bg: .Some(rgb(PLATE)), border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) })
-                    let painted = s.lib.thumbs[thumb] == cast.dir
+                    let painted = s.lib.thumbs[thumb] == s.thumb_key(cast.dir)
                     let (name, day) = cast_words(cast.name)
                     let renaming = s.lib.rename == .Some(cast.dir.clone())
                     let asking = s.lib.trash == .Some(cast.dir.clone())
-                    v.col_at("t", slot, ui.Box { w: .Fixed(CAST_W), gap: 4.0 }) { v =>
+                    v.col_at("t", slot, ui.Box { w: .Fixed(wide), h: .Fixed(s.card_h()) }) { v =>
                         if !(renaming || asking) { v.on_click(.Open(idx)) }
-                        v.stack("p", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H) }) { v =>
-                            if painted { picture(mut v, "i", S_THUMB + thumb.to_u32(), CAST_W, CAST_H) }
-                            v.rect("e", ui.Box { w: .Fixed(CAST_W), h: .Fixed(CAST_H), style: if painted { v.style(ui.Style { border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) }) } else { edge } })
+                        v.stack("p", ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { v =>
+                            if painted { picture(mut v, "i", S_THUMB + thumb.to_u32(), wide, high) }
+                            v.rect("e", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: if painted { v.style(ui.Style { border_w: 1.0, border: .Some(rgb(edge_tone(false, hot))) }) } else { edge } })
                         }
+                        v.spacer("off", .Fill, .Fixed(4.0))
                         if renaming {
-                            draw_field(s, mut v, "rename", .TrayName, CAST_W)
+                            draw_field(s, mut v, "rename", .TrayName, wide)
                         } else {
-                            say_in(mut v, "n", cut(name, 24), 11.0, tone(false, hot))
+                            v.row("n", ui.Box { h: .Fixed(CARD_NAME_H), align: .Center }) { v => say_in(mut v, "t", cut(name, 24), 11.0, tone(false, hot)) }
                             if asking {
-                                v.row("ask", ui.Box { h: .Fixed(20.0), align: .Center, gap: LINK_GAP }) { v =>
+                                v.row("ask", ui.Box { h: .Fixed(CARD_ACT_H), align: .Center, gap: LINK_GAP }) { v =>
                                     say_in(mut v, "q", "Trash it?", 11.0, WHITE)
                                     link(mut v, "no", "Cancel", 11.0, .TrayTrashNo)
                                     link(mut v, "yes", "Trash", 11.0, .TrayTrashYes)
                                 }
                             } else if hot {
-                                v.row("act", ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { v =>
+                                v.row("act", ui.Box { h: .Fixed(CARD_ACT_H), align: .Center, gap: 10.0 }) { v =>
                                     link(mut v, "rename", "Rename", 11.0, .TrayRename(cast.dir.clone()))
                                     link(mut v, "trash", "Trash", 11.0, .TrayTrashAsk(cast.dir.clone()))
                                 }
                             } else {
-                                say_in(mut v, "d", day.clone(), 11.0, tone(false, hot, true, DIM))
+                                v.row("d", ui.Box { h: .Fixed(CARD_ACT_H), align: .Center }) { v => say_in(mut v, "t", day.clone(), 11.0, tone(false, hot, true, DIM)) }
                             }
                         }
                     }
@@ -185,8 +213,8 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
         }
         if s.tray_scrolls() {
             let total = s.tray_rows()
-            let each = TRAY_W / total.to_f32()
-            v.spacer("gy", .Fill, .Fixed(6.0))
+            let each = s.tray_w() / total.to_f32()
+            v.spacer("gy", .Fill, .Fixed(SCROLL_GAP))
             v.row("more", ui.Box { h: .Fixed(2.0) }) { v =>
                 gap(mut v, "before", each * first.to_f32())
                 let st = v.style(ui.Style { bg: .Some(rgb(EDGE)) })
@@ -212,7 +240,6 @@ priv fn carry_input(mut v: ui.View<Msg>, grip: bool, held: bool) {
 
 /// What the bar grows by, on the far side of its row from the edge of the display it is nearer to.
 fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
-    let side = ui.Insets.xy(SAY_PAD, 0.0)
     let pad = ui.Insets { left: SAY_PAD, top: if down { 0.0 } else { NOTICE_PAD }, right: SAY_PAD, bottom: if down { NOTICE_PAD } else { 0.0 } }
     let line_pad = ui.Insets { left: SAY_PAD, top: if down { 0.0 } else { NOTICE_PAD - 4.0 }, right: SAY_PAD, bottom: if down { NOTICE_PAD - 4.0 } else { 0.0 } }
     if !s.allowed {
@@ -225,7 +252,7 @@ fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
             link(mut v, "go", "System Settings ↗", 13.0, .Allow)
         }
     } else if s.tray {
-        v.col("tray", ui.Box { pad: side }) { v => draw_tray(s, mut v, down) }
+        v.col("tray", ui.Box { pad: ui.Insets { left: SAY_PAD, top: 0.0, right: s.tray_right(), bottom: 0.0 } }) { v => draw_tray(s, mut v, down) }
         v.on_input { move e =>
             match e.kind {
                 .Wheel { dx, dy, .. } => .Send(.TrayScroll(dx + dy)),
