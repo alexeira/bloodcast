@@ -86,15 +86,19 @@ fn hyprland_said(path: str, question: str) -> Option<str> needs { Services, std.
     defer Posix.free(asked)
     if Posix.send(socket, asked, length, 0x4000) != length.to_i64() { return .None }
     // It closes after its answer, which for the windows is long.
-    let said = ""
+    let said = std.bytes.Bytes.new()
+    let chunk = std.buf.filled<u8>(4096, 0)
     let room = block(4096)
     defer Posix.free(room)
     loop {
-        let got = Posix.read(socket, room, 4095)
+        let got = Posix.read(socket, room, 4096)
         if got <= 0 { break }
-        said.push(kept(room, got.to_u64()))
+        Posix.copy_out(mut std.buf.slice_u8_mut(mut chunk, 0, got.to_u64()), room, got.to_u64())
+        said.push_bytes(std.buf.slice_u8_mut(mut chunk, 0, got.to_u64()))
     }
-    if said.is_empty() { .None } else { .Some(said) }
+    // Made text once it is whole: a letter of more than one byte may have come in two pieces.
+    let words = std.text.from_utf8_slice(said.view_of()) catch { std.Malformed { .. } => return .None }
+    if words.is_empty() { .None } else { .Some(words.clone()) }
 }
 
 /// A window of the desktop: what Hyprland calls it, and where it is, in points.
