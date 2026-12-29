@@ -48,15 +48,20 @@ pub fn straight_pixel(p: u32, blue_first: bool, seen_through: bool) -> u32 {
     out
 }
 
-/// The pixels of a buffer as straight RGBA. `window` says that it is of one, whose alpha is kept where it has any.
+/// The part of a buffer that a picture is: all of it for a screen, and for a window what the compositor says is it.
+fn part_of(look: Look, window: bool) -> (u64, u64, u64, u64) { if window { look.crop ?? (0, 0, look.w, look.h) } else { (0, 0, look.w, look.h) } }
+
+/// The pixels of a buffer as straight RGBA, those of `part_of` it. `window` says that it is of one, whose alpha is kept
+/// where it has any.
 fn rgba_of(look: Look, window: bool) -> u64 needs { Posix, std.Unsafe } {
-    let out = block(look.w * look.h * 4)
+    let (left, top, w, h) = part_of(look, window)
+    let out = block(w * h * 4)
     let blue_first = look.format == BGRX || look.format == BGRA
     let seen_through = window && (look.format == BGRA || look.format == RGBA)
-    for y in 0..look.h {
-        let from = look.picture + y * look.stride
-        let to = out + y * look.w * 4
-        for x in 0..look.w {
+    for y in 0..h {
+        let from = look.picture + (top + y) * look.stride + left * 4
+        let to = out + y * w * 4
+        for x in 0..w {
             poke32(to + x * 4, straight_pixel(peek32(from + x * 4), blue_first, seen_through))
         }
     }
@@ -79,7 +84,7 @@ pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast
         let file = token_file()
         if make_folders(std.path.parent(file) ?? "/") { write_private(file, granted.token) }
     }
-    let capture = Capture.open(granted)?
+    let capture = Capture.open(granted, source.kind is .Window)?
     defer capture.close()
     let kept: Option<Look> = .None
     defer { if kept is .Some(old) { capture.done(old) } }
@@ -108,7 +113,7 @@ pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast
         nap(5)
     }
     if kept is .Some(look) {
-        let (w, h) = (look.w, look.h)
+        let (_, _, w, h) = part_of(look, source.kind is .Window)
         let pixels = rgba_of(look, source.kind is .Window)
         defer Posix.free(pixels)
         let file = "$dir/shot.png"
