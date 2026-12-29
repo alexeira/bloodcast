@@ -52,6 +52,8 @@ pub struct ShotSlot {
     pub preview: Option<ShotPreview> = .None
     pub preview_busy: bool = false
     pub preview_version: Option<u64> = .None
+    /// The long side it was asked for with.
+    pub preview_most: u64 = 0
     pub save_wanted: bool = false
     pub copy_wanted: bool = false
     pub copied_ok: bool = false
@@ -122,8 +124,7 @@ const CARD_ACTS: f32 = 36.0
 const CARD_LEAVE: f64 = 8.0
 const SHOT_PANEL_W: f32 = 300.0
 const SHOT_PANEL_PAD: f32 = 18.0
-const SHOT_PICTURE_MOST: u64 = 1400
-const CARD_PICTURE_MOST: u64 = 760
+const SHOT_PICTURE_MOST: u64 = 2400
 const FLASH: f64 = 2.5
 /// How long a take waits for the system before it is given up: a compositor that fails to share may never answer, and
 /// our windows would stay hidden for good. Nothing tells that from a person who is still choosing, so it is long.
@@ -179,19 +180,24 @@ fn State.working_shot_look(s: State) -> Look {
     }
 }
 
-fn fit_in(pw: f64, ph: f64, wide: f32, high: f32) -> (f32, f32) {
-    if pw <= 0.0 || ph <= 0.0 { return (wide, high) }
-    let k = std.num.min<f64>(wide.to_f64() / pw, high.to_f64() / ph)
-    (std.num.max<f32>(1.0, std.f32.floor((pw * k).to_f32())), std.num.max<f32>(1.0, std.f32.floor((ph * k).to_f32())))
+/// How many pixels of a window with `scale` of them to a point the picture of `n` takes in a room of `wide` by `high`
+/// points. It is drawn at that size, as the toolkit loses detail when it shrinks one, and never larger than it is.
+pub fn shot_shown(n: ShotNow, wide: f32, high: f32, scale: f64) -> ShotBox {
+    let full = shot_box(n.shot.w, n.shot.h, n.look, .None)
+    let (w, h) = (full.w.to_f64(), full.h.to_f64())
+    let k = std.num.min<f64>(std.num.min<f64>(wide.to_f64() * scale / w, high.to_f64() * scale / h), 1.0)
+    let long = std.num.max<f64>(w, h) * k
+    shot_box(n.shot.w, n.shot.h, n.look, .Some(std.num.min<u64>(std.num.max<u64>(long.to_u64(), 1), SHOT_PICTURE_MOST)))
 }
 
-fn card_picture(s: State) -> (f32, f32) {
-    let (pw, ph) = match s.shot.fresh.now {
-        .Some(n) => if n.preview_w > 0 && n.preview_h > 0 { (n.preview_w.to_f64(), n.preview_h.to_f64()) } else { (16.0f64, 9.0f64) }
-        .None => (16.0f64, 9.0f64)
-    }
-    fit_in(pw, ph, CARD_PIC_MAX_W, CARD_PIC_MAX_H)
+fn State.points_of(s: State, now: Option<ShotNow>, wide: f32, high: f32) -> (f32, f32) {
+    let .Some(n) = now else { return (wide, std.f32.min(high, wide * 9.0 / 16.0)) }
+    let scale = std.num.max<f32>(s.win.scale, 1.0)
+    let b = shot_shown(n, wide, high, scale.to_f64())
+    (b.w.to_f32() / scale, b.h.to_f32() / scale)
 }
+
+fn card_picture(s: State) -> (f32, f32) { s.points_of(s.shot.fresh.now, CARD_PIC_MAX_W, CARD_PIC_MAX_H) }
 
 pub fn State.card_size(s: State) -> (f32, f32) {
     let (_, ph) = card_picture(s)
@@ -879,11 +885,16 @@ fn State.shot_step(mut s: State, at: ShotAt, mut slot: ShotSlot) -> bool needs {
             }
         }
     }
-    if free && slot.now is .Some(n) && slot.preview_version != .Some(n.version) {
+    let most: u64 = if slot.now is .Some(n) {
+        let (wide, high) = if editing { s.shot_room() } else { (CARD_PIC_MAX_W, CARD_PIC_MAX_H) }
+        let b = shot_shown(n, wide, high, std.num.max<f32>(s.win.scale, 1.0).to_f64())
+        std.num.max<u64>(b.w, b.h)
+    } else { 0 }
+    if free && slot.now is .Some(n) && (slot.preview_version != .Some(n.version) || slot.preview_most != most) {
         let p = std.mem.replace(mut slot.preview, .None)
         if p is .Some(pr) {
-            let most: Option<u64> = if editing { .Some(SHOT_PICTURE_MOST) } else { .Some(CARD_PICTURE_MOST) }
-            ShotPreview.ask(mut pr, n.look, most)
+            ShotPreview.ask(mut pr, n.look, .Some(most))
+            slot.preview_most = most
             slot.preview = .Some(pr)
             slot.preview_version = .Some(n.version)
             slot.preview_busy = true
@@ -1334,14 +1345,12 @@ fn draw_card(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// The room of the picture in the shot editor, in points.
+fn State.shot_room(s: State) -> (f32, f32) { (std.num.max<f32>(s.win.w - SHOT_PANEL_W - 48.0, 80.0), std.num.max<f32>(s.win.h - TOP - 32.0, 80.0)) }
+
 pub fn State.shot_stage_size(s: State) -> (f32, f32) {
-    let room_w = std.num.max<f32>(s.win.w - SHOT_PANEL_W - 48.0, 80.0)
-    let room_h = std.num.max<f32>(s.win.h - TOP - 32.0, 80.0)
-    let (pw, ph) = match s.shot.edited.now {
-        .Some(n) => if n.preview_w > 0 && n.preview_h > 0 { (n.preview_w.to_f64(), n.preview_h.to_f64()) } else { (16.0f64, 9.0f64) }
-        .None => (16.0f64, 9.0f64)
-    }
-    fit_in(pw, ph, room_w, room_h)
+    let (wide, high) = s.shot_room()
+    s.points_of(s.shot.edited.now, wide, high)
 }
 
 /// Paints the look's backdrop swatches for the shot editor.

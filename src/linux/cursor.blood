@@ -1,0 +1,290 @@
+/// The pointer's shape over our windows. The toolkit opens a connection to the compositor for each window and never says
+/// a shape on it, and only that same connection may. So its way in is ours: each connection gets a pointer of our own
+/// beside the toolkit's, whose events the toolkit's loop hands out with the rest.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Hands {
+    fn drop(proxy: u64) = "wl_proxy_destroy";
+    fn compare(a: u64, b: std.ffi.CStr) -> i32 = "strcmp";
+    fn own_thread() -> u64 = "pthread_self";
+    /// Blood calls no function by its address, and these lists do it for whoever hands them one.
+    fn listed(list: u64, data: u64) -> u64 = "g_slist_prepend";
+    fn copy_each(list: u64, call: u64, data: u64) -> u64 = "g_slist_copy_deep";
+    fn end_each(list: u64, call: u64) = "g_slist_free_full";
+    fn end_list(list: u64) = "g_slist_free";
+    fn set_word(name: std.ffi.CStr, value: u64, over: i32) -> i32 = "setenv";
+    @c_symbol("bloodcast_linux_hand_global") fn global() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> ()>;
+    @c_symbol("bloodcast_linux_hand_seat") fn seat() -> std.ffi.CFn<fn(u64, u64, u32) -> ()>;
+    @c_symbol("bloodcast_linux_hand_enter") fn enter() -> std.ffi.CFn<fn(u64, u64, u32, u64, i32, i32) -> ()>;
+    @c_symbol("bloodcast_linux_hand_leave") fn leave() -> std.ffi.CFn<fn(u64, u64, u32, u64) -> ()>;
+    @c_symbol("bloodcast_linux_hand_idle") fn idle() -> std.ffi.CFn<fn(u64, u64, u32, u32, u32, u32) -> ()>;
+}
+
+/// A connection of the toolkit's, and what was asked on it. `inside` is one more than the serial with which the pointer
+/// came in, or 0 while it is out.
+@derive(Copy) @repr(C)
+struct Hand { display: u64, registry: u64, seat: u64, shapes: u64, pointer: u64, device: u64, inside: u64, shown: u64, all: u64 }
+
+const MOST_HANDS: u64 = 32
+
+/// What the process keeps of them, on the thread of the windows alone.
+@derive(Copy) @repr(C)
+struct AllHands {
+    thread: u64, wanted: u64, events: u64, shapes_kind: u64, device_kind: u64, hands: u64
+}
+
+/// The address of `AllHands`, for the calls that C makes with nothing of ours at hand.
+const KEPT_AT: std.ffi.CStr = c"BLOODCAST_POINTERS"
+
+/// Read a letter at a time: the toolkit opens and closes connections where a Blood program may not ask for memory.
+fn all_hands() -> u64 needs { Services, std.Unsafe } {
+    let word = Desktop.environment(KEPT_AT)
+    if word == 0 { return 0 }
+    let at: u64 = 0
+    for i in 0..20u64 {
+        let c = peek8(word + i)
+        if c < 48 || c > 57 { break }
+        at = at * 10 + (c - 48).to_u64()
+    }
+    if at != 0 && std.ffi.MutPtr.from_raw<AllHands>(at).read().thread == Hands.own_thread() { at } else { 0 }
+}
+
+fn hand_at(a: AllHands, i: u64) -> std.ffi.MutPtr<Hand> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Hand>(a.hands + i * std.mem.size_of<Hand>()) }
+
+/// A `wl_message`: its name, what it takes and the interfaces of that.
+fn message(at: u64, name: str, takes: str, kinds: u64) needs { Posix, std.Unsafe } {
+    poke64(at, keep(name).0)
+    poke64(at + 8, keep(takes).0)
+    poke64(at + 16, kinds)
+}
+
+/// A `wl_interface` of two or three requests, which starts at `messages`, and no events.
+fn interface(name: str, messages: u64, count: u32) -> u64 needs { Posix, std.Unsafe } {
+    let at = block(40)
+    poke64(at, keep(name).0)
+    poke32(at + 8, 1)
+    poke32(at + 12, count)
+    poke64(at + 16, messages)
+    at
+}
+
+/// Takes the way in to the compositor for the windows that this thread opens from now on.
+pub fn hold_pointers() needs { Services, std.Unsafe } {
+    if !environment(KEPT_AT).is_empty() { return }
+    let kinds = block(4 * 8)
+    let device_messages = block(2 * 24)
+    message(device_messages, "destroy", "", kinds)
+    message(device_messages + 24, "set_shape", "uu", kinds)
+    let device_kind = interface("wp_cursor_shape_device_v1", device_messages, 2)
+    let given = block(2 * 8)
+    poke64(given, device_kind)
+    poke64(given + 8, Keymaps.symbol(0, c"wl_pointer_interface"))
+    let shape_messages = block(3 * 24)
+    message(shape_messages, "destroy", "", kinds)
+    message(shape_messages + 24, "get_pointer", "no", given)
+    message(shape_messages + 48, "get_tablet_tool_v2", "no", kinds)
+    // The registry's two events, the seat's one, and the pointer's five.
+    let events = block(8 * 8)
+    let calls = [Hands.global().raw(), Callbacks.global_gone().raw(), Hands.seat().raw(), Hands.enter().raw(), Hands.leave().raw(), Hands.idle().raw(), Hands.idle().raw(), Hands.idle().raw()]
+    for i in 0..calls.len() { poke64(events + i * 8, calls[i]) }
+    let at = block(std.mem.size_of<AllHands>())
+    std.ffi.MutPtr.from_raw<AllHands>(at).write(AllHands {
+        thread: Hands.own_thread(), wanted: shape_number(.Arrow), events
+        shapes_kind: interface("wp_cursor_shape_manager_v1", shape_messages, 3), device_kind, hands: block(MOST_HANDS * std.mem.size_of<Hand>())
+    })
+    let (word, _) = keep("$at")
+    let _ = Hands.set_word(KEPT_AT, word, 1)
+    Posix.free(word)
+}
+
+/// What `wp_cursor_shape_device_v1` calls each shape.
+pub fn shape_number(shape: bloodcast.Shown) -> u64 {
+    match shape {
+        .Arrow => 1
+        .Point => 4
+        .Cross => 8
+        .Open => 16
+        .Closed => 17
+        .Sides => 26
+        .Tall => 27
+        .Rising => 28
+        .Falling => 29
+    }
+}
+
+fn say_shape(hand: std.ffi.MutPtr<Hand>, wanted: u64) needs { Services, std.Unsafe } {
+    let h = hand.read()
+    if h.device == 0 || h.inside == 0 || h.shown == wanted { return }
+    let arguments = block(2 * 8)
+    poke64(arguments, h.inside - 1)
+    poke64(arguments + 8, wanted)
+    let set_shape: u32 = 1
+    let _ = Keymaps.ask(h.device, set_shape, 0, 1, 0, arguments)
+    Posix.free(arguments)
+    h.shown = wanted
+    hand.write(h)
+}
+
+/// The shape of the pointer over our windows from now on. The toolkit sends it before it next waits.
+pub fn show_pointer(shape: bloodcast.Shown) needs { Services, std.Unsafe } {
+    let at = all_hands()
+    if at == 0 { return }
+    let kept = std.ffi.MutPtr.from_raw<AllHands>(at)
+    let a = kept.read()
+    a.wanted = shape_number(shape)
+    kept.write(a)
+    for i in 0..MOST_HANDS { say_shape(hand_at(a, i), a.wanted) }
+}
+
+/// Has what says the shapes, once there are both a pointer and the compositor's word for them.
+fn fit(hand: std.ffi.MutPtr<Hand>) needs { Services, std.Unsafe } {
+    let h = hand.read()
+    if h.pointer == 0 || h.shapes == 0 || h.device != 0 { return }
+    let a = std.ffi.MutPtr.from_raw<AllHands>(h.all).read()
+    let arguments = block(2 * 8)
+    poke64(arguments + 8, h.pointer)
+    let get_pointer: u32 = 1
+    h.device = Keymaps.ask(h.shapes, get_pointer, a.device_kind, 1, 0, arguments)
+    Posix.free(arguments)
+    hand.write(h)
+    say_shape(hand, a.wanted)
+}
+
+fn let_pointer_go(hand: std.ffi.MutPtr<Hand>) needs { Services, std.Unsafe } {
+    let h = hand.read()
+    if h.device != 0 { Hands.drop(h.device) }
+    if h.pointer != 0 { Hands.drop(h.pointer) }
+    h.device = 0
+    h.pointer = 0
+    h.inside = 0
+    h.shown = 0
+    hand.write(h)
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_hand_global")
+fn on_hand_global(data: u64, registry: u64, name: u32, kind: u64, _version: u32) {
+    provide { std.Unsafe } { provide { Services } {
+        let hand = std.ffi.MutPtr.from_raw<Hand>(data)
+        let h = hand.read()
+        let a = std.ffi.MutPtr.from_raw<AllHands>(h.all).read()
+        let seat = Hands.compare(kind, c"wl_seat") == 0 && h.seat == 0
+        if !seat && !(Hands.compare(kind, c"wp_cursor_shape_manager_v1") == 0 && h.shapes == 0) { return }
+        let its_kind = if seat { Keymaps.symbol(0, c"wl_seat_interface") } else { a.shapes_kind }
+        let arguments = block(4 * 8)
+        poke64(arguments, name.to_u64())
+        poke64(arguments + 8, peek64(its_kind))
+        poke64(arguments + 16, 1)
+        let bind: u32 = 0
+        let bound = Keymaps.ask(registry, bind, its_kind, 1, 0, arguments)
+        Posix.free(arguments)
+        if seat { h.seat = bound } else { h.shapes = bound }
+        hand.write(h)
+        if seat && bound != 0 { let _ = Keymaps.listen(bound, a.events + 2 * 8, data) }
+        fit(hand)
+    } }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_hand_seat")
+fn on_hand_seat(data: u64, seat: u64, has: u32) {
+    provide { std.Unsafe } { provide { Services } {
+        let hand = std.ffi.MutPtr.from_raw<Hand>(data)
+        let h = hand.read()
+        let a_pointer: u32 = 1
+        if (has & a_pointer) == 0 {
+            let_pointer_go(hand)
+            return
+        }
+        if h.pointer != 0 { return }
+        let arguments = block(8)
+        let get_pointer: u32 = 0
+        h.pointer = Keymaps.ask(seat, get_pointer, Keymaps.symbol(0, c"wl_pointer_interface"), 1, 0, arguments)
+        Posix.free(arguments)
+        hand.write(h)
+        if h.pointer != 0 { let _ = Keymaps.listen(h.pointer, std.ffi.MutPtr.from_raw<AllHands>(h.all).read().events + 3 * 8, data) }
+        fit(hand)
+    } }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_hand_enter")
+fn on_hand_enter(data: u64, _pointer: u64, serial: u32, _surface: u64, _x: i32, _y: i32) {
+    provide { std.Unsafe } { provide { Services } {
+        let hand = std.ffi.MutPtr.from_raw<Hand>(data)
+        let h = hand.read()
+        h.inside = serial.to_u64() + 1
+        h.shown = 0
+        hand.write(h)
+        say_shape(hand, std.ffi.MutPtr.from_raw<AllHands>(h.all).read().wanted)
+    } }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_hand_leave")
+fn on_hand_leave(data: u64, _pointer: u64, _serial: u32, _surface: u64) {
+    provide { std.Unsafe } {
+        let hand = std.ffi.MutPtr.from_raw<Hand>(data)
+        let h = hand.read()
+        h.inside = 0
+        hand.write(h)
+    }
+}
+
+/// Moves, buttons and scrolls, which the toolkit hears for itself.
+@target(os: "linux")
+@c_fn("bloodcast_linux_hand_idle")
+fn on_hand_idle(_data: u64, _pointer: u64, _a: u32, _b: u32, _c: u32, _d: u32) {}
+
+/// Stands before the library's own, for whoever in this program connects.
+@target(os: "linux")
+@c_fn("wl_display_connect")
+fn on_connect(name: u64) -> u64 {
+    provide { std.Unsafe } { provide { Services } {
+        let next: u64 = std.u64.MAX
+        let names = Hands.listed(0, name)
+        let displays = Hands.copy_each(names, Keymaps.symbol(next, c"wl_display_connect"), 0)
+        let display = peek64(displays)
+        Hands.end_list(names)
+        Hands.end_list(displays)
+        let at = all_hands()
+        if display == 0 || at == 0 { return display }
+        let a = std.ffi.MutPtr.from_raw<AllHands>(at).read()
+        for i in 0..MOST_HANDS {
+            let hand = hand_at(a, i)
+            if hand.read().display != 0 { continue }
+            let arguments = block(8)
+            let get_registry: u32 = 1
+            let registry = Keymaps.ask(display, get_registry, Keymaps.symbol(0, c"wl_registry_interface"), 1, 0, arguments)
+            Posix.free(arguments)
+            hand.write(Hand { display, registry, seat: 0, shapes: 0, pointer: 0, device: 0, inside: 0, shown: 0, all: at })
+            if registry != 0 { let _ = Keymaps.listen(registry, a.events, hand.raw()) }
+            break
+        }
+        display
+    } }
+}
+
+@target(os: "linux")
+@c_fn("wl_display_disconnect")
+fn on_disconnect(display: u64) {
+    provide { std.Unsafe } { provide { Services } {
+        let at = all_hands()
+        if at != 0 {
+            let a = std.ffi.MutPtr.from_raw<AllHands>(at).read()
+            for i in 0..MOST_HANDS {
+                let hand = hand_at(a, i)
+                if hand.read().display != display { continue }
+                let_pointer_go(hand)
+                let h = hand.read()
+                if h.shapes != 0 { Hands.drop(h.shapes) }
+                if h.seat != 0 { Hands.drop(h.seat) }
+                if h.registry != 0 { Hands.drop(h.registry) }
+                hand.write(Hand { display: 0, registry: 0, seat: 0, shapes: 0, pointer: 0, device: 0, inside: 0, shown: 0, all: 0 })
+            }
+        }
+        let next: u64 = std.u64.MAX
+        Hands.end_each(Hands.listed(0, display), Keymaps.symbol(next, c"wl_display_disconnect"))
+    } }
+}
