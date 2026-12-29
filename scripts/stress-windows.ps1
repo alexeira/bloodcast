@@ -643,11 +643,10 @@ Phase "pipes" {
   [IO.File]::WriteAllText("$Lab\work\pipes\body.json", '{"recording":' + (ConvertTo-Json $d) + ',"edits":[{"op":"add_text","words":"' + "`u{F1}`u{1F600}" + '","start":0,"end":1}]}')
   foreach ($shell in "powershell.exe", "pwsh.exe") {
     foreach ($page in 437, 65001) {
-      $script = "chcp.com $page > `$null; Get-Content -Raw -Encoding UTF8 '$Lab\work\pipes\body.json' | & '$Cli' edit_recording --json - > '$Lab\work\pipes\$page.txt'; exit `$LASTEXITCODE"
+      $script = "chcp.com $page > `$null; `$OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Raw -Encoding UTF8 '$Lab\work\pipes\body.json' | & '$Cli' edit_recording --json - > '$Lab\work\pipes\$page.txt'; exit `$LASTEXITCODE"
       $script | Set-Content "$Lab\work\pipes\pipe.ps1" -Encoding utf8BOM
       $r = Wait-Tool (Start-Tool "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$Lab\work\pipes\pipe.ps1" -Program (Get-Command $shell).Source) 60
-      # Windows PowerShell pipes ASCII unless the console is UTF-8: the letters are gone before Bloodcast reads them.
-      Expect "edit piped by $shell at code page $page" $r $(if ($shell -eq "powershell.exe" -and $page -eq 437) { "any" } else { "ok" }) | Out-Null
+      Expect "edit piped by $shell at code page $page" $r ok | Out-Null
       $words = @((Get-Project $d).texts)[-1].words
       Note "piped by $shell at $page, the text arrived as: $words"
     }
