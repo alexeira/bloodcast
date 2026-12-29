@@ -396,6 +396,23 @@ Phase "paths" {
 
 function Hold($path, $share) { [IO.File]::Open($path, "Open", "Read", $share) }
 
+Phase "probe-unc" {
+  Add-Type -Namespace Stress -Name Mf -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("mfplat.dll")] public static extern int MFStartup(uint version, uint flags);
+[System.Runtime.InteropServices.DllImport("mfreadwrite.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int MFCreateSourceReaderFromURL(string url, System.IntPtr attributes, out System.IntPtr reader);
+"@
+  [Stress.Mf]::MFStartup(0x20070, 0) | Out-Null
+  $d = "$Lab\work\probe.cast"; New-Cast $d
+  New-SmbShare -Name stress -Path "$Lab\work" -FullAccess Everyone | Out-Null
+  $drive = $d.Substring(0, 1)
+  $rest = $d.Substring(2)
+  foreach ($url in "$d\screen.mp4", "\\localhost\stress\probe.cast\screen.mp4", "//localhost/stress/probe.cast/screen.mp4", "\\$env:COMPUTERNAME\stress\probe.cast\screen.mp4", "\\127.0.0.1\stress\probe.cast\screen.mp4",
+      "\\localhost\$drive`$$rest\screen.mp4", "\\?\UNC\localhost\stress\probe.cast\screen.mp4", "file://localhost/stress/probe.cast/screen.mp4") {
+    $reader = [IntPtr]::Zero
+    Write-Host ("probe {0}: 0x{1:X8}, exists {2}" -f $url, [Stress.Mf]::MFCreateSourceReaderFromURL($url, [IntPtr]::Zero, [ref]$reader), (Test-Path -LiteralPath $url))
+  }
+}
+
 Phase "held" {
   $d = "$Lab\work\held\held.cast"; New-Cast $d
   $render = "render_video", $d, "--size", "720", "--fps", "30", "--codec", "H264"
@@ -687,8 +704,8 @@ Phase "tour" {
   $at = $shots.Replace('\', '/')
   $tours = [ordered]@{
     "bar" = @("wait 4; shot $at/bar.png")
-    "menu" = @("wait 4; bar; click 575 30; wait 1; settings; shot $at/settings.png; bar; click 670 30; wait 1; bar; shot $at/recordings.png")
-    "editor" = @("wait 5; shot $at/editor.png", $d)
+    "menu" = @("wait 4; bar; click 575 30; wait 0.6; menu; shot $at/menu.png; click 135 140; wait 1; settings; shot $at/settings.png; bar; click 670 30; wait 1; bar; shot $at/recordings.png")
+    "editor" = @("wait 5; shot $at/editor.png; click 1169 80; wait 1; shot $at/render-panel.png", $d)
     "damaged" = @("wait 4; shot $at/damaged.png", "$Lab\work\damaged\cast-binary.cast")
     "broken-movie" = @("wait 4; shot $at/broken-movie.png", "$Lab\work\damaged\movie-random.cast")
   }
