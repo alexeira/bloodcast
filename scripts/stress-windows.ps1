@@ -101,12 +101,12 @@ $env:APPDATA = "$Lab\home\AppData\Roaming"
 $env:LOCALAPPDATA = "$Lab\home\AppData\Local"
 $env:USERPROFILE = "$Lab\home"
 
-function Ffmpeg([string[]]$words) { & ffmpeg -hide_banner -loglevel error -y @words; if ($LASTEXITCODE -ne 0) { throw "ffmpeg $words" } }
+function New-Media([string[]]$words) { & ffmpeg -hide_banner -loglevel error -y @words; if ($LASTEXITCODE -ne 0) { throw "ffmpeg $words" } }
 $fix = "$Lab\fix"
-Ffmpeg "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "$fix\screen.mp4"
-Ffmpeg "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "aac", "-ar", "48000", "$fix\mic.m4a"
-Ffmpeg "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=40", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "$fix\long.mp4"
-Ffmpeg "-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", "$fix\picture.png"
+New-Media "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "$fix\screen.mp4"
+New-Media "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "aac", "-ar", "48000", "$fix\mic.m4a"
+New-Media "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=40", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "$fix\long.mp4"
+New-Media "-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", "$fix\picture.png"
 
 function New-Project($seconds = 3.0) {
   [ordered]@{
@@ -132,6 +132,19 @@ function Edit-Cast($dir, $edits, [int]$Seconds = 60) {
 function Get-Project($dir) { Get-Content -LiteralPath "$dir\cast.json" -Raw | ConvertFrom-Json }
 function Export($dir, $file, [int]$Seconds = 90) { Invoke-Cli "export", $dir, $file, "240", "h264", "30fps" -Seconds $Seconds }
 function Probe-Video($file) { & ffprobe -v error -select_streams v:0 -show_entries "stream=width,height,nb_frames" -of csv=p=0 $file }
+
+Phase "nomf" {
+  if ((Get-WindowsFeature Server-Media-Foundation).InstallState -ne "Installed") {
+    $d = "$Lab\work\nomf.cast"; New-Cast $d
+    foreach ($words in @(@("frame", $d, "1", "$d.png", "240"), @("export", $d, "$d.mp4", "240", "h264"))) {
+      $r = Invoke-Cli $words -Seconds 45
+      Expect "without Media Foundation, $($words[0])" $r | Out-Null
+      Note "without Media Foundation, $($words[0]): $($r.code) $(Cut-Text "$($r.err) $($r.out)" 250)"
+    }
+    $installed = Install-WindowsFeature Server-Media-Foundation
+    Write-Host "Media Foundation installed: $($installed.Success), restart needed: $($installed.RestartNeeded)"
+  }
+}
 
 Phase "basic" {
   $d = "$Lab\work\basic.cast"; New-Cast $d
