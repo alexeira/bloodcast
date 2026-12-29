@@ -9,8 +9,8 @@ This text is also `bloodcast guide`, the resource `bloodcast://guide` and `GET /
 ## Connect
 
 On a Mac the program is `/Applications/Bloodcast.app/Contents/MacOS/Bloodcast`, and on Windows the `Bloodcast.exe` of its
-folder. In a terminal or a script of Windows use the `bloodcast-cli.exe` beside it, which is the same program and one that they
-wait for. Below it is called `bloodcast`. To have that name in a Mac's terminal use a script: a symbolic link would not find the
+folder. On Linux it is `bloodcast`, which the package puts in the PATH. In a terminal or a script of Windows use the
+`bloodcast-cli.exe` beside it, which is the same program and one that they wait for. Below it is called `bloodcast`. To have that name in a Mac's terminal use a script: a symbolic link would not find the
 fonts of the app.
 
 ```sh
@@ -47,7 +47,8 @@ bloodcast render-video --help
 ```
 
 **HTTP**, for programs of this computer. `bloodcast serve` listens on `127.0.0.1:4777` (`--port` changes it) and writes its
-address and a new token in `api.json`, in `~/Library/Application Support/Bloodcast` or `%APPDATA%\Bloodcast`.
+address and a new token in `api.json`, in `~/Library/Application Support/Bloodcast`, `%APPDATA%\Bloodcast` or
+`~/.config/bloodcast`.
 
 ```sh
 note="$HOME/Library/Application Support/Bloodcast/api.json"
@@ -115,6 +116,7 @@ stays in the recording: put it back afterwards if the person did not ask for it.
 
 **From nothing to a video.** `list_sources`, `start_recording`, `stop_recording`, whose result names the recording, already
 with a zoom for each burst of clicks. Then edit, look and render.
+On Linux the system's dialog asks a person what to share as a recording starts: `get_job` says `waiting` until they answer.
 
 ## Tools
 
@@ -246,13 +248,13 @@ Downloads a speech model from Hugging Face, from 80 to 580 MB. The only tool tha
 
 *only reads, needs `--allow-recording` in a server*
 
-The displays, windows, microphones and cameras that can be recorded now.
+The displays, windows, microphones and cameras that can be recorded now. On Linux there is only Screen and Window: a person picks which one in the system's dialog as the recording starts, so their ids choose nothing more.
 
 ### start_recording
 
 *starts a job, needs `--allow-recording` in a server*
 
-Starts filming a display, a window or an area at once, without a countdown or anything on screen that says so: tell the person before. Ends with stop_recording, after `seconds`, or when this session does, and is kept in all three.
+Starts filming a display, a window or an area at once, without a countdown or anything on screen that says so: tell the person before. Ends with stop_recording, after `seconds`, or when this session does, and is kept in all three. On Linux the system's own dialog first asks a person what to share, whatever id is given: the job says it is waiting until they answer, so do not record there with nobody at the computer.
 
 - `display` (integer): Its id. The main display when no source is named
 - `window` (integer): Its id, as list_sources gives it

@@ -1,0 +1,154 @@
+/// Writes a text's letters into a bitmap with Pango and Cairo, from the app's own font files.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Letters {
+    fn add_font(config: u64, file: std.ffi.CStr) -> i32 = "FcConfigAppFontAddFile";
+    fn surface(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create";
+    fn surface_state(surface: u64) -> i32 = "cairo_surface_status";
+    fn finish(surface: u64) = "cairo_surface_flush";
+    fn surface_pixels(surface: u64) -> u64 = "cairo_image_surface_get_data";
+    fn surface_row(surface: u64) -> i32 = "cairo_image_surface_get_stride";
+    fn end_surface(surface: u64) = "cairo_surface_destroy";
+    fn pen(surface: u64) -> u64 = "cairo_create";
+    fn end_pen(pen: u64) = "cairo_destroy";
+    fn color(pen: u64, r: f64, g: f64, b: f64) = "cairo_set_source_rgb";
+    fn plain(pen: u64) = "cairo_identity_matrix";
+    fn shift(pen: u64, x: f64, y: f64) = "cairo_translate";
+    fn grow(pen: u64, x: f64, y: f64) = "cairo_scale";
+    fn go_to(pen: u64, x: f64, y: f64) = "cairo_move_to";
+    fn rules() -> u64 = "cairo_font_options_create";
+    fn no_hints(rules: u64, style: i32) = "cairo_font_options_set_hint_style";
+    fn no_metric_hints(rules: u64, metrics: i32) = "cairo_font_options_set_hint_metrics";
+    fn smooth(rules: u64, kind: i32) = "cairo_font_options_set_antialias";
+    fn end_rules(rules: u64) = "cairo_font_options_destroy";
+    fn layout(pen: u64) -> u64 = "pango_cairo_create_layout";
+    fn context(layout: u64) -> u64 = "pango_layout_get_context";
+    fn use_rules(context: u64, rules: u64) = "pango_cairo_context_set_font_options";
+    fn say(layout: u64, @ptr words: [u8], length: i32) = "pango_layout_set_text";
+    fn use_face(layout: u64, face: u64) = "pango_layout_set_font_description";
+    fn size(layout: u64, mut w: i32, mut h: i32) = "pango_layout_get_size";
+    fn line(layout: u64, index: i32) -> u64 = "pango_layout_get_line_readonly";
+    fn draw(pen: u64, line: u64) = "pango_cairo_show_layout_line";
+    fn face(words: std.ffi.CStr) -> u64 = "pango_font_description_from_string";
+    fn face_size(face: u64, size: f64) = "pango_font_description_set_absolute_size";
+    fn end_face(face: u64) = "pango_font_description_free";
+}
+
+const PANGO_UNITS: f64 = 1024.0
+
+/// The face of a text at the size of its letters.
+@derive(Copy)
+pub struct Face { pub font: bloodcast.TextFont, pub size: f64 }
+
+/// What writing texts needs, built when the first one is drawn.
+pub struct Scribe { priv surface: u64 = 0, priv pen: u64 = 0, priv layout: u64 = 0 }
+
+/// How Pango is asked for `font`, by the names in its file. What it lacks comes from the next name, and then from
+/// whatever the system has.
+fn face_words(font: bloodcast.TextFont) -> std.ffi.CStr {
+    match font {
+        .Anton => c"Anton"
+        .Mono => c"OpenMono Kinky"
+        .MonoItalic => c"OpenMono Kinky Italic"
+        .MonoBold => c"OpenMono,OpenMono Kinky Bold"
+        .MonoCondensed => c"OpenMono Condensed Medium,OpenMono Kinky"
+        .System => c"Sans Bold"
+    }
+}
+
+fn Scribe.open(mut s: Scribe) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if s.layout != 0 { return }
+    provide { std.mem.Arena } {
+        for font in [bloodcast.TextFont.Anton, .Mono, .MonoItalic, .MonoBold, .MonoCondensed] {
+            let _ = Letters.add_font(0, std.ffi.CStr.from_str("${asset_dir()}/fonts/${bloodcast.font_file(font)}") catch { std.Malformed { .. } => c"" })
+        }
+    }
+    s.surface = Letters.surface(0, 1, 1)
+    s.pen = Letters.pen(s.surface)
+    s.layout = s.new_layout(s.pen)
+}
+
+/// A layout that measures and draws the same at every size.
+fn Scribe.new_layout(s: Scribe, pen: u64) -> u64 needs { Services } {
+    let _ = s
+    let layout = Letters.layout(pen)
+    let rules = Letters.rules()
+    let (none, off, grey): (i32, i32, i32) = (1, 1, 2)
+    Letters.no_hints(rules, none)
+    Letters.no_metric_hints(rules, off)
+    Letters.smooth(rules, grey)
+    Letters.use_rules(Letters.context(layout), rules)
+    Letters.end_rules(rules)
+    layout
+}
+
+fn dress(layout: u64, f: Face, words: str) needs { Services } {
+    let face = Letters.face(face_words(f.font))
+    Letters.face_size(face, f.size * PANGO_UNITS)
+    Letters.use_face(layout, face)
+    Letters.end_face(face)
+    Letters.say(layout, std.bytes.of_str(words), words.len().to_i32())
+}
+
+pub fn Scribe.face(mut s: Scribe, font: bloodcast.TextFont, size: f64) -> Face needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    s.open()?
+    Face { font, size }
+}
+
+pub fn Scribe.close(mut s: Scribe) needs { Services } {
+    if s.layout == 0 { return }
+    Gio.drop_object(s.layout)
+    Letters.end_pen(s.pen)
+    Letters.end_surface(s.surface)
+    s.layout = 0
+}
+
+/// How far `words` reach, at the size of the face.
+pub fn Scribe.width(s: Scribe, f: Face, words: str) -> f64 needs { Services } {
+    dress(s.layout, f, words)
+    let (w, h) = (0i32, 0i32)
+    Letters.size(s.layout, mut w, mut h)
+    w.to_f64() / PANGO_UNITS
+}
+
+/// `lines` in `color` on a clear bitmap of `shape`: premultiplied RGBA, rows from the top.
+pub fn Scribe.letters(s: Scribe, f: Face, lines: Vec<bloodcast.InkLine>, shape: bloodcast.InkShape, color: u32) -> buf<u8>
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (w, h) = (shape.w, shape.h)
+    let with_alpha: i32 = 0
+    let surface = Letters.surface(with_alpha, w.to_i32(), h.to_i32())
+    defer Letters.end_surface(surface)
+    if Letters.surface_state(surface) != 0 { fail bloodcast.Fault { why: "could not make a bitmap for a text" } }
+    let pen = Letters.pen(surface)
+    defer Letters.end_pen(pen)
+    Letters.color(pen, bloodcast.shade(color, 16), bloodcast.shade(color, 8), bloodcast.shade(color, 0))
+    let layout = s.new_layout(pen)
+    defer Gio.drop_object(layout)
+    for l in lines {
+        Letters.plain(pen)
+        Letters.shift(pen, l.x, l.baseline)
+        Letters.grow(pen, shape.scale, shape.scale)
+        dress(layout, f, l.words)
+        // A line is drawn from the left end of its baseline.
+        Letters.go_to(pen, 0.0, 0.0)
+        Letters.draw(pen, Letters.line(layout, 0))
+    }
+    Letters.finish(surface)
+    let from = Letters.surface_pixels(surface)
+    let row = Letters.surface_row(surface).to_u64()
+    let out: buf<u8> = std.buf.filled<u8>(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            // Cairo keeps a pixel as one number, with blue in its lowest byte.
+            let p = peek32(from + y * row + x * 4)
+            if p == 0 { continue }
+            let at = (y * w + x) * 4
+            out[at] = ((p >> 16) & 255).to_u8()
+            out[at + 1] = ((p >> 8) & 255).to_u8()
+            out[at + 2] = (p & 255).to_u8()
+            out[at + 3] = (p >> 24).to_u8()
+        }
+    }
+    out
+}

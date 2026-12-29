@@ -1,0 +1,331 @@
+/// Fetches, checks and installs releases for the copies that Bloodcast itself hands out. One that came with the packages of
+/// the system, or was built from source, has no feed. What a release is stands in `src/update.blood`.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Vault {
+    fn exchange(folder: i32, a: std.ffi.CStr, other: i32, b: std.ffi.CStr, flags: u32) -> i32 = "renameat2";
+    fn may(path: std.ffi.CStr, what: i32) -> i32 = "access";
+    fn read_key(into: u64, mut at: u64, length: i64) -> u64 = "d2i_PUBKEY";
+    fn drop_key(key: u64) = "EVP_PKEY_free";
+    fn new_check() -> u64 = "EVP_MD_CTX_new";
+    fn drop_check(check: u64) = "EVP_MD_CTX_free";
+    fn sha256() -> u64 = "EVP_sha256";
+    fn begin_check(check: u64, out: u64, digest: u64, engine: u64, key: u64) -> i32 = "EVP_DigestVerifyInit";
+    fn check(check: u64, signature: u64, signature_length: u64, message: u64, length: u64) -> i32 = "EVP_DigestVerify";
+}
+
+const PACKAGE: str = "Bloodcast-linux-x86_64.tar.gz"
+const DESCRIPTION: str = "update-linux-x86_64.json"
+const ONE_DAY: f64 = 86400.0
+const NOT_WHILE_STARTING: f64 = 3.0
+/// What says, in DER, that a point of P-256 follows.
+const KEY_HEAD: str = "3059301306072a8648ce3d020106082a8648ce3d030107034200"
+
+fn from_hex(words: str) -> Vec<u8> {
+    let digits = "0123456789abcdef"
+    [((digits.find("${words[i * 2..i * 2 + 1]}") ?? 0) * 16 + (digits.find("${words[i * 2 + 1..i * 2 + 2]}") ?? 0)).to_u8() for i in 0..words.len() / 2]
+}
+
+/// Whether `signature` over `message` was made with the private half of `key`, a P-256 point in hexadecimal.
+pub fn signed(key: str, message: Vec<u8>, signature: Vec<u8>) -> bool needs { Services, std.Unsafe } {
+    let der = from_hex("$KEY_HEAD$key")
+    let (at, said, sign) = (placed(der.view_of()), placed(message.view_of()), placed(signature.view_of()))
+    defer { for m in [at, said, sign] { Posix.free(m) } }
+    let reading = at
+    let k = Vault.read_key(0, mut reading, der.len().to_i64())
+    if k == 0 { return false }
+    let check = Vault.new_check()
+    let genuine = Vault.begin_check(check, 0, Vault.sha256(), 0, k) == 1 && Vault.check(check, sign, signature.len(), said, message.len()) == 1
+    Vault.drop_check(check)
+    Vault.drop_key(k)
+    genuine
+}
+
+/// The newest release at `feed`, or why there is none: a word of `trouble_of`.
+fn look_up(feed: str, key: str, cancel: u64) -> (Option<bloodcast.LinuxRelease>, str) needs { Services, std.Unsafe } {
+    let wire = Wire.new(cancel)
+    defer wire.close()
+    let .Some(message) = wire.small("$feed/$DESCRIPTION") else { return (.None, "offline") }
+    let .Some(signature) = wire.small("$feed/$DESCRIPTION.sig") else { return (.None, "offline") }
+    if !signed(key, message, signature) { return (.None, "unsigned") }
+    let words = std.text.from_utf8_slice(message.view_of()) catch { std.Malformed { .. } => return (.None, "unsigned") }
+    if bloodcast.linux_release(words) is .Some(r) { (.Some(r), "") } else { (.None, "unsigned") }
+}
+
+fn trouble_of(word: str) -> bloodcast.UpdateTrouble {
+    match word {
+        "offline" => .Offline
+        "read-only" => .ReadOnly
+        "no-room" => .NoRoom
+        "damaged" => .Damaged
+        "not-whole" => .NotWhole
+        "unsigned" => .Unsigned
+        _ => .Other("The update could not be read.")
+    }
+}
+
+fn may_change(path: str) -> bool needs { Vault } {
+    let write_and_enter: i32 = 2 | 1
+    provide { std.mem.Arena } { Vault.may(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, write_and_enter) == 0 }
+}
+
+/// Removes a folder of the updater's own, and none by another name.
+fn remove_folder(path: str) needs { Services, std.Unsafe } {
+    if path.starts_with("/") && path.contains("/.bloodcast-update-") { let _ = run_program(["rm", "-rf", "--", path.clone()]) }
+}
+
+/// Downloads the release into `dir`, checks it and unpacks it. A word of `trouble_of`, or nothing when it is there.
+fn bring(q: Request, r: bloodcast.LinuxRelease, at: u64, cancel: u64) -> str needs { Services, std.Unsafe } {
+    if !make_folders(q.dir) { return "no-room" }
+    let pack = "${q.dir}/$PACKAGE"
+    let file = open_at(pack, TO_WRITE | MADE_IF_MISSING | EMPTIED)
+    if file < 0 { return "no-room" }
+    let wire = Wire.new(cancel)
+    let buffer = block(BUFFER)
+    let got: u64 = 0
+    let trouble = if wire.ask("${q.feed}/$PACKAGE", 0, true) is .Head { status: 200, .. } { "" } else { "offline" }
+    while trouble.is_empty() {
+        let n = wire.read(buffer, BUFFER)
+        if n == 0 { break }
+        if n < 0 { trouble = "offline" } else if !write_whole(file, buffer, n.to_u64()) { trouble = "no-room" } else {
+            got += n.to_u64()
+            poke64(at + ERRAND_GOT, got)
+            if got > r.size { trouble = "damaged" }
+        }
+    }
+    Posix.free(buffer)
+    wire.close()
+    let _ = Posix.close(file)
+    if !trouble.is_empty() { return trouble }
+    // A server that hangs up half way ends the answer as if it were whole.
+    if got < r.size { return "offline" }
+    if sha256_of(pack, { => Web.cancelled(cancel) != 0 }) != .Some(r.sha256.clone()) { return "damaged" }
+    if run_program(["tar", "-xzf", pack.clone(), "-C", q.dir.clone()]) != 0 { return "not-whole" }
+    let _ = erase_file(pack)
+    let fresh = "${q.dir}/$FRESH"
+    let .Some(said) = bloodcast.local_release(text_of_file("$fresh/RELEASE.json") ?? "") else { return "not-whole" }
+    if said.build != r.build || said.version != r.version || !exists("$fresh/bloodcast") || !exists("$fresh/assets/fonts/anton.ttf") { return "not-whole" }
+    ""
+}
+
+/// The folder that a package unpacks to.
+const FRESH: str = "Bloodcast"
+
+/// Puts the folder `fresh` in the place of `app` and the other way round, in one step where the disk can.
+pub fn exchange_folders(fresh: str, app: str) -> bool needs { Vault, Depot } {
+    let (from_here, both_ways): (i32, u32) = (-100, 2)
+    let done = provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(fresh) catch { std.Malformed { .. } => c"" }
+        let b = std.ffi.CStr.from_str(app) catch { std.Malformed { .. } => c"" }
+        Vault.exchange(from_here, a, from_here, b, both_ways) == 0
+    }
+    if done { return true }
+    let aside = "$fresh.old"
+    if !rename_file(app, aside) { return false }
+    if rename_file(fresh, app) { return true }
+    let _ = rename_file(aside, app)
+    false
+}
+
+@derive(std.Json)
+struct Request { feed: str, release: Option<bloodcast.LinuxRelease> = .None, dir: str = "" }
+
+@derive(std.Json)
+struct Brought { release: Option<bloodcast.LinuxRelease> = .None, trouble: str = "" }
+
+/// `got` and the answer are written by the thread, each in a word of its own, and the answer is read only once `over`
+/// is posted.
+@derive(Copy) @repr(C)
+struct ErrandCell { request: u64, request_len: u64, answer: u64, answer_len: u64, got: u64, cancel: u64, over: u64 }
+
+const ERRAND_ANSWER: u64 = 16
+const ERRAND_ANSWER_LENGTH: u64 = 24
+const ERRAND_GOT: u64 = 32
+
+/// A visit to the feed or a download, away from the interface.
+struct Visit { cell: std.ffi.MutPtr<ErrandCell>, thread: u64 }
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_errand")
+fn errand_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let c = std.ffi.MutPtr.from_raw<ErrandCell>(at).read()
+            let answer = try {
+                let q = std.json.decode<Request>(kept(c.request, c.request_len))?
+                if q.release is .Some(r) {
+                    let trouble = bring(q, r, at, c.cancel)
+                    if !trouble.is_empty() { remove_folder(q.dir) }
+                    Brought { trouble }
+                } else {
+                    let (release, trouble) = look_up(q.feed, bloodcast.UPDATE_KEY, c.cancel)
+                    Brought { release, trouble }
+                }
+            } catch { std.json.Bad { .. } => Brought { trouble: "unread" } }
+            let (words, length) = keep(std.json.encode(answer))
+            poke64(at + ERRAND_ANSWER, words)
+            poke64(at + ERRAND_ANSWER_LENGTH, length)
+            let _ = Posix.post(c.over)
+        }
+    }
+    0
+}
+
+fn Visit.start(q: Request) -> Visit needs { Services, std.Unsafe } {
+    let (request, request_len) = keep(std.json.encode(q))
+    let cell = std.ffi.MutPtr.from_raw<ErrandCell>(block(std.mem.size_of<ErrandCell>()))
+    cell.write(ErrandCell { request, request_len, answer: 0, answer_len: 0, got: 0, cancel: Web.new_cancel(), over: new_semaphore() })
+    Visit { cell, thread: begin_thread(Callbacks.errand(), cell.raw()) }
+}
+
+/// The answer, once, when it has come. The errand is over after that.
+fn Visit.answer(e: Visit) -> Option<Brought> needs { Services, std.Unsafe } {
+    let c = e.cell.read()
+    if e.thread != 0 {
+        if !posted(c.over) { return .None }
+        let _ = Posix.join_thread(e.thread, 0)
+    }
+    let words = if c.answer == 0 { "" } else { kept(c.answer, c.answer_len) }
+    Gio.drop_object(c.cancel)
+    for at in [c.request, c.answer, c.over, e.cell.raw()] { Posix.free(at) }
+    .Some(std.json.decode<Brought>(words) catch { _ => Brought { trouble: "unread" } })
+}
+
+/// Waits for an errand to give up, after which nothing writes in its folder.
+fn Visit.give_up(e: Visit) needs { Services, std.Unsafe } {
+    Web.cancel(e.cell.read().cancel)
+    while e.answer() is .None { nap(10) }
+}
+
+pub struct Updates {
+    priv feed: str = ""
+    /// The folder of the program, which an update replaces whole.
+    priv app: str = ""
+    priv version: str = bloodcast.VERSION
+    priv build: u64 = 0
+    priv errand: Option<Visit> = .None
+    priv next: f64 = NOT_WHILE_STARTING
+    /// The folder that holds a release downloaded or on its way.
+    priv dir: str = ""
+    priv asking: bool = false
+    pub release: Option<bloodcast.LinuxRelease> = .None
+    pub phase: bloodcast.UpdatePhase = .Quiet
+    pub looked: bloodcast.Looked = .Unasked
+    /// The app's clock when the last look ended, or -1 before one has.
+    pub checked_at: f64 = -1.0
+}
+
+/// Before anything is known: no feed, so it never looks.
+pub fn Updates.none() -> Updates { Updates {} }
+
+/// What this copy of the app knows about itself, from the file that its package has beside the program.
+pub fn Updates.new() -> Updates needs { Services, std.Unsafe } {
+    let app = std.path.parent(program_file()) ?? ""
+    let .Some(said) = bloodcast.local_release(text_of_file("$app/RELEASE.json") ?? "") else { return Updates.none() }
+    let looks = bloodcast.fetchable(said.feed, said.feed) && !exists("${own_dir(c"XDG_CONFIG_HOME", ".config")}/bloodcast/skip-update-check")
+    Updates { feed: if looks { said.feed.clone() } else { "" }, app, build: said.build }
+}
+
+pub fn Updates.can_look(u: Updates) -> bool { !u.feed.is_empty() }
+pub fn Updates.build(u: Updates) -> u64 { u.build }
+
+/// Moves on with whatever is under way. `time` is the app's clock; `auto` lets a found release download itself.
+pub fn Updates.turn(mut u: Updates, time: f64, auto: bool = false) needs { Services, std.Unsafe } {
+    if u.feed.is_empty() { return }
+    let answer: Option<Brought> = if u.errand is .Some(e) { e.answer() } else { .None }
+    if answer is .Some(a) {
+        u.errand = .None
+        if u.phase is .Downloading { .. } {
+            u.phase = if a.trouble.is_empty() { .Ready } else { .Failed(trouble_of(a.trouble)) }
+        } else if !a.trouble.is_empty() {
+            u.phase = if u.asking { .Failed(trouble_of(a.trouble)) } else { .Quiet }
+            if u.asking { u.looked = .NoAnswer }
+        } else {
+            u.checked_at = time
+            if a.release is .Some(r) && r.suits(u.version, u.build) {
+                u.release = .Some(r.clone())
+                u.phase = .Available
+                u.looked = .Unasked
+            } else {
+                u.phase = .Quiet
+                if u.asking { u.looked = .Latest }
+            }
+        }
+        u.asking = false
+    }
+    if u.errand is .Some(e) {
+        if u.phase is .Downloading { total, .. } { u.phase = .Downloading { got: e.cell.read().got, total } }
+        return
+    }
+    if auto && u.phase is .Available { u.download(); return }
+    if !(u.phase is .Looking || u.phase is .Quiet && time >= u.next) { return }
+    u.next = time + ONE_DAY
+    u.phase = .Looking
+    u.errand = .Some(Visit.start(Request { feed: u.feed.clone() }))
+}
+
+/// Looks for a newer version now, because the user asks. Says whether it can: only an official build has a feed.
+pub fn Updates.look(mut u: Updates) -> bool {
+    if u.feed.is_empty() || u.errand is .Some(_) || !(u.phase is .Quiet | .Available | .Failed(_)) { return false }
+    u.phase = .Looking
+    u.looked = .Looking
+    u.asking = true
+    true
+}
+
+/// Downloads and checks the release found, leaving it beside this copy for a restart or for when the app quits.
+pub fn Updates.download(mut u: Updates) needs { Services, std.Unsafe } {
+    if u.errand is .Some(_) || !(u.phase is .Available | .Failed(_)) { return }
+    let .Some(r) = u.release else { return }
+    let beside = std.path.parent(u.app) ?? "/"
+    if !may_change(beside) || !may_change(u.app) { u.phase = .Failed(.ReadOnly); return }
+    // Unpacked it takes a few times as much.
+    if room_left(beside) is .Some(free) && free < r.size * 5 { u.phase = .Failed(.NoRoom); return }
+    u.dir = "$beside/.bloodcast-update-${r.build}"
+    u.phase = .Downloading { got: 0, total: r.size }
+    u.errand = .Some(Visit.start(Request { feed: u.feed.clone(), release: .Some(r.clone()), dir: u.dir.clone() }))
+}
+
+fn Updates.drop_download(mut u: Updates) needs { Services, std.Unsafe } {
+    if u.errand is .Some(e) { e.give_up() }
+    u.errand = .None
+    remove_folder(u.dir)
+    u.dir = ""
+}
+
+/// Stops a download under way and forgets what it had made. The release found stays offered.
+pub fn Updates.cancel_download(mut u: Updates) needs { Services, std.Unsafe } {
+    if !(u.phase is .Downloading { .. }) { return }
+    u.drop_download()
+    u.phase = .Available
+}
+
+fn Updates.install(mut u: Updates) -> bool needs { Services, std.Unsafe } {
+    if !(u.phase is .Ready) || u.dir.is_empty() { return false }
+    let done = exchange_folders("${u.dir}/$FRESH", u.app)
+    remove_folder(u.dir)
+    u.dir = ""
+    u.phase = if done { .Installed } else { .Failed(.Other("The new version could not take the place of this one, which is unchanged.")) }
+    done
+}
+
+/// Swaps the checked copy in on an explicit restart. Returns whether the app should now quit, as the new one is opening.
+pub fn Updates.restart(mut u: Updates) -> bool needs { Services, std.Unsafe } {
+    if !u.install() { return false }
+    let _ = start_program(["${u.app}/bloodcast"], false)
+    true
+}
+
+/// Swaps a ready copy in as the app quits, without opening again. Returns whether it is installed.
+pub fn Updates.install_at_quit(mut u: Updates) -> bool needs { Services, std.Unsafe } {
+    u.cancel_download()
+    u.install()
+}
+
+/// Drops what was downloaded or was being downloaded without installing it.
+pub fn Updates.give_up(mut u: Updates) needs { Services, std.Unsafe } {
+    if !(u.phase is .Downloading { .. } | .Ready) { return }
+    u.drop_download()
+    u.phase = if u.release is .Some(_) { .Available } else { .Quiet }
+}

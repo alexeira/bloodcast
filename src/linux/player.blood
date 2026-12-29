@@ -1,0 +1,238 @@
+/// Plays a recording for the preview: a clock, and the decoder following it. The sound follows the same clock.
+namespace bloodcast.linux
+
+/// How long one turn of the interface may spend reaching the frame it was sent to, in 100 ns units.
+const SEEK_TICKS: i64 = 80_000
+/// And how much of a turn goes to getting the next kept piece ready while this one plays.
+const AHEAD_TICKS: i64 = 40_000
+/// How long before a join that begins, in seconds.
+const AHEAD: f64 = 1.0
+
+pub struct Player {
+    /// That of the painter, which the interface puts away to draw itself.
+    priv gpu: Gpu
+    /// None when the movie cannot be read. With cuts there is a second, which waits on the first frame of
+    /// the next kept piece: a decoder that had to seek at the join would hold the picture there.
+    priv reader: Vec<Reader>
+    pub playing: bool = false
+    /// Where it rests, in seconds.
+    priv at: f64 = 0.0
+    /// The clock's reading at the video's start, while playing.
+    priv since_ns: i64 = 0
+    priv wanted: Option<f64> = .None
+    /// The frame sent for has not been decoded yet.
+    priv seeking: bool = false
+    priv dir: str = ""
+    /// The sound, while playing.
+    priv speaker: Option<Speaker> = .None
+    priv roll: Roll
+    /// The camera's picture to show with the frame.
+    priv seen: Option<Eyeful> = .None
+    /// The recording as it is played: all of it, without `cuts`. The clock keeps the video's time; what comes
+    /// in and goes out of here is the recording's.
+    priv kept: bloodcast.Kept
+    priv cuts: Vec<bloodcast.Cut> = []
+    priv paces: Vec<bloodcast.Pace> = []
+    /// The sound tracks as they are to be heard, and when the sound was last started. A change that came soon after waits.
+    priv sounds: Vec<bloodcast.Track> = []
+    priv sound_at_ns: i64 = 0
+    priv sound_waits: bool = false
+    /// The stretches of `kept` that the video joins, and the one the picture is in, while playing.
+    priv stretches: Vec<bloodcast.KeptPiece> = []
+    priv piece: u64 = 0
+    /// The stretch the second reader was sent to, or 0, and whether it has its first frame.
+    priv ready: u64 = 0
+    priv there: bool = false
+}
+
+/// How long the sound is left as it is while a volume is dragged: starting it anew is heard.
+const SOUND_STAYS: i64 = 250_000_000
+
+/// The tracks that `cast.json` in `dir` lists.
+fn tracks_of(dir: str) -> Vec<bloodcast.Track> needs { Services, std.Unsafe } {
+    let text = text_of_file("$dir/${bloodcast.PROJECT}") ?? return []
+    try { [t.clone() for t in std.json.decode<bloodcast.Project>(text)?.tracks] } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn Player.open(gpu: Gpu, dir: str, duration: f64 = 0.0, cuts: Vec<bloodcast.Cut> = [], paces: Vec<bloodcast.Pace> = []) -> Player needs { Services, std.Unsafe } {
+    gpu.enter()
+    let reader: Vec<Reader> = []
+    try {
+        reader.push(Reader.open(dir, 0.0)?)
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+    // Opened even when turned off, as the editor may turn it on: `Project.inset` says whether it shows.
+    // A camera that cannot be read leaves the preview without it.
+    let camera: Option<bloodcast.Track> = .None
+    let sounds: Vec<bloodcast.Track> = []
+    for t in tracks_of(dir) { if t.kind is .Camera { camera = .Some(t.clone()) } else { sounds.push(t.clone()) } }
+    let roll = try { Roll.open(dir, camera)? } catch { bloodcast.Fault { why } => {
+        say_error("bloodcast: $why\n")
+        Roll.none()
+    } }
+    let kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
+    let stretches = kept.stretches()
+    let p = Player { gpu, reader, roll: move roll, dir: dir.clone(), kept, cuts: cuts.clone(), paces: paces.clone(), sounds, stretches }
+    p.stock()
+    p
+}
+
+/// Opens the second reader that playing over cuts takes, before it is wanted.
+fn Player.stock(mut p: Player) needs { Services, std.Unsafe } {
+    if p.reader.len() != 1 || p.stretches.len() < 2 { return }
+    try {
+        p.reader.push(Reader.open(p.dir, p.stretches[1].from)?)
+    } catch { bloodcast.Fault { why } => say_error("bloodcast: $why\n") }
+}
+
+/// Plays without `cuts` and at `paces` from now on, from where it was.
+pub fn Player.recut(mut p: Player, duration: f64, cuts: Vec<bloodcast.Cut>, paces: Vec<bloodcast.Pace> = []) needs { Services, std.Unsafe } {
+    p.gpu.enter()
+    let on = p.playing
+    let place = p.time()
+    p.set_playing(false)
+    p.kept = bloodcast.kept_pieces(0.0, duration, cuts, paces)
+    p.stretches = p.kept.stretches()
+    p.cuts = cuts.clone()
+    p.paces = paces.clone()
+    p.ready = 0
+    p.stock()
+    p.at = place
+    p.wanted = .Some(place)
+    p.set_playing(on)
+}
+
+/// The moment to show for the recording's `t`: none of what is cut.
+fn Player.shown(p: Player, t: f64) -> f64 { if p.kept.uncut() { t } else { p.kept.shown(t) } }
+
+pub fn Player.close(p: Player) needs { Services, std.Unsafe } {
+    p.gpu.enter()
+    if p.speaker is .Some(s) { s.stop() }
+    p.roll.close()
+    for r in p.reader { r.close() }
+}
+
+fn seconds_since(ns: i64) -> f64 needs { Services, std.Unsafe } { (now_ns() - ns).to_f64() / 1_000_000_000.0 }
+fn ns_ago(seconds: f64) -> i64 needs { Services, std.Unsafe } { now_ns() - (seconds * 1_000_000_000.0).to_u64().cast_signed() }
+
+pub fn Player.set_playing(mut p: Player, on: bool) needs { Services, std.Unsafe } {
+    if on == p.playing || p.reader.len() == 0 { return }
+    if on {
+        let place = p.kept.place_of(p.at)
+        p.since_ns = ns_ago(place)
+        p.piece = p.kept.moment(place).piece
+        p.start_sound()
+    } else {
+        p.at = p.time()
+        if p.speaker is .Some(s) { s.stop() }
+        p.speaker = .None
+    }
+    p.playing = on
+}
+
+fn Player.start_sound(mut p: Player) needs { Services, std.Unsafe } {
+    if p.speaker is .Some(s) { s.stop() }
+    p.speaker = .Some(Speaker.start(p.dir, p.since_ns, p.cuts, p.paces, p.sounds))
+    p.sound_at_ns = now_ns()
+    p.sound_waits = false
+}
+
+/// Plays the sound as `tracks` have it from now on, without moving the picture.
+pub fn Player.sounds(mut p: Player, tracks: Vec<bloodcast.Track>) needs { Services, std.Unsafe } {
+    p.sounds = [t.clone() for t in tracks if !(t.kind is .Camera)]
+    p.sound_waits = p.playing
+    if now_ns() - p.sound_at_ns >= SOUND_STAYS { p.flush_sounds() }
+}
+
+/// Has a change that waits heard at once.
+pub fn Player.flush_sounds(mut p: Player) needs { Services, std.Unsafe } { if p.sound_waits && p.playing { p.start_sound() } }
+
+/// How many seconds of the recording pass in one of playing, where the player is.
+pub fn Player.rate(p: Player) -> f64 needs { Services, std.Unsafe } { p.kept.rate_at(p.time()) }
+
+pub fn Player.seek(mut p: Player, t: f64) { p.wanted = .Some(std.num.max<f64>(t, 0.0)) }
+
+pub fn Player.time(p: Player) -> f64 needs { Services, std.Unsafe } {
+    if p.wanted is .Some(t) { return t }
+    if p.playing { p.kept.played_at(std.num.max<f64>(seconds_since(p.since_ns), 0.0)) } else { p.at }
+}
+
+/// Follows the clock or a seek. Says whether there is a frame, and whether it is new.
+pub fn Player.pump(mut p: Player) -> (bool, bool) needs { Services, std.Unsafe } {
+    if p.reader.len() == 0 { return (false, false) }
+    p.gpu.enter()
+    if p.sound_waits && now_ns() - p.sound_at_ns >= SOUND_STAYS { p.flush_sounds() }
+    let fresh = false
+    try {
+        if p.wanted is .Some(t) {
+            p.wanted = .None
+            p.at = t
+            if p.playing {
+                let place = p.kept.place_of(t)
+                p.since_ns = ns_ago(place)
+                p.piece = p.kept.moment(place).piece
+                if p.speaker is .Some(s) { s.follow(p.since_ns) }
+            }
+            p.reader[0].jump(p.shown(t))?
+            p.seeking = true
+            p.ready = 0
+        }
+        if p.playing && !p.seeking { fresh = p.cross()? }
+        let t = p.shown(if p.seeking { p.at } else { p.time() })
+        // A fast piece asks for more frames than can all be read: from far behind it is shorter to jump.
+        if p.playing && !p.seeking && p.kept.rate_at(t) > 1.0 && p.reader[0].behind(t) > 1.0 { p.reader[0].jump(t)? }
+        let (reached, new) = p.reader[0].reach(t, now_ticks() + SEEK_TICKS)?
+        if reached { p.seeking = false }
+        fresh = fresh || new
+    } catch { bloodcast.Fault { why } => { say_error("bloodcast: $why\n"); p.seeking = false } }
+    // The camera's file is read by the time shown, so it keeps to the screen through seeks and pauses.
+    try {
+        let (eye, changed) = p.roll.frame(p.shown(p.time()))?
+        p.seen = eye
+        fresh = fresh || changed
+    } catch { bloodcast.Fault { .. } => p.seen = .None }
+    (p.reader[0].shown, fresh)
+}
+
+/// Moves to the next kept piece when the clock gets there, and gets its first frame ready before that. Says
+/// whether the picture changed by it.
+fn Player.cross(mut p: Player) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let now = std.num.max<f64>(seconds_since(p.since_ns), 0.0)
+    let piece = p.kept.moment(now).piece
+    if piece != p.piece {
+        p.piece = piece
+        let waiting = p.ready == piece && p.there
+        p.ready = 0
+        if !waiting {
+            p.reader[0].jump(p.stretches[piece].from)?
+            return false
+        }
+        let next = p.reader.pop() catch { std.NotFound => return false }
+        let last = std.mem.replace(mut p.reader[0], move next)
+        p.reader.push(move last)
+        return true
+    }
+    if p.reader.len() < 2 || piece + 1 >= p.stretches.len() || p.stretches[piece + 1].at - now > AHEAD { return false }
+    let from = p.stretches[piece + 1].from
+    if p.ready != piece + 1 {
+        p.reader[1].jump(from)?
+        p.ready = piece + 1
+        p.there = false
+    }
+    if !p.there {
+        let (reached, _) = p.reader[1].reach(from, now_ticks() + AHEAD_TICKS)?
+        p.there = reached
+    }
+    false
+}
+
+pub fn Player.settling(p: Player) -> bool {
+    p.reader.len() > 0 && (p.seeking || !(p.wanted is .None) || !p.reader[0].shown)
+}
+
+/// The camera's picture for that frame.
+pub fn Player.eye(p: Player) -> Option<Eyeful> { p.seen }
+
+/// The frame on screen, once there is one.
+pub fn Player.frame(p: Player) -> Option<Plates> {
+    if p.reader.len() > 0 && p.reader[0].shown { .Some(p.reader[0].own) } else { .None }
+}

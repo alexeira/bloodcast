@@ -1,0 +1,100 @@
+/// Web requests through libsoup, with no cookie nor anything of the user.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Web {
+    fn new_session() -> u64 = "soup_session_new";
+    fn call_me(session: u64, name: std.ffi.CStr) = "soup_session_set_user_agent";
+    fn patience(session: u64, seconds: u32) = "soup_session_set_timeout";
+    fn unpacker() -> u64 = "soup_content_decoder_get_type";
+    fn leave_out(session: u64, feature: u64) = "soup_session_remove_feature_by_type";
+    fn message(verb: std.ffi.CStr, url: std.ffi.CStr) -> u64 = "soup_message_new";
+    fn add_flags(message: u64, flags: u32) = "soup_message_add_flags";
+    fn asked(message: u64) -> u64 = "soup_message_get_request_headers";
+    fn answered(message: u64) -> u64 = "soup_message_get_response_headers";
+    fn add_header(headers: u64, name: std.ffi.CStr, value: std.ffi.CStr) = "soup_message_headers_append";
+    fn header(headers: u64, name: std.ffi.CStr) -> u64 = "soup_message_headers_get_one";
+    fn status(message: u64) -> u32 = "soup_message_get_status";
+    fn send(session: u64, message: u64, cancel: u64, mut error: u64) -> u64 = "soup_session_send";
+    fn read(stream: u64, into: u64, room: u64, cancel: u64, mut error: u64) -> i64 = "g_input_stream_read";
+    fn new_cancel() -> u64 = "g_cancellable_new";
+    fn cancel(cancel: u64) = "g_cancellable_cancel";
+    fn cancelled(cancel: u64) -> i32 = "g_cancellable_is_cancelled";
+}
+
+const SECONDS_OF_SILENCE: u32 = 20
+const NO_REDIRECT: u32 = 2
+
+/// A connection to the web, used by one thread. `cancel`, which any thread may raise, ends what it waits for.
+pub struct Wire { priv session: u64, priv cancel: u64, priv message: u64 = 0, priv stream: u64 = 0 }
+
+pub fn Wire.new(cancel: u64) -> Wire needs { Web } {
+    let session = Web.new_session()
+    Web.call_me(session, c"Bloodcast")
+    Web.patience(session, SECONDS_OF_SILENCE)
+    // What is downloaded is checked byte by byte, so it must come as it is.
+    Web.leave_out(session, Web.unpacker())
+    Wire { session, cancel }
+}
+
+fn Wire.hang_up(mut w: Wire) needs { Gio } {
+    if w.stream != 0 { Gio.drop_object(w.stream) }
+    if w.message != 0 { Gio.drop_object(w.message) }
+    w.stream = 0
+    w.message = 0
+}
+
+fn Wire.header(w: Wire, name: std.ffi.CStr) -> str needs { Services, std.Unsafe } { text_at(Web.header(Web.answered(w.message), name)) }
+
+/// Sends a GET for `url`, for the bytes from `from` on. Without `follow` a redirect is given as the answer.
+pub fn Wire.ask(mut w: Wire, url: str, from: u64, follow: bool) -> bloodcast.FetchReply needs { Services, std.Unsafe } {
+    w.hang_up()
+    provide { std.mem.Arena } {
+        w.message = Web.message(c"GET", std.ffi.CStr.from_str(url) catch { std.Malformed { .. } => c"" })
+        if w.message == 0 { return .No }
+        if !follow { Web.add_flags(w.message, NO_REDIRECT) }
+        let headers = Web.asked(w.message)
+        Web.add_header(headers, c"Accept-Encoding", c"identity")
+        if from > 0 { Web.add_header(headers, c"Range", std.ffi.CStr.from_str("bytes=$from-") catch { std.Malformed { .. } => c"" }) }
+    }
+    let error: u64 = 0
+    w.stream = Web.send(w.session, w.message, w.cancel, mut error)
+    if w.stream == 0 {
+        let _ = error_words(error)
+        return .No
+    }
+    .Head {
+        status: Web.status(w.message).to_u64(), range: w.header(c"Content-Range"), length: w.header(c"Content-Length"), location: w.header(c"Location")
+    }
+}
+
+/// Puts the next bytes of the answer at `into`: how many, 0 at its end, or less when it was cut.
+pub fn Wire.read(w: Wire, into: u64, room: u64) -> i64 needs { Services, std.Unsafe } {
+    if w.stream == 0 { return -1 }
+    let error: u64 = 0
+    let got = Web.read(w.stream, into, room, w.cancel, mut error)
+    if error != 0 { let _ = error_words(error) }
+    got
+}
+
+pub fn Wire.close(mut w: Wire) needs { Gio } {
+    w.hang_up()
+    Gio.drop_object(w.session)
+}
+
+/// A small file of the web, or nothing when it does not come whole.
+pub fn Wire.small(mut w: Wire, url: str) -> Option<Vec<u8>> needs { Services, std.Unsafe } {
+    if !(w.ask(url, 0, true) is .Head { status: 200, .. }) { return .None }
+    let most: u64 = 65_536
+    let room = block(most)
+    defer Posix.free(room)
+    let length: u64 = 0
+    loop {
+        if length == most { return .None }
+        let got = w.read(room + length, most - length)
+        if got < 0 { return .None }
+        if got == 0 { break }
+        length += got.to_u64()
+    }
+    .Some([peek8(room + i) for i in 0..length])
+}

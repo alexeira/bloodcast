@@ -1,0 +1,257 @@
+/// Downloads a speech model on a thread of its own. What to ask and when stands in `src/models.blood`.
+namespace bloodcast.linux
+
+const BUFFER: u64 = 262_144
+
+@target(os: "linux")
+pub shareable extern service Depot {
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename";
+    fn erase(path: std.ffi.CStr) -> i32 = "unlink";
+    fn make_folder(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir";
+    fn lock(file: i32, how: i32) -> i32 = "flock";
+    fn cut(file: i32, length: i64) -> i32 = "ftruncate";
+    fn write(file: i32, from: u64, length: u64) -> i64 = "write";
+    fn new_hash(kind: i32) -> u64 = "g_checksum_new";
+    fn hash_more(hash: u64, data: u64, length: i64) = "g_checksum_update";
+    fn hash_words(hash: u64) -> u64 = "g_checksum_get_string";
+    fn drop_hash(hash: u64) = "g_checksum_free";
+}
+
+const ONLY_TO_READ: i32 = 0x80000
+const TO_WRITE: i32 = 0x80000 | 1
+const MADE_IF_MISSING: i32 = 0x40
+const ONLY_NEW: i32 = 0x80
+const EMPTIED: i32 = 0x200
+const AT_ITS_END: i32 = 0x400
+
+/// The open file at `path`, or -1. One that is made is the user's alone.
+pub fn open_at(path: str, flags: i32) -> i32 needs { Posix } {
+    provide { std.mem.Arena } { Posix.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, flags, 0o600) }
+}
+
+pub fn erase_file(path: str) -> bool needs { Depot } {
+    provide { std.mem.Arena } { Depot.erase(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }) == 0 }
+}
+
+pub fn rename_file(from: str, to: str) -> bool needs { Depot } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => c"" }
+        let b = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => c"" }
+        Depot.rename(a, b) == 0
+    }
+}
+
+/// Writes all of the memory at `from`.
+pub fn write_whole(file: i32, from: u64, length: u64) -> bool needs { Depot } {
+    let done: u64 = 0
+    while done < length {
+        let wrote = Depot.write(file, from + done, length - done)
+        if wrote <= 0 { return false }
+        done += wrote.to_u64()
+    }
+    true
+}
+
+fn size_of_file(path: str) -> Option<u64> needs { Posix } {
+    let file = open_at(path, ONLY_TO_READ)
+    if file < 0 { return .None }
+    let size = Posix.go_to(file, 0, 2)
+    let _ = Posix.close(file)
+    if size < 0 { .None } else { .Some(size.to_u64()) }
+}
+
+fn write_words(path: str, words: str) -> bool needs { Posix, Depot, std.Unsafe } {
+    let file = open_at(path, TO_WRITE | MADE_IF_MISSING | EMPTIED)
+    if file < 0 { return false }
+    let (at, length) = keep(words)
+    let done = write_whole(file, at, length)
+    Posix.free(at)
+    Posix.close(file) == 0 && done
+}
+
+/// Makes the folder at `path` and those it is in, and says whether it is there.
+pub fn make_folders(path: str) -> bool needs { Posix, Depot } {
+    let at = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        at = "$at/$part"
+        provide { std.mem.Arena } { let _ = Depot.make_folder(std.ffi.CStr.from_str(at) catch { std.Malformed { .. } => c"" }, 0o755) }
+    }
+    let there = open_at(path, ONLY_TO_READ)
+    if there < 0 { return false }
+    let _ = Posix.close(there)
+    true
+}
+
+/// The SHA-256 of a file in hexadecimal, unless it cannot be read or `stopped`.
+pub fn sha256_of(path: str, stopped: () -> bool) -> Option<str> needs { Posix, Depot, std.Unsafe } {
+    let file = open_at(path, ONLY_TO_READ)
+    if file < 0 { return .None }
+    let sha256: i32 = 2
+    let hash = Depot.new_hash(sha256)
+    let buffer = block(BUFFER)
+    defer {
+        let _ = Posix.close(file)
+        Depot.drop_hash(hash)
+        Posix.free(buffer)
+    }
+    loop {
+        if stopped() { return .None }
+        let got = Posix.read(file, buffer, BUFFER)
+        if got < 0 { return .None }
+        if got == 0 { break }
+        Depot.hash_more(hash, buffer, got)
+    }
+    .Some(text_at(Depot.hash_words(hash)))
+}
+
+fn yes(done: bool) -> bloodcast.FetchReply { if done { .Yes } else { .No } }
+
+/// What a step on the disk does, on any thread.
+pub fn model_disk(step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Posix, Depot, std.Unsafe } {
+    match step {
+        .Size(path) => if size_of_file(path) is .Some(n) { .Number(n) } else { .No }
+        .Read(path) => if text_of_file(path) is .Some(words) { .Words(words) } else { .No }
+        .Write(path, words) => yes(write_words(path, words))
+        .Folder(path) => yes(make_folders(path))
+        .Free(dir) => if room_left(dir) is .Some(n) { .Number(n) } else { .No }
+        .Move(from, to) => yes(rename_file(from, to))
+        .Erase(path) => yes(erase_file(path))
+        _ => .No
+    }
+}
+
+/// The user's folder that `variable` names, or `usual` in their home.
+pub fn own_dir(variable: std.ffi.CStr, usual: str) -> str needs { Services, std.Unsafe } {
+    let said = environment(variable)
+    if said.starts_with("/") { return said }
+    let home = environment(c"HOME")
+    "${if home.is_empty() { "/tmp" } else { home.clone() }}/$usual"
+}
+
+pub fn models_dir() -> str needs { Services, std.Unsafe } { "${own_dir(c"XDG_DATA_HOME", ".local/share")}/bloodcast/models" }
+
+/// The catalog a test names in `BLOODCAST_MODELS`.
+pub fn models_override() -> Option<str> needs { Services, std.Unsafe } {
+    let path = environment(c"BLOODCAST_MODELS")
+    if path.is_empty() { .None } else { .Some(text_of_file(path) ?? "") }
+}
+
+/// The connection and the file of one download.
+struct Loading { wire: Wire, file: i32 = -1, buffer: u64 }
+
+fn pull(h: Loading) -> bloodcast.FetchReply needs { Services, std.Unsafe } {
+    if h.file < 0 { return .No }
+    let got = h.wire.read(h.buffer, BUFFER)
+    if got < 0 { return .No }
+    if !write_whole(h.file, h.buffer, got.to_u64()) { return .Yes }
+    .Number(got.to_u64())
+}
+
+/// Opens `path` to write at its end, unless another process is writing it.
+fn open_to_grow(mut h: Loading, path: str) -> bool needs { Posix, Depot } {
+    let file = open_at(path, TO_WRITE | MADE_IF_MISSING | AT_ITS_END)
+    if file < 0 { return false }
+    let alone_and_without_waiting: i32 = 2 | 4
+    if Depot.lock(file, alone_and_without_waiting) != 0 {
+        let _ = Posix.close(file)
+        return false
+    }
+    h.file = file
+    true
+}
+
+/// `got`, `checking` and the report are written by the thread, each in a word of its own. The report is read only once
+/// `over` is posted.
+@derive(Copy) @repr(C)
+struct FetchCell { order: u64, order_len: u64, report: u64, report_len: u64, got: u64, checking: u64, cancel: u64, over: u64 }
+
+const REPORT: u64 = 16
+const REPORT_LENGTH: u64 = 24
+const GOT: u64 = 32
+const CHECKING: u64 = 40
+
+@derive(std.Json)
+struct FetchOrder { model: bloodcast.SpeechModel, dir: str }
+
+pub struct Fetcher { priv cell: std.ffi.MutPtr<FetchCell>, priv thread: u64 }
+
+fn step_of(mut h: Loading, at: u64, cancel: u64, step: bloodcast.FetchStep) -> bloodcast.FetchReply needs { Services, std.Unsafe } {
+    match step {
+        .Open(path) => yes(open_to_grow(mut h, path))
+        .Empty => yes(h.file >= 0 && Depot.cut(h.file, 0) == 0)
+        .Shut => {
+            h.wire.hang_up()
+            if h.file >= 0 { let _ = Posix.close(h.file) }
+            h.file = -1
+            .Yes
+        }
+        .Ask { url, from } => h.wire.ask(url, from, false)
+        .Pull => pull(h)
+        .Hash(path) => if sha256_of(path, { => Web.cancelled(cancel) != 0 }) is .Some(words) { .Words(words) } else { .No }
+        .Stopped => yes(Web.cancelled(cancel) != 0)
+        .Pause => {
+            for _ in 0..20u64 {
+                if Web.cancelled(cancel) != 0 { break }
+                nap(50)
+            }
+            .Yes
+        }
+        .Got(n) => {
+            poke64(at + GOT, n)
+            .Yes
+        }
+        .Checking => {
+            poke64(at + CHECKING, 1)
+            .Yes
+        }
+        _ => model_disk(step)
+    }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_fetch")
+fn fetch_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let c = std.ffi.MutPtr.from_raw<FetchCell>(at).read()
+            let h = Loading { wire: Wire.new(c.cancel), buffer: block(BUFFER) }
+            let end = try {
+                let order = std.json.decode<FetchOrder>(kept(c.order, c.order_len))?
+                bloodcast.fetch_model(order.model, order.dir) { step => step_of(mut h, at, c.cancel, step) }
+            } catch {
+                std.json.Bad { .. } => bloodcast.FetchEnd.Failed("the download could not be started")
+            }
+            h.wire.close()
+            Posix.free(h.buffer)
+            let (report, length) = keep(std.json.encode(end))
+            poke64(at + REPORT, report)
+            poke64(at + REPORT_LENGTH, length)
+            let _ = Posix.post(c.over)
+        }
+    }
+    0
+}
+
+pub fn Fetcher.start(model: bloodcast.SpeechModel, dir: str) -> Fetcher needs { Services, std.Unsafe } {
+    let (order, order_len) = keep(std.json.encode(FetchOrder { model: model.clone(), dir: dir.clone() }))
+    let cell = std.ffi.MutPtr.from_raw<FetchCell>(block(std.mem.size_of<FetchCell>()))
+    cell.write(FetchCell { order, order_len, report: 0, report_len: 0, got: 0, checking: 0, cancel: Web.new_cancel(), over: new_semaphore() })
+    Fetcher { cell, thread: begin_thread(Callbacks.fetch(), cell.raw()) }
+}
+
+/// Once it gives an end the download is over and freed.
+pub fn Fetcher.look(f: Fetcher) -> bloodcast.FetchLook needs { Services, std.Unsafe } {
+    let c = f.cell.read()
+    if f.thread != 0 {
+        if !posted(c.over) { return bloodcast.FetchLook { got: c.got, checking: c.checking != 0, end: .None } }
+        let _ = Posix.join_thread(f.thread, 0)
+    }
+    let words = if c.report == 0 { "" } else { kept(c.report, c.report_len) }
+    let end = std.json.decode<bloodcast.FetchEnd>(words) catch { _ => bloodcast.FetchEnd.Failed("the download was lost") }
+    Gio.drop_object(c.cancel)
+    for at in [c.order, c.report, c.over, f.cell.raw()] { Posix.free(at) }
+    bloodcast.FetchLook { got: c.got, checking: false, end: .Some(end) }
+}
+
+pub fn Fetcher.stop(f: Fetcher) needs { Services, std.Unsafe } { Web.cancel(f.cell.read().cancel) }

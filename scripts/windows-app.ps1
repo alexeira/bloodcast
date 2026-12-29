@@ -63,10 +63,11 @@ function Copy-ForTerminals($program, $copy) {
 }
 
 function Get-Runtime {
-  $studio = "${env:ProgramFiles(x86)}\Microsoft Visual Studio"
-  $found = Get-ChildItem "$studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" -ErrorAction SilentlyContinue |
+  # Build Tools live under the 32-bit folder and the whole Visual Studio under the other.
+  $studios = "${env:ProgramFiles(x86)}\Microsoft Visual Studio", "$env:ProgramFiles\Microsoft Visual Studio"
+  $found = Get-ChildItem ($studios | ForEach-Object { "$_\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" }) -ErrorAction SilentlyContinue |
     Sort-Object { [version]$_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
-  Stop-Unless $found "the Visual C++ runtime is not in $studio"
+  Stop-Unless $found "the Visual C++ runtime is not in $($studios -join ' nor in ')"
   $found.FullName
 }
 

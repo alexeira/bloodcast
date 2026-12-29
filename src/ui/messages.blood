@@ -46,7 +46,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .LetGo => if s.screen is .ShotEdit { s.shot_let_go() } else { s.player.flush_sounds(); s.save() }
         .Tick | .Nothing => {}
         .Size(info) => { s.win = info; s.audio_changed(); s.dirty = true }
-        .Choose(kind) => {
+        .Choose(kind) => if kind is .Window && s.screens_only { s.notice = SCREENS_ONLY.clone() } else if system_picks() { if s.shot.mode is .Shot { s.shot_ask(kind) } else { s.ask_to_record(kind) } } else {
             s.menu = .Shut
             s.strip_first = 0
             s.choose(kind)
@@ -54,8 +54,18 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if !s.allowed { cmds.send(.Allow) }
         }
         .Mode(mode) => { s.set_mode(mode); s.menu = .Shut; s.tray = false }
-        .ShotHotkey => s.shot_hotkey()
+        .ShotHotkey => if !(s.frozen is .Some(_) || s.asking is .Some(_)) { s.shot_hotkey() }
+        .ForgetScreen => {
+            if std.os.target() is .Linux && !s.touring { bloodcast.linux.forget_screen() }
+            s.screen_remembered = false
+        }
         .CardOver(over) => s.shot.card_over = over
+        // It is taken down, and opened anew once it is.
+        .PanelGone(win) => {
+            s.gone = .Some(win)
+            if win is .Bar { s.bar_up = false }
+            if win is .Hud { s.hud_up = false }
+        }
         .ShotCardClose => s.shot_close_card()
         .ShotEdit => s.shot_open_edit()
         .ShotSave(at) => s.shot_save(at)
@@ -74,7 +84,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .TrayTrashYes => s.tray_trash_yes()
         .TrayTrashNo => s.lib.trash = .None
         .TraySearchClear => { s.clear_tray_search(); s.begin_entry(.TraySearch); cmds.focus(search_field_id()) }
-        .Back => if s.shot.aim is .Some(_) { s.shot_aim_end() } else if !(s.menu is .Shut) { s.menu_back() } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else if s.tray { s.tray_back(mut cmds) } else { s.tray = false }
+        .Back => if s.frozen is .Some(_) { s.end_pick(.None) } else if s.shot.aim is .Some(_) { s.shot_aim_end() } else if !(s.menu is .Shut) { s.menu_back() } else if s.pick is .Some(_) { s.pick = .None; s.target = .None } else if s.tray { s.tray_back(mut cmds) } else { s.tray = false }
         .Camera => s.toggle_camera()
         .Mic => s.toggle_mic()
         .Sound => s.toggle_sound()
@@ -99,6 +109,7 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.shortcuts_allowed = shortcut_access()
             }
         }
+        .SheetStopKeys => { s.settings.stop_anywhere = !s.settings.stop_anywhere; s.keep() }
         .SheetShowApp => { s.settings.show_app = !s.settings.show_app; s.keep() }
         .ShortcutOn(on) => { s.project.shortcuts_on = on; s.dirty = true; s.save() }
         .ShortcutHidden { index, hidden } => {
@@ -183,18 +194,20 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Recover => if s.cut_short.len() > 0 { s.recover(s.cut_short[0].dir.clone()) }
         .LeaveCutShort => s.cut_short = []
         .Home => if s.screen is .ShotEdit { s.shot_leave() } else { s.leave() }
-        // The app was asked to quit. Closing the editor's window is not this: `close_pressed` sees to that.
+        // The app was asked to quit. Closing the editor's window is only this on Linux: elsewhere
+        // `close_pressed` sees to that.
         .Shut => match s.screen {
-            .Edit => cmds.send(.Quit)
-            .ShotEdit => cmds.send(.Quit)
+            .Edit => if closing_quits() { cmds.send(.Quit) } else { s.leave() }
+            .ShotEdit => if closing_quits() { cmds.send(.Quit) } else { s.shot_leave() }
             // Quitting never throws a recording away: it stops, and its editor opens.
             .Counting | .Recording => cmds.send(.Stop)
             .Home => {}
         }
         .Quit => {
+            s.drop_asking()
             if s.free_to_install() { let _ = s.update.install_at_quit() } else { s.update.give_up() }
             s.shut_sheet()
-            if s.job is .Some(j) { j.cancel() }
+            s.drop_render()
             s.stop_writing()
             s.shot_discard()
             cmds.quit()

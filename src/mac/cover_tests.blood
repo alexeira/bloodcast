@@ -763,10 +763,32 @@ test "a solid cover takes its colour, and a cover fades in before its stretch an
             let px = cover_luma(p, at, t, "whole")?
             assert std.f64.abs(px[160 * COVER_SIDE + 160] - 128.0) < 2.0 && cover_rough(px, l, top, r, b) < 0.5
         }
+        for (color, level) in [(0xffffffu32, 255.0f64), (0x000000, 0.0)] {
+            p.marks[0].color = color
+            assert std.f64.abs(cover_luma(p, at, 1.0, "extreme")?[160 * COVER_SIDE + 160] - level) < 2.0
+        }
+        p.marks[0].color = 0x808080
         let clear = cover_rough(cover_luma(p, at, 0.25, "clear")?, l, top, r, b)
         for t in [0.4f64, 1.575] {
             let half = cover_rough(cover_luma(p, at, t, "half")?, l, top, r, b)
             assert half > clear * 0.3 && half < clear * 0.7
         }
+    }
+}
+
+test "of two solid covers in the same place the first wins until it has faded out, in either order" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Glyphs, Audio, Cinema, Mixer, Planes, Depot, CoverPlanes, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let at = std.r#test.TempDir.with_prefix("bloodcast-cover-order")?.keep()
+        let p = cover_recording(at)?
+        let short = bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.5, end: 1.0, color: 0xffffff }
+        let long = bloodcast.Mark { kind: .Solid, x: 0.3, y: 0.3, w: 0.4, h: 0.4, start: 0.2, end: 1.8, color: 0x000000 }
+        let middle: u64 = 160 * COVER_SIDE + 160
+        p.marks = [short, long]
+        assert cover_luma(p, at, 0.8, "first")?[middle] > 253.0
+        let fading = cover_luma(p, at, 1.075, "fading")?[middle]
+        assert fading > 90.0 && fading < 165.0
+        assert cover_luma(p, at, 1.3, "after")?[middle] < 2.0
+        p.marks = [long, short]
+        for t in [0.45f64, 0.8, 1.075, 1.3] { assert cover_luma(p, at, t, "second")?[middle] < 2.0 }
     }
 }

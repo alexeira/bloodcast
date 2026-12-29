@@ -1,0 +1,44 @@
+/// What a recording warns about before and while it is made, which every system answers in its own way: a disk
+/// that is almost full, and a microphone that is muted.
+namespace bloodcast
+
+/// A recording ends by itself when less than this can be written, which leaves room to finish its files and to export a little.
+pub const LEAST_ROOM: u64 = 200_000_000
+pub const NO_ROOM_TO_START: str = "the disk is almost full: a recording needs 200 MB free to start"
+pub const DISK_ALMOST_FULL: str = "the disk is almost full"
+pub const NO_ROOM: str = "the disk is almost full, so the recording stopped. what was recorded is here."
+const LOOK_EVERY_NS: i64 = 1_000_000_000
+/// How long nothing but zeros is taken for a microphone that is muted. One that is waking up sends some too.
+const MUTED_AFTER: i64 = 1_500_000_000
+
+/// Whether a disk with `free` bytes left is too full to record on. A disk that does not say is not.
+pub fn short_of(free: Option<u64>) -> bool { if free is .Some(bytes) { bytes < LEAST_ROOM } else { false } }
+
+/// Whether a microphone with this mute switch and input volume sends nothing, each `.None` when it has none.
+pub fn silenced(mute: Option<bool>, volume: Option<f64>) -> bool { (mute ?? false) || (volume ?? 1.0) <= 0.0 }
+
+/// Whether a microphone last heard at `heard_ns` has sent nothing but zeros since `alive_ns` for too long to be open.
+/// One that was never listened to has both at 0.
+pub fn silent_too_long(heard_ns: i64, alive_ns: i64) -> bool { heard_ns - alive_ns > MUTED_AFTER }
+
+/// The mute of a microphone that has a switch per channel rather than one for all: muted only when every channel is.
+pub fn muted_channels(one: Option<bool>, two: Option<bool>) -> Option<bool> {
+    if one is .Some(first) { .Some(first && (two ?? true)) } else { two }
+}
+
+/// The last answer to a question the system is asked once a second at most.
+@derive(Copy) @repr(C)
+pub struct Watch { pub next_ns: i64 = 0, pub so: bool = false }
+
+/// Whether it is time to ask again, which counts as asking.
+pub fn Watch.due(mut l: Watch, now_ns: i64) -> bool {
+    if now_ns < l.next_ns { return false }
+    l.next_ns = now_ns + LOOK_EVERY_NS
+    true
+}
+
+/// Whether the disk of `dir` is too full to go on, which `free` is asked about once a second at most.
+pub fn Watch.short(mut w: Watch, now_ns: i64, dir: str, free: str -> Option<u64>) -> bool {
+    if w.due(now_ns) { w.so = short_of(free(dir)) }
+    w.so
+}

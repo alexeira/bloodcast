@@ -1,0 +1,222 @@
+/// The desktop around the app: where things live, the system's dialogs, links and the file manager.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Desktop {
+    fn environment(name: std.ffi.CStr) -> u64 = "getenv";
+    fn real_path(link: std.ffi.CStr, out: u64, room: u64) -> i64 = "readlink";
+    fn complain(file: i32, @ptr words: [u8], length: u64) -> i64 = "write";
+    fn system_says(key: std.ffi.CStr) -> u64 = "g_get_os_info";
+    fn free_text(text: u64) = "g_free";
+    fn now_here() -> u64 = "g_date_time_new_now_local";
+    fn date_words(date: u64, format: std.ffi.CStr) -> u64 = "g_date_time_format";
+    fn end_date(date: u64) = "g_date_time_unref";
+    fn launch(uri: std.ffi.CStr, context: u64, mut error: u64) -> i32 = "g_app_info_launch_default_for_uri";
+    fn file_at(path: std.ffi.CStr) -> u64 = "g_file_new_for_path";
+    fn trash(file: u64, cancel: u64, mut error: u64) -> i32 = "g_file_trash";
+    fn uri_of(path: std.ffi.CStr, host: u64, mut error: u64) -> u64 = "g_filename_to_uri";
+    fn path_of(uri: u64, host: u64, mut error: u64) -> u64 = "g_filename_from_uri";
+}
+
+pub fn say_error(words: str) needs { Desktop } { let _ = Desktop.complain(2, std.bytes.of_str(words), words.len()) }
+
+/// The variable `name` of the environment, or nothing. A thread of ours has no other way to it.
+pub fn environment(name: std.ffi.CStr) -> str needs { Services, std.Unsafe } { text_at(Desktop.environment(name)) }
+
+/// A folder of the user's: where `variable` says, or `usual` in their home.
+fn user_dir(variable: str, usual: str) -> str needs { std.sys.Env } {
+    let said = std.sys.Env.var(variable) ?? ""
+    if said.starts_with("/") { said } else { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", usual) }
+}
+
+pub fn library_dir() -> str needs { std.sys.Env } { "${user_dir("XDG_VIDEOS_DIR", "Videos")}/Bloodcast" }
+pub fn settings_file() -> str needs { std.sys.Env } { "${user_dir("XDG_CONFIG_HOME", ".config")}/bloodcast/settings.json" }
+
+/// Where this program is, whatever link it was started through.
+pub fn program_file() -> str needs { Services, std.Unsafe } {
+    let room = block(4096)
+    defer Posix.free(room)
+    let length = Desktop.real_path(c"/proc/self/exe", room, 4095)
+    if length <= 0 { "" } else { kept(room, length.to_u64()) }
+}
+
+/// Where the fonts and pictures are: beside the program, where a package puts them, or in the folder it was started from.
+pub fn asset_dir() -> str needs { Services, std.Unsafe } {
+    let dir = std.path.parent(program_file()) ?? ""
+    for found in ["$dir/assets", "$dir/../share/bloodcast/assets"] {
+        let there = provide { std.mem.Arena } { Posix.open(std.ffi.CStr.from_str("$found/fonts/anton.ttf") catch { std.Malformed { .. } => c"" }, 0x80000, 0) }
+        if there >= 0 {
+            let _ = Posix.close(there)
+            return found.clone()
+        }
+    }
+    "assets"
+}
+
+/// A folder that is only this user's and goes when they leave.
+pub fn temporary_dir() -> str needs { Services, std.Unsafe } {
+    let own = environment(c"XDG_RUNTIME_DIR")
+    if own.is_empty() { "/tmp" } else { own }
+}
+
+/// The text at `at` of GLib's, which is freed.
+fn taken(at: u64) -> str needs { Services, std.Unsafe } {
+    let words = text_at(at)
+    if at != 0 { Desktop.free_text(at) }
+    words
+}
+
+pub fn system_words() -> str needs { Services, std.Unsafe } {
+    let name = taken(Desktop.system_says(c"PRETTY_NAME"))
+    if name.is_empty() { "Linux" } else { name }
+}
+
+/// The local date and time as `2026-12-24 16.50.12`.
+pub fn stamp_now() -> str needs { Services, std.Unsafe } {
+    let now = Desktop.now_here()
+    let words = taken(Desktop.date_words(now, c"%Y-%m-%d %H.%M.%S"))
+    Desktop.end_date(now)
+    words
+}
+
+fn launch(uri: str) -> bool needs { Services, std.Unsafe } {
+    let error: u64 = 0
+    let done = provide { std.mem.Arena } { Desktop.launch(std.ffi.CStr.from_str(uri) catch { std.Malformed { .. } => c"" }, 0, mut error) }
+    if error != 0 { say_error("bloodcast: ${error_words(error)}\n") }
+    done != 0
+}
+
+/// Opens a web page; nothing but a web address is handed on.
+pub fn open_link(url: str) needs { Services, std.Unsafe } { if url.starts_with("https://") { let _ = launch(url) } }
+
+/// Puts the file at `path` on the clipboard, as file managers and browsers paste one. The toolkit only puts words there, so
+/// `wl-copy` does it.
+pub fn copy_file(path: str) -> bool needs { Services, std.Unsafe } { run_program(["wl-copy", "--type", "text/uri-list", uri_of(path)]) == 0 }
+pub fn copies_files() -> bool needs { Services, std.Unsafe } { has_program(c"wl-copy") }
+
+/// Whether this is the first time the app opens here, going by a file it leaves. Says so once.
+pub fn first_launch() -> bool needs { Services, std.Unsafe } {
+    // The welcome turns into the bar where it stands, and there the bar opens somewhere else.
+    if !places_panels() { return false }
+    let dir = "${own_dir(c"XDG_CONFIG_HOME", ".config")}/bloodcast"
+    if !make_folders(dir) { return false }
+    let file = open_at("$dir/welcomed", TO_WRITE | MADE_IF_MISSING | ONLY_NEW)
+    if file < 0 { return false }
+    let _ = Posix.close(file)
+    true
+}
+
+/// Moves the folder or file at `path` to the Trash. A failure says why and leaves it where it was.
+pub fn move_to_trash(path: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let file = provide { std.mem.Arena } { Desktop.file_at(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }) }
+    let error: u64 = 0
+    let done = Desktop.trash(file, 0, mut error) != 0
+    Gio.drop_object(file)
+    if !done { fail bloodcast.Fault { why: "the system would not move it: ${error_words(error)}" } }
+}
+
+fn uri_of(path: str) -> str needs { Services, std.Unsafe } {
+    let error: u64 = 0
+    let uri = taken(provide { std.mem.Arena } { Desktop.uri_of(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, 0, mut error) })
+    if error != 0 { let _ = error_words(error) }
+    uri
+}
+
+/// Shows a file in the file manager, or its folder where the manager cannot point at one.
+pub fn reveal_file(path: str) needs { Services, std.Unsafe } {
+    let uri = uri_of(path)
+    let error: u64 = 0
+    let session_bus: i32 = 2
+    let bus = Gio.session_bus(session_bus, 0, mut error)
+    let shown = false
+    if bus != 0 {
+        provide { std.mem.Arena } {
+            let values = Gio.parse(0, std.ffi.CStr.from_str("([${quoted(uri)}], '')") catch { std.Malformed { .. } => c"" }, 0, 0, mut error)
+            if values != 0 {
+                let reply = Gio.call(bus, c"org.freedesktop.FileManager1", c"/org/freedesktop/FileManager1", c"org.freedesktop.FileManager1", c"ShowItems", values, 0, 0, 5_000, 0, mut error)
+                if reply != 0 {
+                    Gio.drop_value(reply)
+                    shown = true
+                }
+            }
+        }
+        Gio.drop_object(bus)
+    }
+    if error != 0 { let _ = error_words(error) }
+    if !shown { let _ = launch(uri_of(std.path.parent(path) ?? "/")) }
+}
+
+/// `words` as a text of GVariant's.
+pub fn quoted(words: str) -> str { "'${words.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// What the user picked in the dialog that `options` describe, or nothing when they changed their mind.
+fn choose(title: str, options: str) -> Option<str> needs { Services, std.Unsafe } {
+    try {
+        let d = Desk.open()?
+        defer d.close()
+        let answer = d.ask(FILES, c"OpenFile", "('', ${quoted(title)}, {$options", 0)?
+        defer Gio.drop_value(answer)
+        let uris = Gio.lookup(answer, c"uris", 0)
+        if uris == 0 { return .None }
+        defer Gio.drop_value(uris)
+        if Gio.count(uris) == 0 { return .None }
+        let first = Gio.child(uris, 0)
+        defer Gio.drop_value(first)
+        let error: u64 = 0
+        let path = taken(Desktop.path_of(Gio.text(first, 0), 0, mut error))
+        if error != 0 { let _ = error_words(error) }
+        if path.is_empty() { .None } else { .Some(path) }
+    } catch { bloodcast.Fault { why } => {
+        if why != NOTHING_CHOSEN { say_error("bloodcast: $why\n") }
+        .None
+    } }
+}
+
+/// The system's own dialog for a folder, starting at `start`. Waits for the answer.
+pub fn choose_folder(start: str) -> Option<str> needs { Services, std.Unsafe } {
+    choose("Where recordings go", "'directory': <true>, 'current_folder': <b${quoted(start)}>, ")
+}
+
+pub fn choose_image() -> Option<str> needs { Services, std.Unsafe } {
+    choose("A picture for the backdrop", "'filters': <[('Images', [(uint32 1, 'image/*')])]>, ")
+}
+
+/// Whether the user asked the desktop for less motion.
+pub fn reduce_motion() -> bool needs { Services, std.Unsafe } {
+    try {
+        let d = Desk.open()?
+        defer d.close()
+        d.setting("org.freedesktop.appearance", "reduced-motion") == .Some(1)
+    } catch { bloodcast.Fault { .. } => false }
+}
+
+/// What can be asked for. The system's dialog, and not a list of ours, picks which display or window.
+pub fn sources() -> Vec<bloodcast.Source> {
+    [
+        bloodcast.Source { kind: .Display, id: 0, name: "Screen", detail: "", w: 0, h: 0 }
+        bloodcast.Source { kind: .Window, id: 1, name: "Window", detail: "", w: 0, h: 0 }
+    ]
+}
+
+/// The display our windows are on. Wayland tells a program of it only through a window: until `note_display` has asked
+/// one, this is a common size.
+pub fn a_display() -> bloodcast.Screenful needs { Services } {
+    Gst.init(0, 0)
+    let size = Plugged.noted(Plugged.registry(), c"bloodcast-display")
+    let (w, h) = if size == 0 { (1920u64, 1080u64) } else { (size >> 32, size & 0xFFFF_FFFF) }
+    bloodcast.Screenful { id: 0, spot: bloodcast.Spot { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() } }
+}
+
+pub fn note_display(host: u64) needs { Services, std.Unsafe } {
+    let about = block(256)
+    defer Posix.free(about)
+    if host == 0 || Layers.display(host, about, 1) == 0 { return }
+    let frame = std.ffi.MutPtr.from_raw<f32>(about)
+    let (w, h) = (frame.read_at(2), frame.read_at(3))
+    if w < 1.0 || h < 1.0 { return }
+    Gst.init(0, 0)
+    Plugged.note(Plugged.registry(), c"bloodcast-display", (w.to_u64() << 32) | h.to_u64())
+}
+
+pub fn this_process_id() -> i64 needs { Errands } { Errands.own_pid().to_i64() }
+pub fn process_running(pid: i64) -> bool needs { Errands } { pid > 0 && Errands.signal(pid.to_i32(), 0) == 0 }

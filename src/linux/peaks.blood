@@ -1,0 +1,92 @@
+/// Reads the loudest peak of each 20 ms stretch of a sound file, for the timeline and for finding silences.
+namespace bloodcast.linux
+
+/// The peaks of the sound file at `path`, or `.None` when it cannot be read.
+pub fn peaks_of(path: str) -> Option<bloodcast.Peaks> needs { Services, std.Unsafe } { peaks_until(path, 0) }
+
+/// The same, given up once the semaphore `stop` is posted, when there is one.
+fn peaks_until(path: str, stop: u64) -> Option<bloodcast.Peaks> needs { Services, std.Unsafe } {
+    let clip = Clip.open(path) catch { bloodcast.Fault { .. } => return .None }
+    defer clip.close()
+    let levels: Vec<f32> = []
+    let broken = false
+    loop {
+        if stop != 0 && Posix.try_wait(stop) == 0 { return .None }
+        let next = clip.next() catch { bloodcast.Fault { .. } => { broken = true; .None } }
+        let .Some(p) = next else { break }
+        let data = std.ffi.MutPtr.from_raw<f32>(p.data)
+        for i in 0..p.frames {
+            let s = p.at + i.to_i64()
+            if s < 0 { continue }
+            let level = std.f32.max(data.read_at(i * 2).abs(), data.read_at(i * 2 + 1).abs())
+            bloodcast.peak_note(mut levels, s.to_u64() * bloodcast.PEAKS_A_SECOND.to_u64() / bloodcast.MIX_RATE, level)
+        }
+        clip.done(p)
+    }
+    if broken && levels.is_empty() { return .None }
+    .Some(bloodcast.Peaks { rate: bloodcast.PEAKS_A_SECOND, levels: move levels })
+}
+
+/// Shared with the thread that reads. It writes `levels` before it posts `over`.
+@derive(Copy) @repr(C)
+struct PeaksCell { path: u64, path_len: u64, levels: u64, count: u64, stop: u64, over: u64 }
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_peaks")
+fn peaks_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let cell = std.ffi.MutPtr.from_raw<PeaksCell>(at)
+            let c = cell.read()
+            if peaks_until(kept(c.path, c.path_len), c.stop) is .Some(p) && p.levels.len() > 0 {
+                c.count = p.levels.len()
+                c.levels = block(c.count * 4)
+                let out = std.ffi.MutPtr.from_raw<f32>(c.levels)
+                for i in 0..c.count { out.write_at(i, p.levels[i]) }
+                cell.write(c)
+            }
+            let _ = Posix.post(c.over)
+        }
+    }
+    0
+}
+
+/// The peaks of one file being read on a thread of its own, which is 0 when it could not start.
+pub struct PeaksJob { priv cell: std.ffi.MutPtr<PeaksCell>, priv thread: u64 }
+
+pub fn PeaksJob.start(path: str) -> PeaksJob needs { Services, std.Unsafe } {
+    let (words, words_len) = keep(path)
+    let (stop, over) = (block(SEMAPHORE), block(SEMAPHORE))
+    let _ = Posix.new_semaphore(stop, 0, 0)
+    let _ = Posix.new_semaphore(over, 0, 0)
+    let cell = std.ffi.MutPtr.from_raw<PeaksCell>(block(std.mem.size_of<PeaksCell>()))
+    cell.write(PeaksCell { path: words, path_len: words_len, levels: 0, count: 0, stop, over })
+    let id = block(8)
+    let thread = if Posix.start_thread(id, 0, Callbacks.peaks(), cell.raw()) == 0 { peek64(id) } else { 0 }
+    Posix.free(id)
+    PeaksJob { cell, thread }
+}
+
+pub fn PeaksJob.ready(j: PeaksJob) -> bool needs { Posix, std.Unsafe } {
+    if j.thread == 0 { return true }
+    let over = j.cell.read().over
+    if Posix.try_wait(over) != 0 { return false }
+    let _ = Posix.post(over)
+    true
+}
+
+/// What was read. Only once it is `ready`.
+pub fn PeaksJob.take(j: PeaksJob) -> Option<bloodcast.Peaks> needs { std.Unsafe } {
+    let c = j.cell.read()
+    if c.count == 0 { return .None }
+    let from = std.ffi.MutPtr.from_raw<f32>(c.levels)
+    .Some(bloodcast.Peaks { rate: bloodcast.PEAKS_A_SECOND, levels: [from.read_at(i) for i in 0..c.count] })
+}
+
+/// Has the thread give up, waits for it and frees what it shared.
+pub fn PeaksJob.close(j: PeaksJob) needs { Posix, std.Unsafe } {
+    let c = j.cell.read()
+    let _ = Posix.post(c.stop)
+    if j.thread != 0 { let _ = Posix.join_thread(j.thread, 0) }
+    for at in [c.path, j.cell.read().levels, c.stop, c.over, j.cell.raw()] { if at != 0 { Posix.free(at) } }
+}

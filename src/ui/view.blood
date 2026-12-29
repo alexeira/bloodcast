@@ -9,7 +9,7 @@ const RENDER_W: f32 = 78.0
 const FEELS: [(str, f64, bool); 4] = [("CALM", 0.6, false), ("SMOOTH", 1.0, false), ("QUICK", 1.6, false), ("EASED", 1.0, true)]
 
 fn picture<M>(mut v: ui.View<M>, key: str, slot: u32, w: f32, h: f32) {
-    if ui.ExternalSlot.new(slot) is .Some(s) { v.image(key, ui.Size { w, h }, ui.ImageId.external(s)) }
+    v.image(key, ui.Size { w, h }, slot_image(slot))
 }
 
 /// `m:ss.t`
@@ -80,10 +80,24 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
     // The sheet lays out in its own display's points, which Windows may scale apart from the main one's.
     let k = s.sheet_zoom(n)
     let (w, h) = ((d.w * k).to_f32(), (d.h * k).to_f32())
+    // A frozen frame lies whole and in proportion in whatever window the compositor gave it.
+    let (ox, oy) = (0.0f32, 0.0f32)
+    if s.frozen is .Some(_) {
+        w = v.width()
+        h = v.height()
+        k = std.num.min<f64>(w.to_f64() / d.w, h.to_f64() / d.h)
+        ox = (w - (d.w * k).to_f32()) / 2.0
+        oy = (h - (d.h * k).to_f32()) / 2.0
+    }
     v.stack("veil", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
         let dark = ui.Color.from_rgb(0x000000, 0.52)
+        if s.frozen is .Some(_) {
+            let (pw, ph) = ((d.w * k).to_f32(), (d.h * k).to_f32())
+            fill(mut v, "ground", 0.0, 0.0, w, h, rgb(0x000000))
+            put(mut v, "frame", ox, oy, pw, ph) { v => picture(mut v, "p", S_FROZEN, pw, ph) }
+        }
         if s.target is .Some(t) {
-            let hole = ui.Rect.new(((t.spot.x - d.x) * k).to_f32(), ((t.spot.y - d.y) * k).to_f32(), (t.spot.w * k).to_f32(), (t.spot.h * k).to_f32())
+            let hole = ui.Rect.new(((t.spot.x - d.x) * k).to_f32() + ox, ((t.spot.y - d.y) * k).to_f32() + oy, (t.spot.w * k).to_f32(), (t.spot.h * k).to_f32())
             around(mut v, w, h, hole, dark)
             let free = t.kind is .Area
             let edge = v.style(ui.Style { bg: .Some(if free { ui.Color.clear() } else { ui.Color.from_rgb(0x2a050c, 0.80) }), border_w: if s.locked { 3.0 } else { 1.5 }, border: .Some(rgb(RED)) })
@@ -94,19 +108,24 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 put(mut v, "tint", l, t0, r - l, b - t0) { v => v.rect("r", ui.Box { w: .Fixed(r - l), h: .Fixed(b - t0), style: edge }) }
                 if free { put(mut v, "corners", l, t0, r - l, b - t0) { v => corners(mut v, "c", r - l, b - t0, 22.0, 5.0, WHITE) } }
             }
-            let (x, y) = (((s.drop_x.x - d.x) * k).to_f32(), ((s.drop_y.x - d.y) * k).to_f32())
+            let (x, y) = (((s.drop_x.x - d.x) * k).to_f32() + ox, ((s.drop_y.x - d.y) * k).to_f32() + oy)
             if s.display_of(t.spot) != n {} else if !(s.reach is .None) {
                 let words = "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}"
                 let (cx, cy) = (hole.x + hole.w / 2.0, hole.y + hole.h / 2.0)
                 fill(mut v, "plate", cx - 58.0, cy - 15.0, 116.0, 30.0, rgb(VOID))
                 mid(mut v, "size", cx, cy - 11.0, words, 14.0, WHITE)
             } else {
+                // A frozen frame that is shown smaller or larger has its drop as large, which is where a press takes it.
+                let side = if s.frozen is .Some(_) { DROP * k.to_f32() } else { DROP }
+                let under = y + side / 2.0 - DROP / 2.0
                 // Whatever is under the words may be busy, so they bring their own ground.
-                fill(mut v, "plate", x - 168.0, y + 68.0, 336.0, 80.0, ui.Color.from_rgb(VOID, 0.86))
-                put(mut v, "drop", std.f32.max(x - DROP / 2.0, 0.0), std.f32.max(y - DROP / 2.0, 0.0), DROP, DROP) { v => picture(mut v, "p", S_BLOB, DROP, DROP) }
-                mid(mut v, "name", x, y + 74.0, cut(t.name, 40), 17.0, WHITE)
-                mid(mut v, "size", x, y + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
-                mid(mut v, "how", x, y + 122.0, s.drop_words(t.kind), 13.0, if s.near_on { WHITE } else { EMBER })
+                // A frozen frame may be full of words, which show through anything less than solid.
+                let solid: f32 = if s.frozen is .Some(_) { 1.0 } else { 0.86 }
+                fill(mut v, "plate", x - 168.0, under + 68.0, 336.0, 80.0, ui.Color.from_rgb(VOID, solid))
+                put(mut v, "drop", std.f32.max(x - side / 2.0, 0.0), std.f32.max(y - side / 2.0, 0.0), side, side) { v => picture(mut v, "p", S_BLOB, side, side) }
+                mid(mut v, "name", x, under + 74.0, cut(t.name, 40), 17.0, WHITE)
+                mid(mut v, "size", x, under + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
+                mid(mut v, "how", x, under + 122.0, s.drop_words(t.kind), 13.0, if s.near_on { WHITE } else { EMBER })
             }
         } else {
             fill(mut v, "all", 0.0, 0.0, w, h, dark)
@@ -114,14 +133,26 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
             if s.shot.aim is .Some(_) && s.pick == .Some(.Window) && n == 0 { mid(mut v, "other", w / 2.0, 40.0, "Click a window. Space chooses an area.", 13.0, SOFT) }
             if s.pick == .Some(.Area) {
                 let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
-                let (x, y) = if s.bar_cover() is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
-                mid(mut v, "ask", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() - 12.0, if s.shooting() { "Drag over the part to capture." } else { "Drag over the part to record." }, 17.0, WHITE)
-                if s.shot.aim is .Some(_) { mid(mut v, "other", ((x - d.x) * k).to_f32(), ((y - d.y) * k).to_f32() + 16.0, "Space chooses a window.", 13.0, SOFT) }
+                let cover: Option<Spot> = if s.frozen is .Some(_) { .None } else { s.bar_cover() }
+                let (x, y) = if cover is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
+                let (x, y) = (((x - d.x) * k).to_f32() + ox, ((y - d.y) * k).to_f32() + oy)
+                let shot = if s.frozen is .Some(f) { f.what is .Shot } else { s.shooting() }
+                let ask = if shot { "Drag over the part to capture." } else { "Drag over the part to record." }
+                // Where the picture could not be put over its own screen, it says whose it is.
+                let other = if s.frozen is .Some(f) { f.elsewhere } else { false }
+                // The words lie on the frame itself, which may be any colour.
+                if s.frozen is .Some(_) { fill(mut v, "under", x - 190.0, y - 22.0, 380.0, if other { 62.0 } else { 42.0 }, rgb(VOID)) }
+                mid(mut v, "ask", x, y - 12.0, ask, 17.0, WHITE)
+                if other { mid(mut v, "whose", x, y + 16.0, "This is your other screen, ${d.w.to_u64()}×${d.h.to_u64()}.", 13.0, SOFT) }
+                if s.shot.aim is .Some(_) { mid(mut v, "other", x, y + 16.0, "Space chooses a window.", 13.0, SOFT) }
             }
         }
     }
+    let frozen = s.frozen is .Some(_)
     v.on_input { move e =>
-        let (x, y) = (e.x.to_f64() / k + d.x, e.y.to_f64() / k + d.y)
+        let (x, y) = ((e.x - ox).to_f64() / k + d.x, (e.y - oy).to_f64() / k + d.y)
+        // The margins beside a frozen frame are its edges: a drag that starts there has no more than what shows.
+        let (x, y) = if frozen { (clamp(x, d.x, d.x + d.w), clamp(y, d.y, d.y + d.h)) } else { (x, y) }
         match e.kind {
             .Down { .. } => .Send(.Veil { touch: .Down, x, y })
             .Move => .Send(.Veil { touch: .Move, x, y })
@@ -135,10 +166,12 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
 /// What the drop says a press will do. The shortcut's choice names the key that changes what is chosen.
 fn State.drop_words(s: State, kind: SourceKind) -> str {
     let aimed = s.shot.aim is .Some(_)
-    if s.near_on { return if s.shooting() { "Press to take the picture.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
+    let shot = if s.frozen is .Some(f) { f.what is .Shot } else { s.shooting() }
+    if s.near_on { return if shot { "Press to take the picture.".clone() } else if stop_keys().is_empty() { "Press to record.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
     if !s.locked && kind is .Window { return if aimed { "Click to keep it. Space: area.".clone() } else { "Click the window to keep it.".clone() } }
+    if aimed && s.screens_only { return "Press the drop.".clone() }
     if aimed { return if kind is .Window { "Press the drop. Space: area.".clone() } else { "Press the drop. Space: window.".clone() } }
-    if s.shooting() { "Press the drop to take the picture.".clone() } else { "Press the drop to record.".clone() }
+    if shot { "Press the drop to take the picture.".clone() } else { "Press the drop to record.".clone() }
 }
 
 /// Where the middle of the bar is, from the top of a display `h` points high.
@@ -579,7 +612,7 @@ fn draw_render_fields(s: State, mut v: ui.View<Msg>, w: f32) {
                 if s.job_copied_at >= 0.0 && s.time - s.job_copied_at < 2.5 {
                     say_in(mut v, "copied", "Copied", 13.0, EMBER)
                 } else {
-                    link(mut v, "copy", "Copy", 13.0, .Copy)
+                    if s.copies_files { link(mut v, "copy", "Copy", 13.0, .Copy) }
                 }
             }
             if s.job_note.len() > 0 { prose(mut v, "note", sentence(s.job_note), 12.0, ERROR, w) }
@@ -890,16 +923,31 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Home)
 }
 
+/// A window under a hand stays there to follow it, and what is quite clear is not drawn nor pressed.
+const NEARLY_CLEAR: f32 = 0.004
+
+/// The bar as the hand has it, over the whole display.
+fn draw_lift(s: State, mut v: ui.View<Msg>) {
+    let at = s.bar_window()
+    let (w, h) = s.bar_size()
+    put(mut v, "bar", at.x.to_f32(), at.y.to_f32(), w, h) { v =>
+        v.col("lifted", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v => if s.screen is .Home { draw_bar(s, mut v) } else { draw_hud(s, mut v) } }
+    }
+}
+
 pub fn draw(win: Win, s: State, mut v: ui.View<Msg>) {
     match win {
-        .Hud => draw_hud(s, mut v)
+        .Hud => draw_hud(s, mut v, if s.lifted() { NEARLY_CLEAR } else { 1.0 })
         .Main => if s.screen is .Edit { draw_edit(s, mut v) } else if s.screen is .ShotEdit { draw_shot_edit(s, mut v) }
-        .Bar => draw_bar(s, mut v)
+        .Bar => draw_bar(s, mut v, if s.lifted() { NEARLY_CLEAR } else { 1.0 })
+        .Lift => draw_lift(s, mut v)
         .Strip => draw_strip(s, mut v)
         .Menu => draw_menu(s, mut v)
         .Devices => draw_devices(s, mut v)
         .Veil(n) => { draw_veil(s, n, mut v); choosing_keys(s, mut v) }
+        .Frozen => { draw_veil(s, 0, mut v); choosing_keys(s, mut v) }
         .Ring => draw_ring(s, mut v)
+        .Stir => {}
         .Welcome => draw_welcome(s, mut v)
         .Bubble => draw_bubble(s, mut v)
         .Card => draw_card(s, mut v)

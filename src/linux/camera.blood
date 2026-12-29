@@ -1,0 +1,241 @@
+/// The cameras: one held open for whoever looks at it, and recorded beside the screen.
+///
+/// A camera has one pipeline however many use it, so the picture before a recording and the recording never open it
+/// twice. It has two ends: `look` keeps the newest picture for the eye, and `film` the last few for a recording.
+namespace bloodcast.linux
+
+/// A camera that has sent pictures and sends none for this long is gone, in nanoseconds.
+const GONE_AFTER: i64 = 3_000_000_000
+
+/// What those who use a camera share. Only the interface thread takes and drops it. `film` is the recording's.
+@derive(Copy) @repr(C)
+struct Glass { pipeline: u64, look: u64, film: u64, bus: u64, users: u64, seen_ns: i64 }
+
+/// A camera's picture as it comes: raw, or as a JPEG to decode.
+struct Offer { format: bloodcast.CameraFormat, jpeg: bool }
+
+/// The sizes and rates that `device` offers, those that need no decoding first.
+fn offers_of(device: u64) -> Vec<Offer> needs { Services, std.Unsafe } {
+    let raw: Vec<Offer> = []
+    let packed: Vec<Offer> = []
+    let caps = Plugged.caps(device)
+    if caps == 0 { return raw }
+    for i in 0..Gst.kinds(caps) {
+        let kind = Gst.structure(caps, i)
+        let name = text_at(Gst.kind_name(kind))
+        let (w, h, rate, per) = (0i32, 0i32, 0i32, 1i32)
+        if Gst.number_in(kind, c"width", mut w) == 0 || Gst.number_in(kind, c"height", mut h) == 0 || w <= 0 || h <= 0 { continue }
+        // Pictures left in the camera's own memory are offered again as plain ones.
+        if text_at(Gst.text_in(kind, c"format")) == "DMA_DRM" { continue }
+        if Gst.rate_in(kind, c"framerate", mut rate, mut per) == 0 || per <= 0 { continue }
+        let o = Offer { format: bloodcast.CameraFormat { w: w.to_u64(), h: h.to_u64(), fps: rate.to_f64() / per.to_f64() }, jpeg: name == "image/jpeg" }
+        if o.jpeg { packed.push(move o) } else if name == "video/x-raw" { raw.push(move o) }
+    }
+    Gst.drop_small(caps)
+    for o in packed { raw.push(Offer { format: o.format, jpeg: true }) }
+    raw
+}
+
+fn open_glass(id: str) -> Glass needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let list = found(PICTURE_SOURCE)
+    defer drop_found(list)
+    let which: Option<u64> = .None
+    for i in 0..list.len() { if which is .None && (id.is_empty() || list[i].id == id) { which = .Some(i) } }
+    let .Some(n) = which else { fail bloodcast.Fault { why: "that camera is not there" } }
+    let offers = offers_of(list[n].device)
+    let best = bloodcast.best_camera_format([o.format for o in offers])
+    let (filter, decode) = if best is .Some(i) {
+        let o = offers[i]
+        ("${if o.jpeg { "image/jpeg" } else { "video/x-raw" }},width=${o.format.w},height=${o.format.h}", if o.jpeg { "jpegdec ! " } else { "" })
+    } else { ("ANY", "decodebin ! ") }
+    // The two ends hold few pictures: those of a camera that needs no conversion are its own, and it stops without any left.
+    let pipeline = launched("capsfilter name=tune caps=$filter ! ${decode}videoconvert n-threads=2 ! video/x-raw,format=NV12,colorimetry=bt709 ! tee name=split split. ! appsink name=look sync=false async=false max-buffers=1 drop=true split. ! appsink name=film sync=false async=false max-buffers=3 drop=true", "") catch {
+        bloodcast.Fault { why } => fail bloodcast.Fault { why: "the camera cannot be read: $why" }
+    }
+    keep_our_time(pipeline)
+    let g = Glass { pipeline, look: Gst.named(pipeline, c"look"), film: Gst.named(pipeline, c"film"), bus: Gst.bus(pipeline), users: 1, seen_ns: 0 }
+    errdefer g.shut()
+    let source = Plugged.source(list[n].device, 0)
+    if source == 0 { fail bloodcast.Fault { why: "the camera cannot be opened" } }
+    let _ = Gst.add(pipeline, source)
+    let tune = Gst.named(pipeline, c"tune")
+    let _ = Gst.link(source, tune)
+    Gst.drop_object(tune)
+    let refused: i32 = 0
+    if Gst.set_state(pipeline, PLAYING) == refused { fail bloodcast.Fault { why: camera_words(trouble_in(g.bus) ?? "the camera did not start") } }
+    g
+}
+
+/// What GStreamer says of a camera, as the interface knows it.
+pub fn camera_words(why: str) -> str { if why.contains("busy") { "another app is using the camera" } else { "the camera failed: $why" } }
+
+fn Glass.shut(g: Glass) needs { Gst } {
+    let _ = Gst.set_state(g.pipeline, STOPPED)
+    for o in [g.look, g.film, g.bus, g.pipeline] { Gst.drop_object(o) }
+}
+
+fn glass_key(id: str) -> str { "bloodcast-camera-$id" }
+
+/// Joins those using the camera `id`, or the first one when it is empty, opening it for the first of them. Returns where
+/// its `Glass` is.
+pub fn glass_take(id: str) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str(glass_key(id)) catch { std.Malformed { .. } => c"bloodcast-camera" }
+        Gst.init(0, 0)
+        let there = Plugged.noted(Plugged.registry(), key)
+        if there != 0 {
+            let cell = std.ffi.MutPtr.from_raw<Glass>(there)
+            let g = cell.read()
+            g.users += 1
+            cell.write(g)
+            return there
+        }
+        let g = open_glass(id)?
+        let at = block(std.mem.size_of<Glass>())
+        std.ffi.MutPtr.from_raw<Glass>(at).write(g)
+        Plugged.note(Plugged.registry(), key, at)
+        at
+    }
+}
+
+/// Leaves the camera `id` at `at`, which is let go of when nobody is left.
+pub fn glass_drop(at: u64, id: str) needs { Services, std.Unsafe } {
+    if at == 0 { return }
+    let cell = std.ffi.MutPtr.from_raw<Glass>(at)
+    let g = cell.read()
+    g.users -= 1
+    cell.write(g)
+    if g.users > 0 { return }
+    provide { std.mem.Arena } {
+        Plugged.note(Plugged.registry(), std.ffi.CStr.from_str(glass_key(id)) catch { std.Malformed { .. } => c"bloodcast-camera" }, 0)
+    }
+    g.shut()
+    Posix.free(at)
+}
+
+/// The live picture of a camera.
+pub struct Eye { priv glass: u64, priv id: str }
+
+/// Looks through the camera `id`, or the first one when it is empty.
+pub fn Eye.open(id: str) -> Eye needs { Services, std.Unsafe } fails { bloodcast.Fault } { Eye { glass: glass_take(id)?, id: id.clone() } }
+
+/// Why the camera gives no picture and will not, once that is known.
+pub fn Eye.failure(e: Eye) -> Option<str> needs { Services, std.Unsafe } {
+    let why = trouble_in(std.ffi.MutPtr.from_raw<Glass>(e.glass).read().bus) ?? return .None
+    .Some(if e.gone() { "the camera is gone" } else { camera_words(why) })
+}
+
+/// Whether it gave pictures and gives none.
+pub fn Eye.gone(e: Eye) -> bool needs { Services, std.Unsafe } {
+    let seen = std.ffi.MutPtr.from_raw<Glass>(e.glass).read().seen_ns
+    seen != 0 && now_ns() - seen > GONE_AFTER
+}
+
+/// Where the camera's `Glass` is, which tells its pictures from another's.
+pub fn Eye.glass(e: Eye) -> u64 { e.glass }
+
+/// The newest picture, to be dropped by who asks, or 0 when there has been none since the last time.
+pub fn Eye.newest(e: Eye) -> u64 needs { Services, std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Glass>(e.glass)
+    let g = cell.read()
+    let sample = Gst.pull(g.look, 0)
+    if sample != 0 {
+        g.seen_ns = now_ns()
+        cell.write(g)
+    }
+    sample
+}
+
+/// Stops looking. The camera is let go of with its last user.
+pub fn Eye.close(e: Eye) needs { Services, std.Unsafe } { glass_drop(e.glass, e.id) }
+
+/// The camera side of a recording. It belongs to the recording thread.
+struct Reel {
+    priv glass: u64
+    priv path: str
+    priv clock: bloodcast.CameraClock = bloodcast.CameraClock {}
+    priv movie: Vec<Movie> = []
+    priv last: i64 = 0
+    priv broken: bool = false
+}
+
+/// Writes the pictures that have come since. The file is opened with the first one, even in a hold, as an encoder takes
+/// a while to start. `end` is when the recording ended, or 0 while it goes on.
+fn Reel.turn(mut r: Reel, holds: bloodcast.Holds, end: i64) needs { Services, std.Unsafe } {
+    if r.glass == 0 || r.broken { return }
+    let g = std.ffi.MutPtr.from_raw<Glass>(r.glass).read()
+    try {
+        loop {
+            let sample = Gst.pull(g.film, 0)
+            if sample == 0 { break }
+            defer Gst.drop_small(sample)
+            if r.movie.len() == 0 {
+                let (w, h) = (sample_number(sample, c"width"), sample_number(sample, c"height"))
+                r.movie.push(Movie.open_for_camera(r.path, w, h)?)
+            }
+            let at = taken_at(g.pipeline, sample)
+            if end != 0 && at > end || !r.movie[0].has_room() { continue }
+            if r.clock.place(holds, at) is .Some(t) {
+                r.movie[0].add_shared(Gst.buffer_of(sample), t)
+                r.last = t
+            }
+        }
+        if r.movie.len() > 0 && r.movie[0].trouble() is .Some(why) { fail bloodcast.Fault { why: "the camera could not be written: $why" } }
+    } catch { bloodcast.Fault { why } => {
+        r.broken = true
+        say_error("bloodcast: $why\n")
+    } }
+}
+
+/// Finishes the file, whose last picture is held until `end` on the recording's clock, and says what track it is. One
+/// without pictures is deleted. `zero` is when the screen's first frame was.
+fn Reel.close(mut r: Reel, zero: i64, end: i64) -> Option<bloodcast.Track> needs { Services, std.sys.Fs, std.Unsafe } {
+    if r.movie.len() == 0 { return .None }
+    let filmed = !r.broken && r.movie[0].written > 0
+    if filmed {
+        try { r.movie[0].finish(r.clock.length(end), r.last)? } catch { bloodcast.Fault { why } => {
+            filmed = false
+            say_error("bloodcast: $why\n")
+        } }
+    }
+    r.movie[0].close()
+    r.movie.clear()
+    if !filmed {
+        let _ = try std.sys.Fs.remove(r.path)
+        return .None
+    }
+    .Some(r.track(zero))
+}
+
+fn Reel.track(r: Reel, zero: i64) -> bloodcast.Track { bloodcast.Track { kind: .Camera, file: bloodcast.CAMERA_FILE, offset: r.clock.offset(zero) } }
+
+/// The track being written, once it holds something.
+fn Reel.so_far(r: Reel, zero: i64) -> Option<bloodcast.Track> { if r.broken || r.movie.len() == 0 || r.movie[0].written == 0 { .None } else { .Some(r.track(zero)) } }
+
+/// Opens a camera for a moment and prints what comes out of it, never a picture.
+pub fn camera_check(id: str, frames: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let began = now_ns()
+    let glass = glass_take(id)?
+    defer glass_drop(glass, id)
+    let g = std.ffi.MutPtr.from_raw<Glass>(glass).read()
+    let opened = now_ns()
+    let (count, first, late): (u64, i64, i64) = (0, 0, 0)
+    let (w, h) = (0u64, 0u64)
+    while count < frames && now_ns() - began < 10_000_000_000 {
+        if trouble_in(g.bus) is .Some(why) { fail bloodcast.Fault { why: camera_words(why) } }
+        let sample = Gst.pull(g.film, 0)
+        if sample == 0 {
+            nap(2)
+            continue
+        }
+        if count == 0 { first = now_ns() }
+        late += now_ns() - taken_at(g.pipeline, sample)
+        w = sample_number(sample, c"width")
+        h = sample_number(sample, c"height")
+        count += 1
+        Gst.drop_small(sample)
+    }
+    if count < 2 { fail bloodcast.Fault { why: "the camera sent no pictures" } }
+    let rate = (count - 1).to_f64() * 1_000_000_000.0 / (now_ns() - first).to_f64()
+    say_error("${w}×${h} at $rate a second; opened in ${(opened - began) / 1_000_000} ms, the first picture after ${(first - opened) / 1_000_000} ms, each ${late / count.to_i64() / 1_000_000} ms old as it comes\n")
+}

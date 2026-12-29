@@ -94,6 +94,15 @@ fn shot_job_idle(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     let _ = s.turn_shot()
 }
 
+test "where the desktop shares screens alone, a press on WINDOW asks for nothing and says why" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-screens-only")?)?
+        s.screens_only = true
+        shot_send(mut s, .Choose(.Window))
+        assert s.notice == SCREENS_ONLY && s.pick is .None && s.asking is .None && !s.shot_in_hand()
+    } }
+}
+
 test "a shot takes the picture at once, shows the card, and the card leaves its files when closed" {
     provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
         let root = shot_root("bloodcast-shot-take")?
@@ -331,8 +340,11 @@ test "shot leftovers from dead runs are removed at start and live copies are kep
         std.sys.Fs.make_dir_all(live)?
         std.sys.Fs.write("$dead/shot.png", [1, 2, 3])?
         std.sys.Fs.write("$live/shot.png", [4, 5, 6])?
+        // The frozen screen of an area, which no folder holds.
+        std.sys.Fs.write("$shots/999999 area 3.png", [7])?
         shot_clean_leftovers_in(shots)
         assert !(std.sys.Fs.exists(dead) ?? false)
+        assert !(std.sys.Fs.exists("$shots/999999 area 3.png") ?? false)
         assert (std.sys.Fs.exists("$live/shot.png") ?? false)
     } } }
 
@@ -618,7 +630,7 @@ test "the screenshot shortcut changes nothing on screen, and Escape goes back wi
 
         // A recording's choice that was waiting is there again, area and all.
         s.menu = .Shut
-        shot_send(mut s, .Choose(.Window))
+        s.choose(.Window)
         let spot = Spot { x: 10.0, y: 10.0, w: 200.0, h: 150.0 }
         s.target = .Some(Target { kind: .Window, id: 7, pid: 0, name: "Notes".clone(), spot })
         s.locked = true
@@ -634,7 +646,7 @@ test "the screenshot shortcut changes nothing on screen, and Escape goes back wi
         // A waiting area keeps its own size; with none waiting the one just dragged is remembered.
         assert s.area != area
         shot_send(mut s, .Back)
-        shot_send(mut s, .Choose(.Area))
+        s.choose(.Area)
         let waiting = s.area
         shot_send(mut s, .ShotHotkey)
         s.area = Spot { x: 0.0, y: 0.0, w: 320.0, h: 220.0 }
@@ -647,7 +659,8 @@ test "a shot from a recording's editor pauses it, leaves it there, and the card 
         let root = shot_root("bloodcast-shot-over-edit")?
         let s = shot_state(root.clone())?
         shot_recording_editor(mut s, root)
-        assert s.player.playing()
+        // A recording with no movie has nothing to play on Linux.
+        assert s.player.playing() || std.os.target() is .Linux
         shot_send(mut s, .ShotHotkey)
         assert s.screen is .Edit && s.choosing() && s.pick is .Some(.Area) && !s.player.playing()
         shot_send(mut s, .Back)
@@ -804,9 +817,53 @@ test "our editor and settings can be chosen only when they show in captures, and
         for title in ["Bloodcast sheet", "Bloodcast marks", "Bloodcast camera", "Bloodcast controls", "Bloodcast shot"] { assert !own_window_listed(title, true) }
         let s = shot_state(shot_root("bloodcast-shot-own")?)?
         shot_send(mut s, .Mode(.Shot))
-        shot_send(mut s, .Choose(.Window))
+        s.choose(.Window)
         let spot = Spot { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
         s.target = .Some(Target { kind: .Window, id: 9, pid: this_process_id().to_i32(), name: "Bloodcast".clone(), spot })
         shot_send(mut s, .Mode(.Record))
         assert s.target is .None && s.pick is .Some(.Window)
+    } } }
+
+test "closing the system's dialog goes back to the bar with nothing said" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-called-off")?)?
+        let slot = ShotSlot { now: .Some(ShotNow { shot: Shot { file: "", w: 64, h: 64, scale: 1.0, name: "Screen" }, dir: "", full: "" }) }
+        s.shot_job_failed(.Fresh, mut slot, .Take, bloodcast.linux.NOTHING_CHOSEN.clone())
+        assert s.notice.is_empty() && slot.now is .None && s.screen is .Home
+        s.shot_discard()
+    } } }
+
+test "a take waits for our windows to go, told by the slot it is stepped in" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-wait")?)?
+        let now = ShotNow { shot: Shot { file: "", w: 64, h: 64, scale: 1.0, name: "Screen" }, dir: "", full: "" }
+        s.shot.fresh = ShotSlot { now: .Some(move now), job_kind: .Take, wait: .Some(Source { kind: .Display, id: 0, name: "Screen", detail: "", w: 0, h: 0 }) }
+        s.standing = [.Bar]
+        let _ = s.turn_shot()
+        assert s.shot.fresh.wait is .Some(_) && s.shot.fresh.job is .None
+        s.shot_discard()
+    } } }
+
+test "the picture of the whole screen is gone once an area is cut from it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let root = shot_root("bloodcast-shot-cut")?
+        let s = shot_state(root.clone())?
+        assert synthetic_shot_png("$root/shot.png", 320, 180)
+        let now = ShotNow { shot: Shot { file: "$root/shot.png", w: 320, h: 180, scale: 1.0, name: "Area" }, dir: root.clone(), full: "$root/full.png" }
+        let slot = ShotSlot { now: .Some(move now), job_kind: .Take, cut: true }
+        s.shot_picked(mut slot, .Some(Patch { x: 10, y: 20, w: 100, h: 50 }))
+        assert !(std.sys.Fs.exists("$root/shot.png") ?? true) && (std.sys.Fs.exists("$root/area.png") ?? false)
+        s.shot_release(mut slot)
+    } } }
+
+test "with Bloodcast shown in screenshots, what is open stays open" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        let s = shot_state(shot_root("bloodcast-shot-open")?)?
+        s.settings.show_app = true
+        s.menu = .Rows
+        s.tray = true
+        s.shot_ask(.Display)
+        assert s.menu is .Rows && s.tray
+        s.shot_discard()
     } } }

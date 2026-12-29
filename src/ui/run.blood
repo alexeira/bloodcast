@@ -238,10 +238,9 @@ fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
         s.thumb_painted(slot, cast)
         return
     }
-    // A folder that is not a whole recording keeps an empty tile.
+    // The slot may still hold the picture of another recording. One that cannot be read keeps an empty tile.
+    clear_slot(mut w, S_THUMB + slot.to_u32())
     let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-        // The slot may still hold the picture of another recording.
-        if ui.ExternalSlot.new(S_THUMB + slot.to_u32()) is .Some(e) { w.clear_external(e) }
         s.thumb_painted(slot, cast)
         return
     } }
@@ -304,6 +303,7 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native, std.sys.Env, std.sys.
         .Notice(words) => { s.notice = words.clone() }
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
+        .Muted => { s.deaf = true }
         .CutShort => { s.cut_short = [Cast { name: "2026-12-24 16.50.12 Safari", dir: "" }] }
         .Casts(n) => {
             s.casts = pretend_casts(n)
@@ -343,39 +343,57 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     // A Mac leaves our windows out of a picture by the capture's filter, Windows only by this. No longer than the
     // shot takes: the editor must be seen when the screen is shared.
     sh.window_with(.Main, "Bloodcast", ui.app.WindowSpec { screen_share_private: std.os.target() is .Windows && !s.settings.show_app && s.shot_in_hand(), kind: .Standard {
-        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit | .ShotEdit
+        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit | .ShotEdit && !s.shot_hides()
     } })
     sh.on_change { info => .Size(info) }
     sh.on_close(.Shut)
     let main = main_display().spot
+    // It takes the whole of one display, and nothing of ours opens beside it: the way it is placed would go to whichever
+    // window the toolkit opened first.
+    if s.frozen is .Some(f) {
+        if !s.standing.contains(.Frozen) { stage_cover(f.frame.spot) }
+        let size = ui.app.Size { w: f.frame.spot.w.to_f32(), h: f.frame.spot.h.to_f32() }
+        // An overlay is given no keys at all, and Escape is the way out. Where there are no panels, as on GNOME, only an
+        // ordinary window can be made full screen.
+        let kind: ui.app.WindowKind = if places_panels() { .FloatingPanel { size, focus: .Activating } } else { .Standard { initial_size: size, min: .None } }
+        sh.window_with(.Frozen, "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind })
+        // Closed by the window manager, it is a choice given up: everything of ours is hidden behind it.
+        sh.on_close(.Back)
+        if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(40), .Tick) }
+        return
+    }
+    // With its only panel gone nothing else turns the loop, and it is opened again on a turn.
+    if s.gone is .Some(_) { sh.every("gone", std.time.millis(200), .Tick) }
     let tall = s.bar_height()
     // Only while it shows: a second window, even hidden, keeps the loop turning at the screen's rate.
-    if s.welcomed_for() is .Some(_) && s.screen is .Home {
-        sh.window_with(.Welcome, "Bloodcast welcome", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+    if s.welcomed_for() is .Some(_) && s.screen is .Home && !s.shot_hides() {
+        sh.window_with(.Welcome, window_title("Bloodcast welcome"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
             size: ui.app.Size { w: WELCOME_W, h: main.h.to_f32() }
             origin: .Some(seat((main.w.to_f32() - WELCOME_W) / 2.0, 0.0, main.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
         } })
     }
     if s.screen is .Home {
-        sh.window_with(.Bar, "Bloodcast controls", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
+        if s.stands(.Bar) {
+        sh.window_with(.Bar, window_title("Bloodcast controls"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: s.bar_width(), h: tall }
             origin: .Some(origin_of(s.bar_window(), main.h))
             focus: .Activating, visible: s.bar_shows() && s.panel_ready(s.bar_up)
         } })
-        sh.on_close(.Quit)
+        sh.on_close(panel_gone(.Bar, .Quit))
+        }
         if s.bar_shows() && s.strip_shows() {
-            sh.window_with(.Strip, "Bloodcast windows", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+            sh.window_with(.Strip, window_title("Bloodcast windows"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
                 size: ui.app.Size { w: s.strip_width(), h: STRIP_H }
                 origin: .Some(origin_of(s.strip_window(), main.h))
             } })
         }
-        if s.bar_shows() && !(s.menu is .Shut) { menu_windows(s, mut sh, main.h) }
+        if s.wants(.Menu) && s.stands(.Menu) { menu_windows(s, mut sh, main.h) }
     }
-    if s.shot_card_shows() {
+    if s.shot_card_shows() && s.stands(.Card) {
         let (cw, ch) = s.card_size()
         let spot = card_placement(main, cw, ch)
-        sh.window_with(.Card, "Bloodcast shot", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
+        sh.window_with(.Card, window_title("Bloodcast shot"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: cw, h: ch }
             origin: .Some(origin_of(spot, main.h))
             focus: .NonActivating, visible: s.panel_ready(s.shot.card_up)
@@ -404,36 +422,58 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
             ignores_mouse: true
         } })
     }
-    if s.sheet is .Some(_) && !(s.screen is .Edit) {
+    if s.sheet is .Some(_) && !(s.screen is .Edit) && s.stands(.Sheet) {
         let (sw, shh) = s.sheet_box()
-        sh.window_with(.Sheet, "Bloodcast settings", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
+        sh.window_with(.Sheet, window_title("Bloodcast settings"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
             size: ui.app.Size { w: sw, h: shh }
             origin: .Some(seat((main.w.to_f32() - sw) / 2.0, (main.h.to_f32() - shh) / 2.0, shh, main.h.to_f32()))
             focus: .Activating, visible: s.panel_ready(s.sheet_up)
         } })
         sh.on_close(.SheetClose)
     }
-    if busy {
-        sh.window_with(.Hud, "Recording", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
-            size: ui.app.Size { w: hud_width(), h: HUD_H }
+    if busy && s.stands(.Hud) {
+        sh.window_with(.Hud, window_title("Recording"), ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
+            size: ui.app.Size { w: s.hud_width(), h: HUD_H }
             origin: .Some(origin_of(s.bar_window(), main.h))
             visible: s.panel_ready(s.hud_up)
         } })
-        sh.on_close(.Shut)
+        sh.on_close(panel_gone(.Hud, .Shut))
     }
-    if s.bubble_shows() && s.bubble.placed {
+    if s.wants(.Bubble) && s.stands(.Bubble) {
         let side = BUBBLE.to_f32()
-        sh.window_with(.Bubble, "Bloodcast camera", ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
+        let spec = if places_panels() || s.touring { ui.app.WindowSpec { screen_share_private: true, kind: .FloatingPanel {
             size: ui.app.Size { w: side, h: side }
             origin: .Some(picture_seat(s.bubble.x.x.to_f32(), s.bubble.y.x.to_f32(), side, main.h.to_f32()))
             focus: .NoKey, visible: s.panel_ready(s.bubble.up)
+        } } } else { ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            // It opens over the middle of the bar. The picture is at its top, and the rest is empty and lets clicks through.
+            size: ui.app.Size { w: side, h: 2.0 * side + BAR_H + 32.0 }
+            ignores_mouse: true
+        } } }
+        sh.window_with(.Bubble, window_title("Bloodcast camera"), spec)
+    }
+    if s.wants(.Lift) && s.stands(.Lift) {
+        sh.window_with(.Lift, "Bloodcast bar", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: main.w.to_f32(), h: main.h.to_f32() }
+            ignores_mouse: true
         } })
     }
+    for (win, p) in s.perches { if !s.standing.contains(win) { place_panel(p) } }
     // A panel still to be dressed is not left waiting for the next breath.
     if s.panel_waits() { sh.every("dress", std.time.millis(16), .Tick) }
     // An open microphone moves its line and an open camera its picture; nothing else on a resting bar does.
-    let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
+    let beat: i64 = if s.bubble.eye is .Some(_) { 33 } else if s.breathing() || s.asking is .Some(_) { 40 } else if s.ear is .Some(_) { 66 } else { 500 }
     if s.menu_waits() { sh.every("menu", std.time.millis(16), .Tick) }
+    // wlroots sends a screen that is still only once something on it changes: a dot that comes and goes, seen by nobody.
+    if places_panels() && s.stirs() {
+        if !s.standing.contains(.Stir) { place_stir((s.time * 1.5).to_u64()) }
+        sh.window_with(.Stir, "Bloodcast stir", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+            size: ui.app.Size { w: 1.0, h: 1.0 }
+            ignores_mouse: true
+        } })
+    }
+    // Waiting for our windows to go, and then for the picture.
+    if system_picks() && s.shot.fresh.job_kind is .Take { sh.every("shot", std.time.millis(16), .Tick) }
     if s.lively() { sh.frame() } else { sh.every("breath", std.time.millis(beat), .Tick) }
 }
 
@@ -455,6 +495,38 @@ fn State.ringed(s: State) -> bool { s.screen is .Counting | .Recording && (if s.
 fn State.ring_spot(s: State) -> Spot {
     let room = RING.to_f64() / s.sheet_zoom(s.display_of(s.area))
     Spot { x: s.area.x - room, y: s.area.y - room, w: s.area.w + 2.0 * room, h: s.area.h + 2.0 * room }
+}
+
+/// Gives the window of a frozen frame its picture once it is open, and the whole of a display where it could not ask for
+/// that as it opened.
+fn State.dress_frozen(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Native, ui.WindowHost } {
+    if s.touring || r.find_slot(.Frozen) is .None { return }
+    let .Some(f) = std.mem.replace(mut s.frozen, .None) else { return }
+    let seen = false
+    if !f.pictured {
+        let _ = r.with_window(.Frozen) { mut w =>
+            if !places_panels() { fill_display(mut w) }
+            f.pictured = show_file(mut w, S_FROZEN, f.frame.file)
+            seen = f.pictured
+        }
+        // A picture that cannot be shown is not tried for ever: the choice is given up, and said.
+        if !f.pictured {
+            s.frozen = .Some(move f)
+            s.pick_unshown()
+            return
+        }
+    } else if !places_panels() {
+        // Only GNOME says where a window of ours has gone, and only there is it not told where to go.
+        let _ = r.with_window(.Frozen) { mut w =>
+            if window_origin(w) is .Some((x, y)) {
+                let elsewhere = x != f.frame.spot.x || y != f.frame.spot.y
+                seen = elsewhere != f.elsewhere
+                f.elsewhere = elsewhere
+            }
+        }
+    }
+    s.frozen = .Some(move f)
+    if seen { r.invalidate(.Frozen) }
 }
 
 /// The keys of what hears a press without being a control: the ground of a panel, and what is around one.
@@ -497,12 +569,17 @@ fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
     found ?? (false, false)
 }
 
+/// What the close of a panel asks for. Where panels hold to an edge nobody can close one by hand: the compositor does,
+/// as the display it is on goes away, and it is opened again on another.
+fn panel_gone(win: Win, by_hand: Msg) -> Msg needs { Native } { if std.os.target() is .Linux && places_panels() { .PanelGone(win) } else { by_hand } }
+
 /// How long quitting waits for screenshots still being saved or copied.
 const SHOT_QUIT_WAIT_MS: u64 = 5_000
 
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
+    if !touring && !desktop_there() { fail Fault { why: "there is no desktop here to open a window on" } }
     let s = if touring { State.new_tour()? } else { State.new()? }
     if open is .Some(dir) {
         try { s.edit(Project.load(dir)?, dir.clone()) } catch {
@@ -538,6 +615,9 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let devices_dressed = false
     let heard: f32 = 0.0
     let hotkey = false
+    let bell = if touring { StopBell {} } else { StopBell.start() }
+    let keys_on = s.settings.stop_anywhere
+    s.copies_files = copies_files()
     let shot_hotkey = false
     let card_dressed = false
     let broken = ""
@@ -550,6 +630,9 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     if !touring && first_launch() && !calm { s.welcome = .Some(DESKTOP_SETTLES) }
     let painted = -1.0
     let marked: Option<Win> = .None
+    let lifted = false
+    let deserted: u64 = 0
+    let asked_at = 0.0
     while r.next(mut s, { s, mut sh => shell(s, mut sh) }, { win, s, mut v => draw(win, s, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) {
         let turn = Turn.begin()
         defer turn.end()
@@ -596,8 +679,27 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         s.turn_wave_cache()
         s.update.turn(s.time, s.settings.auto_update)
         s.turn_news()
+        s.hear_answer()
+        if s.ended_elsewhere() { s.end() }
+        // Turning it off and on asks again after a refusal.
+        if s.settings.stop_anywhere && !keys_on { bell.again() }
+        keys_on = s.settings.stop_anywhere
+        if s.settings.stop_anywhere { bell.want() }
+        bell.busy(s.shot_refused())
+        if bell.screens_only() != s.screens_only { s.screens_only = !s.screens_only; r.invalidate(.Bar) }
+        let rang = bell.rang()
+        if rang == .Stop && s.screen is .Recording { s.end() }
+        if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }
+        if s.sheet is .Some(_) && !touring {
+            s.stop_keys = bell.keys()
+            s.shot_keys = bell.shot_keys()
+            if std.os.target() is .Linux { s.screen_remembered = bloodcast.linux.remembers_screen() }
+        }
         s.count_down()
+        let deaf = s.deaf
         s.listen()
+        if s.deaf != deaf { r.invalidate(if s.screen is .Home { .Bar } else { .Hud }) }
+        if panels_stay() && !touring { let _ = r.with_window(.Main) { w => note_display(w) } }
         s.turn_bar()
         if s.look_for_cameras() { r.invalidate(.Bar) }
         s.turn_bubble()
@@ -617,10 +719,22 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             let none: Vec<Seen> = []
             s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
         }
+        s.standing = [r.slot_id(i) for i in 0..r.open_count()]
+        if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
+        // The desktop has ended, and no window of ours can open any more. One that is only slow answers in a while.
+        if !touring && s.time - asked_at > 1.0 && !s.standing.contains(.Bar) && !s.standing.contains(.Hud) {
+            asked_at = s.time
+            deserted = if desktop_there() { 0 } else { deserted + 1 }
+            if deserted >= 3 {
+                if s.screen is .Recording { s.end() }
+                break
+            }
+        }
+        s.choose_perch()
         let busy = s.screen is .Counting | .Recording
         let _ = r.with_window(.Main) { mut w =>
             if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) }
-            if !shot_hotkey && !touring {
+            if !asks_for_stop_keys() && !shot_hotkey && !touring {
                 shot_hotkey = register_shot_hotkey(mut w, s.settings.shot_key)
                 s.shot_keys_started(shot_hotkey)
             }
@@ -640,17 +754,30 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 r.invalidate(.Sheet)
             }
         }
-        let at: Win = if s.shot.aim is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { match s.screen {
+        let rung = rang == .Shortcut && s.settings.stop_anywhere
+        let at: Win = if s.frozen is .Some(_) { .Frozen } else if s.shot.aim is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { match s.screen {
             .Counting | .Recording => .Hud
             .Edit => .Main
             .ShotEdit => .Main
             .Home => if s.sheet is .Some(_) { .Sheet } else if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
         } }
+        // Where the bar is moved by opening it anew, it is a window that has just come up.
+        if panels_stay() && !s.standing.contains(at) {
+            marked = .None
+            if at is .Bar { s.tray_forget_thumbs() }
+        }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
             let _ = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
             r.invalidate(at)
         }
+        if s.lifted() != lifted {
+            lifted = !lifted
+            let _ = r.with_window(.Lift) { mut w => s.painter.show_mark(mut w, S_MARK) }
+            r.invalidate(if s.screen is .Home { .Bar } else { .Hud })
+        }
+        if rung { let _ = r.with_window(at) { mut w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
+        if lifted { r.invalidate(.Lift) }
         // A window asked for on this turn opens on the next.
         marked = if r.find_slot(at) is .Some(_) { .Some(at) } else { .None }
         let what = at
@@ -662,18 +789,19 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             try {
                 match what {
                     .Sheet => if s.sheet is .Some(.News) { s.paint_news(mut w)? }
-                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Card => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Lift | .Card | .Stir => {}
                     .Main => {
                         if s.screen is .ShotEdit { s.paint_shot(mut w)? } else { s.paint(mut w, calm)? }
                         if s.sheet is .Some(.News) { s.paint_news(mut w)? }
                     }
-                    .Veil(_) => s.paint_drop(mut w, calm)?
+                    .Veil(_) | .Frozen => s.paint_drop(mut w, calm)?
                     .Ring => {}
                     .Welcome => s.paint_welcome(mut w)?
                     .Bar => if s.tray && s.tray_next_thumb() is .Some(_) { s.paint_thumb(mut w)? }
                 }
             } catch { Fault { why } => { broken = why.clone() } }
         }
+        s.dress_frozen(mut r)
         if r.find_slot(.Bar) is .None && !s.lib.thumbs.is_empty() { s.tray_forget_thumbs() }
         if s.shot_card_shows() && !s.shot.card_uploaded && r.find_slot(.Card) is .Some(_) {
             let p = std.mem.replace(mut s.shot.fresh.preview, .None)
@@ -773,7 +901,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         let (control, slider) = under_pointer(mut r)
         s.pointer = s.shown(control, slider)
-        if !touring && (control || s.pointer != .Arrow || pointed) { show_pointer(s.pointer) }
+        if !touring && (control || s.pointer != .Arrow || pointed) {
+            show_pointer(s.pointer)
+            let _ = r.with_window(at) { mut w => show_pointer_in(mut w, s.pointer) }
+        }
         pointed = s.pointer != .Arrow
         if touring {
             // Without a window nothing else turns the main run loop, which AVPlayer reports on.

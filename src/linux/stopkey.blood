@@ -1,0 +1,306 @@
+/// Stopping a recording and taking a screenshot from outside the app: with keys that the desktop gives us, or with
+/// `bloodcast stop` and `bloodcast shot`, which can be bound to keys where the desktop has none to give.
+///
+/// It lives on a thread of its own: the desktop asks the user which keys, and may take as long as they do.
+namespace bloodcast.linux
+
+const SHORTCUTS: std.ffi.CStr = c"org.freedesktop.portal.GlobalShortcuts"
+const OUR_NAME: std.ffi.CStr = c"dev.bloodcast.app"
+const OUR_PATH: std.ffi.CStr = c"/dev/bloodcast/app"
+
+/// What the open app answers to another copy of the program.
+const ASKED: std.ffi.CStr = c"<node><interface name='dev.bloodcast.app'><method name='Shot'><arg type='b' direction='out'/><arg type='s' direction='out'/></method></interface></node>"
+
+@target(os: "linux")
+pub shareable extern service Bells {
+    fn wake(context: u64) = "g_main_context_wakeup";
+    fn tell(bus: u64, whom: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr, values: u64, mut error: u64) -> i32 = "g_dbus_connection_emit_signal";
+    fn flush(bus: u64, cancel: u64, mut error: u64) -> i32 = "g_dbus_connection_flush_sync";
+    fn describe(xml: std.ffi.CStr, mut error: u64) -> u64 = "g_dbus_node_info_new_for_xml";
+    fn interface_of(node: u64, name: std.ffi.CStr) -> u64 = "g_dbus_node_info_lookup_interface";
+    fn serve(bus: u64, path: std.ffi.CStr, interface: u64, table: u64, data: u64, freed: u64, mut error: u64) -> u32 = "g_dbus_connection_register_object";
+    fn answer(invocation: u64, values: u64) = "g_dbus_method_invocation_return_value";
+}
+
+/// How far the keys are.
+@derive(Copy, Eq, Show)
+pub enum StopKeys { Unasked, Asking, Given, None }
+
+/// Each word has one writer: `wanted`, `busy` and `shot_heard` the interface's, `shot_told` counts the screenshots the
+/// app has taken on, and the rest the thread's.
+@derive(Copy) @repr(C)
+struct BellCell { wanted: u64, state: u64, words: u64, context: u64, pressed: u64, told: u64, shot_words: u64, shot_pressed: u64, shot_told: u64, busy: u64, shot_heard: u64, screens_only: u64 }
+
+const BELL_WANTED: u64 = 0
+const BELL_STATE: u64 = 8
+const BELL_WORDS: u64 = 16
+const BELL_CONTEXT: u64 = 24
+const BELL_PRESSED: u64 = 32
+const BELL_TOLD: u64 = 40
+const BELL_SHOT_WORDS: u64 = 48
+const BELL_SHOT_PRESSED: u64 = 56
+const BELL_SHOT_TOLD: u64 = 64
+const BELL_BUSY: u64 = 72
+const BELL_SHOT_HEARD: u64 = 80
+const BELL_SCREENS_ONLY: u64 = 88
+
+pub struct StopBell { priv at: u64, priv pressed: u64 = 0, priv told: u64 = 0, priv shot_pressed: u64 = 0, priv shot_told: u64 = 0 }
+
+/// What came since the last look: the keys of a recording, which also start one, `bloodcast stop`, or the keys or the
+/// word for a screenshot.
+@derive(Copy, Eq, Show)
+pub enum Rang { Nothing, Keys, Stop, ShotKeys, Shot }
+
+/// What the shortcut whose id is `id` asks for.
+pub fn rung_by(id: str) -> Rang { if id == "stop" { .Keys } else if id == "shot" { .ShotKeys } else { .Nothing } }
+
+/// A shortcut of ours was pressed: `(session, id, time, options)`. `data` is where the bell's cell is.
+@target(os: "linux")
+@c_fn("bloodcast_linux_rang")
+fn on_ring(_bus: u64, _sender: u64, _path: u64, _interface: u64, _signal: u64, values: u64, data: u64) {
+    provide { std.Unsafe } {
+        provide { Services } {
+            // Another shape of signal would break GLib's rules for reading it.
+            if text_at(Gio.kind_of(values)) != "(osta{sv})" { return }
+            let id = Gio.child(values, 1)
+            let asked = rung_by(text_at(Gio.text(id, 0)))
+            Gio.drop_value(id)
+            if asked is .Keys { poke64(data + BELL_PRESSED, peek64(data + BELL_PRESSED) + 1) }
+            if asked is .ShotKeys { poke64(data + BELL_SHOT_PRESSED, peek64(data + BELL_SHOT_PRESSED) + 1) }
+        }
+    }
+}
+
+/// A word came from another copy of the program. `data` is the count of it.
+@target(os: "linux")
+@c_fn("bloodcast_linux_told")
+fn on_told(_bus: u64, _sender: u64, _path: u64, _interface: u64, _signal: u64, _values: u64, data: u64) {
+    provide { std.Unsafe } { poke64(data, peek64(data) + 1) }
+}
+
+/// Takes on one screenshot that another copy asks for, unless one would be refused or one taken on is still to be heard.
+pub fn claim_shot(at: u64) -> bool needs { std.Unsafe } {
+    let told = peek64(at + BELL_SHOT_TOLD)
+    if peek64(at + BELL_BUSY) != 0 || told != peek64(at + BELL_SHOT_HEARD) { return false }
+    poke64(at + BELL_SHOT_TOLD, told + 1)
+    true
+}
+
+/// `Shot` was called, which is the only method there is. `data` is where the bell's cell is. Calls are handled one at a
+/// time on the bell's thread, so that of two at once only one is taken on.
+@target(os: "linux")
+@c_fn("bloodcast_linux_asked")
+fn on_asked(_bus: u64, _sender: u64, _path: u64, _interface: u64, _method: u64, _values: u64, invocation: u64, data: u64) {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let error: u64 = 0
+            let words = if claim_shot(data) { c"(true, '')" } else { c"(false, 'the app takes no screenshot while it records or has one in hand')" }
+            let reply = Gio.parse(0, words, 0, 0, mut error)
+            Bells.answer(invocation, reply)
+            Gio.drop_value(reply)
+        }
+    }
+}
+
+/// Has the desktop give us keys, and says how the user will read those that stop and those that take a screenshot.
+fn Desk.bind_keys(mut d: Desk) -> (str, str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let opened = d.ask(SHORTCUTS, c"CreateSession", "({'session_handle_token': <'${d.mark}'>, ", 0, "},)")?
+    let handle = Gio.lookup(opened, c"session_handle", 0)
+    if handle == 0 { fail bloodcast.Fault { why: "the desktop gives no keys" } }
+    let session = text_at(Gio.text(handle, 0))
+    Gio.drop_value(handle)
+    Gio.drop_value(opened)
+    let ours = "[('stop', {'description': <'Stop or start a recording'>, 'preferred_trigger': <'CTRL+SHIFT+2'>}), ('shot', {'description': <'Take a screenshot'>, 'preferred_trigger': <'CTRL+SHIFT+1'>})]"
+    let answer = d.ask(SHORTCUTS, c"BindShortcuts", "(objectpath '$session', $ours, '', {", 0)?
+    defer Gio.drop_value(answer)
+    let list = Gio.lookup(answer, c"shortcuts", 0)
+    if list == 0 { fail bloodcast.Fault { why: "the desktop gave no keys" } }
+    defer Gio.drop_value(list)
+    if Gio.count(list) == 0 { fail bloodcast.Fault { why: "the desktop gave no keys" } }
+    let (stops, takes) = ("", "")
+    for i in 0..Gio.count(list) {
+        let one = Gio.child(list, i)
+        let id = Gio.child(one, 0)
+        let about = Gio.child(one, 1)
+        let trigger = Gio.lookup(about, c"trigger_description", 0)
+        let words = if trigger == 0 { "" } else { text_at(Gio.text(trigger, 0)) }
+        match rung_by(text_at(Gio.text(id, 0))) {
+            .Keys => stops = words
+            .ShotKeys => takes = words
+            _ => {}
+        }
+        for v in [trigger, about, id, one] { if v != 0 { Gio.drop_value(v) } }
+    }
+    (stops, takes)
+}
+
+/// The bus's answer to `RequestName` or `ReleaseName` of `words`; 1 is that the name is ours now.
+fn bus_name(bus: u64, method: std.ffi.CStr, words: std.ffi.CStr) -> u32 needs { Services, std.Unsafe } {
+    let error: u64 = 0
+    let reply = Gio.call(bus, c"org.freedesktop.DBus", c"/org/freedesktop/DBus", c"org.freedesktop.DBus", method, Gio.parse(0, words, 0, 0, mut error), 0, 0, 2_000, 0, mut error)
+    if reply == 0 {
+        let _ = error_words(error)
+        return 0
+    }
+    let code = Gio.child(reply, 0)
+    let said = Gio.number(code)
+    Gio.drop_value(code)
+    Gio.drop_value(reply)
+    said
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_bell")
+fn bell_thread(at: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Services } {
+            let d = Desk.open() catch { bloodcast.Fault { .. } => {
+                poke64(at + BELL_STATE, 3)
+                return 0
+            } }
+            let _ = Gio.subscribe(d.bus, .Some(PORTAL), SHORTCUTS, c"Activated", DESKTOP, 0, 0, Callbacks.rang(), at, 0)
+            let _ = Gio.subscribe(d.bus, .None, OUR_NAME, c"Stop", OUR_PATH, 0, 0, Callbacks.told(), at + BELL_TOLD, 0)
+            let error: u64 = 0
+            let table = block(88)
+            std.ffi.MutPtr.from_raw<std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64) -> ()>>(table).write(Callbacks.asked())
+            let node = Bells.describe(ASKED, mut error)
+            let _ = Bells.serve(d.bus, OUR_PATH, Bells.interface_of(node, c"dev.bloodcast.app"), table, at, 0, mut error)
+            // Holding the name is how `bloodcast stop` and `bloodcast shot` know that there is someone to tell.
+            let _ = bus_name(d.bus, c"RequestName", c"('dev.bloodcast.app', uint32 4)")
+            poke64(at + BELL_CONTEXT, d.context)
+            // Asked here, where the interface does not wait for the answer.
+            try { if !d.windows_offered()? { poke64(at + BELL_SCREENS_ONLY, 1) } } catch { bloodcast.Fault { .. } => {} }
+            // For as long as the app is open.
+            while peek64(at + BELL_CONTEXT) != 0 {
+                if peek64(at + BELL_WANTED) != 0 && peek64(at + BELL_STATE) == 0 {
+                    poke64(at + BELL_STATE, 1)
+                    try {
+                        let (stops, takes) = d.bind_keys()?
+                        poke64(at + BELL_WORDS, keep(stops).0)
+                        poke64(at + BELL_SHOT_WORDS, keep(takes).0)
+                        poke64(at + BELL_STATE, 2)
+                    } catch { bloodcast.Fault { .. } => poke64(at + BELL_STATE, 3) }
+                }
+                let _ = Gio.turn_context(d.context, 1)
+            }
+        }
+    }
+    0
+}
+
+pub fn StopBell.start() -> StopBell needs { Services, std.Unsafe } {
+    let at = block(std.mem.size_of<BellCell>())
+    let _ = begin_thread(Callbacks.bell(), at)
+    StopBell { at }
+}
+
+/// Asks the desktop for keys, once.
+pub fn StopBell.want(b: StopBell) needs { Services, std.Unsafe } {
+    if peek64(b.at + BELL_WANTED) != 0 { return }
+    let context = peek64(b.at + BELL_CONTEXT)
+    // The thread is still opening: it is asked again on the next turn.
+    if context == 0 { return }
+    poke64(b.at + BELL_WANTED, 1)
+    Bells.wake(context)
+}
+
+/// Lets the keys be asked for again, after the desktop or the user said no.
+pub fn StopBell.again(b: StopBell) needs { std.Unsafe } {
+    if peek64(b.at + BELL_STATE) != 3 { return }
+    poke64(b.at + BELL_WANTED, 0)
+    poke64(b.at + BELL_STATE, 0)
+}
+
+pub fn StopBell.screens_only(b: StopBell) -> bool needs { std.Unsafe } { peek64(b.at + BELL_SCREENS_ONLY) != 0 }
+
+/// Says whether a screenshot would be refused now, which is what the next call is answered by.
+pub fn StopBell.busy(b: StopBell, on: bool) needs { std.Unsafe } {
+    poke64(b.at + BELL_BUSY, if on { 1 } else { 0 })
+}
+
+pub fn StopBell.keys(b: StopBell) -> StopKeys needs { std.Unsafe } {
+    match peek64(b.at + BELL_STATE) { 0 => .Unasked, 1 => .Asking, 2 => .Given, _ => .None }
+}
+
+/// The keys as they are read out. Each desktop writes them its own way, and GNOME says `Press <Shift><Control>2`.
+pub fn keys_read_out(words: str) -> str {
+    let out = if words.starts_with("Press ") { "${words[6..words.len()]}" } else { words.clone() }
+    for (mark, name) in [("<Control>", "Ctrl+"), ("<Primary>", "Ctrl+"), ("<Shift>", "Shift+"), ("<Alt>", "Alt+"), ("<Super>", "Super+")] { out = out.replace(mark, name) }
+    out
+}
+
+pub fn StopBell.words(b: StopBell) -> str needs { Services, std.Unsafe } { keys_read_out(text_at(peek64(b.at + BELL_WORDS))) }
+pub fn StopBell.shot_words(b: StopBell) -> str needs { Services, std.Unsafe } { keys_read_out(text_at(peek64(b.at + BELL_SHOT_WORDS))) }
+
+/// One thing a look, so that what comes with it is still there at the next: a word to stop must not swallow a shot.
+pub fn StopBell.rang(mut b: StopBell) -> Rang needs { std.Unsafe } {
+    let (pressed, told) = (peek64(b.at + BELL_PRESSED), peek64(b.at + BELL_TOLD))
+    let (shot_pressed, shot_told) = (peek64(b.at + BELL_SHOT_PRESSED), peek64(b.at + BELL_SHOT_TOLD))
+    if told != b.told {
+        b.told = told
+        .Stop
+    } else if pressed != b.pressed {
+        b.pressed = pressed
+        .Keys
+    } else if shot_told != b.shot_told {
+        b.shot_told = shot_told
+        // Busy from now, until the interface has said what became of it.
+        poke64(b.at + BELL_BUSY, 1)
+        poke64(b.at + BELL_SHOT_HEARD, shot_told)
+        .Shot
+    } else if shot_pressed != b.shot_pressed {
+        b.shot_pressed = shot_pressed
+        .ShotKeys
+    } else { .Nothing }
+}
+
+/// Whether someone holds `name` on the bus.
+fn owned(bus: u64, name: std.ffi.CStr) -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let error: u64 = 0
+    let reply = Gio.call(bus, c"org.freedesktop.DBus", c"/org/freedesktop/DBus", c"org.freedesktop.DBus", c"NameHasOwner", Gio.parse(0, name, 0, 0, mut error), 0, 0, 2_000, 0, mut error)
+    if reply == 0 { fail bloodcast.Fault { why: error_words(error) } }
+    let said = Gio.child(reply, 0)
+    let there = Gio.truth(said) != 0
+    Gio.drop_value(said)
+    Gio.drop_value(reply)
+    there
+}
+
+/// Tells the Bloodcast that holds the name to stop recording. False when none is open.
+pub fn tell_to_stop_the_open_one() -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let bus = open_app_bus()?
+    if bus == 0 { return false }
+    defer Gio.drop_object(bus)
+    let error: u64 = 0
+    let _ = Bells.tell(bus, OUR_NAME, OUR_PATH, OUR_NAME, c"Stop", 0, mut error)
+    let _ = Bells.flush(bus, 0, mut error)
+    true
+}
+
+/// Asks the Bloodcast that holds the name for a screenshot. False when none is open; one that it refuses fails with why.
+pub fn ask_for_shot() -> bool needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let bus = open_app_bus()?
+    if bus == 0 { return false }
+    defer Gio.drop_object(bus)
+    let error: u64 = 0
+    let reply = Gio.call(bus, OUR_NAME, OUR_PATH, OUR_NAME, c"Shot", 0, 0, 0, 5_000, 0, mut error)
+    if reply == 0 { fail bloodcast.Fault { why: error_words(error) } }
+    defer Gio.drop_value(reply)
+    let taken = Gio.child(reply, 0)
+    let why = Gio.child(reply, 1)
+    let (yes, words) = (Gio.truth(taken) != 0, text_at(Gio.text(why, 0)))
+    Gio.drop_value(taken)
+    Gio.drop_value(why)
+    if !yes { fail bloodcast.Fault { why: words } }
+    true
+}
+
+/// The bus, when a Bloodcast is open on it, and 0 when none is.
+fn open_app_bus() -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let error: u64 = 0
+    let bus = Gio.session_bus(2, 0, mut error)
+    if bus == 0 { fail bloodcast.Fault { why: "there is no desktop here: ${error_words(error)}" } }
+    if owned(bus, c"('dev.bloodcast.app',)")? { return bus }
+    Gio.drop_object(bus)
+    0
+}

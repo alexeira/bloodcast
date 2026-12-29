@@ -1,0 +1,150 @@
+/// Lays a frame's texts over everything, the camera included, as dispatches of their own under their boxes:
+/// a frame without texts runs none of this. The shader is that of Windows, in GLSL.
+namespace bloodcast.linux
+
+/// Bitmaps kept before all are let go.
+const INKS_KEPT: u64 = 64
+/// Where the texts' bitmaps are bound, after what the frame and the camera read.
+const FIRST_INK: u64 = 8
+/// How many the shader has room for: see `PHRASES`.
+const INKS_AT_ONCE: u64 = 24
+
+/// A text's bitmap on the graphics card, kept while its words and look stay.
+struct Ink {
+    key: bloodcast.InkKey
+    layout: bloodcast.TextLayout
+    shape: bloodcast.InkShape
+    image: Image
+}
+
+/// The texts of one frame as the graphics card is given them.
+pub struct Lettering {
+    priv sheet: bloodcast.TextSheet
+    priv textures: [Image; 32]
+}
+
+/// The bitmap `pixels` of `shape` on the card.
+fn inked(pixels: buf<u8>, shape: bloodcast.InkShape) -> Image needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let size = shape.w * shape.h * 4
+    let at = block(size)
+    defer Posix.free(at)
+    for i in 0..size { poke8(at + i, pixels[i]) }
+    mipmapped(at, shape.w, shape.h)?
+}
+
+fn Renderer.ink(mut r: Renderer, key: bloodcast.InkKey, text: bloodcast.Text) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    for i in 0..r.inks.len() { if r.inks[i].key == key { return i } }
+    let face = r.scribe.face(text.font, text.em())?
+    let layout = bloodcast.lay_out(text, key.page_w) { said => r.scribe.width(face, said) }
+    let shape = bloodcast.ink_shape(layout, key.scale)
+    let pixels = r.scribe.letters(face, bloodcast.ink_lines(text, layout, shape), shape, text.color)?
+    bloodcast.add_shadow(mut pixels, shape.w, shape.h, layout.em * shape.scale, text.shadow)
+    let picture = inked(pixels, shape)?
+    r.inks.push(Ink { key: key.clone(), layout: move layout, shape, image: picture })
+    r.inks.len() - 1
+}
+
+fn Renderer.forget_inks(mut r: Renderer) needs { Services, std.Unsafe } {
+    for i in r.inks { release_image(i.image) }
+    r.inks.clear()
+}
+
+/// What `draw` needs to lay the texts of `scene` on the `w` by `h` frame that `u` draws, or `.None` without any.
+/// A bitmap is made only for words or a look not seen before.
+pub fn Renderer.letter(mut r: Renderer, scene: bloodcast.TextScene, u: bloodcast.Uniforms, w: u64, h: u64) -> Option<Lettering>
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if scene.shown.is_empty() && scene.caption is .None && scene.shortcut is .None { return .None }
+    if r.inks.len() > INKS_KEPT { r.forget_inks() }
+    let made = Lettering { sheet: bloodcast.TextSheet {}, textures: [Image {}; 32] }
+    let card = u.card()
+    let n: u64 = 0
+    if scene.caption is .Some(c) {
+        let (quad, picture) = r.caption(c, scene.page_w, w, h)?
+        made.sheet.quads[0] = quad
+        made.textures[0] = picture
+        n = 1
+    }
+    let all = [t.clone() for t in scene.shown]
+    if scene.shortcut is .Some(plate) { all.push(plate.clone()) }
+    for shown in all {
+        if n >= INKS_AT_ONCE { break }
+        let i = r.ink(bloodcast.ink_key(shown, scene.page_w, w.to_f64(), h.to_f64()), shown.text)?
+        let seat = bloodcast.text_seat(shown.text, w.to_f64(), h.to_f64(), card, scene.rest)
+        made.sheet.quads[n] = bloodcast.text_quad(shown, r.inks[i].layout, r.inks[i].shape, seat)
+        made.textures[n] = r.inks[i].image
+        n += 1
+    }
+    made.sheet.count = n.to_u32()
+    .Some(made)
+}
+
+/// Where the texts of `scene` are on a `w` by `h` canvas whose recording is at `card`.
+pub fn Renderer.text_places(mut r: Renderer, scene: bloodcast.TextScene, card: bloodcast.TextCard, w: f64, h: f64) -> Vec<bloodcast.TextPlace>
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let layouts: Vec<bloodcast.TextLayout> = []
+    for shown in scene.shown {
+            let face = r.scribe.face(shown.text.font, shown.text.em())?
+        layouts.push(bloodcast.lay_out(shown.text, scene.page_w) { said => r.scribe.width(face, said) })
+    }
+    scene.places(layouts, card, w, h)
+}
+
+/// Lays out the shortcut plates with the real faces, measuring every title and caption they must keep clear of.
+pub fn Renderer.shortcut_plan(mut r: Renderer, p: bloodcast.Project) -> bloodcast.ShortcutPlan needs { Services, std.Unsafe } {
+    bloodcast.Project.shortcut_plan_with(p, { font, em, words =>
+        let face = r.scribe.face(font, em) catch { bloodcast.Fault { .. } => return 0.0 }
+        r.scribe.width(face, words)
+    }, .None)
+}
+
+fn Renderer.build_texts(mut r: Renderer) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if r.text_rgba != 0 { return }
+    let source = "${bloodcast.win.SHADER}${bloodcast.win.INSET_SHADER}${bloodcast.win.TEXT_SHADER}"
+    r.text_nv12 = shader(source, "texts_nv12")?
+    r.sheet = new_buffer()
+    r.corner = new_buffer()
+    // A frame with a camera has made this already.
+    if r.glazing == 0 { r.glazing = new_buffer() }
+    r.text_rgba = shader(source, "texts_bgra")?
+}
+
+/// Lays `l` onto the frame just drawn, whose textures are still bound, over the camera of `over` when there
+/// was one; without one the shader is given a picture that covers nothing.
+fn Renderer.inscribe(mut r: Renderer, l: Lettering, over: Option<Overlay>, target: Target, w: u64, h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_texts()?
+    if over is .Some(o) {
+        r.set_glazing(glazing_of(o, w, h).0)
+        r.read(6, o.eye.plates.luma, r.bilinear)
+        r.read(7, o.eye.plates.chroma, r.bilinear)
+    } else {
+        r.set_glazing(bloodcast.win.Glazing { opacity: 0.0, shadow: 0.0 })
+        r.read(6, r.blank, r.bilinear)
+        r.read(7, r.blank, r.bilinear)
+    }
+    let size = std.mem.size_of<bloodcast.TextSheet>()
+    let sheet = block(size)
+    defer Posix.free(sheet)
+    std.ffi.MutPtr.from_raw<bloodcast.TextSheet>(sheet).write(l.sheet)
+    set_constants(r.sheet, 2, sheet, size)
+    let count = l.sheet.count.to_u64()
+    for i in 0..INKS_AT_ONCE { r.read((FIRST_INK + i).to_u32(), if i < count { l.textures[i] } else { r.blank }, r.sprite) }
+    let per = if target is .Planar(_) { 2u64 } else { 1u64 }
+    let corner = block(16)
+    defer Posix.free(corner)
+    for i in 0..count {
+        let .Some((left, top, right, bottom)) = bloodcast.quad_region(l.sheet.quads[i], w, h) else { continue }
+        poke32(corner, (left / per).to_u32())
+        poke32(corner + 4, (top / per).to_u32())
+        set_constants(r.corner, 3, corner, 16)
+        run(if per == 2 { r.text_nv12 } else { r.text_rgba }, (right - left) / per, (bottom - top) / per)
+    }
+}
+
+/// Lets go of what drawing texts built.
+fn Renderer.close_texts(mut r: Renderer) needs { Services, std.Unsafe } {
+    r.forget_inks()
+    r.forget_caption_page()
+    r.scribe.close()
+    for p in [r.text_rgba, r.text_nv12] { if p != 0 { Gl.end_program(p) } }
+    for b in [r.sheet, r.corner] { release_buffer(b) }
+}

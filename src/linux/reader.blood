@@ -1,0 +1,276 @@
+/// Reads decoded frames of a movie in order, from any starting point, and puts them on the graphics card.
+namespace bloodcast.linux
+
+/// How long the decoder may take over one frame before the movie is given up.
+const PATIENCE_NS: u64 = 5_000_000_000
+const TIME: i32 = 3
+
+@derive(Copy)
+struct Shot { sample: u64, t: f64 }
+
+pub struct Reader {
+    priv pipeline: u64
+    priv sink: u64
+    priv bus: u64
+    priv path: str
+    /// The frame on screen.
+    priv own: Plates
+    /// `own` holds a picture.
+    pub shown: bool = false
+    priv ahead: Option<Shot> = .None
+    /// Decoded and not yet on the card, while a long way is covered in several turns.
+    priv held: Option<Shot> = .None
+    /// Since opening or jumping no frame was taken, so the first one counts even when it comes late.
+    priv starting: bool = true
+    /// The time of the last frame taken.
+    priv upto: f64 = 0.0
+}
+
+/// Opens the movie in `dir`, to be read from `from` seconds on.
+pub fn Reader.open(dir: str, from: f64) -> Reader needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    Reader.open_file("$dir/${bloodcast.MOVIE}", from)?
+}
+
+/// The same for any movie.
+pub fn Reader.open_file(path: str, from: f64) -> Reader needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    Gst.init(0, 0)
+    let error: u64 = 0
+    let pipeline = Gst.launch(c"filesrc name=file ! qtdemux name=movie movie.video_0 ! queue ! decodebin ! videoconvert n-threads=4 ! video/x-raw,format=NV12 ! appsink name=out sync=false max-buffers=3", mut error)
+    if pipeline == 0 { fail bloodcast.Fault { why: "could not read $path: ${error_words(error)}" } }
+    if error != 0 { let _ = error_words(error) }
+    provide { std.mem.Arena } {
+        let file = Gst.named(pipeline, c"file")
+        Gst.set(file, c"location", std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" })
+        Gst.drop_object(file)
+    }
+    let r = Reader { pipeline, sink: Gst.named(pipeline, c"out"), bus: Gst.bus(pipeline), path: path.clone(), own: Plates { luma: Image {}, chroma: Image {} } }
+    errdefer r.close()
+    let _ = Gst.set_state(pipeline, PLAYING)
+    if from > 0.0 {
+        // A pipeline that is still opening its file refuses to move.
+        let (now, next) = (0i32, 0i32)
+        let _ = Gst.state(pipeline, mut now, mut next, PATIENCE_NS)
+        r.set_position(from)?
+    }
+    r.ahead = r.pull()?
+    let .Some(first) = r.ahead else { fail bloodcast.Fault { why: "$path has no picture" } }
+    let (w, h) = (sample_number(first.sample, c"width"), sample_number(first.sample, c"height"))
+    r.own = plates(w, h)?
+    r
+}
+
+/// The number that the format of `sample` has for `name`.
+pub fn sample_number(sample: u64, name: std.ffi.CStr) -> u64 needs { Gst } {
+    let out: i32 = 0
+    let _ = Gst.number_in(Gst.structure(Gst.caps_of(sample), 0), name, mut out)
+    std.num.max<i32>(out, 0).to_u64()
+}
+
+/// Where the pictures are put, and what the movie says of their colours, as GStreamer writes it.
+pub fn Reader.plates(r: Reader) -> Plates { r.own }
+pub fn Reader.colours(r: Reader) -> str needs { Services, std.Unsafe } {
+    let .Some(first) = r.ahead else { return "" }
+    text_at(Gst.text_in(Gst.structure(Gst.caps_of(first.sample), 0), c"colorimetry"))
+}
+
+/// The seconds the movie lasts, or 0 when it does not say.
+pub fn Reader.length(r: Reader) -> f64 needs { Gst } {
+    let out: i64 = 0
+    if Gst.length(r.pipeline, TIME, mut out) == 0 || out < 0 { 0.0 } else { out.to_f64() / 1_000_000_000.0 }
+}
+
+/// The time of the last frame taken.
+pub fn Reader.read_up_to(r: Reader) -> f64 { r.upto }
+
+/// Moves the decoder to the key frame at or before `t`.
+fn Reader.set_position(r: Reader, t: f64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let flush_to_the_key_before: i32 = 1 | 4 | 32
+    if Gst.seek(r.pipeline, TIME, flush_to_the_key_before, (t * 1_000_000_000.0).to_u64().cast_signed()) == 0 {
+        fail bloodcast.Fault { why: "could not seek in ${r.path}" }
+    }
+}
+
+/// How long the movie or the sound in the file `path` lasts. 0 when it cannot be read. One that was cut short does not
+/// say how long it is, so its packets are gone through.
+pub fn media_seconds(path: str) -> f64 needs { Services, std.Unsafe } {
+    let pipeline = launched("filesrc name=file ! qtdemux ! appsink name=out sync=false max-buffers=64", path) catch { bloodcast.Fault { .. } => return 0.0 }
+    let (sink, bus) = (Gst.named(pipeline, c"out"), Gst.bus(pipeline))
+    let _ = Gst.set_state(pipeline, PLAYING)
+    let (shown_at, lasts_for): (u64, u64) = (72, 88)
+    let length: u64 = 0
+    let waited: u64 = 0
+    let step: u64 = 100_000_000
+    // The end of a file that was cut inside a packet comes as an error.
+    while waited < PATIENCE_NS && Gst.ended(sink) == 0 {
+        let sample = Gst.pull(sink, step)
+        if sample == 0 {
+            if trouble_in(bus) is .Some(_) { break }
+            waited += step
+            continue
+        }
+        waited = 0
+        let buffer = Gst.buffer_of(sample)
+        let at = Gst.moment(Gst.segment_of(sample), TIME, peek64(buffer + shown_at))
+        let lasts = peek64(buffer + lasts_for)
+        if at != std.u64.MAX { length = std.num.max<u64>(length, at + (if lasts == std.u64.MAX { 0 } else { lasts })) }
+        Gst.drop_small(sample)
+    }
+    let _ = Gst.set_state(pipeline, STOPPED)
+    for o in [sink, bus, pipeline] { Gst.drop_object(o) }
+    length.to_f64() / 1_000_000_000.0
+}
+
+fn Reader.pull(r: Reader) -> Option<Shot> needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let sample = Gst.pull(r.sink, PATIENCE_NS)
+    if sample != 0 {
+        let shown_at: u64 = 72
+        let at = Gst.moment(Gst.segment_of(sample), TIME, peek64(Gst.buffer_of(sample) + shown_at))
+        return .Some(Shot { sample, t: if at == std.u64.MAX { 0.0 } else { at.to_f64() / 1_000_000_000.0 } })
+    }
+    if Gst.ended(r.sink) != 0 { return .None }
+    let message = Gst.message(r.bus, 0, WENT_WRONG)
+    if message == 0 { fail bloodcast.Fault { why: "${r.path} took too long to decode" } }
+    let error: u64 = 0
+    Gst.message_error(message, mut error, 0)
+    Gst.drop_small(message)
+    fail bloodcast.Fault { why: "could not decode ${r.path}: ${error_words(error)}" }
+}
+
+/// Puts the picture of a decoded sample on the card.
+fn pour(sample: u64, into: Plates) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let buffer = Gst.buffer_of(sample)
+    let info = block(104)
+    defer Posix.free(info)
+    let to_read: i32 = 1
+    if Gst.map(buffer, info, to_read) == 0 { fail bloodcast.Fault { why: "could not read a frame" } }
+    let at = peek64(info + 16)
+    let row = (into.luma.w + 3) / 4 * 4
+    let (luma, luma_row, chroma, chroma_row) = (0u64, row, row * ((into.luma.h + 1) / 2 * 2), row)
+    // A decoder that pads its rows says so beside the picture.
+    let layout = Gst.picture_layout(buffer)
+    if layout != 0 {
+        luma = peek64(layout + 48)
+        chroma = peek64(layout + 56)
+        luma_row = peek32(layout + 80).to_u64()
+        chroma_row = peek32(layout + 84).to_u64()
+    }
+    into.fill(at + luma, luma_row, at + chroma, chroma_row)
+    Gst.unmap(buffer, info)
+}
+
+/// Whether the frame at `t` is reached by reading on from a decoder that has read up to `upto`,
+/// with `next` the time of the frame it holds ready. Far ahead or behind, a jump is shorter.
+fn reads_on(t: f64, upto: f64, next: Option<f64>) -> bool {
+    t >= upto - 0.0005 && (t <= upto + 1.0 || !(next is .Some(n) && n <= t))
+}
+
+/// How far `t` is past the frame the decoder holds ready.
+pub fn Reader.behind(r: Reader, t: f64) -> f64 { t - (if r.ahead is .Some(s) { s.t } else { t }) }
+
+/// Makes `t` readable from any side.
+pub fn Reader.jump(mut r: Reader, t: f64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let next: Option<f64> = if r.ahead is .Some(s) { .Some(s.t) } else { .None }
+    if reads_on(t, r.upto, next) { return }
+    r.set_position(t)?
+    r.let_go()
+    r.starting = true
+    r.upto = 0.0
+    r.ahead = r.pull()?
+}
+
+fn Reader.let_go(mut r: Reader) needs { Gst } {
+    if r.ahead is .Some(s) { Gst.drop_small(s.sample) }
+    if r.held is .Some(s) { Gst.drop_small(s.sample) }
+    r.ahead = .None
+    r.held = .None
+}
+
+/// Reads on towards `t` until the clock reads `until` ticks. Says whether it got there, and if so
+/// whether the picture changed. Time only moves forward; `jump` moves it back.
+pub fn Reader.reach(mut r: Reader, t: f64, until: i64) -> (bool, bool) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    while r.ahead is .Some(next) && (next.t <= t + 0.0005 || r.starting) {
+        if r.held is .Some(old) { Gst.drop_small(old.sample) }
+        r.held = .Some(next)
+        r.starting = false
+        r.upto = next.t
+        r.ahead = .None
+        r.ahead = r.pull()?
+        if now_ticks() > until { return (false, false) }
+    }
+    let .Some(newest) = r.held else { return (true, false) }
+    pour(newest.sample, r.own)?
+    Gst.drop_small(newest.sample)
+    r.held = .None
+    r.shown = true
+    (true, true)
+}
+
+/// The frame on screen at `t`, and whether it differs from the last one returned. Time only moves forward.
+pub fn Reader.at(mut r: Reader, t: f64) -> (Option<Plates>, bool) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (_, fresh) = r.reach(t, std.i64.MAX)?
+    let image: Option<Plates> = if r.shown { .Some(r.own) } else { .None }
+    (image, fresh)
+}
+
+pub fn Reader.close(r: Reader) needs { Services, std.Unsafe } {
+    for s in [r.ahead, r.held] { if s is .Some(shot) { Gst.drop_small(shot.sample) } }
+    let _ = Gst.set_state(r.pipeline, STOPPED)
+    for o in [r.sink, r.bus, r.pipeline] { Gst.drop_object(o) }
+    r.own.release()
+}
+
+/// The camera of a recording, read beside the screen by the time of the recording, or one that shows nothing.
+pub struct Roll {
+    priv reader: Vec<Reader> = []
+    priv track: bloodcast.Track
+    priv eye: Option<Eyeful> = .None
+    priv length: f64 = 0.0
+    /// Whether the last call had a picture.
+    priv showing: bool = false
+}
+
+/// A camera's picture and the colours its file is written in.
+@derive(Copy)
+pub struct Eyeful { pub plates: Plates, pub kr: f64, pub kb: f64, pub full: bool }
+
+pub fn Roll.none() -> Roll { Roll { track: bloodcast.Track { kind: .Camera, file: "" } } }
+
+/// GStreamer's `range:matrix:transfer:primaries`, or one of its names for a set of them, as the name of the matrix that
+/// `camera_weights` knows and whether the levels are full.
+pub fn camera_colours(words: str) -> (str, bool) {
+    if words == "bt709" { return ("709", false) }
+    if words == "bt601" || words.starts_with("bt601") { return ("601", false) }
+    if words.starts_with("bt2020") || words.starts_with("bt2100") { return ("2020", false) }
+    let parts = words.split(":")
+    if parts.len() < 2 { return ("", false) }
+    (match parts[1] { "3" => "709", "4" => "601", "5" => "240M", "6" => "2020", _ => "" }, parts[0] == "1")
+}
+
+/// The camera of the recording in `dir` whose track is `found`.
+pub fn Roll.open(dir: str, found: Option<bloodcast.Track>) -> Roll needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let .Some(track) = found else { return Roll.none() }
+    let reader = Reader.open_file("$dir/${track.file}", 0.0)?
+    let (matrix, full) = camera_colours(reader.colours())
+    let (kr, kb) = bloodcast.camera_weights(matrix, reader.own.luma.h)
+    let (eye, length) = (Eyeful { plates: reader.plates(), kr, kb, full }, reader.length())
+    Roll { reader: [reader], track: track.clone(), eye: .Some(eye), length }
+}
+
+/// The camera's picture at `t` of the recording, or `.None` before its first, and whether it changed.
+/// The last one is held after the file ends.
+pub fn Roll.frame(mut r: Roll, t: f64) -> (Option<Eyeful>, bool) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let moment: Option<f64> = if r.reader.len() == 0 { .None } else { r.track.moment(t) }
+    let .Some(into) = moment else {
+        let changed = r.showing
+        r.showing = false
+        return (.None, changed)
+    }
+    // Past the end there is nothing to jump to: stop short of it and read on.
+    r.reader[0].jump(std.num.min<f64>(into, std.num.max<f64>(r.reader[0].read_up_to(), r.length - 0.05)))?
+    let (image, fresh) = r.reader[0].at(into)?
+    let changed = fresh || !r.showing && !(image is .None)
+    r.showing = !(image is .None)
+    (if r.showing { r.eye } else { .None }, changed)
+}
+
+pub fn Roll.close(r: Roll) needs { Services, std.Unsafe } { for reader in r.reader { reader.close() } }

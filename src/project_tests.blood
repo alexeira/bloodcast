@@ -361,3 +361,35 @@ test "the frame is 1376 bytes and a selector tile carries one splash, its own co
     assert u.trail_meta[3] == 0.0
     assert splash_lasts(.Ring) == 0.95 && splash_lasts(.Ripple) == 1.10 && splash_lasts(.Splatter) == 1.05
 }
+
+test "a recording that says it lasts more than a week is damaged, and is not opened" {
+    provide { std.sys.Host } {
+        let root = ".week-test"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for (seconds, opens) in [("604800.0", true), ("1e12", false)] {
+            std.sys.Fs.write("$root/$PROJECT", std.bytes.of_str(r##"{"take":{"name":"","w":64,"h":64,"scale":1.0,"duration":SECONDS,"frames":0,"dropped":0,"samples":[],"clicks":[],"cursors":[],"looks":[]},"zooms":[]}"##.replace("SECONDS", seconds)))?
+            let opened = try { let _ = Project.load(root)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => false }
+            assert opened == opens
+        }
+    }
+}
+
+test "a track whose offset is damaged is placed no further than the longest recording" {
+    let most: i64 = 604_800 * 48_000
+    assert Track { kind: .Microphone, file: "mic.m4a", offset: -1.0e18 }.shift(0.0) == -most
+    assert Track { kind: .Microphone, file: "mic.m4a", offset: 1.0e300 }.shift(0.0) == most
+}
+
+test "a path of Windows is taken with its slashes, without its prefix and without a slash at its end" {
+    assert windows_path("C:\\v\\a.cast\\\\") == "C:/v/a.cast"
+    assert windows_path("\\\\?\\C:\\v\\a.cast") == "C:/v/a.cast"
+    assert windows_path("\\\\?\\UNC\\host\\share\\a.cast") == "//host/share/a.cast"
+    assert windows_path("\\\\host\\share\\a.cast") == "//host/share/a.cast"
+    assert windows_path("C:\\") == "C:/"
+}
+
+test "what goes beside a recording on another computer stays on that computer" {
+    assert beside_cast("//host/share/a.cast", "720p.mp4") == "//host/share/a 720p.mp4"
+    assert beside_cast("/v/a.cast/", "720p.mp4") == "/v/a 720p.mp4"
+}

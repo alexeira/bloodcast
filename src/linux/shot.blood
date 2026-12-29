@@ -1,0 +1,526 @@
+/// Screenshots on Linux: one frame of the ScreenCast stream at its own pixels, composed with the recording's
+/// compositor, put on the clipboard with `wl-copy`, and the workers that do so.
+///
+/// Wayland tells no program where anything is, so the system's dialog picks the display or the window.
+namespace bloodcast.linux
+
+/// How long the screen has to rest for its picture to be kept: the system's dialog and our own windows fade out.
+const SETTLE_LEAST_NS: i64 = 500_000_000
+const SETTLE_STILL_NS: i64 = 150_000_000
+/// A screen that never rests, as one that plays a film, is taken as it is by then.
+const SETTLE_MOST_NS: i64 = 1_200_000_000
+const NO_FRAMES_NS: i64 = 5_000_000_000
+
+/// Whether a frame that came `since_first` after the first of the stream, and `since_last` ago, is the one to keep.
+pub fn settled(since_first: i64, since_last: i64) -> bool {
+    since_first >= SETTLE_MOST_NS || since_first >= SETTLE_LEAST_NS && since_last >= SETTLE_STILL_NS
+}
+
+/// Where the screen the user last shared for the shortcut is remembered.
+fn token_file() -> str needs { Services, std.Unsafe } { "${own_dir(c"XDG_CONFIG_HOME", ".config")}/bloodcast/screen-token" }
+
+/// Writes `words` to a file that only this user can read.
+fn write_private(path: str, words: str) needs { Posix } {
+    let file = open_at(path, TO_WRITE | MADE_IF_MISSING | EMPTIED)
+    if file < 0 { return }
+    let _ = Posix.write_at(file, std.bytes.of_str(words), words.len(), 0)
+    let _ = Posix.close(file)
+}
+
+/// Whether a screen is remembered for the shortcut, and forgetting it, so that the system asks again.
+pub fn remembers_screen() -> bool needs { Services, std.Unsafe } {
+    let file = open_at(token_file(), ONLY_TO_READ)
+    if file < 0 { return false }
+    let _ = Posix.close(file)
+    true
+}
+
+pub fn forget_screen() needs { Services, std.sys.Fs, std.Unsafe } { let _ = try std.sys.Fs.remove(token_file()) }
+
+/// One pixel of a buffer, read as a word, as straight RGBA. A window may be seen through, as at its round corners, and
+/// keeps its alpha, which the stream has multiplied into the colours. A screen has none of its own.
+pub fn straight_pixel(p: u32, blue_first: bool, seen_through: bool) -> u32 {
+    let rgb = if blue_first { (p & 0x0000_FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16) } else { p & 0x00FF_FFFF }
+    if !seen_through || p >= 0xFF00_0000 { return rgb | 0xFF00_0000 }
+    let a = (p >> 24).to_u8()
+    let out = a.to_u32() << 24
+    for shift in [0u32, 8, 16] { out |= unmultiplied(((rgb >> shift) & 0xFF).to_u8(), a).to_u32() << shift }
+    out
+}
+
+/// The part of a buffer that a picture is: all of it for a screen, and for a window what the compositor says is it.
+fn part_of(look: Look, window: bool) -> (u64, u64, u64, u64) { if window { look.crop ?? (0, 0, look.w, look.h) } else { (0, 0, look.w, look.h) } }
+
+/// The pixels of a buffer as straight RGBA, those of `part_of` it. `window` says that it is of one, whose alpha is kept
+/// where it has any.
+fn rgba_of(look: Look, window: bool) -> u64 needs { Posix, std.Unsafe } {
+    let (left, top, w, h) = part_of(look, window)
+    let out = block(w * h * 4)
+    let blue_first = look.format == BGRX || look.format == BGRA
+    let seen_through = window && (look.format == BGRA || look.format == RGBA)
+    for y in 0..h {
+        let from = look.picture + (top + y) * look.stride + left * 4
+        let to = out + y * w * 4
+        for x in 0..w {
+            poke32(to + x * 4, straight_pixel(peek32(from + x * 4), blue_first, seen_through))
+        }
+    }
+    out
+}
+
+/// Where a frame `w` by `h` of a stream granted at `x`, `y` lies on the desktop, in points.
+pub fn frame_spot(x: i32, y: i32, w: u64, h: u64, scale: f64) -> bloodcast.Spot {
+    bloodcast.Spot { x: x.to_f64(), y: y.to_f64(), w: w.to_f64() / scale, h: h.to_f64() / scale }
+}
+
+/// Takes `source` as a PNG at `$dir/shot.png`. `stop` is a semaphore that gives up once it is posted, or 0.
+pub fn take_shot(source: bloodcast.Source, dir: str, stop: u64 = 0) -> bloodcast.Shot
+    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    let remembered = source.detail == bloodcast.REMEMBERED
+    let token: Option<str> = if remembered { .Some(std.sys.Fs.read_text(token_file()) ?? "") } else { .None }
+    let granted = ask_for_stream(if source.kind is .Window { .Window } else { .Display }, stop, true, token)?
+    defer granted.close()
+    if remembered && !granted.token.is_empty() {
+        let file = token_file()
+        if make_folders(std.path.parent(file) ?? "/") { write_private(file, granted.token) }
+    }
+    let capture = Capture.open(granted, source.kind is .Window)?
+    defer capture.close()
+    let kept: Option<Look> = .None
+    defer { if kept is .Some(old) { capture.done(old) } }
+    let opened = now_ns()
+    let first: i64 = 0
+    let last: i64 = 0
+    loop {
+        if stop != 0 && Posix.try_wait(stop) == 0 {
+            let _ = Posix.post(stop)
+            fail bloodcast.Fault { why: "cancelled" }
+        }
+        while capture.next() is .Some(look) {
+            if look.picture == 0 {
+                capture.done(look)
+                continue
+            }
+            if kept is .Some(old) { capture.done(old) }
+            kept = .Some(move look)
+            last = now_ns()
+            if first == 0 { first = last }
+        }
+        let now = now_ns()
+        if first != 0 && settled(now - first, now - last) { break }
+        if first == 0 && now - opened > NO_FRAMES_NS { fail bloodcast.Fault { why: "the screen sent no frames" } }
+        if capture.failure() is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+        nap(5)
+    }
+    if kept is .Some(look) && capture.holds(look) {
+        let (_, _, w, h) = part_of(look, source.kind is .Window)
+        let pixels = rgba_of(look, source.kind is .Window)
+        defer Posix.free(pixels)
+        let file = "$dir/shot.png"
+        write_png(file, pixels, w, h)?
+        // A window that is cut out of a screen-sized buffer is told apart: see `window_scale`.
+        let scale = if source.kind is .Window && look.crop is .Some(_) { window_scale(look.w, granted.w) } else { stream_scale(look.w, granted.w) }
+        return bloodcast.Shot { file, w, h, scale, name: source.name.clone(), spot: frame_spot(granted.x, granted.y, w, h, scale) }
+    }
+    fail bloodcast.Fault { why: "the screen sent no frames" }
+}
+
+/// Writes to `out` the part of the picture at `file` that starts at `left`, `top` and is `w` by `h` pixels.
+pub fn crop_picture(file: str, out: str, left: u64, top: u64, w: u64, h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let p = read_picture(file)?
+    defer Posix.free(p.pixels)
+    if w < 1 || h < 1 || left + w > p.w || top + h > p.h { fail bloodcast.Fault { why: "the area is outside the screen" } }
+    let cut = block(w * h * 4)
+    defer Posix.free(cut)
+    for y in 0..h { let _ = Posix.copy(cut + y * w * 4, p.pixels + ((top + y) * p.w + left) * 4, w * 4) }
+    write_png(out, cut, w, h)?
+}
+
+/// The picture of a shot on the card, ready to be drawn with any look.
+struct Easel { r: Renderer, picture: Image, shot: bloodcast.Shot, allowed: u64 }
+
+fn too_big(w: u64, h: u64, allowed: u64) fails { bloodcast.Fault } {
+    if bloodcast.shot_texture_problem(w, h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+}
+
+fn Easel.open(shot: bloodcast.Shot) -> Easel needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let allowed = max_texture()
+    too_big(shot.w, shot.h, allowed)?
+    let p = read_picture(shot.file)?
+    defer Posix.free(p.pixels)
+    too_big(p.w, p.h, allowed)?
+    // The compositor adds the picture as it is, multiplied by its alpha.
+    multiply(p.pixels, p.w * p.h)
+    let real = bloodcast.Shot { file: shot.file.clone(), w: p.w, h: p.h, scale: shot.scale, name: shot.name.clone() }
+    let r = Renderer.new()?
+    Easel { r, picture: mipmapped(p.pixels, p.w, p.h)?, shot: real, allowed }
+}
+
+/// Draws the shot with `look`. Returns straight RGBA pixels, which the caller frees, and their size.
+fn Easel.draw(mut e: Easel, look: bloodcast.Look, most: Option<u64>, backdrop_dir: str) -> (u64, u64, u64)
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let b = bloodcast.shot_box(e.shot.w, e.shot.h, look, most)
+    too_big(b.w, b.h, e.allowed)?
+    let target = image(b.w, b.h, RGBA8)?
+    defer release_image(target)
+    e.r.draw_shot(e.picture, target, bloodcast.shot_uniforms(e.shot.clone(), look, b), backdrop_dir)?
+    // Through a buffer of the card's, as every other picture is read back.
+    let haul = Haul {}
+    defer haul.close()
+    haul.send(target)
+    if !haul.arrived(A_SECOND_NS * 10) { fail bloodcast.Fault { why: "the graphics card did not finish the picture" } }
+    let from = haul.open()?
+    let pixels = block(b.w * b.h * 4)
+    let _ = Posix.copy(pixels, from, b.w * b.h * 4)
+    haul.shut()
+    (pixels, b.w, b.h)
+}
+
+fn Easel.close(mut e: Easel) needs { Services, std.Unsafe } {
+    release_image(e.picture)
+    e.r.close()
+}
+
+/// Draws `shot` with `look` into `out`, at its own pixels unless `most` limits a preview's long side.
+pub fn compose_shot(shot: bloodcast.Shot, look: bloodcast.Look, out: str, most: Option<u64>, backdrop_dir: str = "") -> (u64, u64)
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    defer close_gpu(gpu)
+    let easel = Easel.open(shot)?
+    defer easel.close()
+    let (pixels, w, h) = easel.draw(look, most, backdrop_dir)?
+    defer Posix.free(pixels)
+    write_png(out, pixels, w, h)?
+    (w, h)
+}
+
+/// What puts the PNG at `file` on the clipboard. `wl-copy` reads the picture from its input and leaves a process
+/// behind that gives it to whoever pastes, so it outlives Bloodcast.
+pub fn copy_image_command(file: str) -> Vec<str> {
+    ["sh", "-c", r#"exec wl-copy --type image/png < "$1""#, "sh", file.clone()]
+}
+
+pub const NO_WL_COPY: str = "copying a picture needs wl-copy: install wl-clipboard"
+
+pub fn copy_image(file: str) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if !has_program(c"wl-copy") { fail bloodcast.Fault { why: NO_WL_COPY.clone() } }
+    if run_program(copy_image_command(file)) != 0 { fail bloodcast.Fault { why: "wl-copy could not copy the picture" } }
+}
+
+/// Shared by a job and its thread, which lets the last of them free it. `gate` is a semaphore held to read or write
+/// the rest, and `stop` one that gives up what the thread is doing.
+@derive(Copy) @repr(C)
+struct ShotCell {
+    users: u64, finished: u64, gate: u64, stop: u64,
+    order: u64, order_len: u64,
+    partial: u64, partial_len: u64,
+    result: u64, result_len: u64,
+}
+
+pub struct ShotJob { priv cell: std.ffi.MutPtr<ShotCell> }
+
+/// Takes the gate, again when a signal breaks the wait.
+fn held(gate: u64) needs { Posix } { while Posix.wait(gate) != 0 {} }
+fn let_go_of(gate: u64) needs { Posix } { let _ = Posix.post(gate) }
+
+fn new_gate() -> u64 needs { Posix } {
+    let at = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(at, 0, 1)
+    at
+}
+
+/// Takes one user off the job, and frees it after the last.
+fn leave_job(cell: std.ffi.MutPtr<ShotCell>) needs { Posix, std.Unsafe } {
+    let gate = cell.read().gate
+    held(gate)
+    let c = cell.read()
+    c.users -= 1
+    cell.write(c)
+    let_go_of(gate)
+    if c.users > 0 { return }
+    for at in [c.gate, c.stop, c.order, c.partial, c.result, cell.raw()] { Posix.free(at) }
+}
+
+/// A take is done here and not by `execute_shot_order`, which has no way to give up the wait for the system's dialog.
+fn run_order(o: bloodcast.ShotOrder, stop: u64) -> bloodcast.ShotReport needs { std.sys.Host, bloodcast.mac.Services, std.Unsafe } {
+    if !o.take { return bloodcast.execute_shot_order(o, { _ => () }, { => Posix.try_wait(stop) == 0 && Posix.post(stop) == 0 }) }
+    let shot = take_shot(bloodcast.ShotOrder.source(o.clone()), o.dir.clone(), stop) catch {
+        bloodcast.Fault { why } => return bloodcast.ShotReport { failed: why.clone() }
+    }
+    bloodcast.ShotReport { shot, has_shot: true }
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_shot")
+fn shot_thread(at: u64) -> u64 {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { bloodcast.mac.Services } {
+            let cell = std.ffi.MutPtr.from_raw<ShotCell>(at)
+            let first = cell.read()
+            let report = try {
+                run_order(std.json.decode<bloodcast.ShotOrder>(kept(first.order, first.order_len))?, first.stop)
+            } catch {
+                std.json.Bad { .. } => bloodcast.ShotReport { failed: "the shot order could not be read" }
+            }
+            let (payload, len) = keep(std.json.encode(report))
+            held(first.gate)
+            let c = cell.read()
+            c.result = payload
+            c.result_len = len
+            c.finished = 1
+            cell.write(c)
+            let_go_of(first.gate)
+            leave_job(cell)
+        }
+    }
+    0
+}
+
+/// Starts a thread that is not waited for.
+fn start_detached(entry: std.ffi.CFn<fn(u64) -> u64>, at: u64) -> bool needs { Posix, std.Unsafe } {
+    let thread = begin_thread(entry, at)
+    if thread == 0 { return false }
+    let _ = Posix.detach(thread)
+    true
+}
+
+fn start_job(order: bloodcast.ShotOrder) -> ShotJob needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (payload, len) = keep(std.json.encode(order))
+    let stop = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(stop, 0, 0)
+    let cell = std.ffi.MutPtr.from_raw<ShotCell>(block(std.mem.size_of<ShotCell>()))
+    cell.write(ShotCell { users: 2, finished: 0, gate: new_gate(), stop, order: payload, order_len: len, partial: 0, partial_len: 0, result: 0, result_len: 0 })
+    if !start_detached(Callbacks.shot(), cell.raw()) {
+        leave_job(cell)
+        leave_job(cell)
+        fail bloodcast.Fault { why: "could not start the shot worker" }
+    }
+    ShotJob { cell }
+}
+
+pub fn ShotJob.take(source: bloodcast.Source, dir: str) -> ShotJob needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    start_job(bloodcast.ShotOrder.of(source, dir, false))?
+}
+
+pub fn ShotJob.compose(shot: bloodcast.Shot, look: bloodcast.Look, out: str, most: Option<u64>, backdrop_dir: str = "", copy: bool = false) -> ShotJob needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    start_job(bloodcast.ShotOrder { take: false, shot: shot.clone(), look, out: out.clone(), most, backdrop_dir: backdrop_dir.clone(), copy })?
+}
+
+pub fn ShotJob.cancel(j: ShotJob) needs { Posix, std.Unsafe } { let _ = Posix.post(j.cell.read().stop) }
+
+pub fn ShotJob.state(j: ShotJob) -> bloodcast.ShotJobState needs { Posix, std.Unsafe } {
+    let gate = j.cell.read().gate
+    held(gate)
+    let c = j.cell.read()
+    let result = if c.finished != 0 { kept(c.result, c.result_len) } else { "" }
+    let_go_of(gate)
+    if c.finished == 0 { return .Running { shot: .None } }
+    let report = std.json.decode<bloodcast.ShotReport>(result) catch { std.json.Bad { .. } => bloodcast.ShotReport { failed: "the shot ended without a result" } }
+    if !report.failed.is_empty() { return .Failed(report.failed.clone()) }
+    let shot: Option<bloodcast.Shot> = if report.has_shot { .Some(report.shot.clone()) } else { .None }
+    .Done { shot, preview: (report.preview_w, report.preview_h), full: (report.full_w, report.full_h), copied: report.copied }
+}
+
+pub fn ShotJob.close(j: ShotJob) needs { Posix, std.Unsafe } {
+    j.cancel()
+    leave_job(j.cell)
+}
+
+/// Shared by a preview and its thread, which frees it once told to quit. `wake` counts the asks.
+@derive(Copy) @repr(C)
+struct GlassCell {
+    gate: u64, wake: u64, quit: u64, asked: u64, done: u64,
+    base: u64, base_len: u64,
+    pending: u64, pending_len: u64,
+    result: u64, result_len: u64,
+    pix: u64, pix_w: u64, pix_h: u64, pix_version: u64,
+    /// Why there is no picture to draw, which is said without being asked.
+    problem: u64, problem_len: u64,
+}
+
+pub struct ShotPreview { priv cell: std.ffi.MutPtr<GlassCell>, priv shot: bloodcast.Shot, priv backdrop: str }
+
+pub fn ShotPreview.open(shot: bloodcast.Shot, backdrop_dir: str = "") -> ShotPreview needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (base, base_len) = keep(std.json.encode(bloodcast.ShotOrder { take: false, shot: shot.clone(), backdrop_dir: backdrop_dir.clone() }))
+    let wake = block(SEMAPHORE)
+    let _ = Posix.new_semaphore(wake, 0, 0)
+    let cell = std.ffi.MutPtr.from_raw<GlassCell>(block(std.mem.size_of<GlassCell>()))
+    cell.write(GlassCell {
+        gate: new_gate(), wake, quit: 0, asked: 0, done: 0
+        base, base_len, pending: 0, pending_len: 0, result: 0, result_len: 0
+        pix: 0, pix_w: 0, pix_h: 0, pix_version: 0, problem: 0, problem_len: 0
+    })
+    if !start_detached(Callbacks.preview(), cell.raw()) {
+        for at in [cell.read().gate, wake, base, cell.raw()] { Posix.free(at) }
+        fail bloodcast.Fault { why: "could not start the preview worker" }
+    }
+    ShotPreview { cell, shot: shot.clone(), backdrop: backdrop_dir.clone() }
+}
+
+pub fn ShotPreview.ask(mut p: ShotPreview, look: bloodcast.Look, most: Option<u64>) needs { Posix, std.Unsafe } {
+    let (payload, len) = keep(std.json.encode(bloodcast.ShotOrder { take: false, shot: p.shot.clone(), look, most, backdrop_dir: p.backdrop.clone() }))
+    let gate = p.cell.read().gate
+    held(gate)
+    let c = p.cell.read()
+    if c.pending != 0 { Posix.free(c.pending) }
+    c.pending = payload
+    c.pending_len = len
+    c.asked += 1
+    p.cell.write(c)
+    let_go_of(gate)
+    let _ = Posix.post(c.wake)
+}
+
+pub fn ShotPreview.state(p: ShotPreview) -> bloodcast.ShotPreviewState needs { Posix, std.Unsafe } {
+    let gate = p.cell.read().gate
+    held(gate)
+    let c = p.cell.read()
+    let text = if c.asked > 0 && c.done >= c.asked { kept(c.result, c.result_len) } else { "" }
+    let problem = if c.problem != 0 { kept(c.problem, c.problem_len) } else { "" }
+    let_go_of(gate)
+    if !problem.is_empty() { return .Failed(problem) }
+    if c.asked == 0 { return .Idle }
+    if c.done < c.asked { return .Working }
+    let report = std.json.decode<bloodcast.ShotReport>(text) catch { std.json.Bad { .. } => return .Failed("the preview ended without a result") }
+    if !report.failed.is_empty() { return .Failed(report.failed.clone()) }
+    .Ready { w: report.full_w, h: report.full_h, version: c.done }
+}
+
+/// The newest drawn picture as straight RGBA pixels, with its width, height and version.
+pub fn ShotPreview.pixels(p: ShotPreview) -> Option<(buf<u8>, u64, u64, u64)> needs { Posix, std.Unsafe } {
+    let gate = p.cell.read().gate
+    held(gate)
+    defer let_go_of(gate)
+    let c = p.cell.read()
+    if c.pix == 0 || c.asked > c.done || c.pix_version != c.done { return .None }
+    let size = c.pix_w * c.pix_h * 4
+    let out = std.buf.filled<u8>(size, 0)
+    Posix.copy_out(mut std.buf.slice_u8_mut(mut out, 0, size), c.pix, size)
+    .Some((out, c.pix_w, c.pix_h, c.pix_version))
+}
+
+pub fn ShotPreview.close(p: ShotPreview) needs { Posix, std.Unsafe } {
+    let gate = p.cell.read().gate
+    held(gate)
+    let c = p.cell.read()
+    c.quit = 1
+    p.cell.write(c)
+    // Posted while held: the thread frees the cell as soon as it sees `quit`.
+    let _ = Posix.post(c.wake)
+    let_go_of(gate)
+}
+
+/// Puts one drawn preview where the interface reads it. `pixels` is 0 when the draw failed.
+fn hand_over(cell: std.ffi.MutPtr<GlassCell>, version: u64, report: bloodcast.ShotReport, pixels: u64) needs { Services, std.Unsafe } {
+    let (payload, len) = keep(std.json.encode(report))
+    let gate = cell.read().gate
+    held(gate)
+    let c = cell.read()
+    if c.result != 0 { Posix.free(c.result) }
+    if c.pix != 0 { Posix.free(c.pix) }
+    c.result = payload
+    c.result_len = len
+    c.done = version
+    c.pix = pixels
+    c.pix_w = report.full_w
+    c.pix_h = report.full_h
+    c.pix_version = if pixels != 0 { version } else { 0 }
+    cell.write(c)
+    let_go_of(gate)
+}
+
+/// The easel of a preview, on a card of its thread's own.
+fn glass(shot: bloodcast.Shot) -> (Gpu, Easel) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let gpu = open_gpu()?
+    errdefer close_gpu(gpu)
+    (gpu, Easel.open(shot)?)
+}
+
+@target(os: "linux")
+@c_fn("bloodcast_linux_preview")
+fn preview_thread(at: u64) -> u64 {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { Services } {
+            let cell = std.ffi.MutPtr.from_raw<GlassCell>(at)
+            let first = cell.read()
+            let base = std.json.decode<bloodcast.ShotOrder>(kept(first.base, first.base_len)) catch { std.json.Bad { .. } => bloodcast.ShotOrder {} }
+            let easels: Vec<(Gpu, Easel)> = []
+            let problem = try {
+                easels.push(glass(base.shot)?)
+                ""
+            } catch {
+                bloodcast.Fault { why } => why.clone()
+            }
+            if !problem.is_empty() {
+                let (at, len) = keep(problem.clone())
+                held(first.gate)
+                let c = cell.read()
+                c.problem = at
+                c.problem_len = len
+                cell.write(c)
+                let_go_of(first.gate)
+            }
+            loop {
+                let _ = Posix.wait(first.wake)
+                held(first.gate)
+                let c = cell.read()
+                if c.quit != 0 {
+                    let_go_of(first.gate)
+                    break
+                }
+                let (order_at, order_len, version) = (c.pending, c.pending_len, c.asked)
+                c.pending = 0
+                c.pending_len = 0
+                cell.write(c)
+                let_go_of(first.gate)
+                // A newer ask took the place of the one that posted.
+                if order_at == 0 { continue }
+                let pixels: u64 = 0
+                let report = try {
+                    let order = std.json.decode<bloodcast.ShotOrder>(kept(order_at, order_len))?
+                    if easels.is_empty() { fail bloodcast.Fault { why: problem.clone() } }
+                    let made = bloodcast.ShotReport {}
+                    for (_, easel) in mut easels {
+                        let (drawn, w, h) = easel.draw(order.look, order.most, base.backdrop_dir.clone())?
+                        pixels = drawn
+                        made = bloodcast.ShotReport { shot: easel.shot.clone(), has_shot: true, full_w: w, full_h: h }
+                    }
+                    made
+                } catch {
+                    std.json.Bad { .. } => bloodcast.ShotReport { failed: "the preview order could not be read" }
+                    bloodcast.Fault { why } => bloodcast.ShotReport { failed: why.clone() }
+                }
+                Posix.free(order_at)
+                hand_over(cell, version, report, pixels)
+            }
+            for (gpu, easel) in mut easels {
+                easel.close()
+                close_gpu(gpu)
+            }
+            let last = cell.read()
+            for at in [last.base, last.pending, last.result, last.pix, last.problem, last.gate, last.wake, cell.raw()] { Posix.free(at) }
+        }
+    }
+    0
+}
+
+/// Where the pictures of the screen are kept while they are in hand: a folder that only this user can read. Where the
+/// desktop gives no folder of its own, `/tmp` would be shared with everyone. Empty where it cannot be had so, and nothing can be written there.
+pub fn shots_dir() -> str needs { Services, std.Unsafe } {
+    let runtime = environment(c"XDG_RUNTIME_DIR")
+    let base = if runtime.starts_with("/") { runtime } else { "${own_dir(c"XDG_CACHE_HOME", ".cache")}/bloodcast" }
+    let dir = "$base/Bloodcast Shots"
+    if make_folders(base) && private_folder(dir) { dir } else { "" }
+}
+
+/// Makes `dir`, or takes the one there is, and leaves it open to this user alone. False for a link, and for what is
+/// somebody else's, whose mode only they can set.
+pub fn private_folder(dir: str) -> bool needs { Services, std.Unsafe } {
+    let target = block(1)
+    defer Posix.free(target)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => c"" }
+        let _ = Depot.make_folder(path, 0o700)
+        Desktop.real_path(path, target, 1) < 0 && Posix.set_mode(path, 0o700) == 0
+    }
+}

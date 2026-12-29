@@ -61,19 +61,31 @@ fn article(kind: str) -> str { match kind { "array" => "a JSON array", "object" 
 
 fn tool_help(tool: AgentTool) -> str { "bloodcast ${tool.name} [--key value]... | --json '{...}' | --json -\n\n${tool_reference(tool)}" }
 
+/// What a terminal is told of a job it follows, and what Ctrl-C does to it now.
+pub fn follow_words(now: ChoreView) -> str {
+    if now.kind != "recording" { "${now.job} started. Ctrl-C gives it up" } else if now.waiting.is_empty() { "recording. Ctrl-C stops it and keeps it" } else { "${now.waiting}. Ctrl-C gives it up" }
+}
+
 /// Follows a job to its end, telling how it goes. The first Ctrl-C ends it: a recording is kept and the rest given up.
 fn follow_job(started: Told) -> ChoreView needs { Native, Helm, std.sys.Stdio, std.sys.Signals } fails { Fault, std.sys.IoError, std.json.Bad } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let now = std.json.decode<ChoreView>(started.json)?
     let filming = now.kind == "recording"
-    std.sys.Stdio.eprintln(if filming { "recording. Ctrl-C stops it and keeps it" } else { "${now.job} started. Ctrl-C gives it up" })
+    let said = follow_words(now)
+    std.sys.Stdio.eprintln(said)
     let told = 0.0
     while now.state is .Running | .Paused {
         nap(50)
         let asked = std.sys.Signals.try_recv(signals)?
         let answer = if asked is .Some(_) { if filming { Helm.call("stop_recording", "{}")? } else { Helm.call("cancel_job", "{\"job\":\"${now.job}\"}")? } } else { Helm.call("get_job", "{\"job\":\"${now.job}\"}")? }
         now = std.json.decode<ChoreView>(answer.json)?
+        // A person answered the system's dialog: it records from here on.
+        let words = follow_words(now)
+        if words != said && now.state is .Running | .Paused {
+            said = words
+            std.sys.Stdio.eprintln(said)
+        }
         if now.seconds - told >= 1.0 {
             told = now.seconds
             std.sys.Stdio.eprintln(if now.progress is .Some(share) { "${std.f64.round(share * 100.0).to_u64()}%" } else { clock(now.seconds) })
@@ -86,7 +98,11 @@ fn follow_job(started: Told) -> ChoreView needs { Native, Helm, std.sys.Stdio, s
 pub fn run_tool(tool: AgentTool, words: Vec<str>) needs { Native, Helm, std.sys.Stdio, std.sys.Signals } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     if words.contains("--help") || words.contains("-h") { return say(tool_help(tool)) }
     let arguments = tool_arguments(tool, words)?
-    if arguments == "-" { arguments = std.sys.Stdio.read_all_bytes(LONGEST_REQUEST)?.to_str()? }
+    if arguments == "-" {
+        arguments = std.sys.Stdio.read_all_bytes(LONGEST_REQUEST)?.to_str()?
+        // Windows PowerShell puts a byte order mark before what it pipes, and with UTF-8 asked for, two.
+        while arguments.len() >= 3 && arguments.byte(0) == 0xEF && arguments.byte(1) == 0xBB && arguments.byte(2) == 0xBF { arguments = "${arguments[3..arguments.len()]}" }
+    }
     let told = Helm.call(tool.name, arguments)?
     if !tool.starts_job { return say(told.json) }
     let end = follow_job(told)?

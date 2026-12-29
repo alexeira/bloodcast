@@ -73,7 +73,8 @@ fn casts_in(roots: Vec<str>) -> Vec<Cast> needs { std.sys.Fs } {
 fn State.list_casts(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if s.lib.pretend { return }
     s.check_folder()
-    s.casts = casts(s.settings.folder)
+    // The folder of a recording that has not begun is not one yet.
+    s.casts = [c.clone() for c in casts(s.settings.folder) if s.asking is .None || c.dir != s.taking]
     if s.lib.rename is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.tray_rename_cancel_quiet() }
     if s.lib.trash is .Some(dir) && (s.casts.find_index { c => c.dir == dir }) is .None { s.lib.trash = .None }
     s.lib.first_row = s.tray_first_row()
@@ -420,7 +421,7 @@ fn base_name(path: str) -> str {
 pub fn part_is_live(modified_ns: i64, now_ns: i64) -> bool { now_ns - modified_ns <= PART_LIVE_NS }
 
 /// Whether `tail`, what follows a recording's name, is how a video or a GIF is called while it is rendered:
-/// `1080p.mp4.part`, or `720p 2.gif.part` when there was one already.
+/// `1080p 4321.mp4.part`, or `720p 2 4321.gif.part` when there was one already.
 pub fn is_render_part(tail: str) -> bool {
     if !tail.ends_with(".mp4.part") && !tail.ends_with(".gif.part") { return false }
     let at: u64 = 0
@@ -429,7 +430,7 @@ pub fn is_render_part(tail: str) -> bool {
     let rest = tail[at + 1..tail.len() - 9]
     if rest.is_empty() { return true }
     if rest.len() < 2 || rest.byte(0) != ' ' { return false }
-    for i in 1..rest.len() { if !digit_at(rest, i) { return false } }
+    for i in 1..rest.len() { if !digit_at(rest, i) && (rest.byte(i) != ' ' || !digit_at(rest, i - 1) || i + 1 == rest.len()) { return false } }
     true
 }
 
@@ -542,7 +543,8 @@ pub fn State.tray_rename_commit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { st
         cmds.focus(ui.Id.none())
         return
     }
-    if std.sys.Fs.exists(target) ?? false {
+    // Where case does not tell names apart, the folder already answers to its new name.
+    if (std.sys.Fs.exists(target) ?? false) && !std.text.eq_ignore_ascii_case(target, dir) {
         s.lib.notice = "a recording called \"$name\" is already there"
         return
     }

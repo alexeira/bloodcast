@@ -7,9 +7,94 @@ const BEAT: f64 = 1.0
 const SURE_AFTER: f64 = 0.35
 const SURE_FOR: f64 = 3.0
 
+/// Said on Linux, where a recording without clicks has no zooms of its own.
+const CLICKLESS: str = "clicks were not recorded: bloodcast has no permission to read the mouse."
+
 /// What cannot be undone, and so is asked twice.
 @derive(Copy, Eq, Show)
 pub enum Ask { Again, Discard }
+
+/// Whether `kind` is what is being chosen.
+fn State.picks(s: State, kind: SourceKind) -> bool { s.bar_pick() == .Some(kind) || !(s.asking is .None) && s.asking_for == kind }
+
+/// Has the system ask what to record. The recording waits for the answer, and then for its countdown.
+fn State.ask_to_record(mut s: State, kind: SourceKind) needs { Native, std.sys.Env, std.sys.Fs } {
+    // Its dialog, or its frozen screen, is still up.
+    if s.shot_in_hand() { return }
+    let again = !(s.asking is .None) && s.asking_for == kind
+    s.drop_asking()
+    if again { return }
+    s.menu = .Shut
+    s.tray = false
+    // Here it would be in the picture.
+    if s.sheet is .Some(_) { s.shut_sheet() }
+    s.asking_for = kind
+    try {
+        s.check_folder()
+        let name = match kind { .Window => "Window", .Area => "Area", .Display => "Screen" }
+        let dir = fresh_cast(s.settings.root(library_dir()), "${stamp_now()} $name")
+        std.sys.Fs.make_dir_all(dir)?
+        s.taking = dir.clone()
+        s.asked = s.settings.inputs(microphones(), cameras())
+        s.asking = .Some(Recorder.ask(Source { kind, id: 0, name, detail: "", w: 0, h: 0 }, dir, s.asked)?)
+    } catch {
+        Fault { why } => s.give_up(why)
+        std.sys.IoError { path, .. } => s.give_up("could not write to $path")
+    }
+}
+
+/// Forgets what was being asked, or what was agreed to and has not begun.
+fn State.drop_asking(mut s: State) needs { Native, std.sys.Fs } {
+    let old: Option<Recorder> = .None
+    std.mem.swap(mut old, mut s.asking)
+    if move old is .Some(r) {
+        // Nothing was kept, so a movie that was never written changes nothing.
+        let _ = try r.stop()
+        let _ = try remove_cast(s.taking)
+        s.taking = ""
+    }
+    s.agreed = false
+    if s.frozen is .Some(f) && f.what is .Recording { s.end_pick(.None) }
+    s.picked = .None
+}
+
+/// Shows the frame of an area to be recorded, and tells the recording what was dragged on it.
+fn State.hear_area(mut s: State) needs { Native, std.sys.Fs } {
+    if s.take_pick(.Recording) is .Some(cut) {
+        let .Some(c) = cut else { s.drop_asking(); s.pick = .None; return }
+        let taken: Option<Recorder> = .None
+        std.mem.swap(mut taken, mut s.asking)
+        if move taken is .Some(r) {
+            r.crop(c)
+            s.asking = .Some(move r)
+        }
+        return
+    }
+    if s.frozen is .Some(_) { return }
+    let frame = if s.asking is .Some(r) { r.frozen() } else { return }
+    if move frame is .Some(f) { s.pick_on_frozen(move f, .Recording) }
+}
+
+/// Takes in what the user answered to the system.
+fn State.hear_answer(mut s: State) needs { Native, std.sys.Fs } {
+    if s.agreed { return }
+    if s.asking_for is .Area { s.hear_area() }
+    let answer = if s.asking is .Some(r) { r.heard() } else { return }
+    match answer {
+        .Waiting => {}
+        .Agreed => {
+            s.agreed = true
+            s.notice = ""
+            s.wait_then_record()
+        }
+        .Refused { why } => {
+            s.asking = .None
+            s.end_pick(.None)
+            s.picked = .None
+            s.give_up(why)
+        }
+    }
+}
 
 fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.notice = ""
@@ -17,6 +102,19 @@ fn State.begin(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     s.held = false
     s.sure = .None
     s.shortcut_blocked = false
+    if s.agreed {
+        std.mem.swap(mut s.recorder, mut s.asking)
+        s.agreed = false
+        let agreed = s.take_recorder()
+        if move agreed is .Some(r) {
+            r.go()
+            s.recorder = .Some(move r)
+        }
+        if s.recorder is .Some(r) { s.shortcut_blocked = s.asked.shortcuts && !r.shortcuts_on() }
+        s.screen = .Recording
+        s.elapsed = 0.0
+        return
+    }
     s.taking = ""
     try {
         let .Some(t) = s.target else { fail Fault { why: "there is nothing to record" } }
@@ -65,6 +163,8 @@ fn State.count_down(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     }
 }
 
+fn State.ended_elsewhere(s: State) -> bool needs { Native } { if s.recorder is .Some(r) { r.over() } else { false } }
+
 fn State.take_recorder(mut s: State) -> Option<Recorder> {
     let old: Option<Recorder> = .None
     std.mem.swap(mut old, mut s.recorder)
@@ -84,12 +184,16 @@ fn State.end(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
         s.list_casts()
         s.edit(move p, s.taking.clone())
         let said: Vec<str> = []
-        if s.shortcut_blocked { said.push(SHORTCUTS_BLOCKED.clone()) }
+        if s.shortcut_blocked { said.push(shortcuts_blocked()) }
         if !style_say.is_empty() { said.push(style_say) }
-        if !absent.is_empty() {
+        if short_of_room(s.taking) {
+            said.push(NO_ROOM.clone())
+        } else if !absent.is_empty() {
             said.push(absent)
         } else if s.folder_lost && s.taking.starts_with("${library_dir()}/") {
             said.push("saved to ${library_words()}: the save folder cannot be used.")
+        } else if !reads_clicks() {
+            said.push(CLICKLESS.clone())
         } else {
             let late = stutter(stop)
             if !late.is_empty() { said.push(late) }
@@ -182,9 +286,15 @@ fn State.discard(mut s: State) needs { Native, std.sys.Fs } {
 }
 
 /// Deletes the recording being made and records the same source from the start.
-fn State.start_again(mut s: State) needs { Native, std.sys.Fs } {
+fn State.start_again(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !(s.screen is .Recording) || !s.sure_of(.Again) { return }
     s.drop_take()
+    if system_picks() {
+        s.screen = .Home
+        let kind = s.asking_for
+        s.ask_to_record(kind)
+        return
+    }
     s.wait_then_record()
 }
 
@@ -199,6 +309,7 @@ fn State.set_mode(mut s: State, mode: ShotMode) needs { Native } {
 
 /// The shortcut: stops a recording, records what is pointed at, or starts pointing.
 fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, std.sys.Env, std.sys.Fs } {
+    if s.frozen is .Some(_) || s.asking is .Some(_) { return }
     if s.screen is .Recording { s.end() } else if s.screen is .Home {
         // These keys record, also when the bar was left on SHOT or a shot was being chosen.
         s.shot_aim_end()
@@ -210,6 +321,7 @@ fn State.toggle_recording(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Native, 
 /// Starts the countdown for what is pointed at.
 fn State.count_in(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
     if !s.choosing() { return }
+    if s.frozen is .Some(_) { s.confirm_pick(); return }
     if s.shooting() { s.shot_take(); return }
     let .Some(t) = s.target else { return }
     if t.kind is .Window { bring_forward(t.pid) }
@@ -222,5 +334,5 @@ fn State.count_in(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
 
 /// Cancels a countdown, or ends a recording.
 fn State.stop(mut s: State) needs { Native, std.sys.Env, std.sys.Fs } {
-    if s.screen is .Counting { s.screen = .Home; s.pick = .None } else { s.end() }
+    if s.screen is .Counting { s.screen = .Home; s.pick = .None; s.drop_asking() } else { s.end() }
 }

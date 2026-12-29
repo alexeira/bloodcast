@@ -3,13 +3,13 @@ import type { en } from "./en.ts";
 export const es: typeof en = {
   title: "Bloodcast: grabador de pantalla gratis con zoom automático",
   description:
-    "Grabador de pantalla gratis y de código abierto para Mac y Windows. Cada ráfaga de clics se vuelve un zoom que sigue tu puntero. Sin cuenta ni telemetría.",
+    "Grabador de pantalla gratis y de código abierto para Mac, Windows y Linux. Cada ráfaga de clics se vuelve un zoom que sigue tu puntero. Sin cuenta ni telemetría.",
   picture: { file: "/og-es.png", alt: "Bloodcast, el grabador de pantalla que mueve la cámara por ti" },
   skip: "Saltar al contenido",
   copy: { word: "Copiar", done: "Copiado", failed: "Selecciónalo" },
   changelog: {
     title: "Cambios de Bloodcast: qué hay de nuevo en cada versión",
-    description: (version) => `Todas las versiones de Bloodcast, el grabador de pantalla gratis para Mac y Windows, y qué cambió en cada una. La última es la ${version}.`,
+    description: (version) => `Todas las versiones de Bloodcast, el grabador de pantalla gratis para Mac, Windows y Linux, y qué cambió en cada una. La última es la ${version}.`,
     heading: "Cambios",
     lead: (version) => `La última versión es la ${version}. La app avisa cuando hay una más nueva.`,
   },
@@ -19,9 +19,10 @@ export const es: typeof en = {
     lead: "Graba como siempre. Cada ráfaga de clics se convierte en un zoom que sigue tu puntero, y la edición está hecha antes de que te sientes a hacerla.",
     mac: "Descargar para Mac",
     windows: "Descargar para Windows",
-    terminal: "O pega esto en una terminal, y macOS no avisa de una app que no conoce:",
-    copy: "Copiar el comando de instalación para Mac",
-    note: "Gratis y de código abierto. Es una alfa temprana, para Apple Silicon con macOS 15 y para Windows 11.",
+    linux: "Instalar en Linux",
+    terminal: "O pega esto en una terminal, en un Mac o en Linux. Así macOS no avisa de una app que no conoce:",
+    copy: "Copiar el comando de instalación para Mac y Linux",
+    note: "Gratis y de código abierto. Es una alfa temprana, para Apple Silicon con macOS 15, Windows 11 y Linux con Wayland.",
   },
   stage: {
     title: "Pruébalo aquí mismo",
@@ -43,13 +44,15 @@ export const es: typeof en = {
   what: {
     title: "¿Qué es Bloodcast?",
     answer:
-      "Bloodcast es un grabador de pantalla gratis y de código abierto para macOS y Windows que mueve la cámara por ti. Graba una pantalla, una ventana o un área, convierte cada ráfaga de clics en un zoom que sigue tu puntero y exporta el video terminado en tu propio equipo.",
+      "Bloodcast es un grabador de pantalla gratis y de código abierto para macOS, Windows y Linux que mueve la cámara por ti. Graba una pantalla, una ventana o un área, convierte cada ráfaga de clics en un zoom que sigue tu puntero y exporta el video terminado en tu propio equipo.",
     facts: [
       ["Precio", "Gratis, no hay nada que comprar"],
       ["Licencia", "MIT, código abierto"],
       ["Mac", "Apple Silicon, macOS 15 o posterior"],
       ["Windows", "Windows 11, 64 bits"],
+      ["Linux", "PC de 64 bits con Wayland"],
       ["Graba", "Pantalla, ventana o área a 60 fps como máximo, con cámara, micrófono y sonido del equipo"],
+      ["Capturas", "De una pantalla, una ventana o un área, con tu fondo"],
       ["Exporta", "MP4 en H.265 o H.264, de 720p a 4K"],
       ["Cuenta", "Ninguna"],
       ["Telemetría", "Ninguna"],
@@ -90,6 +93,7 @@ export const es: typeof en = {
     connect: "Conectar Bloodcast con",
     others: "Cursor y otros",
     copy: "Copiar para",
+    elsewhere: ["Estos son para un Mac. En Linux el programa es ", ", y en Windows el ", " de su carpeta. La app los tiene listos para copiar en sus ajustes, en Agents."],
   },
   speed: {
     title: "Exporta a 4,7 veces la velocidad normal",
@@ -107,26 +111,33 @@ export const es: typeof en = {
     },
     windows: {
       title: "En Windows",
-      text: "Windows 11, 64 bits. Esta versión es la más nueva y la menos probada.",
+      text: "Windows 11, 64 bits. Se ha probado menos que la de Mac.",
       button: "Descargar el zip",
       steps: ["Extráelo todo en una carpeta tuya, como Documentos.", "Abre Bloodcast.exe. No está firmado, así que elige Más información y luego Ejecutar de todas formas."],
       wrong: "¿Algo va mal en el tuyo? ",
       report: "Cuéntame qué tarjeta gráfica tiene",
     },
-    linux: { title: "Linux, pronto", text: "Todavía no hay versión para Linux, pero está en camino. Se anunciará en las ", follow: "versiones de GitHub" },
+    linux: {
+      title: "En Linux",
+      text: "Un PC de 64 bits con Wayland. Es la misma línea que en un Mac: comprueba la firma de la versión e instala la app solo para ti. Esta versión es la más nueva y la menos probada.",
+      copy: "Copiar el comando de instalación para Linux",
+      steps: ["Abre Bloodcast y elige qué grabar. Tu sistema te pregunta qué pantalla o ventana.", "Para tener zooms en tus clics, añade la regla que deja a las apps leer el ratón. El paquete para Debian y Ubuntu ya la trae."],
+      more: ["En Debian 12, Ubuntu 24.04 y posteriores también hay un ", "paquete .deb", ". Se ha probado en GNOME, KDE Plasma, niri, sway y Hyprland. ", "Qué necesita, la regla y una tecla para parar (en inglés)"],
+    },
   },
   questions: {
     title: "Preguntas",
     other: ["¿Algo falla o falta tu pregunta? ", "Cuéntamelo en GitHub"],
     list: [
       { q: "¿Bloodcast es gratis?", a: "Sí. Bloodcast es de código abierto con licencia MIT, no hay nada que comprar y no necesitas una cuenta." },
-      { q: "¿En qué equipos funciona?", a: "En Macs con Apple Silicon y macOS 15 o posterior, y en PC con Windows 11 de 64 bits. La versión de Windows es la más nueva y la menos probada. La de Linux está en camino, y no hay versión para Macs con Intel." },
+      { q: "¿En qué equipos funciona?", a: "En Macs con Apple Silicon y macOS 15 o posterior, en PC con Windows 11 de 64 bits y en PC de 64 bits con Linux y Wayland. La versión de Linux es la más nueva y la menos probada. No hay versión para Macs con Intel, para X11 ni para Linux en ARM." },
+      { q: "¿Qué cambia en Linux?", a: "Wayland, el sistema de pantalla de Linux, deja que las apps hagan menos por su cuenta. Tu sistema pregunta cada vez qué grabar, la barra sale al grabar la pantalla entera, y los zooms en tus clics necesitan una regla que instalas una vez. En sway, los zooms se apuntan a mano." },
       { q: "¿Cómo funciona el zoom automático?", a: "Bloodcast guarda dónde estaba tu puntero y cuándo hiciste clic. Al parar, abre un zoom justo antes de cada ráfaga de clics, sigue el puntero mientras trabajas y lo cierra cuando el puntero se calma. Puedes mover, alargar, apuntar a mano o quitar cada zoom, porque la grabación original no cambia nunca." },
-      { q: "¿Mis grabaciones salen de mi equipo?", a: "No. La grabación, los subtítulos y la exportación se hacen en tu equipo, y no hay telemetría. Bloodcast se conecta para buscar una versión nueva una vez al día, cosa que puedes desactivar, y para descargar un modelo de voz cuando lo pides. Si dejas que edite un agente de IA, lo que lea o vea de una grabación llega a quien ejecute su modelo." },
+      { q: "¿Mis grabaciones salen de mi equipo?", a: "No. La grabación, los subtítulos y la exportación se hacen en tu equipo, y no hay telemetría. Bloodcast se conecta para buscar una versión nueva una vez al día, cosa que puedes desactivar y que el paquete .deb no hace, y para descargar un modelo de voz cuando lo pides. Si dejas que edite un agente de IA, lo que lea o vea de una grabación llega a quien ejecute su modelo." },
       { q: "¿Puede escribir subtítulos?", a: "Sí, a partir de tu voz y con la palabra que se dice en color. El modelo de voz funciona en tu equipo. Puedes corregir las palabras, cambiar su aspecto y guardarlas como archivo .srt." },
       { q: "¿Pueden Claude, Codex o Cursor editar mis grabaciones?", a: "Sí. Bloodcast tiene un servidor MCP con herramientas para cortar, hacer zoom, añadir texto, escribir subtítulos, mirar fotogramas y exportar. Un agente no puede grabar tu pantalla salvo que arranques el servidor con --allow-recording." },
       { q: "¿Qué exporta?", a: "MP4 en H.265 o H.264, a 720p, 1080p, 1440p o 4K, y a 30, 60 o 120 fotogramas por segundo. El video puede ser ancho, cuadrado, vertical o con la forma de la grabación." },
-      { q: "¿Está listo para trabajar en serio?", a: "Es una alfa temprana que se ha probado en un par de Macs y un PC con Windows. Guarda el original de todo lo que no puedas grabar dos veces." },
+      { q: "¿Está listo para trabajar en serio?", a: "Es una alfa temprana que se ha probado en un par de Macs, un PC con Windows y un portátil con Linux. Guarda el original de todo lo que no puedas grabar dos veces." },
     ],
   },
   footer: {
@@ -137,10 +148,11 @@ export const es: typeof en = {
   },
   graph: {
     category: "Grabador de pantalla",
-    systems: "macOS 15 o posterior en Apple Silicon, Windows 11 de 64 bits",
+    systems: "macOS 15 o posterior en Apple Silicon, Windows 11 de 64 bits, Linux de 64 bits con Wayland",
     features: [
       "Zoom automático que sigue el puntero en cada ráfaga de clics",
       "Graba una pantalla, una ventana o un área a 60 fps como máximo",
+      "Hace capturas de una pantalla, una ventana o un área, con un fondo",
       "Graba la cámara, el micrófono y el sonido del equipo en archivos separados",
       "Subtítulos a partir de tu voz, transcritos en tu propio equipo",
       "Cortes, velocidades de 0,25x a 16x, títulos y recorte que no cambian la grabación",

@@ -1,0 +1,121 @@
+/// What GStreamer leaves out of an MP4: that its AAC starts with something that is not sound.
+///
+/// An encoder needs a lead-in, which players leave out only when the file says how long it is. Without it the sound comes
+/// 21 to 43 ms late.
+namespace bloodcast.linux
+
+fn big(value: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(value.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The box `b` again with `changed` in the place of its child `kind`, or after its first child when it has none.
+fn with_child(bytes: [u8], b: bloodcast.win.Mp4Box, kind: str, changed: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let there = !(bloodcast.win.child(bytes, b, kind) is .None)
+    let first = true
+    for c in bloodcast.win.boxes(bytes, b.at + 8, b.at + b.len) {
+        if bloodcast.win.kind_is(bytes, c.at + 4, kind) { body.push_bytes(changed) } else { body.push_bytes(bytes[c.at..c.at + c.len]) }
+        if first && !there { body.push_bytes(changed) }
+        first = false
+    }
+    let out = std.bytes.Bytes.new()
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(bytes[b.at + 4..b.at + 8])
+    bloodcast.win.put_box(mut out, name.to_str() ?? "", body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The `moov` box again, saying that its sound starts `lead` samples of 48 kHz into its track, or `.None` when it has no sound.
+pub fn with_lead(moov: [u8], lead: u64) -> Option<Vec<u8>> {
+    let whole = bloodcast.win.Mp4Box { at: 0, len: moov.len() }
+    let about = bloodcast.win.child(moov, whole, "mvhd") ?? return .None
+    if about.len < 28 || moov[about.at + 8] != 0 { return .None }
+    let ticks = bloodcast.win.big32(moov, about.at + 20)
+    let body = std.bytes.Bytes.new()
+    let found = false
+    for trak in bloodcast.win.boxes(moov, 8, moov.len()) {
+        let sound = false
+        let length: u64 = 0
+        if bloodcast.win.kind_is(moov, trak.at + 4, "trak") && bloodcast.win.child(moov, trak, "mdia") is .Some(mdia) {
+            if bloodcast.win.child(moov, mdia, "hdlr") is .Some(handler) && handler.len >= 20 { sound = bloodcast.win.kind_is(moov, handler.at + 16, "soun") }
+            if bloodcast.win.child(moov, mdia, "mdhd") is .Some(header) {
+                // The one of a very long track has its numbers elsewhere, and is left as it is.
+                if header.len < 28 || moov[header.at + 8] != 0 || bloodcast.win.big32(moov, header.at + 20) != bloodcast.MIX_RATE { sound = false } else { length = bloodcast.win.big32(moov, header.at + 24) }
+            }
+        }
+        if !sound || length <= lead {
+            body.push_bytes(moov[trak.at..trak.at + trak.len])
+            continue
+        }
+        found = true
+        let edit = std.bytes.Bytes.new()
+        for part in [big(0), big(1), big((length - lead) * ticks / bloodcast.MIX_RATE), big(lead), big(0x10000)] { edit.push_bytes(part.view_of()) }
+        let edits = std.bytes.Bytes.new()
+        bloodcast.win.put_box(mut edits, "elst", edit.view_of())
+        let list = std.bytes.Bytes.new()
+        bloodcast.win.put_box(mut list, "edts", edits.view_of())
+        let changed = with_child(moov, trak, "edts", list.view_of())
+        body.push_bytes(changed.view_of())
+    }
+    if !found { return .None }
+    let out = std.bytes.Bytes.new()
+    bloodcast.win.put_box(mut out, "moov", body.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+fn open_to_change(path: str) -> i32 needs { Posix } {
+    let to_read_and_write: i32 = 0x80002
+    provide { std.mem.Arena } { Posix.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }, to_read_and_write, 0) }
+}
+
+/// Where the `moov` box of an open file is and how long it is, when it comes last: only then can it grow.
+fn last_moov(file: i32) -> Option<(i64, i64)> needs { Posix, std.Unsafe } {
+    let from_the_end: i32 = 2
+    let end = Posix.go_to(file, 0, from_the_end)
+    let head = block(8)
+    defer Posix.free(head)
+    let at: i64 = 0
+    loop {
+        if Posix.read_at(file, head, 8, at) != 8 { return .None }
+        let size: i64 = 0
+        for i in 0..4u64 { size = size * 256 + peek8(head + i).to_i64() }
+        if kept(head + 4, 4) == "moov" { return if size >= 8 && at + size == end { .Some((at, size)) } else { .None } }
+        if size == 1 {
+            // A long part keeps its size in the eight bytes after its name.
+            if Posix.read_at(file, head, 8, at + 8) != 8 { return .None }
+            size = 0
+            for i in 0..8u64 { size = size * 256 + peek8(head + i).to_i64() }
+        }
+        if size < 8 { return .None }
+        at += size
+    }
+}
+
+/// Says in the movie at `path` that its sound has `lead` samples before it. Only its end is written.
+pub fn declare_lead(path: str, lead: u64) -> bool needs { Posix, std.Unsafe } {
+    let file = open_to_change(path)
+    if file < 0 { return false }
+    defer { let _ = Posix.close(file) }
+    let (at, size) = last_moov(file) ?? return false
+    if size > 64_000_000 { return false }
+    let room = block(size.to_u64())
+    defer Posix.free(room)
+    if Posix.read_at(file, room, size.to_u64(), at) != size { return false }
+    let bytes: Vec<u8> = Vec.with_capacity(size.to_u64())
+    for i in 0..size.to_u64() { bytes.push(peek8(room + i)) }
+    let fresh = with_lead(bytes.view_of(), lead) ?? return false
+    Posix.write_at(file, fresh.view_of(), fresh.len(), at) == fresh.len().to_i64()
+}
+
+/// Adds `full_rate_box` to the movie at `path`, and says whether it did. Only its end is written.
+fn declare_full_rate(path: str) -> bool needs { Posix, std.Unsafe } {
+    let file = open_to_change(path)
+    if file < 0 { return false }
+    defer { let _ = Posix.close(file) }
+    let (at, size) = last_moov(file) ?? return false
+    let mark = bloodcast.full_rate_box()
+    let grown = big(size.to_u64() + mark.len())
+    Posix.write_at(file, mark.view_of(), mark.len(), at + size) == mark.len().to_i64() && Posix.write_at(file, grown.view_of(), 4, at) == 4
+}

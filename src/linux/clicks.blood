@@ -1,0 +1,118 @@
+/// The buttons of the mouse and the touchpad, and the keyboard when the user wants their shortcuts shown, read from the
+/// kernel: Wayland tells no program of a click or a key outside its own windows. Each takes a rule of udev that the user
+/// installs, and without them a recording has no clicks and no shortcuts.
+namespace bloodcast.linux
+
+const NO_SUCH_DEVICE: i32 = 19
+const LEFT_BUTTON: u16 = 0x110
+const RIGHT_BUTTON: u16 = 0x111
+const KEYS: u16 = 1
+const EVENT: u64 = 24
+const EVENTS_AT_ONCE: u64 = 64
+/// Asks which keys a device has, 96 bytes of bits.
+const ITS_KEYS: u64 = 0x8060_4521
+const SET_CLOCK: u64 = 0x4004_45a0
+
+/// A key going down or up. It is looked at once and never written down: `Keyboard.shortcut` says what is.
+@derive(Copy)
+pub struct Stroke { pub at_ns: i64, pub code: u16, pub down: bool }
+
+pub struct Buttons {
+    /// The number of each device in /dev/input, and its open file.
+    priv files: Vec<(u64, i32)> = []
+    /// Whether keyboards are read too, and what they said on the last call of `presses`.
+    priv keys_too: bool
+    pub strokes: Vec<Stroke> = []
+    pub keyboards: u64 = 0
+    /// The devices that are none of our business.
+    priv others: Vec<u64> = []
+    priv looked_ns: i64 = 0
+    priv room: u64
+}
+
+/// How often a mouse that was just plugged in is looked for.
+const LOOKOUT_NS: i64 = 1_000_000_000
+
+fn key_in(bits: [u8], key: u64) -> bool { (bits[key / 8] >> (key % 8).to_u8()) & 1 != 0 }
+
+const LETTER_A: u64 = 30
+
+/// Whether the bits at `bits` have the left button and no letter, as a mouse and no keyboard does.
+pub fn clicks_only(bits: [u8]) -> bool { key_in(bits, LEFT_BUTTON.to_u64()) && !key_in(bits, LETTER_A) }
+
+/// A keyboard is only opened with `keys_too`.
+pub fn Buttons.open(keys_too: bool = false) -> Buttons needs { Services, std.Unsafe } {
+    let b = Buttons { room: block(EVENT * EVENTS_AT_ONCE), keys_too }
+    b.look()
+    b
+}
+
+/// Takes in the mice there are now.
+fn Buttons.look(mut b: Buttons) needs { Services, std.Unsafe } {
+    b.looked_ns = now_ns()
+    let bits = block(96)
+    defer Posix.free(bits)
+    for i in 0..256u64 {
+        if b.files.any({ f => f.0 == i }) || b.others.contains(i) { continue }
+        let file = provide { std.mem.Arena } {
+            let without_waiting: i32 = 0x800 | 0x80000
+            Posix.open(std.ffi.CStr.from_str("/dev/input/event$i") catch { std.Malformed { .. } => c"" }, without_waiting, 0)
+        }
+        if file < 0 { continue }
+        let _ = Posix.fill(bits, 0, 96)
+        let asked = Posix.control(file, ITS_KEYS, bits)
+        let found: Vec<u8> = [peek8(bits + k) for k in 0..96u64]
+        let keyboard = b.keys_too && asked >= 0 && key_in(found.view_of(), LETTER_A)
+        if asked < 0 || !clicks_only(found.view_of()) && !keyboard {
+            let _ = Posix.close(file)
+            b.others.push(i)
+            continue
+        }
+        let monotonic = block(8)
+        std.ffi.MutPtr.from_raw<i32>(monotonic).write(1)
+        let _ = Posix.control(file, SET_CLOCK, monotonic)
+        Posix.free(monotonic)
+        if keyboard { b.keyboards += 1 }
+        b.files.push((i, file))
+    }
+}
+
+/// Whether there is anything to read clicks from.
+pub fn Buttons.any(b: Buttons) -> bool { b.files.len() > b.keyboards }
+
+/// When each press since the last call happened, in nanoseconds of the monotonic clock.
+pub fn Buttons.presses(mut b: Buttons) -> Vec<i64> needs { Services, std.Unsafe } {
+    let out: Vec<i64> = []
+    b.strokes.clear()
+    if now_ns() - b.looked_ns > LOOKOUT_NS { b.look() }
+    let gone: Vec<u64> = []
+    for (i, file) in b.files {
+        loop {
+            let length = Posix.read(file, b.room, EVENT * EVENTS_AT_ONCE)
+            if length < 0 && peek_i32(Posix.error_at()) == NO_SUCH_DEVICE { gone.push(i) }
+            if length < EVENT.to_i64() { break }
+            for i in 0..length.to_u64() / EVENT {
+                let at = b.room + i * EVENT
+                let code = peek16(at + 18)
+                let (released, pressed): (i32, i32) = (0, 1)
+                let value = peek_i32(at + 20)
+                if peek16(at + 16) != KEYS { continue }
+                let at_ns = (peek64(at) * 1_000_000_000 + peek64(at + 8) * 1000).cast_signed()
+                if (code == LEFT_BUTTON || code == RIGHT_BUTTON) && value == pressed { out.push(at_ns) }
+                if b.keys_too && code < 0x100 && (value == pressed || value == released) { b.strokes.push(Stroke { at_ns, code, down: value == pressed }) }
+            }
+        }
+    }
+    for i in gone {
+        if b.files.find_index({ f => f.0 == i }) is .Some(at) {
+            let _ = Posix.close(b.files[at].1)
+            let _ = b.files.remove(at) catch { std.NotFound => (0u64, 0i32) }
+        }
+    }
+    out
+}
+
+pub fn Buttons.close(b: Buttons) needs { Services } {
+    for (_, file) in b.files { let _ = Posix.close(file) }
+    Posix.free(b.room)
+}

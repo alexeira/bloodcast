@@ -9,10 +9,12 @@ fn State.watch_job(mut s: State) needs { Native, std.sys.Fs } {
     }
     let over = false
     let done = false
+    let part = ""
     if s.job is .Some(j) {
         let now = j.state()
         over = !(now is .Running { .. })
-        s.job_out = "${j.out[0..j.out.len() - 5]}"
+        part = j.out.clone()
+        s.job_out = render_whole(part)
         done = now is .Done { .. }
         s.job_length = j.length
         s.job_state = .Some(move now)
@@ -22,9 +24,9 @@ fn State.watch_job(mut s: State) needs { Native, std.sys.Fs } {
     if !over { return }
     s.job = .None
     try {
-        if done { std.sys.Fs.rename("${s.job_out}.part", s.job_out)? } else { std.sys.Fs.remove("${s.job_out}.part")? }
+        if done { std.sys.Fs.rename(part, s.job_out)? } else { std.sys.Fs.remove(part)? }
     } catch {
-        std.sys.IoError { path, .. } => if done { s.job_state = .Some(.Failed("could not write to $path")) }
+        std.sys.IoError { .. } => if done { s.job_state = .Some(.Failed(not_replaced(s.job_out, part))) }
     }
 }
 
@@ -47,10 +49,22 @@ fn State.start_render(mut s: State) needs { Native, std.sys.Fs } {
     let how = s.chosen_render()
     let out = if how.codec is .Gif { gif_beside(s.dir, how.short) } else { beside_cast(s.dir, "${how.short}p.mp4") }
     // Written beside the target and renamed at the end, so cancelling keeps an earlier render.
-    let _ = try std.sys.Fs.remove("$out.part")
+    clear_render_parts(out)
     s.job_state = .None
     s.job_copied_at = -1.0
     s.job_note = ""
     s.render_open = true
-    s.job = .Some(Job.start(s.project, s.dir, "$out.part", how))
+    s.job = .Some(Job.start(s.project, s.dir, render_part(out), how))
+}
+
+/// Gives up the render under way as the app ends, with the file it was writing.
+fn State.drop_render(s: State) needs { Native, std.sys.Fs } {
+    let .Some(j) = s.job else { return }
+    j.cancel()
+    // Windows removes no file that is still open. A render that does not end soon must not hold the app back.
+    for _ in 0..100 {
+        if !(j.state() is .Running { .. }) { break }
+        nap(20)
+    }
+    let _ = try std.sys.Fs.remove(j.out)
 }

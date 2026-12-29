@@ -1,0 +1,162 @@
+/// What the recorders of Windows and Linux share: which frames are taken, when the picture stopped, and the way
+/// of the pointer. Times are in ticks of 100 ns.
+namespace bloodcast
+
+pub const FRAME_TICKS: i64 = 166_667
+const RESUMED_FOR: i64 = 500_000
+
+/// Whether a frame `at` ticks into the recording is due, keeping 60 a second from a faster
+/// source; `due` is the next slot and moves on when the answer is yes.
+pub fn take_frame(mut due: i64, at: i64) -> bool {
+    if at + FRAME_TICKS / 2 < due { return false }
+    due += FRAME_TICKS
+    if due < at { due = at + FRAME_TICKS }
+    true
+}
+
+/// The longest time the picture stopped because the recording could not take what the screen did: the
+/// encoder had no room, or the loop came back too late. The capture is silent while nothing moves,
+/// so silence alone says nothing. Times are in ticks from the first frame.
+@derive(Copy)
+pub struct Holes { shown: i64 = 0, looked: i64 = 0, late: i64 = 0, away: i64 = 0, missing: bool = false, pub at: i64 = 0, pub lasts: i64 = 0 }
+
+/// Notes a look into the capture's pool. It holds three frames, so coming later than that may have cost some.
+pub fn Holes.look(mut h: Holes, now: i64) {
+    if h.looked != 0 && now - h.looked > 3 * FRAME_TICKS {
+        h.late = now
+        h.away = now - h.looked
+    }
+    h.looked = now
+}
+
+pub fn Holes.miss(mut h: Holes) { h.missing = true }
+
+fn Holes.stopped(mut h: Holes, lasts: i64) {
+    if lasts > h.lasts {
+        h.at = h.shown
+        h.lasts = lasts
+    }
+}
+
+/// Notes that the movie shows the screen as it is at `at`, and returns the frames a late look cost before it.
+pub fn Holes.show(mut h: Holes, at: i64) -> u64 {
+    if h.missing { h.stopped(at - h.shown) }
+    let lost: u64 = 0
+    if h.late != 0 {
+        // Frames that waited in the pool are older than the late look: the hole comes after them.
+        let held = std.num.min<i64>(at - h.shown, h.away)
+        lost = std.num.max<i64>(0, (held + FRAME_TICKS / 2) / FRAME_TICKS - 1).to_u64()
+        if lost > 0 { h.stopped(held) }
+        if at >= h.late { h.late = 0 }
+    }
+    h.missing = false
+    h.shown = at
+    lost
+}
+
+/// The counter's `ticks` on the recording's own clock, which stands still while held, and whether they fell in a hold.
+pub fn recorded_ticks(holds: Holds, ticks: i64) -> (i64, bool) {
+    let (ns, held) = holds.place(ticks * 100)
+    (ns / 100, held)
+}
+
+/// Where a picture taken during a hold belongs in the movie: where the last hold ended, once one settled
+/// there long enough for the screen to have sent a picture of its own.
+pub fn resume_ticks(holds: Holds, now: i64) -> Option<i64> {
+    let ns = holds.resumed() ?? return .None
+    let (at, held) = recorded_ticks(holds, now)
+    if held || at - ns / 100 < RESUMED_FOR { return .None }
+    .Some(ns / 100)
+}
+
+/// A place the pointer was, as fractions of what is recorded.
+@derive(Copy, Eq, Show)
+pub struct Point { pub ticks: i64, pub x: f64, pub y: f64 }
+
+/// Adds where the pointer is when that changed. A pause is stored as its two ends, or playback would drift through it.
+pub fn note_point(mut points: Vec<Point>, ticks: i64, x: f64, y: f64) {
+    if points.len() > 0 {
+        let last = points[points.len() - 1]
+        if x == last.x && y == last.y { return }
+        if ticks - last.ticks > 200_000 { points.push(Point { ticks: ticks - 80_000, x: last.x, y: last.y }) }
+    }
+    points.push(Point { ticks, x, y })
+}
+
+/// The points up to `duration` seconds, timed from `start`.
+pub fn samples(points: Vec<Point>, start: i64, duration: f64) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for p in points {
+        let t = (p.ticks - start).to_f64() / 10_000_000.0
+        if t <= duration { out.push(Sample { t, x: p.x, y: p.y }) }
+    }
+    out
+}
+
+/// Written by the main thread only, into the copy that nobody is reading.
+@derive(Copy) @repr(C)
+pub struct Gate { turn: u64, holds: [Holds; 2] }
+
+pub fn holds_at(gate: u64) -> Holds needs { std.Unsafe } {
+    let g = std.ffi.MutPtr.from_raw<Gate>(gate).read()
+    g.holds[g.turn % 2]
+}
+
+pub fn hold_at(gate: u64, on: bool, now: i64) needs { std.Unsafe } {
+    let cell = std.ffi.MutPtr.from_raw<Gate>(gate)
+    let g = cell.read()
+    let holds = g.holds[g.turn % 2]
+    holds.hold(on, now)
+    g.holds[(g.turn + 1) % 2] = holds
+    g.turn += 1
+    cell.write(g)
+}
+
+
+/// Nanoseconds that a frame of sound lasts.
+pub const NS_A_FRAME: f64 = 1_000_000_000.0 / 48_000.0
+/// A playing device may send nothing while nothing plays. Past the first of these without a packet, silence
+/// is written up to the second before now, which leaves room for one that is late.
+const QUIET_AFTER: i64 = 200_000_000
+const QUIET_BEHIND: i64 = 100_000_000
+/// Jitter that is let be before a track is padded or trimmed: 10 ms.
+const SLACK_FRAMES: u64 = 480
+
+/// Where the packets of one input fall on its track.
+@derive(Copy)
+pub struct Strip {
+    /// When the track's first frame was heard, on the recording's clock.
+    pub start_ns: i64 = 0
+    pub written: u64 = 0
+}
+
+/// What a packet adds to a track: `silent` frames, then `count` of its own from `first` on.
+@derive(Copy, Eq, Show)
+pub struct Splicing { pub silent: u64 = 0, pub first: u64 = 0, pub count: u64 = 0 }
+
+/// Places `frames` heard from `from_ns` on the host clock: what was held is cut out, and the rest goes
+/// where its own time says, after silence when something is missing before it.
+pub fn Strip.place(mut s: Strip, holds: Holds, from_ns: i64, frames: u64) -> Splicing {
+    let (lo, hi) = holds.clip(from_ns, from_ns + (frames.to_f64() * NS_A_FRAME).to_i64()) ?? return Splicing {}
+    let first = std.num.min<u64>(std.f64.round((lo - from_ns).to_f64() / NS_A_FRAME).to_u64(), frames)
+    let count = std.num.min<u64>(std.f64.round((hi - lo).to_f64() / NS_A_FRAME).to_u64(), frames - first)
+    let at = holds.place(lo).0
+    if s.written == 0 { s.start_ns = at }
+    let due = std.f64.round((at - s.start_ns).to_f64() / NS_A_FRAME).to_i64()
+    let (silent, skip) = splice(s.written, due, count, SLACK_FRAMES)
+    s.written += silent + count - skip
+    Splicing { silent, first: first + skip, count: count - skip }
+}
+
+/// The frames of silence owed to a playing device that has sent nothing since `covered_ns`.
+pub fn quiet_frames(covered_ns: i64, now: i64) -> u64 {
+    if now - covered_ns <= QUIET_AFTER { return 0 }
+    frames_between(covered_ns, now - QUIET_BEHIND)
+}
+
+pub fn frames_between(from_ns: i64, to_ns: i64) -> u64 { std.f64.round(std.i64.to_f64(std.num.max<i64>(0, to_ns - from_ns)) / NS_A_FRAME).to_u64() }
+
+/// The frame of the mix that should leave at `when`, for a recording that started at `since`.
+pub fn frame_due(since: i64, when: i64) -> i64 {
+    std.f64.round((when - since).to_f64() * 48_000.0 / 1_000_000_000.0).to_i64()
+}

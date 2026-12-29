@@ -1,0 +1,49 @@
+/// Where the floating panels go. On Wayland a panel is placed only as it opens, by the edge of the screen it holds on to.
+namespace bloodcast.linux
+
+@target(os: "linux")
+pub shareable extern service Layers {
+    /// The toolkit's own, which its app loop has no words for: how the next panel to open is placed.
+    fn stage(request: u64, count: u64) = "blood_linux_stage_layer";
+    /// Of the display that the window `host` is on: a frame of four floats comes first.
+    fn display(host: u64, out: u64, room: u64) -> u64 = "blood_linux_window_display";
+}
+
+/// Mirrors `LayerRequest` of the toolkit.
+@derive(Copy) @repr(C)
+struct Place { layer: u32, anchors: u32, top: i32, right: i32, bottom: i32, left: i32, zone: i32, keyboard: u32, output: u32 }
+
+const HEAD_EDGE: u32 = 1
+const FOOT_EDGE: u32 = 2
+const LEFT_EDGE: u32 = 4
+const RIGHT_EDGE: u32 = 8
+
+/// Has the next panel to open hold on to the edges that `p` names, over whatever else is there. The desktops without such
+/// panels, as GNOME is, put it where they like.
+pub fn place_panel(p: bloodcast.Perch, output: u32 = std.u32.MAX) needs { Services, std.Unsafe } {
+    let (over_everything, on_a_click, past_other_panels): (u32, u32, i32) = (3, 2, -1)
+    let anchors: u32 = 0
+    if p.top is .Some(_) { anchors |= HEAD_EDGE }
+    if p.foot is .Some(_) { anchors |= FOOT_EDGE }
+    if p.left is .Some(_) { anchors |= LEFT_EDGE }
+    if p.right is .Some(_) { anchors |= RIGHT_EDGE }
+    let at = block(std.mem.size_of<Place>())
+    std.ffi.MutPtr.from_raw<Place>(at).write(Place {
+        layer: over_everything, anchors, top: p.top ?? 0, right: p.right ?? 0, bottom: p.foot ?? 0, left: p.left ?? 0
+        zone: past_other_panels, keyboard: on_a_click, output
+    })
+    // The toolkit copies it.
+    Layers.stage(at, 1)
+    Posix.free(at)
+}
+
+/// Has the next Stir open in the corner of one output after another: only the shared one sends a frame for it, and
+/// which that is cannot be told beforehand.
+pub fn place_stir(turn: u64) needs { Services, std.Unsafe } {
+    let (places, _, _, _) = asked_outputs()
+    let output = if places.is_empty() { std.u32.MAX } else { (turn % places.len()).to_u32() }
+    place_panel(bloodcast.Perch { top: .Some(0), left: .Some(0) }, output)
+}
+
+/// Whether the desktop has panels that hold on to an edge. GNOME alone goes without.
+pub fn places_panels() -> bool needs { Services, std.Unsafe } { !environment(c"XDG_CURRENT_DESKTOP").contains("GNOME") }

@@ -27,6 +27,8 @@ pub struct Settings {
     pub sound_on: bool = false
     /// Keep the keyboard shortcuts pressed while recording. Off by default.
     pub show_shortcuts: bool = false
+    /// Asks the desktop for keys that stop a recording from any app. Only where `asks_for_stop_keys`.
+    pub stop_anywhere: bool = false
     /// Lets the app's own windows be recorded and captured, and keeps its menu open meanwhile.
     pub show_app: bool = false
     /// How a shot looks when it is taken.
@@ -268,11 +270,17 @@ fn State.close_ear(mut s: State) needs { Native } {
     std.mem.swap(mut old, mut s.ear)
     if old is .Some(e) { e.close() }
     s.ear_for = .None
+    s.deaf = false
     s.level = 0.0
 }
 
-/// Keeps the microphone open while the bar shows it on, and reads how loud it is.
+/// Keeps the microphone open while the bar shows it on, and reads how loud it is. During a recording it is the
+/// recorder that knows whether it is muted.
 fn State.listen(mut s: State) needs { Native } {
+    if s.recorder is .Some(r) && s.screen is .Recording {
+        s.deaf = r.muted()
+        return
+    }
     let want = s.bar_shows() && s.settings.mic_on && !s.touring
     if !want {
         if !s.touring && s.screen is .Home { s.close_ear() }
@@ -284,5 +292,8 @@ fn State.listen(mut s: State) needs { Native } {
         s.ear_for = .Some(mic.clone())
         try { s.ear = .Some(Ear.open(mic)?) } catch { Fault { why } => { s.notice = why.clone() } }
     }
-    if s.ear is .Some(e) { s.level = e.level().to_f32() }
+    if s.ear is .Some(e) {
+        s.level = e.level().to_f32()
+        s.deaf = e.muted()
+    }
 }

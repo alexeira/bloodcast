@@ -76,6 +76,10 @@ pub struct Recorder {
     priv booth: Booth
     priv lens: Option<Lens> = .None
     priv keys: Option<Keys> = .None
+    priv room: std.ffi.MutPtr<bloodcast.Watch>
+    /// CoreAudio's number for the microphone being recorded, or 0.
+    priv mic: u32
+    priv muted: std.ffi.MutPtr<bloodcast.Watch>
     /// How much of the trail is in the journal, and how much there was when it was last looked at.
     priv told: Trodden = Trodden {}
     priv seen: Trodden = Trodden {}
@@ -464,8 +468,23 @@ fn stream_call(doing: str, stream: Obj, start: bool) needs { Mac, std.Unsafe, ob
     if cell.read() != 0 { fail fault(doing, .Some(Obj { raw: cell.read() })) }
 }
 
+/// Whether the disk of `dir` is too full to go on recording.
+pub fn short_of_room(dir: str) -> bool needs { Mac, Depot, std.Unsafe } {
+    bloodcast.short_of(free_room(dir))
+}
+
+fn free_room(dir: str) -> Option<u64> needs { Mac, Depot, std.Unsafe } {
+    if model_disk(.Free(dir.clone())) is .Number(n) { .Some(n) } else { .None }
+}
+
 /// Starts recording `source`, and the sound that `inputs` asks for, into the existing folder `dir`.
-pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Mac, Audio, Video, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs) -> Recorder needs { Mac, Audio, Video, Depot, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    Recorder.start_on(source, dir, inputs, { d => free_room(d) })?
+}
+
+/// The same, told by `free` how much room the disk of `dir` has left.
+pub fn Recorder.start_on(source: bloodcast.Source, dir: str, inputs: bloodcast.Inputs, free: str -> Option<u64>) -> Recorder needs { Mac, Audio, Video, Depot, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    if bloodcast.short_of(free(dir)) { fail bloodcast.Fault { why: bloodcast.NO_ROOM_TO_START.clone() } }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let content = shareable()?
@@ -591,8 +610,13 @@ pub fn Recorder.start(source: bloodcast.Source, dir: str, inputs: bloodcast.Inpu
     stream_call("could not start recording", stream, true)?
     let keys = if inputs.shortcuts { Keys.start(booth.gate()) } else { Keys.none() }
     Mac.source_resume(timer)
+    let room = std.ffi.MutPtr.from_raw<bloodcast.Watch>(Mac.calloc(1, std.mem.size_of<bloodcast.Watch>()))
+    room.write(bloodcast.Watch {})
+    let mic = if inputs.mic is .Some(id) && booth.has_mic() { input_device(id) } else { 0 }
+    let muted = std.ffi.MutPtr.from_raw<bloodcast.Watch>(Mac.calloc(1, std.mem.size_of<bloodcast.Watch>()))
+    muted.write(bloodcast.Watch {})
     Recorder {
-        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, keys: if Keys.on(keys) { .Some(keys) } else { .None }, dir: dir.clone(), name: source.name.clone(), w, h
+        stream, output, timer, frames_q, pointer_q, film, trail, booth, lens, keys: if Keys.on(keys) { .Some(keys) } else { .None }, room, mic, muted, dir: dir.clone(), name: source.name.clone(), w, h
         scale: w.to_f64() / bounds.size.width, started_ns: now_ns()
     }
 }
@@ -667,6 +691,17 @@ pub fn Recorder.news(mut r: Recorder) -> bloodcast.Jotted needs { Mac, std.Unsaf
 /// Whether the system let the recording listen for shortcuts.
 pub fn Recorder.keys_on(r: Recorder) -> bool { if r.keys is .Some(k) { Keys.on(k) } else { false } }
 
+/// Whether the recording has to end now, as its disk is almost full. `stop` keeps what was recorded.
+pub fn Recorder.over(r: Recorder) -> bool needs { Mac, Depot, std.Unsafe } {
+    let room = r.room.read()
+    let short = room.short(now_ns(), r.dir, { d => free_room(d) })
+    r.room.write(room)
+    short
+}
+
+/// Whether the microphone being recorded is muted in the system.
+pub fn Recorder.muted(r: Recorder) -> bool needs { Mac, Audio, std.Unsafe } { muted_now(r.mic, r.muted) }
+
 /// Seconds recorded so far: held time does not count.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Mac, std.Unsafe } { (r.booth.holds().place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0 }
 
@@ -697,6 +732,8 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
         Mac.free(trail.shapes)
         Mac.free(r.trail.raw())
         Mac.free(r.film.raw())
+        Mac.free(r.room.raw())
+        Mac.free(r.muted.raw())
         Mac.release(r.stream)
         Mac.release(r.output)
         Mac.release(Obj { raw: film.input })

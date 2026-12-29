@@ -1,0 +1,93 @@
+/// The bitmaps of captions on Linux, beside those of the texts and laid down by the same shader. The letters
+/// are written once for a page of words; each word of it then costs a copy and an upload.
+namespace bloodcast.linux
+
+/// The words on screen together, written in their colour and in the highlight's.
+struct CaptionPage {
+    key: bloodcast.CaptionKey
+    shape: bloodcast.InkShape
+    base: buf<u8>
+    lit: buf<u8>
+    /// One picture for each word that has been said, by where it starts in the page's words.
+    said: Vec<SaidWord>
+}
+
+struct SaidWord { from: u64, image: Image }
+
+/// The caption last asked for, laid out: measuring it again for every frame would cost more than drawing it.
+struct HeldCaption { shown: bloodcast.CaptionShown, page_w: f64, plate: bloodcast.CaptionPlate }
+
+/// What drawing captions keeps between frames: one page and one layout, or none.
+pub struct CaptionCache {
+    priv page: Vec<CaptionPage> = []
+    priv held: Vec<HeldCaption> = []
+}
+
+fn Renderer.caption_plate(mut r: Renderer, shown: bloodcast.CaptionShown, page_w: f64) -> bloodcast.CaptionPlate
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if r.captions.held.len() > 0 && r.captions.held[0].page_w == page_w && r.captions.held[0].shown.style == shown.style
+        && r.captions.held[0].shown.words == shown.words {
+        if r.captions.held[0].plate.relit(shown) is .Some(plate) { return plate }
+    }
+    let style = shown.style.clone()
+    let face = r.scribe.face(style.font, bloodcast.caption_text(style, "").em())?
+    let plate = bloodcast.caption_plate(shown, page_w) { said => r.scribe.width(face, said) }
+    r.captions.held.clear()
+    r.captions.held.push(HeldCaption { shown: shown.clone(), page_w, plate: plate.clone() })
+    plate
+}
+
+fn Renderer.forget_caption_page(mut r: Renderer) needs { Services, std.Unsafe } {
+    for p in r.captions.page {
+        for s in p.said { release_image(s.image) }
+    }
+    r.captions.page.clear()
+}
+
+/// The picture of `plate` with its word lit, in a bitmap made for a `w` by `h` frame.
+fn Renderer.caption_image(mut r: Renderer, plate: bloodcast.CaptionPlate, highlight: Option<u32>, page_w: f64, w: u64, h: u64) -> (Image, bloodcast.InkShape)
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let key = bloodcast.caption_key(plate, highlight, page_w, w.to_f64(), h.to_f64())
+    let text = plate.text.clone()
+    let face = r.scribe.face(text.font, text.em())?
+    let same = r.captions.page.find_index { p => p.key == key }
+    if same is .None {
+        r.forget_caption_page()
+        let shape = bloodcast.ink_shape(plate.layout, key.ink.scale)
+        let lines = bloodcast.ink_lines(text, plate.layout, shape)
+        let base = r.scribe.letters(face, lines, shape, text.color)?
+        bloodcast.finish_caption(mut base, plate, shape)
+        let lit: buf<u8> = std.buf.filled<u8>(0, 0)
+        if highlight is .Some(color) {
+            lit = r.scribe.letters(face, lines, shape, color)?
+            bloodcast.finish_as(mut lit, base, shape)
+        }
+        r.captions.page.push(CaptionPage { key: key.clone(), shape, base, lit, said: [] })
+    }
+    let shape = r.captions.page[0].shape
+    // Without a highlight every word looks the same.
+    let from = if highlight is .Some(_) { plate.lit.from } else { 0 }
+    for s in r.captions.page[0].said { if s.from == from { return (s.image, shape) } }
+    let pixels = r.captions.page[0].base.clone()
+    if highlight is .Some(_) {
+        let rects = bloodcast.lit_rects(plate, shape) { said => r.scribe.width(face, said) }
+        bloodcast.light_word(mut pixels, r.captions.page[0].lit, shape.w, rects)
+    }
+    let picture = inked(pixels, shape)?
+    r.captions.page[0].said.push(SaidWord { from, image: picture })
+    (picture, shape)
+}
+
+/// What the shader is told of the caption `shown` on a `w` by `h` frame, and the bitmap it reads.
+pub fn Renderer.caption(mut r: Renderer, shown: bloodcast.CaptionShown, page_w: f64, w: u64, h: u64) -> (bloodcast.TextQuad, Image)
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let plate = r.caption_plate(shown, page_w)?
+    let (picture, shape) = r.caption_image(plate, shown.style.highlight, page_w, w, h)?
+    (bloodcast.caption_quad(plate, shape, w.to_f64(), h.to_f64()), picture)
+}
+
+/// Where the caption `shown` is on a `w` by `h` canvas, measured as it is drawn.
+pub fn Renderer.caption_place(mut r: Renderer, shown: bloodcast.CaptionShown, page_w: f64, w: f64, h: f64) -> bloodcast.TextRect
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    bloodcast.caption_rect(r.caption_plate(shown, page_w)?, w, h)
+}

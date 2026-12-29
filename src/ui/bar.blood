@@ -31,12 +31,19 @@ const THUMB_W: f32 = 132.0
 const THUMB_H: f32 = 80.0
 const THUMB_GAP: f32 = 12.0
 const STRIP_H: f32 = 153.0
-/// The recording bar, without its meter and its pause button where there are none.
-fn hud_width() -> f32 { 455.0 - (if records_sound() { 0.0 } else { 92.0 }) - (if can_pause() { 0.0 } else { 44.0 }) }
+/// The recording bar, without its pause button where there is none.
+fn State.hud_width(s: State) -> f32 { 455.0 - (if s.moves { 0.0 } else { GRIP_W - 8.0 }) - (if can_pause() { 0.0 } else { 44.0 }) }
 const HUD_H: f32 = 60.0
 
+/// The bar shows as much as this and no more.
+const MUTED_MIC: str = "the microphone is muted in the system. unmute it to be heard."
+/// Linux tells only that a microphone sends nothing but zeros, not why.
+const SILENT_MIC: str = "nothing comes from the microphone."
+
+fn mic_warning() -> str { if std.os.target() is .Linux { SILENT_MIC } else { MUTED_MIC } }
+
 fn State.warning(s: State) -> str {
-    if s.notice.len() > 0 { s.notice.clone() } else if s.folder_lost { "the save folder cannot be used. recording to ${library_words()}." } else { "" }
+    if s.notice.len() > 0 { s.notice.clone() } else if s.deaf { mic_warning() } else if s.folder_lost { "the save folder cannot be used. recording to ${library_words()}." } else { "" }
 }
 
 /// Whether the bar offers to recover a recording. Whatever else it has to say comes first.
@@ -79,21 +86,26 @@ fn State.card_row_h(s: State) -> f32 { s.card_h() - CARD_TAIL }
 
 /// The 44 point buttons between the two separators: what can be recorded here beside the screen, then the settings.
 fn State.bar_buttons(s: State) -> f32 {
-    (if s.cameras.len() > 0 { 1.0 } else { 0.0 }) + (if records_sound() { 2.0 } else { 0.0 }) + 1.0
+    (if s.cameras.len() > 0 { 1.0 } else { 0.0 }) + 3.0
 }
 
-pub fn State.bar_width(s: State) -> f32 { 596.5 + s.bar_buttons() * 44.0 + s.pill_extra() }
+/// What the bar is narrower by where it cannot be moved.
+fn State.bar_less(s: State) -> f32 {
+    if s.moves { 0.0 } else { GRIP_W - 8.0 }
+}
+
+pub fn State.bar_width(s: State) -> f32 { 596.5 - s.bar_less() + s.bar_buttons() * 44.0 + s.pill_extra() }
 
 /// The middle of the settings button, the last of them, from the left edge of the bar.
-fn State.gear_middle(s: State) -> f32 { 443.1 + s.bar_buttons() * 44.0 + s.pill_extra() }
+fn State.gear_middle(s: State) -> f32 { 443.1 - s.bar_less() + s.bar_buttons() * 44.0 + s.pill_extra() }
 
 fn State.strip_width(s: State) -> f32 {
     let n = s.strip_count().to_f32()
     30.0 + n * THUMB_W + std.f32.max(n - 1.0, 0.0) * THUMB_GAP
 }
 
-fn plate_style<M>(mut v: ui.View<M>, pad: ui.Insets) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(rgb(VOID)), radius: WINDOW_ROUND, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true, pad })
+fn plate_style<M>(mut v: ui.View<M>, pad: ui.Insets, opacity: f32 = 1.0) -> ui.StyleId {
+    v.style(ui.Style { opacity, bg: .Some(rgb(VOID)), radius: WINDOW_ROUND, border_w: 1.0, border: .Some(rgb(EDGE)), clip_children: true, pad })
 }
 
 fn gap<M>(mut v: ui.View<M>, key: str, w: f32) { v.spacer(key, .Fixed(w), .Fixed(1.0)) }
@@ -188,10 +200,11 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
                         if renaming {
                             draw_field(s, mut v, "rename", .TrayName, wide)
                         } else {
-                            v.row("n", ui.Box { h: .Fixed(CARD_NAME_H), align: .Center }) { v => say_in(mut v, "t", cut(name, 24), 11.0, tone(false, hot)) }
+                            v.row("n", ui.Box { h: .Fixed(CARD_NAME_H), align: .Center }) { v => say_in(mut v, "t", cut(name, std.num.min<u64>(24, (wide / text_w("m", MONO, 11.0)).to_u64())), 11.0, tone(false, hot)) }
                             if asking {
                                 v.row("ask", ui.Box { h: .Fixed(CARD_ACT_H), align: .Center, gap: LINK_GAP }) { v =>
-                                    say_in(mut v, "q", "Trash it?", 11.0, WHITE)
+                                    // A narrow card, as a shorter bar has, holds the two answers alone.
+                                    if wide >= text_w("Trash it?CancelTrash", MONO, 11.0) + 2.0 * LINK_GAP { say_in(mut v, "q", "Trash it?", 11.0, WHITE) }
                                     link(mut v, "no", "Cancel", 11.0, .TrayTrashNo)
                                     link(mut v, "yes", "Trash", 11.0, .TrayTrashYes)
                                 }
@@ -224,8 +237,16 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
     }
     if down { v.spacer("foot", .Fill, .Fixed(bottom)) }
 }
+
+fn draw_grip(s: State, mut v: ui.View<Msg>, high: f32, held: bool) {
+    if !s.moves { gap(mut v, "grip", 8.0); return }
+    grip_dots(mut v, "grip", high, held)
+    carry_input(s, mut v, true, held)
+}
+
 /// A left press on the node before this takes hold of the bar. Buttons and tabs hear their own presses first.
-priv fn carry_input(mut v: ui.View<Msg>, grip: bool, held: bool) {
+priv fn carry_input(s: State, mut v: ui.View<Msg>, grip: bool, held: bool) {
+    if !s.moves { return }
     v.on_input { move e =>
         let (x, y) = ((e.rect.x + e.x).to_f64(), (e.rect.y + e.y).to_f64())
         match e.kind {
@@ -273,15 +294,14 @@ fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
 }
 
 /// The controls the app opens with: close, what to record, what to hear, and the recordings.
-fn draw_bar(s: State, mut v: ui.View<Msg>) {
-    let plate = plate_style(mut v, ui.Insets.zero())
+fn draw_bar(s: State, mut v: ui.View<Msg>, opacity: f32 = 1.0) {
+    let plate = plate_style(mut v, ui.Insets.zero(), opacity)
     let held = s.carry.hand is .Some(_)
     let down = s.bar_grows_down()
     v.col("bar", ui.Box { h: .Fill, style: plate }) { v =>
         if !down { draw_more(s, mut v, down) }
         v.row("row", ui.Box { h: .Fixed(BAR_H - 2.0), align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { v =>
-            grip_dots(mut v, "grip", BAR_H - 2.0, held)
-            carry_input(mut v, true, held)
+            draw_grip(s, mut v, BAR_H - 2.0, held)
             close_button(mut v, "quit", .Quit)
             gap(mut v, "g1", 6.0)
             rule(mut v, "r1")
@@ -294,21 +314,20 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
             gap(mut v, "gm2", 18.0)
             rule(mut v, "rm")
             gap(mut v, "gm3", 18.0)
-            tab(mut v, "screen", "SCREEN", s.bar_pick() == .Some(.Display), .Choose(.Display), 40.0)
+            tab(mut v, "screen", "SCREEN", s.picks(.Display), .Choose(.Display), 40.0)
             gap(mut v, "g4", 18.0)
-            tab(mut v, "window", "WINDOW", s.bar_pick() == .Some(.Window), .Choose(.Window), 40.0)
+            // Faint where the desktop shares screens alone, and a press says why.
+            tab(mut v, "window", "WINDOW", s.picks(.Window), .Choose(.Window), 40.0, 14.0, !s.screens_only)
             gap(mut v, "g5", 18.0)
-            tab(mut v, "area", "AREA", s.bar_pick() == .Some(.Area), .Choose(.Area), 40.0)
+            tab(mut v, "area", "AREA", s.picks(.Area), .Choose(.Area), 40.0)
             gap(mut v, "g6", 18.0)
             rule(mut v, "r2")
             gap(mut v, "g7", 18.0)
             // In SHOT they keep their places, faint: nothing moves between the two modes.
             let live = s.shot.mode is .Record
             if s.cameras.len() > 0 { input_button(mut v, "camera", .Camera, s.settings.camera_on, 1.0, .Camera, s.bubble.trouble is .Some(_), live) }
-            if records_sound() {
-                input_button(mut v, "mic", .Mic, s.settings.mic_on, if live && (s.ear is .Some(_) || s.touring) { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic, false, live)
-                input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound, false, live)
-            }
+            input_button(mut v, "mic", .Mic, s.settings.mic_on, if live && (s.ear is .Some(_) || s.touring) { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic, false, live)
+            input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound, false, live)
             if s.pill_shows() {
                 update_pill(mut v, s.pill_words())
                 gap(mut v, "gup", PILL_GAP)
@@ -321,7 +340,7 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
         }
         if down { draw_more(s, mut v, down) }
     }
-    carry_input(mut v, false, held)
+    carry_input(s, mut v, false, held)
     choosing_keys(s, mut v)
 }
 
@@ -421,13 +440,14 @@ fn dot<M>(mut v: ui.View<M>, key: str, strength: f32) {
     v.rect(key, ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: st })
 }
 
-fn draw_hud(s: State, mut v: ui.View<Msg>) {
-    let plate = plate_style(mut v, ui.Insets { left: 4.0, top: 0.0, right: 11.0, bottom: 0.0 })
+fn draw_hud(s: State, mut v: ui.View<Msg>, opacity: f32 = 1.0) {
+    let plate = plate_style(mut v, ui.Insets { left: 4.0, top: 0.0, right: 11.0, bottom: 0.0 }, opacity)
     let held = s.held
     let carried = s.carry.hand is .Some(_)
+    let muted = s.deaf && s.screen is .Recording
+    v.stack("said", ui.Box { h: .Fill }) { v =>
     v.row("hud", ui.Box { h: .Fill, align: .Center, style: plate }) { v =>
-        grip_dots(mut v, "grip", HUD_H - 2.0, carried)
-        carry_input(mut v, true, carried)
+        draw_grip(s, mut v, HUD_H - 2.0, carried)
         gap(mut v, "g0", 10.0)
         let counting = s.screen is .Counting
         // Stepped, so that a beat does not make a new style every frame.
@@ -442,10 +462,8 @@ fn draw_hud(s: State, mut v: ui.View<Msg>) {
             stamp_button(mut v, "stop", "CANCEL", 14.0, true, .Stop, 74.0, 36.0)
         } else {
             gap(mut v, "g2", 18.0)
-            if records_sound() {
-                meter(mut v, "level", if held { 0.0 } else { s.level })
-                gap(mut v, "g3", 18.0)
-            }
+            meter(mut v, "level", if held { 0.0 } else { s.level })
+            gap(mut v, "g3", 18.0)
             if can_pause() { icon_button(mut v, "pause", if held { .Play } else { .Pause }, held, .Pause) }
             if s.sure is .Some((.Again, _)) { sure_button(mut v, "again", .Again) } else { icon_button(mut v, "again", .Redo, false, .Again) }
             if s.sure is .Some((.Discard, _)) { sure_button(mut v, "bin", .Discard) } else { icon_button(mut v, "bin", .Bin, false, .Discard) }
@@ -453,5 +471,12 @@ fn draw_hud(s: State, mut v: ui.View<Msg>) {
             stamp_button(mut v, "stop", "STOP", 14.0, true, .Stop, 66.0, 36.0)
         }
     }
-    carry_input(mut v, false, carried)
+    carry_input(s, mut v, false, carried)
+    // In the empty foot of the bar, so that nothing moves as it comes and goes.
+    if muted {
+        v.col("muted", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 1.0 } }) { v =>
+            say_in(mut v, "m", sentence(mic_warning()), 9.0, ERROR)
+        }
+    }
+    }
 }

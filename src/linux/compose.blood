@@ -1,0 +1,308 @@
+/// Draws one frame of the edit on the graphics card.
+namespace bloodcast.linux
+
+/// The image and texture units, uniform slots and samplers are those that the shaders name.
+@derive(Copy)
+struct Sprite { image: Image, w: f64, h: f64 }
+
+@derive(Copy, Eq)
+struct Backdrop { kind: u64 = 99, w: u64 = 0, h: u64 = 0, image: u64 = 0, epoch: u64 = 0, ground: u32 = 0, ink: u32 = 0, tinted: bool = false }
+
+/// Where a frame is drawn: an RGBA picture, or the two planes that an encoder takes.
+@derive(Copy)
+pub enum Target {
+    Rgb(Image)
+    Planar(Plates)
+}
+
+/// A camera picture to lay over a frame.
+@derive(Copy)
+pub struct Overlay { pub eye: Eyeful, pub inset: bloodcast.CameraInset }
+
+/// The camera to lay on a frame, when there is a picture and a place for it.
+pub fn overlay(eye: Option<Eyeful>, inset: Option<bloodcast.CameraInset>) -> Option<Overlay> {
+    let picture = eye ?? return .None
+    let place = inset ?? return .None
+    .Some(Overlay { eye: picture, inset: place })
+}
+
+pub struct Renderer {
+    priv rgba: u32
+    /// Built when a screenshot is first drawn.
+    priv shot: u32 = 0
+    priv nv12: u32
+    priv paint: u32
+    /// The colours of the covers, worked out before the frame that shows them.
+    priv cells: u32
+    priv cell_image: Image
+    priv constants: u32
+    priv bilinear: u32
+    priv sprite: u32
+    priv backdrop: Image = Image {}
+    priv backdrop_key: Backdrop = Backdrop {}
+    priv blank: Image
+    priv sprites: Vec<Sprite> = []
+    /// Built when a camera is first drawn.
+    priv inset_rgba: u32 = 0
+    priv inset_nv12: u32 = 0
+    priv inset_alone: u32 = 0
+    priv glazing: u32 = 0
+    /// Built when a text is first drawn.
+    priv scribe: Scribe = Scribe {}
+    priv inks: Vec<Ink> = []
+    priv captions: CaptionCache = CaptionCache {}
+    priv text_rgba: u32 = 0
+    priv text_nv12: u32 = 0
+    priv sheet: u32 = 0
+    priv corner: u32 = 0
+    /// The backdrop's own picture.
+    priv image: Image = Image {}
+    priv image_id: u64 = 0
+    priv image_dir: str = ""
+    priv image_epoch: u64 = 0
+}
+
+pub fn Renderer.new() -> Renderer needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let zero = block(4)
+    defer Posix.free(zero)
+    Renderer {
+        rgba: shader(bloodcast.win.SHADER, "to_bgra")?, nv12: shader(bloodcast.win.SHADER, "to_nv12")?
+        paint: shader(bloodcast.win.SHADER, "paint_backdrop")?
+        cells: shader(bloodcast.win.SHADER, "paint_cells")?, cell_image: image(bloodcast.CELLS_W, bloodcast.CELLS_H, RGBA16F)?
+        constants: new_buffer(), bilinear: sampler(false), sprite: sampler(true)
+        blank: mipmapped(zero, 1, 1)?
+    }
+}
+
+/// Loads the pointer images of `take` from its folder.
+pub fn Renderer.load_cursors(mut r: Renderer, take: bloodcast.Take, dir: str) needs { Services, std.Unsafe } {
+    r.release_sprites()
+    for i in 0..take.cursors.len() {
+        let c = take.cursors[i]
+        let loaded = load_picture("$dir/cursor-$i.png") catch { bloodcast.Fault { .. } => r.blank }
+        r.sprites.push(Sprite { image: loaded, w: c.w, h: c.h })
+    }
+}
+
+fn Renderer.release_sprites(mut r: Renderer) needs { Services, std.Unsafe } {
+    for s in r.sprites { if s.image.texture != r.blank.texture { release_image(s.image) } }
+    r.sprites.clear()
+}
+
+/// The picture at `path` on the card, its colours multiplied by its alpha.
+fn load_picture(path: str) -> Image needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let p = read_picture(path)?
+    defer Posix.free(p.pixels)
+    multiply(p.pixels, p.w * p.h)
+    mipmapped(p.pixels, p.w, p.h)?
+}
+
+fn Renderer.use_image(mut r: Renderer, dir: str, id: u64) -> bool needs { Services, std.Unsafe } {
+    if id == 0 { return false }
+    if r.image_id == id && r.image_dir == dir { return r.image.texture != 0 }
+    release_image(r.image)
+    r.image = Image {}
+    r.image_id = id
+    r.image_dir = dir.clone()
+    r.image_epoch += 1
+    if dir.is_empty() { return false }
+    r.image = load_picture("$dir/backdrop-$id") catch { bloodcast.Fault { .. } => return false }
+    true
+}
+
+fn channel(v: f32) -> u32 { std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u32() }
+fn packed(r: f32, g: f32, b: f32) -> u32 { (channel(r) << 16) | (channel(g) << 8) | channel(b) }
+
+pub fn Renderer.close(mut r: Renderer) needs { Services, std.Unsafe } {
+    r.release_sprites()
+    r.close_texts()
+    for i in [r.blank, r.backdrop, r.image, r.cell_image] { release_image(i) }
+    for p in [r.rgba, r.shot, r.nv12, r.paint, r.cells, r.inset_rgba, r.inset_nv12, r.inset_alone] { if p != 0 { Gl.end_program(p) } }
+    for b in [r.constants, r.glazing] { release_buffer(b) }
+    let samplers = block(8)
+    poke32(samplers, r.bilinear)
+    poke32(samplers + 4, r.sprite)
+    Gl.end_samplers(2, samplers)
+    Posix.free(samplers)
+}
+
+fn Renderer.read(r: Renderer, unit: u32, i: Image, sampler: u32) needs { Gl } {
+    Gl.use_texture(unit, if i.texture == 0 { r.blank.texture } else { i.texture })
+    Gl.use_sampler(unit, sampler)
+}
+
+fn Renderer.set_frame(r: Renderer, u: bloodcast.Uniforms) needs { Services, std.Unsafe } {
+    let size = std.mem.size_of<bloodcast.Uniforms>()
+    let at = block(size)
+    std.ffi.MutPtr.from_raw<bloodcast.Uniforms>(at).write(u)
+    set_constants(r.constants, 0, at, size)
+    Posix.free(at)
+}
+
+fn write_target(target: Target) needs { Gl } {
+    match target {
+        .Rgb(i) => write_to(0, i.texture, RGBA8)
+        .Planar(p) => {
+            write_to(1, p.luma.texture, R8)
+            write_to(2, p.chroma.texture, RG8)
+        }
+    }
+}
+
+/// Draws `u` into `target`, `w` by `h`. `video` is the recording's frame, or `.None` for the backdrop alone,
+/// and `over` the camera to lay on it.
+pub fn Renderer.draw(mut r: Renderer, video: Option<Plates>, target: Target, w: u64, h: u64, u: bloodcast.Uniforms, cursor: u64,
+    over: Option<Overlay> = .None, lettering: Option<Lettering> = .None, dir: str = "") needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let shown = u
+    let (luma, chroma) = match video {
+        .Some(p) => (p.luma, p.chroma)
+        .None => {
+            shown.has_video = 0.0
+            (r.blank, r.blank)
+        }
+    }
+    let image_id: u64 = 0
+    let epoch: u64 = 0
+    if u.img_on > 0.5 {
+        let id = u.img_id.to_u64()
+        if r.use_image(dir, id) {
+            shown.img_w = r.image.w.to_f32()
+            shown.img_h = r.image.h.to_f32()
+            image_id = id
+        } else {
+            // A picture that has gone or cannot be read leaves the plain colour behind it.
+            shown.img_on = 0.0
+            shown.img_id = 0.0
+            shown.background = 6.0
+        }
+        epoch = r.image_epoch
+    } else {
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    r.set_frame(shown)
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let key = Backdrop { kind: shown.background.to_u64(), w, h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
+    if r.backdrop_key != key {
+        if r.backdrop.w != w || r.backdrop.h != h {
+            // Made before the old one goes: a failure must leave nothing that `close` would release again.
+            let fresh = image(w, h, RGBA16F)?
+            release_image(r.backdrop)
+            r.backdrop = fresh
+        }
+        r.backdrop_key = key
+        write_to(3, r.backdrop.texture, RGBA16F)
+        r.read(4, if image_id != 0 { r.image } else { r.blank }, r.bilinear)
+        run(r.paint, w, h)
+    }
+    r.read(0, luma, r.bilinear)
+    r.read(1, chroma, r.bilinear)
+    let covered = video is .Some(_) && shown.mark_meta[0] > 0.5
+    if covered {
+        write_to(4, r.cell_image.texture, RGBA16F)
+        run(r.cells, bloodcast.CELLS_W, std.num.max<u64>(shown.mark_meta[2].to_u64(), 1))
+    }
+    r.read(5, if covered { r.cell_image } else { r.blank }, r.bilinear)
+    r.read(2, r.backdrop, r.bilinear)
+    r.read(3, if cursor < r.sprites.len() { r.sprites[cursor].image } else { r.blank }, r.sprite)
+    write_target(target)
+    if target is .Planar(_) { run(r.nv12, w / 2, h / 2) } else { run(r.rgba, w, h) }
+    if over is .Some(o) { r.lay(o, target, w, h)? }
+    if lettering is .Some(l) { r.inscribe(l, over, target, w, h)? }
+    check_gl("draw a frame")?
+}
+
+/// Draws a shot alone: backdrop, shadow, rounded corners and `picture` at its own pixels, with no pointer,
+/// camera, captions or marks. The backdrop is the one the look asks for, as in `draw`.
+pub fn Renderer.draw_shot(mut r: Renderer, picture: Image, target: Image, u: bloodcast.Uniforms, dir: str = "")
+    needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if r.shot == 0 { r.shot = shader(bloodcast.win.SHADER, "to_bgra_shot")? }
+    let shown = u
+    let image_id: u64 = 0
+    if u.img_on > 0.5 && r.use_image(dir, u.img_id.to_u64()) {
+        shown.img_w = r.image.w.to_f32()
+        shown.img_h = r.image.h.to_f32()
+        image_id = u.img_id.to_u64()
+    } else {
+        if u.img_on > 0.5 { shown.background = 6.0 }
+        shown.img_on = 0.0
+        shown.img_id = 0.0
+    }
+    let ground = packed(shown.ground_r, shown.ground_g, shown.ground_b)
+    let ink = packed(shown.ink_r, shown.ink_g, shown.ink_b)
+    let epoch = if image_id != 0 { r.image_epoch } else { 0 }
+    let key = Backdrop { kind: shown.background.to_u64(), w: target.w, h: target.h, image: image_id, epoch, ground, ink, tinted: shown.tinted > 0.5 }
+    r.set_frame(shown)
+    if r.backdrop_key != key {
+        let fresh = image(target.w, target.h, RGBA16F)?
+        release_image(r.backdrop)
+        r.backdrop = fresh
+        r.backdrop_key = key
+        write_to(3, r.backdrop.texture, RGBA16F)
+        r.read(4, if image_id != 0 { r.image } else { r.blank }, r.bilinear)
+        run(r.paint, target.w, target.h)
+    }
+    r.read(2, r.backdrop, r.bilinear)
+    r.read(4, picture, r.bilinear)
+    write_to(0, target.texture, RGBA8)
+    run(r.shot, target.w, target.h)
+    check_gl("draw the screenshot")?
+}
+
+/// The camera's shaders, built when one is first drawn.
+fn Renderer.build_insets(mut r: Renderer) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    if r.inset_rgba != 0 { return }
+    let source = "${bloodcast.win.SHADER}${bloodcast.win.INSET_SHADER}"
+    r.inset_nv12 = shader(source, "inset_nv12")?
+    r.inset_alone = shader(source, "inset_alone")?
+    if r.glazing == 0 { r.glazing = new_buffer() }
+    r.inset_rgba = shader(source, "inset_bgra")?
+}
+
+fn Renderer.set_glazing(r: Renderer, k: bloodcast.win.Glazing) needs { Services, std.Unsafe } {
+    let size = std.mem.size_of<bloodcast.win.Glazing>()
+    let at = block(size + 8)
+    std.ffi.MutPtr.from_raw<bloodcast.win.Glazing>(at).write(k)
+    set_constants(r.glazing, 1, at, size + 8)
+    Posix.free(at)
+}
+
+/// What the shader is told of `over`, and the right and bottom of what it draws.
+fn glazing_of(over: Overlay, w: u64, h: u64) -> (bloodcast.win.Glazing, u64, u64) {
+    let l = over.eye.plates.luma
+    let planes = bloodcast.win.Planes { texture: 0, luma: 0, chroma: 0 }
+    bloodcast.win.glazing_of(bloodcast.win.Overlay {
+        eye: bloodcast.win.Eyeful { planes, w: l.w, h: l.h, kr: over.eye.kr, kb: over.eye.kb, full: over.eye.full }, inset: over.inset
+    }, w, h)
+}
+
+/// Lays `over` onto the frame just drawn, whose textures are still bound.
+fn Renderer.lay(mut r: Renderer, over: Overlay, target: Target, w: u64, h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_insets()?
+    let (k, right, bottom) = glazing_of(over, w, h)
+    let left = k.left.to_u64()
+    let top = k.top.to_u64()
+    if right <= left || bottom <= top { return }
+    r.set_glazing(k)
+    r.read(6, over.eye.plates.luma, r.bilinear)
+    r.read(7, over.eye.plates.chroma, r.bilinear)
+    let per = if target is .Planar(_) { 2u64 } else { 1u64 }
+    run(if per == 2 { r.inset_nv12 } else { r.inset_rgba }, (right - left) / per, (bottom - top) / per)
+}
+
+/// Draws `eye` alone, filling the square `target`.
+pub fn Renderer.portrait(mut r: Renderer, eye: Eyeful, target: Image, mirror: bool, round: f64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    r.build_insets()?
+    let side = target.w
+    r.set_glazing(bloodcast.win.Glazing {
+        size: side.to_f32(), radius: (bloodcast.clamp(round, 0.0, 1.0) * side.to_f64() / 2.0).to_f32()
+        mirror: if mirror { 1.0 } else { 0.0 }, full: if eye.full { 1.0 } else { 0.0 }
+        kr: eye.kr.to_f32(), kb: eye.kb.to_f32(), src_w: eye.plates.luma.w.to_f32(), src_h: eye.plates.luma.h.to_f32()
+    })
+    r.read(6, eye.plates.luma, r.bilinear)
+    r.read(7, eye.plates.chroma, r.bilinear)
+    write_target(.Rgb(target))
+    run(r.inset_alone, side, side)
+    check_gl("draw the camera")?
+}
