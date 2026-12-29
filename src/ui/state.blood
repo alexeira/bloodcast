@@ -651,11 +651,12 @@ pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: s
 /// What `State.new` builds: the saved settings and the bundled notes, seeded for a fresh or existing install.
 fn State.open_at(path: str, existed: bool, system: Lang) -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let painter = Painter.new()?
-    let settings = Settings.load(path)
+    let (unread, writable) = Settings.set_aside(path)
+    let settings = if unread.is_empty() { Settings.load(path) } else { Settings {} }
     let changed = settings.adopt(VERSION, existed)
     let styles_file = styles_path(path)
     let styles = Styles.load(styles_file)
-    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: path.clone(), styles: move styles, styles_file: move styles_file }
+    let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: if writable { path.clone() } else { "" }, styles: move styles, styles_file: move styles_file }
     s.main_screen = main_display().spot
     s.system = system_words()
     s.system_lang = system
@@ -670,8 +671,9 @@ fn State.open_at(path: str, existed: bool, system: Lang) -> State needs { Native
     s.read_displays()
     s.moves = places_panels()
     if !s.styles.problem.is_empty() { s.notice = s.styles.problem.clone() }
-    if !path.is_empty() && changed {
-        try { s.settings.save(path)? } catch { std.sys.IoError { .. } => {} }
+    if !unread.is_empty() { s.notice = unread.clone() }
+    if !s.settings_file.is_empty() && changed {
+        try { s.settings.save(s.settings_file)? } catch { std.sys.IoError { .. } => {} }
     }
     s
 }

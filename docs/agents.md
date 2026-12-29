@@ -215,7 +215,7 @@ Writes captions from the voice of a recording, on this computer. Needs a speech 
 
 *starts a job*
 
-Renders the finished video beside the recording, over an earlier render of the same size, or to a new file. One at a time. Gif writes a new .gif beside the recording, never over an existing file: size 480, 720 or 1080 and fps 10, 15, 20 or 25; it loops for ever and has no sound.
+Renders the finished video beside the recording, over an earlier render of the same size, or to a new file: if one appears there during the render it is kept, and the answer's file says where the video went. One at a time. Gif writes a new .gif beside the recording, never over an existing file: size 480, 720 or 1080 and fps 10, 15, 20 or 25; it loops for ever and has no sound.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
 - `size` (integer of 480, 720, 1080, 1440, 2160): The short side in pixels: 720, 1080, 1440 or 2160 for video, 1080 unless said; 480, 720 or 1080 for Gif, 720 unless said
