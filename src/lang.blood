@@ -18,21 +18,70 @@ pub fn Lang.say(l: Lang, english: str) -> view str {
 /// after another, or with the names and numbers it carries.
 pub fn Lang.heard(l: Lang, message: str) -> str {
     if l == .En { return message.clone() }
+    let kept: Vec<str> = []
+    in_spanish(message, mut kept) ?? message.clone()
+}
+
+/// The parts of `message` that Spanish says as they are: names, numbers and the system's own words. None when the
+/// message is not one of ours.
+pub fn left_as_said(message: str) -> Option<Vec<str>> {
+    let kept: Vec<str> = []
+    let _ = in_spanish(message, mut kept)?
+    .Some(kept)
+}
+
+fn in_spanish(message: str, mut kept: Vec<str>) -> Option<str> {
     let es = spanish(message)
-    if !es.is_empty() { return es.to_owned() }
-    // Several sentences said at once.
+    if !es.is_empty() { return .Some(es.to_owned()) }
+    // Several sentences said at once: the first is ours by itself, and the rest is read the same way.
     let at: u64 = 0
     while true {
         let stop = try { message.find_from(". ", at)? } catch { std.NotFound { .. } => break }
-        let first = spanish("${message[0..stop + 1]}")
-        if !first.is_empty() { return "$first ${l.heard("${message[stop + 2..message.len()]}")}" }
         at = stop + 1
+        let head: Vec<str> = []
+        let .Some(first) = one_sentence("${message[0..stop + 1]}", mut head) else { continue }
+        let tail: Vec<str> = []
+        let rest = "${message[stop + 2..message.len()]}"
+        let then = in_spanish(rest, mut tail)
+        // A sentence with names in it may only seem to end where the next is not one of ours.
+        if then is .None && !head.is_empty() { continue }
+        for piece in head { kept.push(piece.clone()) }
+        if then is .None { kept.push(rest.clone()) }
+        for piece in tail { kept.push(piece.clone()) }
+        return .Some("$first ${then ?? rest}")
     }
+    one_sentence(message, mut kept)
+}
+
+/// `message` by the table or a pattern, with the period that joining it to another may have given it.
+fn one_sentence(message: str, mut kept: Vec<str>) -> Option<str> {
+    if as_made(message, mut kept) is .Some(words) { return .Some(words) }
+    if !message.ends_with(".") { return .None }
+    let words = as_made("${message[0..message.len() - 1]}", mut kept)?
+    .Some("$words.")
+}
+
+/// `message` by the table, or else by the pattern that leaves the least of it as it was said.
+fn as_made(message: str, mut kept: Vec<str>) -> Option<str> {
+    let es = spanish(message)
+    if !es.is_empty() { return .Some(es.to_owned()) }
+    let best: Option<str> = .None
+    let least: u64 = 0
+    let left: Vec<str> = []
     for pair in SPANISH_PATTERNS {
         let (english, translated) = pair
-        if said_as(message, english, translated) is .Some(words) { return words }
+        let found: Vec<str> = []
+        if said_as(message, english, translated, mut found) is .Some(words) {
+            let letters: u64 = 0
+            for piece in found { letters += piece.len() }
+            if best is .Some(_) && letters >= least { continue }
+            best = .Some(words)
+            least = letters
+            left = move found
+        }
     }
-    message.clone()
+    for piece in left { kept.push(piece.clone()) }
+    best
 }
 
 /// `heard` as a sentence of the interface, cut to `most` letters before it is closed.
@@ -41,22 +90,30 @@ pub fn Lang.sentence_of(l: Lang, message: str, most: u64 = 100000) -> str {
     sentence(cut(l.heard(message), most))
 }
 
-/// `translated` with its `{}` filled by what `message` has where `english` has them.
-fn said_as(message: str, english: str, translated: str) -> Option<str> {
-    let parts = english.split("{}")
+/// `translated` with its `{}` filled by what `message` has where `english` has its own. There `{}` is a name or a
+/// number, left as it is; `{+}` is words of ours, without which the pattern is not this message's; and `{?}` is
+/// ours where the table knows it and the system's where it does not.
+fn said_as(message: str, english: str, translated: str, mut kept: Vec<str>) -> Option<str> {
+    let parts = english.split("{")
     if !message.starts_with(parts[0]) { return .None }
     let at = parts[0].len()
     let found: Vec<str> = []
     for i in 1..parts.len() {
-        let next = parts[i]
+        let mark = if parts[i].starts_with("}") { "" } else { "${parts[i][0..1]}" }
+        let next = "${parts[i][mark.len() + 1..parts[i].len()]}"
         let end = if i + 1 == parts.len() {
             if message.len() < at + next.len() || !message.ends_with(next) { return .None }
             message.len() - next.len()
         } else {
             try { message.find_from(next, at)? } catch { std.NotFound { .. } => return .None }
         }
-        // A name, a number, one of the table's words or several of them.
-        found.push(std.text.join([listed(word) for word in "${message[at..end]}".split(", ")], ", "))
+        let piece = "${message[at..end]}"
+        let ours: Option<str> = if mark.is_empty() { .None } else { phrases(piece) }
+        if ours is .None {
+            if mark == "+" { return .None }
+            kept.push(piece.clone())
+        }
+        found.push(ours ?? piece)
         at = end + next.len()
     }
     let slots = translated.split("{}")
@@ -68,9 +125,17 @@ fn said_as(message: str, english: str, translated: str) -> Option<str> {
     .Some(out)
 }
 
-fn listed(word: str) -> str {
-    let es = spanish(word)
-    if es.is_empty() { word.clone() } else { es.to_owned() }
+/// One of the table's phrases, or several of them in a list.
+fn phrases(words: str) -> Option<str> {
+    let es = spanish(words)
+    if !es.is_empty() { return .Some(es.to_owned()) }
+    let out: Vec<str> = []
+    for word in words.split(", ") {
+        let es = spanish(word)
+        if es.is_empty() { return .None }
+        out.push(es.to_owned())
+    }
+    .Some(std.text.join(out, ", "))
 }
 
 /// The language for a system that prefers these, the first first: the first of them that the app speaks.
@@ -87,9 +152,12 @@ pub fn Lang.of_preferred(tags: Vec<str>) -> Lang {
     .En
 }
 
-/// The locale whose words a program on Linux shows: the first of these that says anything.
-pub fn posix_language(lc_all: str, lc_messages: str, lang: str) -> str {
-    if !lc_all.is_empty() { lc_all.clone() } else if !lc_messages.is_empty() { lc_messages.clone() } else { lang.clone() }
+/// The locale whose words a program on Linux shows: the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that says
+/// anything, unless `LANGUAGE` lists what is wanted before it. That list is not heeded in the `C` locale.
+pub fn posix_languages(language: str, lc_all: str, lc_messages: str, lang: str) -> Vec<str> {
+    let locale = if !lc_all.is_empty() { lc_all.clone() } else if !lc_messages.is_empty() { lc_messages.clone() } else { lang.clone() }
+    if language.is_empty() || locale.is_empty() || locale == "C" || locale.starts_with("C.") || locale == "POSIX" { return [locale] }
+    [tag.clone() for tag in language.split(":")]
 }
 
 /// The choices of the settings: what is kept for each, which for the system's is nothing.

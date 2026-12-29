@@ -9,13 +9,16 @@ test "a Mac and Windows are spoken to in the first language they prefer that the
     assert Lang.of_preferred([]) == .En
 }
 
-test "Linux goes by the first of LC_ALL, LC_MESSAGES and LANG that says anything" {
-    assert Lang.of_preferred([posix_language("", "", "es_AR.UTF-8")]) == .Es
-    assert Lang.of_preferred([posix_language("", "es_ES.UTF-8", "en_US.UTF-8")]) == .Es
-    assert Lang.of_preferred([posix_language("en_US.UTF-8", "es_ES.UTF-8", "es_ES.UTF-8")]) == .En
-    assert Lang.of_preferred([posix_language("C", "", "es_ES.UTF-8")]) == .En
-    assert Lang.of_preferred([posix_language("", "", "est_EE.UTF-8")]) == .En
-    assert Lang.of_preferred([posix_language("", "", "")]) == .En
+test "Linux goes by the first of LC_ALL, LC_MESSAGES and LANG that says anything, after what LANGUAGE lists" {
+    assert Lang.of_preferred(posix_languages("", "", "", "es_AR.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("", "", "es_ES.UTF-8", "en_US.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("", "en_US.UTF-8", "es_ES.UTF-8", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "C", "", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "", "", "est_EE.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "", "", "")) == .En
+    assert Lang.of_preferred(posix_languages("es:en", "", "", "en_US.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("fr:en", "", "", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("es", "C", "", "en_US.UTF-8")) == .En
 }
 
 test "the settings win over the system, and nothing kept follows it" {
@@ -64,11 +67,11 @@ const DRAWN: [(str, u64, u64); 14] = [
 ]
 
 // Where a message is made that a person may read.
-const MADE: [str; 8] = ["why: \"", "why = \"", "notice = \"", "note: \"", "problem: \"", ".Failed(\"", ".Other(\"", "return .Some(\""]
+const MADE: [str; 12] = ["why: \"", "why = \"", "notice = \"", "note: \"", "problem: \"", ".Failed(\"", ".Other(\"", "return .Some(\"", "remark = \"", "many = \"", "return (\"\", \"", "why.is_empty() { \""]
 
 // Said to the terminal, a tour or a build, never in the interface.
 // The last is put together in two ways, and each has its pattern.
-const FOR_NO_WINDOW: [str; 6] = ["usage: bloodcast models [list | fetch ID... | remove ID]", "there is no model 7", "the model 7 is not ready", "this is for Linux. here, 7 stops a recording", "the download stopped half way", "there is no 7 encoder: GStreamer's plugins for one are not installed7"]
+const FOR_NO_WINDOW: [str; 8] = ["usage: bloodcast models [list | fetch ID... | remove ID]", "there is no model 7", "the model 7 is not ready", "this is for Linux. here, 7 stops a recording", "the download stopped half way", "there is no 7 encoder: GStreamer's plugins for one are not installed7", "could not 7 (7)", "the graphics card could not 7 (error 7)"]
 const NO_WINDOW_FILES: [str; 6] = ["cli.blood", "spanish.blood", "pretend.blood", "news_page.blood", "tour.blood", "bake.blood"]
 
 fn among(list: [str], word: str) -> bool {
@@ -153,6 +156,18 @@ fn same_everywhere(words: str) -> bool {
     !has_words(bare) || among(SAME_EVERYWHERE, bare)
 }
 
+/// Whether Spanish says all of `said` in Spanish: nothing with words in it is left as it was.
+fn wholly(said: str) -> bool {
+    let .Some(kept) = left_as_said(said) else { return false }
+    for piece in kept { if !same_everywhere(piece) { return false } }
+    true
+}
+
+/// Notes a message put together in English that would not be read whole in Spanish.
+fn made(said: str, mut missing: Vec<str>) {
+    if has_words(said) && said.contains(" ") && !among(FOR_NO_WINDOW, said) && !wholly(said) { missing.push("message: $said") }
+}
+
 /// What one line of the interface says that has no Spanish.
 fn untranslated(line: str, mut missing: Vec<str>) {
     let at: u64 = 0
@@ -168,8 +183,26 @@ fn untranslated(line: str, mut missing: Vec<str>) {
             let found = try { line.find_from(marker, from)? } catch { std.NotFound { .. } => break }
             let (words, end) = literal_at(line, found + marker.len() - 1)
             let said = filled_in(words)
-            if has_words(said) && said.contains(" ") && !among(FOR_NO_WINDOW, said) && Lang.Es.heard(said) == said { missing.push("message: $words") }
+            made(said, mut missing)
             from = end
+        }
+    }
+    // The Mac adds the system's reason after what was being done, and Windows its number.
+    for (marker, before, after) in [("fault(\"", "", ": 7"), ("check(", "could not ", " (7)"), ("check_gl(", "the graphics card could not ", " (error 7)")] {
+        let found = try { line.find(marker)? } catch { std.NotFound { .. } => continue }
+        if found > 0 && (line.byte(found - 1) == '_' || (line.byte(found - 1) | 32) >= 'a' && (line.byte(found - 1) | 32) <= 'z') { continue }
+        let i = found + marker.len() - (if marker.ends_with("\"") { 1 } else { 0 })
+        while i < line.len() && line.byte(i) != '"' { i += 1 }
+        if i < line.len() { made("$before${filled_in(literal_at(line, i).0)}$after", mut missing) }
+    }
+    // One of several messages, chosen on one line.
+    if line.contains(".remark = if ") {
+        let i: u64 = 0
+        while i < line.len() {
+            if line.byte(i) != '"' { i += 1; continue }
+            let (words, end) = literal_at(line, i)
+            made(filled_in(words), mut missing)
+            i = end
         }
     }
     if line.starts_with("const ") || line.starts_with("pub const ") {
@@ -242,4 +275,43 @@ test "the words chosen among, which the interface looks up by name, have their S
     let missing = [w.clone() for w in lists if spanish(w).is_empty()]
     for m in missing { dbg(m.clone()) }
     assert missing.is_empty()
+}
+
+test "the message that says the most of a sentence is the one that reads it" {
+    assert Lang.Es.heard("could not create the movie: disk full") == "no se pudo crear el video: disk full"
+    assert Lang.Es.heard("read C:/p.png: it has no pixels") == "C:/p.png no tiene píxeles"
+    assert Lang.Es.heard("could not start recording (0x80004005)") == "no se pudo empezar a grabar (0x80004005)"
+    assert Lang.Es.heard("could not frobnicate (0x80004005)") == "could not frobnicate (0x80004005)"
+    assert Lang.Es.heard("recovered: 0:12 of it was safe.") == "recuperada: se salvaron 0:12."
+}
+
+test "a name the user gave stays as it was written, whatever it says" {
+    assert Lang.Es.heard("there is a style called \"Shadow\" already") == "ya hay un estilo llamado \"Shadow\""
+    assert Lang.Es.heard("a recording called \"Screen\" is already there") == "ya hay una grabación llamada \"Screen\""
+    assert Lang.Es.heard("Files is no longer on screen") == "Files ya no está en pantalla"
+    assert Lang.Es.heard("could not write to /Users/ana/Shadow") == "no se pudo escribir en /Users/ana/Shadow"
+}
+
+test "two notices are each translated when the first carries a name" {
+    let said = "the image of style \"Demo\" is missing: the rest was applied. not recorded: your camera. see if the system lets bloodcast use it."
+    assert Lang.Es.heard(said) == "falta la imagen del estilo \"Demo\": se aplicó lo demás. no se grabó: tu cámara. revisa que el sistema deje a bloodcast usarlo."
+}
+
+test "a word to choose among says what the thing chosen is called" {
+    for (name, on_tab) in [("Box", "BOX"), ("Solid", "SOLID"), ("Arrow", "ARROW"), ("Spotlight", "SPOTLIGHT"), ("Blur", "BLUR"), ("Pixels", "PIXELS")] {
+        assert std.text.eq_fold(Lang.Es.say(name), Lang.Es.say(on_tab))
+    }
+}
+
+test "no window that is looked up by its title has another one in Spanish" {
+    for title in ["Bloodcast", "Bloodcast sheet", "Bloodcast marks", "Bloodcast camera", "Bloodcast controls", "Bloodcast windows", "Bloodcast settings", "Bloodcast shot", "Bloodcast menu", "Bloodcast devices"] {
+        assert Lang.Es.say(title) == title
+    }
+}
+
+test "a screenshot of a window keeps the name of its app, and the app's own names are translated" {
+    let window = Shot { file: "", w: 1, h: 1, scale: 1.0, name: "Files", window: true }
+    assert shot_title(.Es, window) == "Files"
+    let screen = Shot { file: "", w: 1, h: 1, scale: 1.0, name: "Display 2" }
+    assert shot_title(.Es, screen) == "Pantalla 2"
 }
