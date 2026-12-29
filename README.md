@@ -71,7 +71,7 @@ your desktop to `bloodcast stop` and `bloodcast shot`.
 **any program you run can read everything you type**, passwords too. Bloodcast keeps only the shortcuts, but it cannot answer for the
 rest. Delete the file from `/etc/udev/rules.d` and restart to close the keyboard again.
 
-What Wayland does not let an app do: the bar and the camera are in a recording of the whole screen, as nothing can leave them out, and
+What Wayland does not let an app do: the bar is in a recording of the whole screen, as nothing can leave it out, and
 the system asks what to record or to take every time. A screenshot hides Bloodcast's windows first, and its key remembers the
 screen you gave it where the desktop allows. Copying a picture takes `wl-clipboard`. On GNOME the bar opens in the middle and is moved as any window. sway does not say where the
 pointer is: it comes inside the picture as it is, and zooms there are aimed by hand.

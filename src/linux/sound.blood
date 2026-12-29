@@ -7,8 +7,6 @@ namespace bloodcast.linux
 
 /// A level older than this is from an input that has gone quiet or away, in nanoseconds.
 const LEVEL_LASTS: i64 = 300_000_000
-/// How long nothing but zeros is taken for a microphone that is muted. One that is waking up sends some too.
-const MUTED_AFTER: i64 = 1_500_000_000
 
 /// How long after an input is lost it is tried again, in nanoseconds.
 const TRY_AGAIN_AFTER: i64 = 1_000_000_000
@@ -27,6 +25,12 @@ pub fn meter_levels(meter: u64) -> (f64, f64) needs { Posix, std.Unsafe } {
         if now - m.heard_ns[i] < LEVEL_LASTS { read[i] = m.level[i] }
     }
     (read[0], read[1])
+}
+
+/// Whether the microphone of `meter` sends nothing but zeros. One without a microphone never does.
+pub fn mic_silent(meter: u64) -> bool needs { Posix, std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<Meter>(meter).read()
+    bloodcast.silent_too_long(m.heard_ns[1], m.alive_ns[1])
 }
 
 fn heard(meter: u64, which: u64, power: f64) needs { Posix, std.Unsafe } {
@@ -214,10 +218,7 @@ pub fn Ear.level(e: Ear) -> f64 needs { Services, std.Unsafe } {
 }
 
 /// Whether it sends nothing but zeros, which no open microphone does.
-pub fn Ear.muted(e: Ear) -> bool needs { Posix, std.Unsafe } {
-    let m = std.ffi.MutPtr.from_raw<Meter>(e.meter).read()
-    m.heard_ns[1] - m.alive_ns[1] > MUTED_AFTER
-}
+pub fn Ear.muted(e: Ear) -> bool needs { Posix, std.Unsafe } { mic_silent(e.meter) }
 
 /// Stops listening, which lets go of the microphone.
 pub fn Ear.close(e: Ear) needs { Services, std.Unsafe } {
