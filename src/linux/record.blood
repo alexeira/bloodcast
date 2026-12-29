@@ -121,6 +121,27 @@ fn Look.keep_part(mut look: Look, cut: bloodcast.Patch) {
     look.h = part.h
 }
 
+/// Where a shared window is in its pictures. GNOME sends a buffer as large as the screen with the window in a corner
+/// of it. The movie keeps the room the window began with, so one that grows is cut and one that shrinks leaves black.
+struct Framing {
+    /// How large the window was to begin with: nothing until the compositor says.
+    full: (u64, u64)
+    /// Where the compositor last said the window begins.
+    at: (u64, u64)
+}
+
+/// Leaves of `look` only the room of the window, with the pointer told from its corner.
+fn Framing.frame(mut f: Framing, mut look: Look) {
+    if look.crop is .Some((x, y, w, h)) {
+        if f.full.0 == 0 { f.full = (w, h) }
+        f.at = (x, y)
+    }
+    if f.full.0 == 0 { return }
+    let (x, y) = f.at
+    if look.pointer is .Some((px, py)) { look.pointer = .Some((px - x.to_i32(), py - y.to_i32())) }
+    look.keep_part(bloodcast.Patch { x, y, w: f.full.0, h: f.full.1 })
+}
+
 fn Trail.moved(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, x: f64, y: f64) {
     t.x = x
     t.y = y
@@ -214,6 +235,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     defer capture.close()
     let trail = Trail {}
     let cut: Option<bloodcast.Patch> = .None
+    let framing = Framing { full: (0, 0), at: (0, 0) }
     // It is a picture of the whole screen, so it goes however this ends.
     defer { if o.pick != 0 { let _ = try std.sys.Fs.remove(o.frozen) } }
     // The picture a movie of an area starts with.
@@ -259,6 +281,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     // Where the screen is and how large in points, for a pointer that is asked of Hyprland, and the picture that was for.
     let spot = (granted.x, granted.y, granted.w, granted.h)
     let picture: (u64, u64) = (0, 0)
+    let asked: i64 = 0
     let weighed = opened
     let was_held = true
     // A picture came during a hold and nothing newer has reached the movie.
@@ -275,6 +298,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             let next = if first is .Some(_) { std.mem.replace(mut first, .None) } else { capture.next() }
             let .Some(look) = next else { break }
             let keep_it = false
+            if o.window { framing.frame(mut look) }
             trail.note(holds, look)
             if look.picture != 0 && (end == 0 || look.at_ns / 100 <= end) {
                 if movies.len() == 0 {
@@ -287,11 +311,12 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
                     if cut is .Some(part) {
                         w = part.w
                         h = part.h
-                        if w >= 16 && h >= 16 { trail.crop(part, look.w, look.h) }
                     } else {
                         w = look.w / 2 * 2
                         h = look.h / 2 * 2
                     }
+                    // The pointer is told against what the movie shows, which keeps its size when the screen changes its.
+                    if w >= 16 && h >= 16 { trail.crop(cut ?? bloodcast.Patch { x: 0, y: 0, w, h }, look.w, look.h) }
                     if w < 16 || h < 16 { fail bloodcast.Fault { why: "${o.name} is too small to record" } }
                     movies.push(Movie.open("${o.dir}/${bloodcast.MOVIE}", w, h, look.format)?)
                     if granted.pointer == POINTER_HIDDEN {
@@ -344,16 +369,20 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
         let now = now_ns()
         if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && spot.2 > 0 && now - polled > 8_000_000 {
             polled = now
-            // After a change of resolution the screen is another size in points, as its picture is in pixels.
-            if picture != (trail.wide, trail.high) && picture.0 != 0 {
-                if screen_of(granted.screen, .None, true) is .Some(now_at) {
-                    spot = now_at
-                } else {
+            // After a change of resolution the screen is another size in points, as its picture is in pixels. A change
+            // of scale alone shows in neither, so the compositor is asked again now and then, and as recording starts.
+            if picture != (trail.wide, trail.high) {
+                if picture.0 != 0 {
                     spot.2 = sized_with(spot.2, picture.0, trail.wide)
                     spot.3 = sized_with(spot.3, picture.1, trail.high)
                 }
+                picture = (trail.wide, trail.high)
+                asked = 0
             }
-            picture = (trail.wide, trail.high)
+            if !granted.screen.is_empty() && now - asked > 1_000_000_000 {
+                asked = now
+                if screen_of(granted.screen, .None, (0, 0), true) is .Some((left, top, wide, high, _)) { spot = (left, top, wide, high) }
+            }
             if hyprland_pointer(o.hyprland) is .Some((x, y)) {
                 let (px, py) = trail.in_part((x - spot.0.to_f64()) / spot.2.to_f64(), (y - spot.1.to_f64()) / spot.3.to_f64())
                 trail.moved(holds, now, px, py)

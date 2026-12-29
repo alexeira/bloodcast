@@ -102,19 +102,39 @@ test "the outputs are found by where they are, in the order the registry names t
 test "a screen of Hyprland's is told by its name, not by the place it sends" {
     let places: Vec<(i64, i64)> = [(0, 0), (1280, 0)]
     let sizes: Vec<(i64, i64)> = [(1280, 720), (2560, 1440)]
+    let modes: Vec<(i64, i64)> = [(1920, 1080), (2560, 1440)]
     let names: Vec<str> = ["eDP-1", "DP-1"]
-    assert screen_in(places, sizes, names, "DP-1", .Some((0, 0)), true) == .Some((1280, 0, 2560, 1440))
-    // An older portal sends no name, and its place says nothing: the portal's own size is left.
-    assert screen_in(places, sizes, names, "", .Some((0, 0)), true) is .None
+    assert screen_in(places, sizes, modes, names, "DP-1", .Some((0, 0)), (2560, 1440), true) == .Some(1)
+}
+
+test "without a name, a screen of Hyprland's is the only one that shows that many pixels" {
+    let places: Vec<(i64, i64)> = [(0, 0), (1280, 0)]
+    let sizes: Vec<(i64, i64)> = [(1280, 720), (1280, 720)]
+    let names: Vec<str> = ["eDP-1", "DP-1"]
+    // Two alike cannot be told apart, and a region is no screen's size: the portal's own size is left.
+    assert screen_in(places, sizes, [(1920, 1080), (1920, 1080)], names, "", .Some((0, 0)), (1920, 1080), true) is .None
+    assert screen_in(places, sizes, [(1920, 1080), (2560, 1440)], names, "", .Some((0, 0)), (800, 600), true) is .None
+    assert screen_in(places, sizes, [(1920, 1080), (2560, 1440)], names, "", .Some((0, 0)), (1920, 1080), true) == .Some(0)
+    // A screen turned on its side is shared the other way up from its mode.
+    assert screen_in([(0, 0)], [(720, 1280)], [(1920, 1080)], ["DP-2"], "", .Some((0, 0)), (1080, 1920), true) == .Some(0)
 }
 
 test "a screen is told by its place only when one is stated" {
     let places: Vec<(i64, i64)> = [(0, 0), (1920, 0)]
     let sizes: Vec<(i64, i64)> = [(1280, 720), (1920, 1080)]
+    let modes: Vec<(i64, i64)> = [(1920, 1080), (1920, 1080)]
     let names: Vec<str> = ["DP-1", "DP-2"]
-    assert screen_in(places, sizes, names, "a-region-of-mutter", .Some((1920, 0)), false) == .Some((1920, 0, 1920, 1080))
+    assert screen_in(places, sizes, modes, names, "a-region-of-mutter", .Some((1920, 0)), (1920, 1080), false) == .Some(1)
     // KDE's whole workspace has a size and no place.
-    assert screen_in(places, sizes, names, "", .None, false) is .None
+    assert screen_in(places, sizes, modes, names, "", .None, (3200, 1080), false) is .None
+}
+
+test "the pixels of an output are those of its mode in use" {
+    let said = std.bytes.Bytes.new()
+    // The second output is object 7; its mode event is 1: flags, width, height, refresh.
+    event(mut said, 7, 1, [1u32, 2560, 1440, 60000])
+    event(mut said, 7, 1, [0u32, 1920, 1080, 60000])
+    assert modes_in(said.view_of(), 2)[1] == (2560, 1440) && modes_in(said.view_of(), 2)[0] == (0, 0)
 }
 
 test "the names of the outputs are read from what places them" {
@@ -130,4 +150,18 @@ test "the points of a screen follow its picture when it changes size" {
     assert sized_with(2000, 2000, 1000) == 1000
     // At a scale of 1.5 the points stay two thirds of the pixels.
     assert sized_with(1280, 1920, 2560) == 1707
+}
+
+test "a window keeps the room it began with, and its pointer is told from its corner" {
+    let framing = Framing { full: (0, 0), at: (0, 0) }
+    let first = Look { at_ns: 0, w: 1920, h: 1080, format: BGRX, picture: 1000, stride: 8000, buffer: 0,
+        crop: .Some((10, 20, 700, 500)), pointer: .Some((110, 70)) }
+    framing.frame(mut first)
+    assert first.w == 700 && first.h == 500 && first.picture == 1000 + 20 * 8000 + 10 * 4 && first.pointer == .Some((100, 50))
+    // Grown past its room it is cut, and a buffer that only tells of the pointer may not say the part again.
+    let grown = Look { at_ns: 0, w: 1920, h: 1080, format: BGRX, buffer: 0, crop: .Some((0, 0, 900, 600)), pointer: .Some((450, 350)) }
+    framing.frame(mut grown)
+    let only = Look { at_ns: 0, w: 1920, h: 1080, format: BGRX, buffer: 0, pointer: .Some((800, 200)) }
+    framing.frame(mut only)
+    assert grown.w == 700 && grown.pointer == .Some((450, 350)) && only.w == 700 && only.h == 500
 }

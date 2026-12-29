@@ -7,7 +7,7 @@ const CLOSING_NS: i64 = 500_000_000
 /// Past that, how long without a new picture says that the window has finished fading, and when to stop waiting for that
 /// on a screen that never rests.
 const QUIET_NS: i64 = 100_000_000
-const FADED_BY_NS: i64 = 1_500_000_000
+const FADED_BY_NS: i64 = 1_000_000_000
 
 /// What the screen's thread and the one who shows the frame tell each other. The thread writes the first part before it
 /// posts `seen`, and the other the second before it posts `chosen`.
@@ -113,6 +113,10 @@ pub fn choose_on_frame(at: u64, file: str, capture: Capture, granted: Granted, s
             let since = now_ns()
             let newest = since
             while now_ns() - since < CLOSING_NS || now_ns() - newest < QUIET_NS && now_ns() - since < FADED_BY_NS {
+                if Posix.try_wait(stop) == 0 {
+                    let _ = Posix.post(stop)
+                    fail bloodcast.Fault { why: NOTHING_CHOSEN }
+                }
                 while capture.next() is .Some(look) {
                     trail.note(bloodcast.holds_at(gate), look)
                     if look.picture == 0 {
@@ -208,20 +212,47 @@ pub fn names_in(bytes: [u8], count: u64) -> Vec<str> {
     out
 }
 
-/// Where the screen that a portal shares begins and how large it is, in points. `name` is what the portal calls it, and
-/// `stated` where it says that it is: neither has to be there. Where `places_lie`, as with Hyprland's portal, which puts
-/// every screen at 0, 0, only the name tells. Nothing when it cannot be told.
-pub fn screen_in(places: Vec<(i64, i64)>, sizes: Vec<(i64, i64)>, names: Vec<str>, name: str, stated: Option<(i64, i64)>,
-    places_lie: bool) -> Option<(i32, i32, i32, i32)> {
+/// The pixels that each of `count` outputs shows, as its current mode says.
+pub fn modes_in(bytes: [u8], count: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = [(0, 0) for _ in 0..count]
+    for (object, event, from, to) in messages(bytes) {
+        if object < output_id(0) || (object - output_id(0)) % 2 != 0 || event != 1 || to - from < 12 { continue }
+        let i = ((object - output_id(0)) / 2).to_u64()
+        // The first word says which mode this is; the lowest bit marks the one in use.
+        if i < count && (word(bytes, from) & 1) != 0 { let _ = try out.replace(i, (word(bytes, from + 4).to_i64(), word(bytes, from + 8).to_i64())) }
+    }
+    out
+}
+
+/// The only one of `modes` that is `pixels`, either way up. All ones when none is, or more than one.
+fn only_mode(modes: Vec<(i64, i64)>, pixels: (i64, i64)) -> u64 {
+    let found = std.u64.MAX
+    let matches = 0u64
+    for i in 0..modes.len() {
+        if modes[i] == pixels || modes[i] == (pixels.1, pixels.0) {
+            found = i
+            matches += 1
+        }
+    }
+    if matches == 1 { found } else { std.u64.MAX }
+}
+
+/// Which output is the screen that a portal shares.
+/// `name` is what the portal calls it, `stated` where it says that it is and `pixels` how large: the first two need not
+/// be there. Where `places_lie`, as with Hyprland's portal, which puts every screen at 0, 0, it is told by its name,
+/// and by an older portal that sends none, by being the only output that shows that many pixels. Nothing when it cannot
+/// be told.
+pub fn screen_in(places: Vec<(i64, i64)>, sizes: Vec<(i64, i64)>, modes: Vec<(i64, i64)>, names: Vec<str>, name: str,
+    stated: Option<(i64, i64)>, pixels: (i64, i64), places_lie: bool) -> Option<u64> {
     let found = std.u64.MAX
     for i in 0..names.len() { if !name.is_empty() && names[i] == name { found = i } }
+    if found == std.u64.MAX && places_lie && name.is_empty() { found = only_mode(modes, pixels) }
     if found == std.u64.MAX && !places_lie {
         if stated is .Some((x, y)) { found = output_of(places, x, y).to_u64() }
     }
-    if found >= sizes.len() || found >= places.len() { return .None }
-    let ((x, y), (w, h)) = (places[found], sizes[found])
-    if x == std.i64.MIN || w <= 0 || h <= 0 { return .None }
-    .Some((x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()))
+    if found >= sizes.len() || found >= places.len() || found >= names.len() { return .None }
+    if places[found].0 == std.i64.MIN || sizes[found].0 <= 0 || sizes[found].1 <= 0 { return .None }
+    .Some(found)
 }
 
 /// Which of `places` is at `x`, `y`: the number the toolkit knows that output by, or all ones when none is, which leaves
@@ -283,21 +314,23 @@ fn exchange(socket: i32, ask: std.bytes.Bytes, until: u32, deadline: i64) -> std
 
 /// Which output of the compositor's is at `x`, `y` on the desktop: the number the toolkit knows it by.
 pub fn output_at(x: i64, y: i64) -> u32 needs { Services, std.Unsafe } {
-    let (places, _, _) = asked_outputs()
+    let (places, _, _, _) = asked_outputs()
     output_of(places, x, y)
 }
 
-/// `screen_in` of what the compositor says now. Some portals give a screen's size in its pixels, which tells no scale
+/// Where the screen that a portal shares begins and how large it is, in points, and what the compositor calls it,
+/// as `screen_in` finds it in what the compositor says now. Some portals give a screen's size in its pixels, which tells no scale
 /// and puts a pointer told in points somewhere else.
-pub fn screen_of(name: str, stated: Option<(i64, i64)>, places_lie: bool) -> Option<(i32, i32, i32, i32)> needs { Services, std.Unsafe } {
-    let (places, sizes, names) = asked_outputs()
-    screen_in(places, sizes, names, name, stated, places_lie)
+pub fn screen_of(name: str, stated: Option<(i64, i64)>, pixels: (i64, i64), places_lie: bool) -> Option<(i32, i32, i32, i32, str)> needs { Services, std.Unsafe } {
+    let (places, sizes, modes, names) = asked_outputs()
+    let .Some(i) = screen_in(places, sizes, modes, names, name, stated, pixels, places_lie) else { return .None }
+    .Some((places[i].0.to_i32(), places[i].1.to_i32(), sizes[i].0.to_i32(), sizes[i].1.to_i32(), names[i].clone()))
 }
 
 /// Where each output is, how large and what it is called, asked over the compositor's socket in the protocol's own words, because neither
 /// the toolkit nor the portal says. Nothing when it does not answer.
-fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Services, std.Unsafe } {
-    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) = ([], [], [])
+fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Services, std.Unsafe } {
+    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) = ([], [], [], [])
     let name = environment(c"WAYLAND_DISPLAY")
     let display = if name.is_empty() { "wayland-0" } else { name.clone() }
     let path = if display.starts_with("/") { display } else { "${environment(c"XDG_RUNTIME_DIR")}/$display" }
@@ -330,7 +363,8 @@ fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Servi
     say(mut ask, 1, sync, [last_sync])
     let said = exchange(socket, ask, last_sync, deadline)
     let size: u32 = 1
-    (places_in(said.view_of(), outputs.len()), places_in(said.view_of(), outputs.len(), size), names_in(said.view_of(), outputs.len()))
+    (places_in(said.view_of(), outputs.len()), places_in(said.view_of(), outputs.len(), size), modes_in(said.view_of(), outputs.len()),
+        names_in(said.view_of(), outputs.len()))
 }
 
 /// Has the next window to open cover the whole of the output `output`, over everything, with the keyboard. GNOME has no
