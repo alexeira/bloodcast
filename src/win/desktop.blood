@@ -151,7 +151,7 @@ pub fn ordinary(style: i64, class: str, title: str) -> bool {
 struct App { handle: u64, pid: u32, name: str, title: str, bounds: Rect, scale: f64 }
 
 /// The app windows on the desktop, frontmost first, without our own.
-fn apps() -> Vec<App> needs { User, Kernel, std.Unsafe } {
+fn apps(show_app: bool) -> Vec<App> needs { User, Kernel, std.Unsafe } {
     let out: Vec<App> = []
     let me = Kernel.current_process_id()
     let window: u64 = 0
@@ -161,16 +161,18 @@ fn apps() -> Vec<App> needs { User, Kernel, std.Unsafe } {
         if User.is_visible(window) == 0 || User.is_minimized(window) != 0 || is_cloaked(window) { continue }
         let title = text_of(window, false)
         let extended_style: i32 = -20
-        if !ordinary(User.window_style(window, extended_style), text_of(window, true), title) { continue }
         let pid: u32 = 0
         let _ = User.window_process(window, mut pid)
-        if pid == me { continue }
+        // Our settings are a panel, which is no ordinary window, so ours are told by their title alone.
+        if pid == me {
+            if !bloodcast.own_window_listed(title, show_app) { continue }
+        } else if !ordinary(User.window_style(window, extended_style), text_of(window, true), title) { continue }
         let bounds = window_bounds(window)
         let scale = window_scale(window)
         if bounds.w.to_f64() / scale < NOT_A_SOURCE_BELOW.0 || bounds.h.to_f64() / scale < NOT_A_SOURCE_BELOW.1 { continue }
         let program = program_of(pid)
         // Every Store app is hosted by this one program.
-        let name = if program.is_empty() || program == "ApplicationFrameHost" { title.clone() } else { program.clone() }
+        let name = if pid == me || program.is_empty() || program == "ApplicationFrameHost" { title.clone() } else { program.clone() }
         out.push(App { handle: window, pid, name, title: title.clone(), bounds, scale })
     }
     out
@@ -186,7 +188,7 @@ pub fn sources() -> Vec<bloodcast.Source> needs { Services, std.Unsafe } fails {
         let name = if list.len() == 1 { "Entire screen" } else { "Display ${i + 1}" }
         out.push(bloodcast.Source { kind: .Display, id: id_of(m.handle), name, detail: "${w}×${h}", w, h })
     }
-    for a in apps() {
+    for a in apps(false) {
         out.push(bloodcast.Source {
             kind: .Window, id: id_of(a.handle), name: a.name.clone(), detail: a.title.clone()
             w: (a.bounds.w.to_f64() / a.scale).to_u64(), h: (a.bounds.h.to_f64() / a.scale).to_u64()
@@ -195,10 +197,10 @@ pub fn sources() -> Vec<bloodcast.Source> needs { Services, std.Unsafe } fails {
     out
 }
 
-/// The app windows on the desktop, frontmost first, without our own.
-pub fn windows_now() -> Vec<bloodcast.Seen> needs { Services, std.Unsafe } {
+/// The app windows on the desktop, frontmost first. Of our own, the editor and the settings when `show_app`.
+pub fn windows_now(show_app: bool) -> Vec<bloodcast.Seen> needs { Services, std.Unsafe } {
     let scale = main_scale(monitors())
-    [bloodcast.Seen { id: id_of(a.handle), pid: a.pid.cast_signed(), name: a.name.clone(), spot: spot_of(a.bounds, scale) } for a in apps()]
+    [bloodcast.Seen { id: id_of(a.handle), pid: a.pid.cast_signed(), name: a.name.clone(), spot: spot_of(a.bounds, scale) } for a in apps(show_app)]
 }
 
 pub fn screens() -> Vec<bloodcast.Screenful> needs { Services, std.Unsafe } {

@@ -1,5 +1,15 @@
 # Cambios
 
+## 0.8.2-alpha
+
+- **Capturas de pantalla.** Elige `SHOT` en la barra y luego una pantalla, una ventana o un área. La imagen recibe tu fondo y se copia al momento, lista para pegar.
+- **A tu manera.** Ponle detrás un patrón, un color o una imagen tuya, y ajusta el margen, las esquinas y la sombra. La siguiente empieza con el mismo aspecto.
+- **Con su propio atajo.** Shift+Cmd+1 en Mac y Ctrl+Shift+1 en Windows abren la elección de un área encima de lo que estés haciendo, y después de la foto sigues ahí. Con Espacio pasas a una ventana y vuelves. Cambia las teclas en los ajustes, en General.
+- **Guarda solo las que quieras.** Las capturas guardadas van a una carpeta `Screenshots` junto a tus grabaciones. Las que no guardas se borran.
+- **Capturas más limpias de Bloodcast.** Con «Show Bloodcast in captures» activado, ya no salen el velo ni el marco con los que se elige un área.
+- **El sonido, a la vista y por pista.** Cada pista de la línea de tiempo tiene su nombre, y sus ondas crecen y bajan con el volumen. Haz clic en una para abrir sus controles.
+- **Encuentra antes una grabación.** La bandeja muestra ocho a la vez, con un buscador por nombre o fecha.
+
 ## 0.8.1-alpha
 
 - **Recupera también en Windows una grabación que se cortó.** Si la app se cierra a mitad de una, la barra te ofrece recuperarla la próxima vez que la abras.

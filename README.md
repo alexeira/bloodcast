@@ -55,6 +55,8 @@ New-Item -Force "$env:APPDATA\Bloodcast\skip-update-check"
   computer. Each goes to a file of its own, so all of it can still be changed afterwards. Every recording waits in the tray,
   where you can scroll through them, find one by its name or date, rename it in place, or send it to the Trash. If the app
   closes in the middle of a recording, it offers to recover it, on a Mac and on Windows.
+- **Takes screenshots** of a screen, a window or an area, with a backdrop, margin, corners and shadow of your choice, copied at
+  once and saved when you want.
 - **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
   each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
 - **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, or select

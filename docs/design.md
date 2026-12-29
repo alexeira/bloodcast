@@ -23,6 +23,7 @@ These are the rules for anyone who adds a control to Bloodcast. `src/ui/ink.bloo
 | An amount | Hatched bar with its value | `dial` |
 | An exact number | A field (crop only) | `draw_field` |
 | A colour | Presets, swatch and hex | `draw_colours` |
+| A search | A field with a magnifier and a hint; with text, how many match and a button that clears it. `Escape` clears, then closes | `search_field` |
 | The main action of a panel | One stamped red button at most, besides RENDER | `stamp_button` |
 | Any other action | A word in the link tone | `link` |
 | A thing of the recording in a list | Time or number, name, and what can be done at the right | `item_row` |

@@ -69,6 +69,7 @@ pub fn State.set_audio_gain(mut s: State, kind: TrackKind, share: f64) needs { N
     let .Some(i) = s.track_index(kind) else { return }
     let gain = std.f64.round(clamp(share, 0.0, 1.0) * LOUDEST_GAIN * 100.0) / 100.0
     s.project.tracks[i].gain = gain
+    s.wave_dirty = true
     s.turn_sound()
     s.stale = true
     s.touched = s.time
@@ -78,6 +79,7 @@ pub fn State.set_audio_gain(mut s: State, kind: TrackKind, share: f64) needs { N
 pub fn State.set_audio_full(mut s: State, kind: TrackKind) needs { Native } {
     let .Some(i) = s.track_index(kind) else { return }
     s.project.tracks[i].gain = 1.0
+    s.wave_dirty = true
     s.turn_sound()
     s.player.flush_sounds()
     s.dirty = true
@@ -121,7 +123,7 @@ pub fn State.remove_silences(mut s: State) needs { Native, std.sys.Fs } {
 }
 
 fn draw_audio_track(t: Track, i: u64, s: State, mut v: ui.View<Msg>, w: f32) {
-    v.col_at("track", i, ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
+    v.col_at("track", i, ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
         toggle_row(mut v, "name", track_name(t.kind), "", w, t.enabled, true, .AudioOn { kind: t.kind, on: !t.enabled })
         dial(mut v, "gain", "Volume", gain_words(t.gain), w, clamp(t.gain / LOUDEST_GAIN, 0.0, 1.0).to_f32(), .LetGo) { x =>
             .AudioGain { kind: t.kind, share: x }
@@ -137,21 +139,24 @@ fn draw_audio_track(t: Track, i: u64, s: State, mut v: ui.View<Msg>, w: f32) {
 
 /// The AUDIO panel's body.
 pub fn draw_audio_panel(s: State, mut v: ui.View<Msg>, w: f32) {
-    v.scroll("audio", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
-        v.col("body", ui.Box { w: .Fixed(w), gap: 10.0 }) { v =>
-            let tracks = s.sound_tracks()
-            for i in 0..tracks.len() { draw_audio_track(tracks[i], i, s, mut v, w) }
-            if tracks.is_empty() { prose(mut v, "none", sentence(NO_SOUND_TRACK), 12.0, DIM, w) }
-            let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
-            v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
-            say_in(mut v, "silences", "Remove pauses", 13.0, SOFT)
-            let plan = s.silence_plan
-            let words: str = if plan.count > 0 { "${plan.count} ${if plan.count == 1 { "pause" } else { "pauses" }}, ${tenth(plan.seconds)} s." } else if plan.why.len() > 0 { sentence(plan.why) } else { sentence(NO_PAUSES) }
-            prose(mut v, "found", words, 12.0, if plan.count > 0 { WHITE } else if plan.why == SOUND_UNREAD { ERROR } else { DIM }, w)
-            if plan.count > 0 && plan.note.len() > 0 { prose(mut v, "note", plan.note, 11.0, AMBER, w) }
-            dial(mut v, "pause", "Shortest pause", "${brief_seconds(s.pause_min)} s", w, pause_share(s.pause_min).to_f32(), .LetGo) { x => .PauseMin(x) }
-            dial(mut v, "air", "Air each side", "${brief_seconds(s.pause_air)} s", w, air_share(s.pause_air).to_f32(), .LetGo) { x => .PauseAir(x) }
-            stamp_button(mut v, "remove", "REMOVE PAUSES", 13.0, plan.count > 0, .RemoveSilences)
+    // A new one for each track selected on its lane, so it is at its top, where the tracks are.
+    v.stack_at("sound", s.track_picks, ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+        v.scroll("audio", ui.Box { w: .Fixed(w), h: .Fill }) { v =>
+            v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
+                let tracks = s.sound_tracks()
+                for i in 0..tracks.len() { draw_audio_track(tracks[i], i, s, mut v, w) }
+                if tracks.is_empty() { prose(mut v, "none", sentence(NO_SOUND_TRACK), 12.0, DIM, w) }
+                let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+                v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+                say_in(mut v, "silences", "Remove pauses", 13.0, SOFT)
+                let plan = s.silence_plan
+                let words: str = if plan.count > 0 { "${plan.count} ${if plan.count == 1 { "pause" } else { "pauses" }}, ${tenth(plan.seconds)} s." } else if plan.why.len() > 0 { sentence(plan.why) } else { sentence(NO_PAUSES) }
+                prose(mut v, "found", words, 12.0, if plan.count > 0 { WHITE } else if plan.why == SOUND_UNREAD { ERROR } else { DIM }, w)
+                if plan.count > 0 && plan.note.len() > 0 { prose(mut v, "note", plan.note, 11.0, AMBER, w) }
+                dial(mut v, "pause", "Shortest pause", "${brief_seconds(s.pause_min)} s", w, pause_share(s.pause_min).to_f32(), .LetGo) { x => .PauseMin(x) }
+                dial(mut v, "air", "Air each side", "${brief_seconds(s.pause_air)} s", w, air_share(s.pause_air).to_f32(), .LetGo) { x => .PauseAir(x) }
+                stamp_button(mut v, "remove", "REMOVE PAUSES", 13.0, plan.count > 0, .RemoveSilences)
+            }
         }
     }
 }

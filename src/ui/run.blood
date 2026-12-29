@@ -228,21 +228,27 @@ fn State.paint_welcome(mut s: State, mut w: ui.Window) needs { Native, ui.Window
 /// Draws one more picture for the tray. Each needs a frame of its movie, so they come one a turn.
 fn State.paint_thumb(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHost, std.sys.Fs } fails { Fault } {
     let .Some((slot, i)) = s.tray_next_thumb() else { return }
-    let dir = s.casts[i].dir.clone()
-    let (wide, high) = (px(THUMB_W, 2.0), px(THUMB_H, 2.0))
+    let (wide, high) = (px(s.card_w(), 2.0), px(s.card_pic_h(), 2.0))
+    let cast = s.casts[i].clone()
+    let dir = cast.dir.clone()
     // A tour invents its recordings; give their tiles a plain ground.
     if s.touring && !(std.sys.Fs.exists("$dir/$PROJECT") ?? false) {
         let u = Uniforms { out_w: wide.to_f32(), out_h: high.to_f32(), background: (i % 6).to_f32(), has_video: 0.0 }
         s.painter.backdrop(mut w, S_THUMB + slot.to_u32(), wide, high, u)?
-        s.lib.thumbs[slot] = dir
+        s.thumb_painted(slot, cast)
         return
     }
     // A folder that is not a whole recording keeps an empty tile.
-    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { s.lib.thumbs[slot] = dir.clone(); return } }
+    let p = Project.load(dir) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+        // The slot may still hold the picture of another recording.
+        if ui.ExternalSlot.new(S_THUMB + slot.to_u32()) is .Some(e) { w.clear_external(e) }
+        s.thumb_painted(slot, cast)
+        return
+    } }
     let first = p.kept().pieces[0].from
     let u = uniforms(p.look, p.take, wide.to_f64(), high.to_f64(), Pose {}, Pose {}, .None, p.crop_box(), [], [], 1.0, p.marks, first)
     if p.mark_problem() is .Some(_) { u.has_video = 0.0 }
-    s.lib.thumbs[slot] = dir.clone()
+    s.thumb_painted(slot, cast)
     s.painter.still(mut w, S_THUMB + slot.to_u32(), wide, high, dir, first, p.take.duration, u)?
 }
 
@@ -274,7 +280,7 @@ fn State.paint_strip(mut s: State, mut w: ui.Window) needs { Native, ui.WindowHo
 }
 
 /// What a tour puts in place of the desktop, a recording or the system, none of which it may touch.
-fn State.pretend(mut s: State, fake: Fake) needs { Native } {
+fn State.pretend(mut s: State, fake: Fake) needs { Native, std.sys.Env, std.sys.Fs } {
     match fake {
         .Desk(n) => {
             let apps = ["Safari", "Terminal", "Notes", "Figma", "Mail", "Xcode", "Music", "Calendar", "Preview", "Maps"]
@@ -304,11 +310,25 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native } {
             s.lib.pretend = true
             s.lib.query = ""
             s.lib.first_row = 0
-            s.lib.thumbs = ["", "", "", "", "", ""]
+            s.tray_forget_thumbs()
             s.lib.notice = ""
             s.lib.rename = .None
             s.lib.trash = .None
         }
+        .ShotImage(w, h) => s.shot_tour_image(w, h)
+        .Display(w, h) => {
+            let spot = Spot { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }
+            let screen = Screenful { id: 1u32, spot, free: Spot {} }
+            s.screens = [screen]
+            s.sheet_zooms = [1.0]
+            s.main_screen = spot
+            s.carry.displays = [screen]
+            s.carry.zooms = [1.0]
+            s.shot.tour_screen = true
+            s.allowed = true
+        }
+        .Shot(w, h) => { s.shot.tour_w = w; s.shot.tour_h = h }
+        .KeyRefused => s.shot.refuse_next = true
         .Mics => { s.mics = [Device { id: "built-in", name: "MacBook Pro Microphone" }, Device { id: "usb", name: "Micrófono (Realtek High Definition Audio)" }, Device { id: "desk", name: "Studio USB" }] }
         .Cameras => { s.cameras = [Device { id: "built-in", name: "FaceTime HD" }, Device { id: "phone", name: "iPhone" }] }
         .Pictured => s.see_picture()
@@ -320,8 +340,10 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native } {
 
 fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     let busy = s.screen is .Counting | .Recording
-    sh.window_with(.Main, "Bloodcast", ui.app.WindowSpec { kind: .Standard {
-        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit
+    // A Mac leaves our windows out of a picture by the capture's filter, Windows only by this. No longer than the
+    // shot takes: the editor must be seen when the screen is shared.
+    sh.window_with(.Main, "Bloodcast", ui.app.WindowSpec { screen_share_private: std.os.target() is .Windows && !s.settings.show_app && s.shot_in_hand(), kind: .Standard {
+        initial_size: ui.app.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.app.Size { w: 1080.0, h: 700.0 }), visible: s.screen is .Edit | .ShotEdit
     } })
     sh.on_change { info => .Size(info) }
     sh.on_close(.Shut)
@@ -350,11 +372,24 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
         }
         if s.bar_shows() && !(s.menu is .Shut) { menu_windows(s, mut sh, main.h) }
     }
-    if s.pick is .Some(_) && s.screen is .Home {
+    if s.shot_card_shows() {
+        let (cw, ch) = s.card_size()
+        let spot = card_placement(main, cw, ch)
+        sh.window_with(.Card, "Bloodcast shot", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .FloatingPanel {
+            size: ui.app.Size { w: cw, h: ch }
+            origin: .Some(origin_of(spot, main.h))
+            focus: .NonActivating, visible: s.panel_ready(s.shot.card_up)
+        } })
+        sh.on_close(.ShotCardClose)
+    }
+    if s.choosing() {
         for i in 0..s.screens.len() {
             let d = s.screens[i].spot
             let k = s.sheet_zoom(i)
-            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+            // The shortcut's choice goes over the bar, the menu and the settings too: any of them may be what
+            // is wanted in the picture.
+            sh.window_with(.Veil(i), "Bloodcast sheet", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
+                level: if s.shot.aim is .Some(_) { .PopUp } else { .Status }
                 size: ui.app.Size { w: (d.w * k).to_f32(), h: (d.h * k).to_f32() }
                 origin: .Some(seat(d.x.to_f32(), (main.h - d.y - d.h).to_f32(), d.h.to_f32(), main.h.to_f32()))
             } })
@@ -363,7 +398,7 @@ fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) needs { Native } {
     if s.ringed() {
         let ring = s.ring_spot()
         let k = s.sheet_zoom(s.display_of(s.area))
-        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: !s.settings.show_app, kind: .OverlayHud {
+        sh.window_with(.Ring, "Bloodcast marks", ui.app.WindowSpec { screen_share_private: true, kind: .OverlayHud {
             size: ui.app.Size { w: (ring.w * k).to_f32(), h: (ring.h * k).to_f32() }
             origin: .Some(seat(ring.x.to_f32(), (main.h - ring.y - ring.h).to_f32(), ring.h.to_f32(), main.h.to_f32()))
             ignores_mouse: true
@@ -410,6 +445,7 @@ fn State.panel_waits(s: State) -> bool {
     s.bar_shows() && s.screen is .Home && !s.panel_ready(s.bar_up)
         || s.screen is .Counting | .Recording && !s.panel_ready(s.hud_up)
         || s.bubble_shows() && s.bubble.placed && !s.panel_ready(s.bubble.up)
+        || s.shot_card_shows() && !s.panel_ready(s.shot.card_up)
 }
 
 /// Whether an area being recorded has its marks around it.
@@ -461,6 +497,9 @@ fn under_pointer(mut r: ui.app.Runner<Win, Msg>) -> (bool, bool) {
     found ?? (false, false)
 }
 
+/// How long quitting waits for screenshots still being saved or copied.
+const SHOT_QUIT_WAIT_MS: u64 = 5_000
+
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
@@ -471,6 +510,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
     }
     if !touring || std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") is .Some(_) { s.look_for_cut_short(std.time.wall_ns()) }
+    if !touring { shot_clean_leftovers() }
     let tour = if script is .Some(t) { Tour.new(t)? } else { Tour {} }
     let r = if touring { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
@@ -498,6 +538,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let devices_dressed = false
     let heard: f32 = 0.0
     let hotkey = false
+    let shot_hotkey = false
+    let card_dressed = false
     let broken = ""
     let bar_dressed = false
     let sheet_dressed = false
@@ -521,6 +563,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.level = std.num.max<f64>(system, mic).to_f32()
             s.jot()
         }
+        if s.turn_shot() { r.invalidate_all() }
         if s.asking_folder {
             s.asking_folder = false
             if !touring {
@@ -533,8 +576,10 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.asking_image = false
             if !touring {
                 if choose_image() is .Some(path) {
-                    s.take_backdrop_image(path)
-                    r.invalidate(.Main)
+                    if s.screen is .ShotEdit { s.shot_take_image(path); r.invalidate(.Main) } else {
+                        s.take_backdrop_image(path)
+                        r.invalidate(.Main)
+                    }
                 }
             }
         }
@@ -561,7 +606,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             r.invalidate(.Bar)
         }
         s.watch_menu(mut r)
-        if s.refocus && s.sheet is .None { s.refocus = false; if !touring { focus_own(if s.screen is .Edit { "Bloodcast" } else { "Bloodcast controls" }) } }
+        if s.refocus && s.sheet is .None { s.refocus = false; if !touring { focus_own(if s.screen is .Edit | .ShotEdit { "Bloodcast" } else { "Bloodcast controls" }) } }
         if (s.level - heard).abs() > 0.04 {
             heard = s.level
             r.invalidate(.Bar)
@@ -573,12 +618,34 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.stills.turn(if s.strip_shows() { s.windows } else { none }, px(THUMB_W, 2.0), px(THUMB_H, 2.0))
         }
         let busy = s.screen is .Counting | .Recording
-        let _ = r.with_window(.Main) { mut w => if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) } }
-        let at: Win = match s.screen {
+        let _ = r.with_window(.Main) { mut w =>
+            if !hotkey && !touring { hotkey = register_stop_hotkey(mut w) }
+            if !shot_hotkey && !touring {
+                shot_hotkey = register_shot_hotkey(mut w, s.settings.shot_key)
+                s.shot_keys_started(shot_hotkey)
+            }
+        }
+        if s.shot.key_apply && !touring {
+            s.shot.key_apply = false
+            if s.shot.key_trial is .Some(trial) {
+                let old = s.settings.shot_key
+                let ok = false
+                let old_ok = false
+                let _ = r.with_window(.Main) { mut w =>
+                    ok = register_shot_hotkey(mut w, trial)
+                    if !ok { old_ok = register_shot_hotkey(mut w, old) }
+                }
+                shot_hotkey = ok || old_ok
+                s.shot_keys_tried(trial, ok, old_ok)
+                r.invalidate(.Sheet)
+            }
+        }
+        let at: Win = if s.shot.aim is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { match s.screen {
             .Counting | .Recording => .Hud
             .Edit => .Main
+            .ShotEdit => .Main
             .Home => if s.sheet is .Some(_) { .Sheet } else if !s.bar_shows() { .Welcome } else if s.pick is .Some(_) { .Veil(if s.target is .Some(t) { s.display_of(t.spot) } else { 0 }) } else { .Bar }
-        }
+        } }
         // A window that has just come up has none of our pictures yet.
         if (at is .Main | .Bar | .Sheet) && marked != .Some(at) {
             let _ = r.with_window(at) { mut w => s.painter.show_mark(mut w, S_MARK) }
@@ -595,9 +662,9 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             try {
                 match what {
                     .Sheet => if s.sheet is .Some(.News) { s.paint_news(mut w)? }
-                    .Hud | .Strip | .Menu | .Devices | .Bubble => {}
+                    .Hud | .Strip | .Menu | .Devices | .Bubble | .Card => {}
                     .Main => {
-                        s.paint(mut w, calm)?
+                        if s.screen is .ShotEdit { s.paint_shot(mut w)? } else { s.paint(mut w, calm)? }
                         if s.sheet is .Some(.News) { s.paint_news(mut w)? }
                     }
                     .Veil(_) => s.paint_drop(mut w, calm)?
@@ -606,6 +673,29 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                     .Bar => if s.tray && s.tray_next_thumb() is .Some(_) { s.paint_thumb(mut w)? }
                 }
             } catch { Fault { why } => { broken = why.clone() } }
+        }
+        if r.find_slot(.Bar) is .None && !s.lib.thumbs.is_empty() { s.tray_forget_thumbs() }
+        if s.shot_card_shows() && !s.shot.card_uploaded && r.find_slot(.Card) is .Some(_) {
+            let p = std.mem.replace(mut s.shot.fresh.preview, .None)
+            if p is .Some(pr) {
+                if ShotPreview.pixels(pr) is .Some((px, ww, hh, ver)) && ver == s.shot.card_seen {
+                    let done = false
+                    let _ = r.with_window(.Card) { mut w => if upload_pixels(mut w, S_SHOT_CARD, mut px, ww, hh) { done = true } }
+                    if done { s.shot.card_uploaded = true; r.invalidate(.Card) }
+                }
+                s.shot.fresh.preview = .Some(pr)
+            }
+        }
+        if s.screen is .ShotEdit && s.shot.edit_seen > s.shot.edit_uploaded && r.find_slot(.Main) is .Some(_) {
+            let p = std.mem.replace(mut s.shot.edited.preview, .None)
+            if p is .Some(pr) {
+                let done = false
+                if ShotPreview.pixels(pr) is .Some((px, ww, hh, ver)) {
+                    let _ = r.with_window(.Main) { mut w => if upload_pixels(mut w, S_SHOT_EDIT, mut px, ww, hh) { done = true } }
+                    if done { s.shot.edit_uploaded = ver; r.invalidate(.Main) }
+                }
+                s.shot.edited.preview = .Some(pr)
+            }
         }
         let shows = s.strip_key()
         if shows.is_empty() { strip_bound = "" } else if shows != strip_bound && r.find_slot(.Strip) is .Some(_) {
@@ -644,7 +734,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             r.invalidate(.Main)
         }
         if broken.len() > 0 { fail Fault { why: broken } }
-        if s.pick is .Some(_) && s.screen is .Home { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }
+        if s.choosing() { for i in 0..s.screens.len() { pin_window(r.window_handle(.Veil(i)), s.screens[i].spot) } }
         if s.ringed() { pin_window(r.window_handle(.Ring), s.ring_spot()) }
         // A moved bar can be on a display with its own scaling, so it is placed as the sheets are.
         if s.settings.bar is .Some(_) {
@@ -658,21 +748,28 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             }
         }
         if !touring {
-            bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            sheet_dressed = s.sheet is .Some(_) && !(s.screen is .Edit) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            if s.sheet is .None { s.sheet_up = false } else if r.find_slot(.Sheet) is .Some(_) { s.sheet_up = true }
-            hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast menu", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-            if s.bubble_shows() { s.dress_bubble(r.find_slot(.Bubble) is .Some(_)) }
+            // Windows raises a panel each time it is dressed, which would put it over the veil of a shot.
+            if s.shot.aim is .None {
+                bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                sheet_dressed = s.sheet is .Some(_) && !(s.screen is .Edit) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                if s.sheet is .None { s.sheet_up = false } else if r.find_slot(.Sheet) is .Some(_) { s.sheet_up = true }
+                hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast menu", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                if s.bubble_shows() { s.dress_bubble(r.find_slot(.Bubble) is .Some(_)) }
+                card_dressed = s.shot_card_shows() && (card_dressed || dress_panel("Bloodcast shot", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+            }
             // Dressed just now, or before: the next turn shows them.
             if !(s.screen is .Home) { s.bar_up = false } else if s.bar_shows() && r.find_slot(.Bar) is .Some(_) { s.bar_up = true }
             if !busy { s.hud_up = false } else if r.find_slot(.Hud) is .Some(_) { s.hud_up = true }
+            if !s.shot_card_shows() { s.shot.card_up = false } else if r.find_slot(.Card) is .Some(_) { s.shot.card_up = true }
             tinted = tinted || tint_title_bar("Bloodcast", VOID, LINE)
             if s.bar_shows() { list_in_taskbar("Bloodcast controls") }
             if busy { list_in_taskbar("Recording") }
-            if close_pressed("Bloodcast") && s.screen is .Edit { s.leave() }
+            if close_pressed("Bloodcast") {
+                if s.screen is .Edit { s.leave() } else if s.screen is .ShotEdit { s.shot_leave() }
+            }
         }
         let (control, slider) = under_pointer(mut r)
         s.pointer = s.shown(control, slider)
@@ -683,7 +780,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             turn_system_loop(0.004)
             let next = Next.More
             // The script names a window when it wants one; the rest of the time it is where the user is.
-            let usual: Win = if at is .Veil(_) { .Bar } else { at }
+            let usual: Win = if !(at is .Veil(_)) { at } else if s.screen is .Home { .Bar } else { .Main }
             let named: Win = tour.on ?? usual
             let on: Win = if r.find_slot(named) is .Some(_) { named } else { usual }
             let _ = r.with_window(on) { mut w => next = tour.go(s, w) }
@@ -692,8 +789,9 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
                 .Welcome => s.welcome = .Some(s.time)
                 .Pretend(fake) => { s.pretend(fake); strip_bound = ""; r.invalidate_all() }
                 .Resized(wide, high) => { let info = s.win; s.win = ui.WindowInfo { w: wide, h: high, scale: info.scale, focused: info.focused }; r.invalidate_all() }
-                .Done => { if s.stale { s.save() }; return 0 }
+                .Done => { if s.stale { s.save() }; s.shot_settle(SHOT_QUIT_WAIT_MS); return 0 }
                 .Hotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0) } } }
+                .ShotHotkey => { let _ = r.with_window(.Main) { w => { let _ = w.post_event(ui.engine.EV_HOTKEY, 0, 2, 0) } } }
                 .Shoot(path) => if r.find_slot(on) is .Some(ix) {
                     let leased = r.take_slot(ix)
                     if move leased is .Some(lw) {
@@ -707,6 +805,8 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if s.lively() || busy && due { r.invalidate(at) }
     }
     if s.stale { s.save() }
+    s.shot_settle(SHOT_QUIT_WAIT_MS)
+    if !touring { let _ = r.with_window(.Main) { mut w => { let _ = register_shot_hotkey(mut w, ShotKey { key: 0 }); } } }
     s.update.settle()
     s.update.leave()
     0

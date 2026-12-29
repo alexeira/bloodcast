@@ -1,0 +1,564 @@
+/// Screenshots on the Mac: one full-resolution picture through ScreenCaptureKit, composed with the
+/// recording's compositor, put on the pasteboard as PNG and TIFF, and the workers that do so.
+namespace bloodcast.mac
+
+/// The part of a display an area takes, in its real pixels, and the rectangle ScreenCaptureKit crops,
+/// in points relative to that display.
+@derive(Copy, Eq, Show)
+pub struct AreaRect { pub w: u64, pub h: u64, pub scale: f64, pub crop_x: f64, pub crop_y: f64, pub crop_w: f64, pub crop_h: f64 }
+
+/// A display's size in real pixels: its mode's, or its bounds when the system has no mode.
+pub fn display_size(mode: Option<(u64, u64)>, bounds: bloodcast.Spot) -> (u64, u64) {
+    match mode {
+        .Some((w, h)) => (std.num.max<u64>(1, w), std.num.max<u64>(1, h)),
+        .None => (std.num.max<u64>(1, std.f64.round(bounds.w).to_u64()), std.num.max<u64>(1, std.f64.round(bounds.h).to_u64()))
+    }
+}
+
+/// A window's size in real pixels.
+pub fn window_size(w: f64, h: f64, scale: f64) -> (u64, u64) {
+    (std.num.max<u64>(1, std.f64.round(w * scale).to_u64()), std.num.max<u64>(1, std.f64.round(h * scale).to_u64()))
+}
+
+/// The crop of `area` on a display of `px_w` by `px_h` pixels whose bounds are `bounds`.
+pub fn area_rect(area: bloodcast.Spot, bounds: bloodcast.Spot, px_w: u64, px_h: u64) -> AreaRect {
+    let sx = px_w.to_f64() / std.num.max<f64>(bounds.w, 1.0)
+    let sy = px_h.to_f64() / std.num.max<f64>(bounds.h, 1.0)
+    let x0 = std.f64.round((area.x - bounds.x) * sx)
+    let y0 = std.f64.round((area.y - bounds.y) * sy)
+    let x1 = std.f64.round((area.x + area.w - bounds.x) * sx)
+    let y1 = std.f64.round((area.y + area.h - bounds.y) * sy)
+    let left = bloodcast.clamp(x0, 0.0, px_w.to_f64())
+    let top = bloodcast.clamp(y0, 0.0, px_h.to_f64())
+    let w = bloodcast.clamp(x1, 0.0, px_w.to_f64()) - left
+    let h = bloodcast.clamp(y1, 0.0, px_h.to_f64()) - top
+    AreaRect { w: w.to_u64(), h: h.to_u64(), scale: sx, crop_x: left / sx, crop_y: top / sy, crop_w: w / sx, crop_h: h / sy }
+}
+
+/// How long a shot waits for each of ScreenCaptureKit's answers.
+const SCREEN_LIMIT_NS: u64 = 10_000_000_000
+
+/// Takes `source` as a PNG at `$dir/shot.png`, at its own pixels, without the pointer and with Bloodcast's
+/// windows left out unless `show_app`.
+pub fn take_shot(source: bloodcast.Source, dir: str, show_app: bool) -> bloodcast.Shot
+    needs { Mac, Shelf, Gpu, std.Unsafe, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let content = shareable(SCREEN_LIMIT_NS)?
+    defer Mac.release(content)
+    let filter = NONE
+    let size: (u64, u64) = (0, 0)
+    let crop: Option<objc.CgRect> = .None
+    let scale: f64 = 1.0
+    match source.kind {
+        .Display | .Area => {
+            let excluded = Mac.array_new(Mac.NSMutableArray())
+            if show_app {
+                // Our windows show, but not the camera bubble, which is recorded apart.
+                let windows = Mac.windows(content)
+                for i in 0..Mac.count(windows) {
+                    let win = Mac.at(windows, i)
+                    let owner = Mac.owner(win) ?? continue
+                    if Mac.process_id(owner) != Mac.getpid() { continue }
+                    if Mac.title(win) is .Some(t) && bloodcast.hidden_from_capture(string_of(t)) { Mac.array_add(excluded, win) }
+                }
+            } else {
+                let apps = Mac.applications(content)
+                for i in 0..Mac.count(apps) {
+                    if Mac.process_id(Mac.at(apps, i)) == Mac.getpid() { Mac.array_add(excluded, Mac.at(apps, i)) }
+                }
+            }
+            let list = Mac.displays(content)
+            for i in 0..Mac.count(list) {
+                let d = Mac.at(list, i)
+                if Mac.display_id(d) != source.id { continue }
+                filter = if show_app {
+                    Mac.filter_display_windows(Mac.alloc(Mac.SCContentFilter()), d, excluded)
+                } else {
+                    Mac.filter_display(Mac.alloc(Mac.SCContentFilter()), d, excluded, Mac.array_new(Mac.NSMutableArray()))
+                }
+                let bounds = spot(Mac.display_bounds(source.id))
+                let mode: Option<(u64, u64)> = .None
+                if Mac.display_mode(source.id) is .Some(m) {
+                    mode = .Some((Mac.mode_width(m), Mac.mode_height(m)))
+                    Mac.release(m)
+                }
+                let px = display_size(mode, bounds)
+                scale = px.0.to_f64() / std.num.max<f64>(bounds.w, 1.0)
+                if source.kind is .Area {
+                    let r = area_rect(source.area, bounds, px.0, px.1)
+                    size = (r.w, r.h)
+                    crop = .Some(objc.CgRect.new(r.crop_x, r.crop_y, r.crop_w, r.crop_h))
+                    scale = r.scale
+                } else {
+                    size = px
+                }
+            }
+        }
+        .Window => {
+            let list = Mac.windows(content)
+            for i in 0..Mac.count(list) {
+                let win = Mac.at(list, i)
+                if Mac.window_id(win) != source.id { continue }
+                filter = Mac.filter_window(Mac.alloc(Mac.SCContentFilter()), win)
+                let frame = Mac.frame(win)
+                scale = Mac.filter_scale(filter).to_f64()
+                size = window_size(frame.size.width, frame.size.height, scale)
+            }
+        }
+    }
+    if filter == NONE || size.0 < 1 || size.1 < 1 { fail bloodcast.Fault { why: "${source.name} is no longer on screen" } }
+    defer Mac.release(filter)
+
+    let cfg = Mac.new(Mac.SCStreamConfiguration())
+    defer Mac.release(cfg)
+    Mac.cfg_width(cfg, size.0)
+    Mac.cfg_height(cfg, size.1)
+    if crop is .Some(r) { Mac.cfg_crop(cfg, r) }
+    Mac.cfg_cursor(cfg, false)
+    Mac.cfg_format(cfg, 0x42475241)
+    Mac.cfg_depth(cfg, 8)
+    Mac.cfg_space(cfg, constant(c"kCGColorSpaceSRGB"))
+    Mac.cfg_no_shadow(cfg, true)
+
+    let answer = Pending.new()
+    let block = Mac.content_block() { sample, err =>
+        let image: Option<Obj> = if sample is .Some(b) { Mac.sample_image(b) } else { .None }
+        answer.give(image, err)
+    }
+    defer objc.once_block_release(move block)
+    Shelf.screenshot(Shelf.SCScreenshotManager(), filter, cfg, block)
+    let (raw, error) = answer.take(SCREEN_LIMIT_NS)
+    let reason: Option<Obj> = if error != 0 { .Some(Obj { raw: error }) } else { .None }
+    defer { if reason is .Some(e) { Mac.release(e) } }
+    if raw == 0 { fail fault("could not take the picture", reason) }
+    let image = Obj { raw }
+    defer Mac.release(image)
+    let real_w = Gpu.buffer_width(image)
+    let real_h = Gpu.buffer_height(image)
+    let file = "$dir/shot.png"
+    save_png(image, file)?
+    bloodcast.Shot {
+        file, w: if real_w > 0 { real_w } else { size.0 }, h: if real_h > 0 { real_h } else { size.1 }
+        scale, name: source.name.clone()
+    }
+}
+
+/// Draws `shot` with `look` into `out`, at its own pixels unless `most` limits a preview's long side.
+pub fn compose_shot(shot: bloodcast.Shot, look: bloodcast.Look, out: str, most: Option<u64>, backdrop_dir: str = "") -> (u64, u64)
+    needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let pool = Mac.pool_push()
+    defer Mac.pool_pop(pool)
+    let r = Renderer.new()?
+    defer r.close()
+    defer r.close_insets()
+    defer r.close_texts()
+    let allowed: u64 = 16384
+    if bloodcast.shot_texture_problem(shot.w, shot.h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+    let tex = r.load_shot(shot.file.clone(), allowed)?
+    defer Mac.release(tex.texture)
+    let real = bloodcast.Shot { file: shot.file.clone(), w: tex.w, h: tex.h, scale: shot.scale, name: shot.name.clone() }
+    let b = bloodcast.shot_box(real.w, real.h, look, most)
+    if bloodcast.shot_texture_problem(b.w, b.h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+    let u = bloodcast.shot_uniforms(real, look, b)
+    let target = surface(b.w, b.h)?
+    defer Mac.release(target)
+    let _ = r.draw_shot(tex.texture, target, u, backdrop_dir)?.done()
+    save_png(target, out)?
+    (b.w, b.h)
+}
+
+/// Puts the PNG at `path` on the general pasteboard as PNG and TIFF.
+pub fn copy_image(path: str) needs { Mac, Gpu, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    let board = Mac.general_pasteboard(Mac.NSPasteboard())
+    if !copy_image_to(board, path) { fail bloodcast.Fault { why: "could not put $path on the clipboard as an image" } }
+}
+
+/// The same, on `pasteboard`: a private one in tests, so the user's clipboard is never touched.
+pub fn copy_image_to(pasteboard: Obj, path: str) -> bool needs { Mac, Gpu, std.sys.Fs, std.Unsafe } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    pooled() {
+        let png = Mac.data_file(Mac.NSData(), text(path)) ?? return false
+        let source = Gpu.image_source(file_url(path), .None) ?? return false
+        defer Mac.release(source)
+        let image = Gpu.image_at(source, 0, .None) ?? return false
+        defer Mac.release(image)
+        let tiff = Gpu.data_new(.None, 0) ?? return false
+        defer Mac.release(tiff)
+        let dest = Gpu.dest_data(tiff, text("public.tiff"), 1, .None) ?? return false
+        defer Mac.release(dest)
+        Mac.png_add(dest, image, .None)
+        if !Mac.png_finish(dest) { return false }
+        let _ = Mac.pasteboard_clear(pasteboard)
+        let types = Mac.array_new(Mac.NSMutableArray())
+        Mac.array_add(types, text("public.png"))
+        Mac.array_add(types, text("public.tiff"))
+        let _ = Mac.pasteboard_declare(pasteboard, types, .None)
+        let a = Mac.pasteboard_set_data(pasteboard, png, text("public.png"))
+        let b = Mac.pasteboard_set_data(pasteboard, tiff, text("public.tiff"))
+        a && b
+    }
+}
+
+
+@derive(Copy) @repr(C)
+struct ShotJobCell {
+    users: u64,
+    finished: u64,
+    cancel: u64,
+    order: u64, order_len: u64,
+    partial: u64, partial_len: u64,
+    result: u64, result_len: u64,
+}
+
+pub struct ShotJob { priv cell: std.ffi.MutPtr<ShotJobCell> }
+
+/// The lock lies just after the cell, not in it: writing a whole cell back must never touch a lock others wait on.
+fn locked(cell: std.ffi.MutPtr<ShotJobCell>) needs { Mac } { Mac.unfair_lock(cell.raw() + std.mem.size_of<ShotJobCell>()) }
+fn unlocked(cell: std.ffi.MutPtr<ShotJobCell>) needs { Mac } { Mac.unfair_unlock(cell.raw() + std.mem.size_of<ShotJobCell>()) }
+
+fn stop_flag(cell: std.ffi.MutPtr<ShotJobCell>) -> bool needs { Mac, std.Unsafe } {
+    locked(cell)
+    let c = cell.read()
+    unlocked(cell)
+    c.cancel != 0
+}
+
+fn free_job(cell: std.ffi.MutPtr<ShotJobCell>, c: ShotJobCell) needs { Mac, std.Unsafe } {
+    if c.order != 0 { Mac.free(c.order) }
+    if c.partial != 0 { Mac.free(c.partial) }
+    if c.result != 0 { Mac.free(c.result) }
+    Mac.free(cell.raw())
+}
+
+fn put_partial(cell: std.ffi.MutPtr<ShotJobCell>, shot: bloodcast.Shot) needs { Mac, std.Unsafe } {
+    let (at, len) = keep(std.json.encode(shot))
+    locked(cell)
+    let c = cell.read()
+    if c.partial == 0 {
+        c.partial = at
+        c.partial_len = len
+    } else { Mac.free(at) }
+    cell.write(c)
+    unlocked(cell)
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_shot")
+pub fn on_shot(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, bloodcast.mac.Services } {
+        let cell = std.ffi.MutPtr.from_raw<ShotJobCell>(ctx.raw())
+        let first = cell.read()
+        let report = try {
+            let order = std.json.decode<bloodcast.ShotOrder>(kept(first.order, first.order_len))?
+            bloodcast.execute_shot_order(order, { shot => put_partial(cell, shot.clone()) }, { => stop_flag(cell) })
+        } catch {
+            std.json.Bad { .. } => bloodcast.ShotReport { failed: "the shot order could not be read" }
+        }
+        let (payload, len) = keep(std.json.encode(report))
+        locked(cell)
+        let c = cell.read()
+        c.result = payload
+        c.result_len = len
+        c.finished = 1
+        c.users -= 1
+        let last = c.users == 0
+        cell.write(c)
+        unlocked(cell)
+        if last { free_job(cell, c) }
+    }
+    }
+}
+
+fn start_job(order: bloodcast.ShotOrder) -> ShotJob needs { Mac, Work, std.Unsafe } {
+    let (payload, len) = keep(std.json.encode(order))
+    let cell = std.ffi.MutPtr.from_raw<ShotJobCell>(Mac.calloc(1, std.mem.size_of<ShotJobCell>() + 8))
+    cell.write(ShotJobCell { users: 2, finished: 0, cancel: 0, order: payload, order_len: len, partial: 0, partial_len: 0, result: 0, result_len: 0 })
+    Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Work.on_shot_ptr())
+    ShotJob { cell }
+}
+
+pub fn ShotJob.take(source: bloodcast.Source, dir: str, show_app: bool) -> ShotJob needs { Mac, Work, std.Unsafe } fails { bloodcast.Fault } {
+    start_job(bloodcast.ShotOrder.of(source, dir, show_app))
+}
+
+pub fn ShotJob.compose(shot: bloodcast.Shot, look: bloodcast.Look, out: str, most: Option<u64>, backdrop_dir: str = "", copy: bool = false) -> ShotJob needs { Mac, Work, std.Unsafe } fails { bloodcast.Fault } {
+    start_job(bloodcast.ShotOrder { take: false, shot: shot.clone(), look, out: out.clone(), most, backdrop_dir: backdrop_dir.clone(), copy })
+}
+
+pub fn ShotJob.cancel(j: ShotJob) needs { Mac, std.Unsafe } {
+    locked(j.cell)
+    let c = j.cell.read()
+    c.cancel = 1
+    j.cell.write(c)
+    unlocked(j.cell)
+}
+
+pub fn ShotJob.state(j: ShotJob) -> bloodcast.ShotJobState needs { Mac, std.Unsafe } {
+    locked(j.cell)
+    let c = j.cell.read()
+    let finished = c.finished != 0
+    let partial: Option<str> = if !finished && c.partial != 0 { .Some(kept(c.partial, c.partial_len)) } else { .None }
+    let result = if finished { kept(c.result, c.result_len) } else { "" }
+    unlocked(j.cell)
+    if !finished {
+        let shot: Option<bloodcast.Shot> = match partial {
+            .Some(text) => .Some(std.json.decode<bloodcast.Shot>(text) catch { std.json.Bad { .. } => return .Running { shot: .None } }),
+            .None => .None
+        }
+        return .Running { shot }
+    }
+    let report = std.json.decode<bloodcast.ShotReport>(result) catch { std.json.Bad { .. } => bloodcast.ShotReport { failed: "the shot ended without a result" } }
+    if !report.failed.is_empty() { return .Failed(report.failed.clone()) }
+    let shot: Option<bloodcast.Shot> = if report.has_shot { .Some(report.shot.clone()) } else { .None }
+    .Done { shot, preview: (report.preview_w, report.preview_h), full: (report.full_w, report.full_h), copied: report.copied }
+}
+
+pub fn ShotJob.close(j: ShotJob) needs { Mac, std.Unsafe } {
+    locked(j.cell)
+    let c = j.cell.read()
+    c.cancel = 1
+    c.users -= 1
+    let last = c.users == 0
+    j.cell.write(c)
+    unlocked(j.cell)
+    if last { free_job(j.cell, c) }
+}
+@derive(Copy) @repr(C)
+struct PreviewCell {
+    wake: u64,
+    quit: u64,
+    asked: u64,
+    done: u64,
+    base: u64, base_len: u64,
+    pending: u64, pending_len: u64,
+    result: u64, result_len: u64,
+    problem: u64, problem_len: u64,
+    pix: u64, pix_len: u64, pix_w: u64, pix_h: u64, pix_version: u64,
+}
+
+struct PreviewLive { r: Renderer, texture: Obj, shot: bloodcast.Shot }
+
+pub struct ShotPreview { priv cell: std.ffi.MutPtr<PreviewCell>, priv shot: bloodcast.Shot, priv backdrop: str }
+
+pub fn ShotPreview.open(shot: bloodcast.Shot, backdrop_dir: str = "") -> ShotPreview needs { Mac, Work, std.Unsafe } fails { bloodcast.Fault } {
+    let cell = std.ffi.MutPtr.from_raw<PreviewCell>(Mac.calloc(1, std.mem.size_of<PreviewCell>() + 8))
+    let wake = Mac.sema_new(0)
+    let (base, base_len) = keep(std.json.encode(bloodcast.ShotOrder { take: false, shot: shot.clone(), backdrop_dir: backdrop_dir.clone() }))
+    cell.write(PreviewCell {
+        wake: wake.raw, quit: 0, asked: 0, done: 0
+        base, base_len, pending: 0, pending_len: 0, result: 0, result_len: 0, problem: 0, problem_len: 0
+        pix: 0, pix_len: 0, pix_w: 0, pix_h: 0, pix_version: 0
+    })
+    Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Work.on_preview_ptr())
+    ShotPreview { cell, shot: shot.clone(), backdrop: backdrop_dir.clone() }
+}
+
+pub fn ShotPreview.ask(mut p: ShotPreview, look: bloodcast.Look, most: Option<u64>) needs { Mac, std.Unsafe } {
+    let order = bloodcast.ShotOrder { take: false, shot: p.shot.clone(), look, most, backdrop_dir: p.backdrop.clone() }
+    let (payload, len) = keep(std.json.encode(order))
+    let cell = p.cell
+    locked_preview(cell)
+    let c = cell.read()
+    if c.pending != 0 { Mac.free(c.pending) }
+    c.pending = payload
+    c.pending_len = len
+    c.asked += 1
+    let _ = Mac.sema_signal(Obj { raw: c.wake })
+    cell.write(c)
+    unlocked_preview(cell)
+}
+
+pub fn ShotPreview.state(p: ShotPreview) -> bloodcast.ShotPreviewState needs { Mac, std.Unsafe } {
+    let cell = p.cell
+    locked_preview(cell)
+    let c = cell.read()
+    let asked = c.asked
+    let done = c.done
+    let problem = if c.problem != 0 { kept(c.problem, c.problem_len) } else { "" }
+    let text = if asked > 0 && done >= asked { kept(c.result, c.result_len) } else { "" }
+    unlocked_preview(cell)
+    if !problem.is_empty() { return .Failed(problem.clone()) }
+    if asked == 0 { return .Idle }
+    if done < asked { return .Working }
+    let report = std.json.decode<bloodcast.ShotReport>(text) catch { std.json.Bad { .. } => return .Failed("the preview ended without a result") }
+    if !report.failed.is_empty() { return .Failed(report.failed.clone()) }
+    .Ready { w: report.full_w, h: report.full_h, version: done }
+}
+
+pub fn ShotPreview.close(p: ShotPreview) needs { Mac, std.Unsafe } {
+    let cell = p.cell
+    locked_preview(cell)
+    let c = cell.read()
+    c.quit = 1
+    let _ = Mac.sema_signal(Obj { raw: c.wake })
+    cell.write(c)
+    unlocked_preview(cell)
+}
+
+/// The newest drawn picture as straight BGRA pixels, with its width, height and version.
+pub fn ShotPreview.pixels(p: ShotPreview) -> Option<(buf<u8>, u64, u64, u64)> needs { Mac, std.Unsafe } {
+    let cell = p.cell
+    locked_preview(cell)
+    let c = cell.read()
+    let ok = c.pix != 0 && c.pix_len > 0 && c.done > 0 && c.asked <= c.done && c.pix_version == c.done
+    let pix = c.pix
+    let len = c.pix_len
+    let w = c.pix_w
+    let h = c.pix_h
+    let version = c.pix_version
+    if !ok { unlocked_preview(cell); return .None }
+    let out: buf<u8> = std.buf.filled<u8>(len, 0)
+    Mac.copy_memory(mut std.buf.slice_u8_mut(mut out, 0, len), pix, len)
+    unlocked_preview(cell)
+    .Some((out, w, h, version))
+}
+
+fn locked_preview(cell: std.ffi.MutPtr<PreviewCell>) needs { Mac } { Mac.unfair_lock(cell.raw() + std.mem.size_of<PreviewCell>()) }
+fn unlocked_preview(cell: std.ffi.MutPtr<PreviewCell>) needs { Mac } { Mac.unfair_unlock(cell.raw() + std.mem.size_of<PreviewCell>()) }
+
+fn preview_done(cell: std.ffi.MutPtr<PreviewCell>, version: u64, report: bloodcast.ShotReport, px: u64, pxlen: u64, pw: u64, ph: u64) needs { Mac, std.Unsafe } {
+    let (payload, len) = keep(std.json.encode(report))
+    locked_preview(cell)
+    let c = cell.read()
+    if c.result != 0 { Mac.free(c.result) }
+    c.result = payload
+    c.result_len = len
+    c.done = version
+    if c.pix != 0 { Mac.free(c.pix) }
+    c.pix = px
+    c.pix_len = pxlen
+    c.pix_w = pw
+    c.pix_h = ph
+    c.pix_version = if px != 0 { version } else { 0 }
+    cell.write(c)
+    unlocked_preview(cell)
+}
+
+// Copies what target holds as tight BGRA bytes.
+fn read_preview_pixels(target: Obj) -> (u64, u64) needs { Mac, Gpu, std.Unsafe } fails { bloodcast.Fault } {
+    let w = Gpu.buffer_width(target)
+    let h = Gpu.buffer_height(target)
+    let _ = Gpu.lock(target, 1)
+    defer { let _ = Gpu.unlock(target, 1) }
+    let row = Gpu.row_bytes(target)
+    let tight = w * 4
+    let px = Mac.calloc(tight, h)
+    if px == 0 { fail bloodcast.Fault { why: "no memory for the preview" } }
+    let base = Gpu.base(target).raw()
+    for y in 0..h { Mac.copy_raw(px + y * tight, base + y * row, tight) }
+    (px, tight * h)
+}
+
+@target(os: "macos")
+@c_fn("bloodcast_on_preview")
+pub fn on_preview(ctx: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, bloodcast.mac.Services } {
+        let cell = std.ffi.MutPtr.from_raw<PreviewCell>(ctx.raw())
+        let first = cell.read()
+        let base = std.json.decode<bloodcast.ShotOrder>(kept(first.base, first.base_len)) catch { std.json.Bad { .. } => bloodcast.ShotOrder {} }
+        let live: Vec<PreviewLive> = []
+        let problem = try {
+            let allowed: u64 = 16384
+            if bloodcast.shot_texture_problem(base.shot.w, base.shot.h, allowed) is .Some(why) { fail bloodcast.Fault { why: why.clone() } }
+            let r = Renderer.new()?
+            let t = r.load_shot(base.shot.file.clone(), allowed) catch {
+                bloodcast.Fault { why } => {
+                    r.close()
+                    fail bloodcast.Fault { why: why.clone() }
+                }
+            }
+            let real = bloodcast.Shot { file: base.shot.file.clone(), w: t.w, h: t.h, scale: base.shot.scale, name: base.shot.name.clone() }
+            live.push(PreviewLive { r, texture: t.texture, shot: real })
+            ""
+        } catch {
+            bloodcast.Fault { why } => why.clone()
+        }
+        if problem.len() > 0 {
+            let (at, len) = keep(problem)
+            locked_preview(cell)
+            let c = cell.read()
+            c.problem = at
+            c.problem_len = len
+            cell.write(c)
+            unlocked_preview(cell)
+        }
+        let target = NONE
+        let target_w = 0u64
+        let target_h = 0u64
+        loop {
+            let _ = Mac.sema_wait(Obj { raw: cell.read().wake }, std.u64.MAX)
+            locked_preview(cell)
+            let c = cell.read()
+            if c.quit != 0 {
+                unlocked_preview(cell)
+                break
+            }
+            let at = c.pending
+            let len = c.pending_len
+            let version = c.asked
+            if at == 0 {
+                unlocked_preview(cell)
+                continue
+            }
+            c.pending = 0
+            c.pending_len = 0
+            cell.write(c)
+            unlocked_preview(cell)
+            let px: u64 = 0
+            let pxlen: u64 = 0
+            let pw: u64 = 0
+            let ph: u64 = 0
+            let report = try {
+                let order = std.json.decode<bloodcast.ShotOrder>(kept(at, len))?
+                if live.len() == 0 {
+                    fail bloodcast.Fault { why: if problem.is_empty() { "the preview has no picture" } else { problem.clone() } }
+                }
+                let shot = live[0].shot.clone()
+                let b = bloodcast.shot_box(shot.w, shot.h, order.look, order.most)
+                let u = bloodcast.shot_uniforms(shot, order.look, b)
+                if target == NONE || target_w != b.w || target_h != b.h {
+                    if target != NONE { Mac.release(target) }
+                    target = NONE
+                    target_w = 0
+                    target_h = 0
+                    target = surface(b.w, b.h)?
+                    target_w = b.w
+                    target_h = b.h
+                }
+                for item in mut live { let _ = item.r.draw_shot(item.texture, target, u, base.backdrop_dir)?.done() }
+                let (pix, pix_len) = read_preview_pixels(target)?
+                px = pix; pxlen = pix_len; pw = b.w; ph = b.h
+                bloodcast.ShotReport { shot: live[0].shot.clone(), has_shot: true, full_w: b.w, full_h: b.h }
+            } catch {
+                std.json.Bad { .. } => bloodcast.ShotReport { failed: "the preview order could not be read" }
+                bloodcast.Fault { why } => bloodcast.ShotReport { failed: why.clone() }
+            }
+            Mac.free(at)
+            preview_done(cell, version, report, px, pxlen, pw, ph)
+        }
+        if target != NONE { Mac.release(target) }
+        while !live.is_empty() {
+            let item = live.pop() catch { std.NotFound { .. } => break }
+            Mac.release(item.texture)
+            item.r.close()
+            item.r.close_insets()
+            item.r.close_texts()
+        }
+        let last = cell.read()
+        if last.base != 0 { Mac.free(last.base) }
+        if last.pending != 0 { Mac.free(last.pending) }
+        if last.result != 0 { Mac.free(last.result) }
+        if last.problem != 0 { Mac.free(last.problem) }
+        if last.pix != 0 { Mac.free(last.pix) }
+        Mac.release(Obj { raw: last.wake })
+        Mac.free(cell.raw())
+    }
+    }
+}
+
+/// This process's id, and whether another process with `pid` is still alive.
+pub fn this_process_id() -> i64 needs { Mac } { Mac.getpid().to_i64() }
+pub fn process_running(pid: i64) -> bool needs { Mac } { pid > 0 && Mac.kill(pid.to_i32(), 0) == 0 }
