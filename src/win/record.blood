@@ -51,6 +51,9 @@ pub struct Recorder {
     priv gate: u64
     priv meter: u64
     priv camera: u64
+    /// The volume control of the microphone being recorded, or 0, and when it was last asked about.
+    priv control: u64
+    priv muted: u64
     pub started_ns: i64
 }
 
@@ -490,7 +493,10 @@ pub fn Recorder.filming(source: bloodcast.Source, dir: str, inputs: bloodcast.In
         let outcome = end_thread(cell, thread)?
         fail bloodcast.Fault { why: outcome.failed.clone() }
     }
-    Recorder { cell, thread, gate, meter, camera, started_ns: c.started_ns }
+    let control = if inputs.mic is .Some(id) { input_volume(id) } else { 0 }
+    let muted = block(std.mem.size_of<bloodcast.Watch>())
+    std.ffi.MutPtr.from_raw<bloodcast.Watch>(muted).write(bloodcast.Watch {})
+    Recorder { cell, thread, gate, meter, camera, control, muted, started_ns: c.started_ns }
 }
 
 /// Holds the recording, or goes on with it.
@@ -502,6 +508,9 @@ pub fn Recorder.over(r: Recorder) -> bool needs { std.Unsafe } { r.cell.read().f
 /// How loud the system and the microphone are now, `0..1` each.
 pub fn Recorder.levels(r: Recorder) -> (f64, f64) needs { Kernel, std.Unsafe } { meter_levels(r.meter) }
 
+/// Whether the microphone being recorded is muted in the system.
+pub fn Recorder.muted(r: Recorder) -> bool needs { Services, std.Unsafe } { muted_now(r.control, r.muted) }
+
 /// Seconds recorded since the start.
 pub fn Recorder.elapsed(r: Recorder) -> f64 needs { Kernel, std.Unsafe } {
     (bloodcast.holds_at(r.gate).place(now_ns()).0 - r.started_ns).to_f64() / 1_000_000_000.0
@@ -512,6 +521,8 @@ pub fn Recorder.stop(r: Recorder) -> (bloodcast.Take, bloodcast.Stop, Vec<bloodc
     let _ = Kernel.set_event(r.cell.read().stop)
     // Let go of once the recording thread, and so its reel, is done with it.
     defer glass_drop(r.camera)
+    if r.control != 0 { release(r.control) }
+    Kernel.free(r.muted)
     let outcome = end_thread(r.cell, r.thread)?
     Kernel.free(r.gate)
     Kernel.free(r.meter)
