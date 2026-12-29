@@ -1,0 +1,249 @@
+namespace bloodcast
+
+fn bar_state() -> State needs { Native } fails { Fault } {
+    let painter = Painter.new()?
+    let s = State { painter: move painter, settings_file: "", touring: true }
+    s.cameras = [Device { id: "c1", name: "FaceTime" }]
+    s.carry.displays = [Screenful { id: 1, spot: Spot { w: 1440.0, h: 900.0 } }]
+    s.carry.zooms = [1.0]
+    s
+}
+
+fn lane_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/lane.cast")?
+    let painter = Painter.new()?
+    let s = State { painter: move painter, screen: .Edit, dir: "/lane.cast".clone(), touring: true }
+    s.win = ui.WindowInfo { w: 1080.0, h: 700.0, scale: 2.0, focused: true }
+    s.project.take.w = 1280
+    s.project.take.h = 720
+    s.project.take.duration = 10.0
+    s.project.take.samples = [Sample { t: 0.0, x: 0.5, y: 0.5 }]
+    s.project.to = 10.0
+    s.project.tracks = [Track { kind: .SystemAudio, file: SOUND_FILE }, Track { kind: .Microphone, file: MIC_FILE }]
+    s.poses = s.project.poses()
+    s.begin_history()
+    s
+}
+
+fn lane_send(mut s: State, move msg: Msg) needs { Native, std.sys.Env, std.sys.Fs } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.on(msg, mut cmds)
+}
+
+/// Both tracks as loud as `level` from start to end.
+fn hear(mut s: State, level: f32) {
+    let levels: Vec<f32> = [level for _ in 0..500u64]
+    s.peaks = [
+        TrackPeaks { file: SOUND_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels: levels.clone() } }
+        TrackPeaks { file: MIC_FILE, offset: 0.0, peaks: Peaks { rate: PEAKS_A_SECOND, levels } }
+    ]
+    s.audio_changed()
+    s.turn_wave_cache()
+}
+
+/// The height of the first wave of the microphone, 0 when it is flat.
+fn mic_tall(mut s: State) -> f32 {
+    s.turn_wave_cache()
+    let row = s.wave_rows[1]
+    if row.bars.is_empty() { 0.0 } else { row.bars[0].tall }
+}
+
+fn as_far(a: f32, b: f32) -> bool { std.f32.abs(a - b) <= 2.0 }
+
+test "the bar has the same size and places in RECORD and SHOT, and what SHOT cannot use does nothing" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = bar_state()?
+        let w = ui.Scene.open<Msg>(4096u64, 900.0, 60.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let row = ui.Id.root().child("bar").child("row")
+        let keys: Vec<str> = ["record", "shot", "screen", "window", "area", "camera", "mic", "sound", "settings", "casts"]
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        let wide = s.bar_width()
+        let record: Vec<ui.Rect> = [w.rect_of(row.child(key)) ?? fail Fault { why: "$key is not drawn" } for key in keys]
+        s.shot.mode = .Shot
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Bar, s, mut v) })
+        assert s.bar_width() == wide
+        for i in 0..keys.len() {
+            let r = w.rect_of(row.child(keys[i])) ?? fail Fault { why: "${keys[i]} is gone in SHOT" }
+            assert r.x == record[i].x && r.y == record[i].y && r.w == record[i].w
+        }
+        let kept = s.settings.clone()
+        for i in 5..8u64 {
+            let (x, y) = (record[i].x + record[i].w / 2.0, record[i].y + record[i].h / 2.0)
+            for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+                w.input_with(mut s, ev, { s, mut v => draw(.Bar, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+            }
+        }
+        assert s.settings == kept
+    } } }
+}
+
+test "a notice of the bar is as far from the far edge as from the sides, with its action at the right end" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        for y in [0.8f64, 0.2] {
+            let s = bar_state()?
+            s.allowed = false
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y, main: true })
+            let down = s.bar_grows_down()
+            assert down == (y < 0.5)
+            let (wide, high) = (s.bar_width(), s.bar_height())
+            let w = ui.Scene.open<Msg>(4096u64, wide, high)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Bar, s, mut v) })
+            let ask = ui.Id.root().child("bar").child("ask")
+            let lines = w.rect_of(ask.child("lines")) ?? fail Fault { why: "no words" }
+            let go = w.rect_of(ask.child("go")) ?? fail Fault { why: "no action" }
+            let far = if down { high - (lines.y + lines.h) } else { lines.y }
+            assert as_far(far, lines.x)
+            assert as_far(wide - (go.x + go.w), lines.x)
+            assert as_far(go.y + go.h / 2.0, lines.y + lines.h / 2.0)
+            assert go.x > lines.x + lines.w
+        }
+    } } }
+}
+
+test "the links of the offer to recover are whole inside its line, growing up and down" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        for y in [0.8f64, 0.2] {
+            let s = bar_state()?
+            s.cut_short = [Cast { name: "2026-12-24 16.50.12 Safari", dir: "" }]
+            s.settings.bar = .Some(BarPlace { display: 1, x: 0.5, y, main: true })
+            let w = ui.Scene.open<Msg>(4096u64, s.bar_width(), s.bar_height())
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Bar, s, mut v) })
+            let line = ui.Id.root().child("bar").child("cut-short")
+            let row = w.rect_of(line) ?? fail Fault { why: "no offer" }
+            let go = w.rect_of(line.child("go")) ?? fail Fault { why: "no link" }
+            assert go.h >= 22.0 && go.y >= row.y && go.y + go.h <= row.y + row.h
+            assert y < 0.5 || go.y >= 13.0
+            assert y > 0.5 || row.y + row.h - (go.y + go.h) >= 13.0
+        }
+    } } }
+}
+
+test "with no recordings the search field ends as far from the side as its label starts" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = bar_state()?
+        s.tray = true
+        let w = ui.Scene.open<Msg>(4096u64, s.bar_width(), s.bar_height())
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(.Bar, s, mut v) })
+        let find = ui.Id.root().child("bar").child("tray").child("find")
+        let label = w.rect_of(find.child("lbl")) ?? fail Fault { why: "no label" }
+        let field = w.rect_of(find.child("search")) ?? fail Fault { why: "no field" }
+        assert field.x >= label.x + label.w
+        assert as_far(s.bar_width() - (field.x + field.w), label.x)
+    } } }
+}
+
+test "both editors have the same header, clear of the window buttons" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        let w = ui.Scene.open<Msg>(16384u64, 1080.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let logo = ui.Id.root().child("window").child("edit").child("top").child("back")
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        let video = w.rect_of(logo) ?? fail Fault { why: "the video editor has no logo" }
+        s.screen = .ShotEdit
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        let shot = w.rect_of(logo) ?? fail Fault { why: "the screenshot editor has no logo" }
+        assert shot == video
+        // The Mac's three buttons end about 70 points in.
+        if !(std.os.target() is .Windows) { assert shot.x >= 76.0 }
+    } } }
+}
+
+test "the waves are as high as the volume makes them, flat at none, and never past their row" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        hear(mut s, 0.09)
+        let full = mic_tall(mut s)
+        assert full > 0.0
+        // While the dial is dragged, before it is let go.
+        lane_send(mut s, .AudioGain { kind: .Microphone, share: 1.0 })
+        assert std.f32.abs(mic_tall(mut s) - full * std.f64.sqrt(LOUDEST_GAIN).to_f32()) < 0.01
+        lane_send(mut s, .AudioGain { kind: .Microphone, share: 0.0 })
+        assert mic_tall(mut s) == 0.0
+        lane_send(mut s, .AudioFull(.Microphone))
+        assert mic_tall(mut s) == full
+        hear(mut s, 0.9)
+        lane_send(mut s, .AudioGain { kind: .Microphone, share: 1.0 })
+        let flat = mic_tall(mut s)
+        assert flat <= (s.wave_rows[1].height - WAVE_NAME_H) / 2.0 && flat > full
+        lane_send(mut s, .AudioOn { kind: .Microphone, on: false })
+        s.turn_wave_cache()
+        assert s.wave_rows.len() == 2 && !s.wave_rows[1].on && s.wave_rows[0].on
+    } } }
+}
+
+test "a click on a track's row moves the playhead and selects that track, and a click elsewhere lets go" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        let x = MARGIN + (s.win.w - 2.0 * MARGIN) * 0.6
+        for (row, kind) in [(0.5f32, TrackKind.SystemAudio), (1.5, .Microphone)] {
+            let y = s.wave_top() + row * WAVE_ROW
+            s.section = .Zoom
+            s.head = 0.0
+            lane_send(mut s, .Vein { touch: .Down, x, y })
+            lane_send(mut s, .Vein { touch: .Up, x, y })
+            assert s.track == .Some(kind) && s.section is .Audio && std.f64.abs(s.head - 6.0) < 0.05
+        }
+        lane_send(mut s, .Deselect)
+        assert s.track is .None
+        let y = s.wave_top() + 0.5 * WAVE_ROW
+        lane_send(mut s, .Vein { touch: .Down, x, y })
+        lane_send(mut s, .Vein { touch: .Up, x, y })
+        lane_send(mut s, .Vein { touch: .Down, x, y: 30.0 })
+        lane_send(mut s, .Vein { touch: .Up, x, y: 30.0 })
+        assert s.track is .None
+        lane_send(mut s, .Vein { touch: .Down, x, y })
+        lane_send(mut s, .Vein { touch: .Up, x, y })
+        lane_send(mut s, .Section(.Zoom))
+        assert s.track is .None
+        lane_send(mut s, .Vein { touch: .Move, x, y })
+        assert s.track_over == .Some(.SystemAudio) && s.track is .None
+        lane_send(mut s, .Vein { touch: .Move, x, y: 30.0 })
+        assert s.track_over is .None
+        s.project.tracks = [Track { kind: .Microphone, file: MIC_FILE }]
+        let alone = s.wave_top() + WAVE_ROW_ALONE - 1.0
+        lane_send(mut s, .Vein { touch: .Down, x, y: alone })
+        lane_send(mut s, .Vein { touch: .Up, x, y: alone })
+        assert s.track == .Some(.Microphone)
+    } } }
+}
+
+test "selecting a track brings its controls back into view in a scrolled AUDIO panel" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        s.section = .Audio
+        // Low enough that the panel scrolls.
+        s.win.h = 560.0
+        let w = ui.Scene.open<Msg>(16384u64, 1080.0, 560.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let sound = ui.Id.root().child("window").child("edit").child("mid").child("side").child("panel").child("sound")
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        let first = sound.index(0).child("audio").child("body").child("track").index(0)
+        let at_top = w.rect_of(first) ?? fail Fault { why: "no track controls" }
+        let (x, y) = (at_top.x + 20.0, at_top.y + 40.0)
+        w.input_with(mut s, .Wheel { x, y, dy: 600.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds => { s.on(move msg, mut cmds); cmds } })
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        assert w.scroll_of(sound.index(0).child("audio")) > 0.0
+        lane_send(mut s, .Vein { touch: .Down, x: 500.0, y: s.wave_top() + 1.0 })
+        lane_send(mut s, .Vein { touch: .Up, x: 500.0, y: s.wave_top() + 1.0 })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
+        assert w.rect_of(sound.index(1).child("audio")) is .Some(_)
+        assert w.scroll_of(sound.index(1).child("audio")) == 0.0
+    } } }
+}

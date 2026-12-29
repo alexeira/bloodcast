@@ -7,6 +7,7 @@
 - **A shortcut for it.** Shift+Cmd+1 on a Mac and Ctrl+Shift+1 on Windows open the choice of an area over whatever you are doing, and leave you there after the picture. Space changes to a window and back. Change the keys in the settings, under General.
 - **Save when you want.** Saved screenshots go to a `Screenshots` folder beside your recordings. Those you do not save are removed.
 - **Cleaner captures of Bloodcast.** With "Show Bloodcast in captures" on, the veil and the frame that choose an area no longer appear in them.
+- **Sound you can see and pick.** Each track on the timeline has its name, and its waves grow and shrink with its volume. Click one to open its controls.
 
 ## 0.8.1-alpha
 

@@ -4,11 +4,20 @@ namespace bloodcast
 const BAR_H: f32 = 60.0
 /// Where the bar and the recording bar rest, from the foot of the main display.
 const BAR_FOOT: f32 = 96.0
-const NOTICE_H: f32 = 34.0
-const ASK_H: f32 = 84.0
+/// What the bar says above or below its row keeps this far from its far edge and from its sides. The row's own
+/// empty space is about as much on the near side.
+const NOTICE_PAD: f32 = 17.0
+const SAY_PAD: f32 = 19.0
+const SAY_LINE: f32 = 16.0
+/// A line with a link in it, which is taller than its words: the words stay as far from the edge as the others.
+const LINK_LINE: f32 = SAY_LINE + 8.0
+const NOTICE_H: f32 = NOTICE_PAD - 4.0 + LINK_LINE
+/// Two lines and the space between them.
+const ASK_H: f32 = NOTICE_PAD + 2.0 * SAY_LINE + 4.0
 const CAST_W: f32 = 172.0
 const CAST_H: f32 = 97.0
 const ROW_H: f32 = 145.0
+const EMPTY_H: f32 = 24.0
 const THUMB_W: f32 = 132.0
 const THUMB_H: f32 = 80.0
 const THUMB_GAP: f32 = 12.0
@@ -32,18 +41,17 @@ pub fn State.bar_height(s: State) -> f32 {
 /// How much the bar grows for the open tray: search, notice, up to two rows of recordings and its mark.
 pub fn State.tray_more_height(s: State) -> f32 {
     let down = s.bar_grows_down()
-    let top: f32 = if down { 6.0 } else { 18.0 }
-    let bottom: f32 = if down { 12.0 } else { 0.0 }
+    let top: f32 = if down { 0.0 } else { 18.0 }
+    let bottom: f32 = if down { 18.0 } else { 0.0 }
     let notice: f32 = if s.lib.notice.is_empty() { 0.0 } else { 20.0 }
     let rows = s.tray_visible_rows()
     let mark: f32 = if s.tray_scrolls() { 8.0 } else { 0.0 }
-    let list: f32 = if rows == 0 { 46.0 } else { rows.to_f32() * ROW_H + mark }
+    let list: f32 = if rows == 0 { EMPTY_H } else { rows.to_f32() * ROW_H + mark }
     top + 30.0 + 7.0 + notice + list + bottom
 }
 
 /// The 44 point buttons between the two separators: what can be recorded here beside the screen, then the settings.
 fn State.bar_buttons(s: State) -> f32 {
-    if s.shot.mode is .Shot { return 1.0 }
     (if s.cameras.len() > 0 { 1.0 } else { 0.0 }) + (if records_sound() { 2.0 } else { 0.0 }) + 1.0
 }
 
@@ -101,12 +109,15 @@ fn tray_wheel(mut v: ui.View<Msg>) {
 }
 
 fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
-    let top: f32 = if down { 6.0 } else { 18.0 }
-    let bottom: f32 = if down { 12.0 } else { 0.0 }
+    let top: f32 = if down { 0.0 } else { 18.0 }
+    let bottom: f32 = if down { 18.0 } else { 0.0 }
     v.spacer("top", .Fill, .Fixed(top))
     v.row("find", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { v =>
-        say_in(mut v, "lbl", "Search", 12.0, DIM)
-        draw_field(s, mut v, "search", .TraySearch, TRAY_FIND_W)
+        let label_w = text_w("Search", MONO, 12.0)
+        v.row("lbl", ui.Box { w: .Fixed(label_w), align: .Center }) { v => say_in(mut v, "t", "Search", 12.0, DIM) }
+        // With cards it ends where they do. With none, at the side like everything the bar says.
+        let find_w = if s.casts.len() == 0 { s.bar_width() - 2.0 * SAY_PAD - label_w - 6.0 } else { TRAY_FIND_W }
+        draw_field(s, mut v, "search", .TraySearch, find_w)
     }
     tray_wheel(mut v)
     v.spacer("under", .Fill, .Fixed(7.0))
@@ -119,9 +130,9 @@ fn draw_tray(s: State, mut v: ui.View<Msg>, down: bool) {
     let first = s.tray_first_row()
     let rows = s.tray_visible_rows()
     if s.casts.len() == 0 {
-        v.row("empty", ui.Box { h: .Fixed(46.0), align: .Center }) { v => say_in(mut v, "t", "Nothing recorded yet.", 13.0, DIM) }
+        v.row("empty", ui.Box { h: .Fixed(EMPTY_H), align: .Center }) { v => say_in(mut v, "t", "Nothing recorded yet.", 13.0, DIM) }
     } else if hits.len() == 0 {
-        v.row("none", ui.Box { h: .Fixed(46.0), align: .Center }) { v =>
+        v.row("none", ui.Box { h: .Fixed(EMPTY_H), align: .Center }) { v =>
             say_in(mut v, "t", "No recording matches \"${cut(s.lib.query.trim(), 32)}\".", 13.0, DIM)
         }
     } else {
@@ -201,14 +212,17 @@ priv fn carry_input(mut v: ui.View<Msg>, grip: bool, held: bool) {
 
 /// What the bar grows by, on the far side of its row from the edge of the display it is nearer to.
 fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
-    let side = ui.Insets.xy(19.0, 0.0)
+    let side = ui.Insets.xy(SAY_PAD, 0.0)
+    let pad = ui.Insets { left: SAY_PAD, top: if down { 0.0 } else { NOTICE_PAD }, right: SAY_PAD, bottom: if down { NOTICE_PAD } else { 0.0 } }
+    let line_pad = ui.Insets { left: SAY_PAD, top: if down { 0.0 } else { NOTICE_PAD - 4.0 }, right: SAY_PAD, bottom: if down { NOTICE_PAD - 4.0 } else { 0.0 } }
     if !s.allowed {
-        v.col("ask", ui.Box { h: .Fixed(ASK_H), justify: if down { .Start } else { .End }, gap: 6.0, pad: side }) { v =>
-            say_in(mut v, "why", "macOS has not let Bloodcast see the screen.", 13.0, WHITE)
-            v.row("how", ui.Box { align: .Center, gap: 10.0 }) { v =>
-                say_in(mut v, "how", "Allow it, then open the app again.", 13.0, DIM)
-                link(mut v, "go", "System Settings ↗", 13.0, .Allow)
+        v.row("ask", ui.Box { h: .Fixed(ASK_H), align: .Center, gap: 16.0, pad }) { v =>
+            v.col("lines", ui.Box { w: .Hug, gap: 4.0 }) { v =>
+                v.row("why", ui.Box { h: .Fixed(SAY_LINE), align: .Center }) { v => say_in(mut v, "t", "macOS has not let Bloodcast see the screen.", 13.0, WHITE) }
+                v.row("how", ui.Box { h: .Fixed(SAY_LINE), align: .Center }) { v => say_in(mut v, "t", "Allow it, then open the app again.", 13.0, DIM) }
             }
+            v.space()
+            link(mut v, "go", "System Settings ↗", 13.0, .Allow)
         }
     } else if s.tray {
         v.col("tray", ui.Box { pad: side }) { v => draw_tray(s, mut v, down) }
@@ -219,10 +233,10 @@ fn draw_more(s: State, mut v: ui.View<Msg>, down: bool) {
             }
         }
     } else if s.warning().len() > 0 {
-        v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: if down { .Start } else { .End }, pad: side }) { v => say_in(mut v, "n", cut(sentence(s.warning()), 68), 13.0, ERROR) }
+        v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: .Center, pad: line_pad }) { v => say_in(mut v, "n", cut(sentence(s.warning()), 68), 13.0, ERROR) }
     } else if s.offers_recovery() {
         let (name, day) = cast_words(s.cut_short[0].name)
-        v.row("cut-short", ui.Box { h: .Fixed(NOTICE_H), align: .Center, gap: 16.0, pad: ui.Insets { left: 19.0, top: if down { 0.0 } else { 10.0 }, right: 19.0, bottom: if down { 10.0 } else { 0.0 } } }) { v =>
+        v.row("cut-short", ui.Box { h: .Fixed(NOTICE_H), align: .Center, gap: 16.0, pad: line_pad }) { v =>
             say_in(mut v, "n", "${cut(name, 20)}${if day.is_empty() { "" } else { ", $day," }} was cut short.", 13.0, SOFT)
             v.space()
             link(mut v, "later", "Not now", 13.0, .LeaveCutShort)
@@ -261,12 +275,12 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
             gap(mut v, "g6", 18.0)
             rule(mut v, "r2")
             gap(mut v, "g7", 18.0)
-            if s.shot.mode is .Record {
-                if s.cameras.len() > 0 { input_button(mut v, "camera", .Camera, s.settings.camera_on, 1.0, .Camera, s.bubble.trouble is .Some(_)) }
-                if records_sound() {
-                    input_button(mut v, "mic", .Mic, s.settings.mic_on, if s.ear is .Some(_) || s.touring { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic)
-                    input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound)
-                }
+            // In SHOT they keep their places, faint: nothing moves between the two modes.
+            let live = s.shot.mode is .Record
+            if s.cameras.len() > 0 { input_button(mut v, "camera", .Camera, s.settings.camera_on, 1.0, .Camera, s.bubble.trouble is .Some(_), live) }
+            if records_sound() {
+                input_button(mut v, "mic", .Mic, s.settings.mic_on, if live && (s.ear is .Some(_) || s.touring) { std.f32.max(s.level, 0.06) } else { 1.0 }, .Mic, false, live)
+                input_button(mut v, "sound", .Sound, s.settings.sound_on, 1.0, .Sound, false, live)
             }
             if s.pill_shows() {
                 update_pill(mut v, s.pill_words())

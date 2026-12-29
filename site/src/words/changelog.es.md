@@ -7,6 +7,7 @@
 - **Con su propio atajo.** Shift+Cmd+1 en Mac y Ctrl+Shift+1 en Windows abren la elección de un área encima de lo que estés haciendo, y después de la foto sigues ahí. Con Espacio pasas a una ventana y vuelves. Cambia las teclas en los ajustes, en General.
 - **Guarda solo las que quieras.** Las capturas guardadas van a una carpeta `Screenshots` junto a tus grabaciones. Las que no guardas se borran.
 - **Capturas más limpias de Bloodcast.** Con «Show Bloodcast in captures» activado, ya no salen el velo ni el marco con los que se elige un área.
+- **El sonido, a la vista y por pista.** Cada pista de la línea de tiempo tiene su nombre, y sus ondas crecen y bajan con el volumen. Haz clic en una para abrir sus controles.
 
 ## 0.8.1-alpha
 
