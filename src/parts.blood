@@ -1,0 +1,52 @@
+/// Where a render is written until it is whole. The name has the number of the process that writes it and which of its
+/// two writers it is, so two renders of the same recording at once never write in the same file.
+namespace bloodcast
+
+/// Who renders: the window, or the agent that Bloodcast answers from the same process. Each has one render at a time.
+@derive(Copy, Eq, Show)
+pub enum Writer { Window, Agent }
+
+pub fn Writer.number(w: Writer) -> i64 { match w { .Window => 1, .Agent => 2 } }
+
+/// `out` as it is called while it is written: `Demo 1080p.mp4` is `Demo 1080p 4321 1.mp4.part`.
+pub fn part_named(out: str, pid: i64, by: Writer) -> str {
+    let at = out.len() - 4
+    "${out[0..at]} $pid ${by.number()}${out[at..]}.part"
+}
+
+pub fn render_part(out: str, by: Writer) -> str needs { Native } { part_named(out, this_process_id(), by) }
+
+/// The video or the GIF that `part`, named by `part_named`, is to be.
+pub fn render_whole(part: str) -> str {
+    let bare = part[0..part.len() - 5]
+    let at = bare.len() - 4
+    let last = bare[0..at].rfind(" ") ?? return bare.clone()
+    let gap = bare[0..last].rfind(" ") ?? return bare.clone()
+    "${bare[0..gap]}${bare[at..]}"
+}
+
+/// Removes what renders of `out` left half written: those of this writer, and those of processes that are gone.
+pub fn clear_render_parts(out: str, by: Writer) needs { Native, std.sys.Fs } {
+    let me = this_process_id()
+    for (path, pid, writer) in render_parts(out) {
+        if (pid == me && writer == by.number()) || !process_running(pid) { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// The half written renders of `out`, each with the numbers of its process and its writer.
+pub fn render_parts(out: str) -> Vec<(str, i64, i64)> needs { std.sys.Fs } {
+    let folder = std.path.parent(out) ?? "."
+    let name = base_name(out)
+    let lead = "${name[0..name.len() - 4]} "
+    let tail = "${name[name.len() - 4..]}.part"
+    let found: Vec<(str, i64, i64)> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.len() <= lead.len() + tail.len() || !e.name.starts_with(lead) || !e.name.ends_with(tail) { continue }
+        let numbers = e.name[lead.len()..e.name.len() - tail.len()]
+        let gap = numbers.find(" ") ?? continue
+        let pid = std.num.parse_i64(numbers[0..gap]) ?? 0
+        let writer = std.num.parse_i64(numbers[gap + 1..]) ?? 0
+        if pid > 0 && writer > 0 { found.push((std.path.join(folder, e.name), pid, writer)) }
+    }
+    found
+}
