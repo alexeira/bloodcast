@@ -8,8 +8,8 @@ fn brief_seconds(x: f64) -> str {
     if n % 10 == 0 { "${n / 100}.${n / 10 % 10}" } else { "${n / 100}.${n / 10 % 10}${n % 10}" }
 }
 
-fn track_name(kind: TrackKind) -> str {
-    match kind { .SystemAudio => "Computer sound", .Microphone => "Microphone", .Camera => "Camera" }
+fn track_name(kind: TrackKind, lang: Lang) -> view str {
+    match kind { .SystemAudio => lang.say("Computer sound"), .Microphone => lang.say("Microphone"), .Camera => lang.say("Camera") }
 }
 
 /// The sound tracks the recording has, without the camera.
@@ -124,14 +124,14 @@ pub fn State.remove_silences(mut s: State) needs { Native, std.sys.Fs } {
 
 fn draw_audio_track(t: Track, i: u64, s: State, mut v: ui.View<Msg>, w: f32) {
     v.col_at("track", i, ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
-        toggle_row(mut v, "name", track_name(t.kind), "", w, t.enabled, true, .AudioOn { kind: t.kind, on: !t.enabled })
-        dial(mut v, "gain", "Volume", gain_words(t.gain), w, clamp(t.gain / LOUDEST_GAIN, 0.0, 1.0).to_f32(), .LetGo) { x =>
+        toggle_row(mut v, "name", track_name(t.kind, s.lang), "", w, t.enabled, true, .AudioOn { kind: t.kind, on: !t.enabled })
+        dial(mut v, "gain", s.lang.say("Volume"), gain_words(t.gain), w, clamp(t.gain / LOUDEST_GAIN, 0.0, 1.0).to_f32(), .LetGo) { x =>
             .AudioGain { kind: t.kind, share: x }
         }
         if std.f64.abs(t.gain - 1.0) > 0.001 {
             v.row("full", ui.Box { w: .Fixed(w), align: .Center }) { v =>
                 v.space()
-                link(mut v, "hundred", "Back to 100%", 12.0, .AudioFull(t.kind))
+                link(mut v, "hundred", s.lang.say("Back to 100%"), 12.0, .AudioFull(t.kind))
             }
         }
     }
@@ -145,17 +145,21 @@ pub fn draw_audio_panel(s: State, mut v: ui.View<Msg>, w: f32) {
             v.col("body", ui.Box { w: .Fixed(w), gap: 9.0 }) { v =>
                 let tracks = s.sound_tracks()
                 for i in 0..tracks.len() { draw_audio_track(tracks[i], i, s, mut v, w) }
-                if tracks.is_empty() { prose(mut v, "none", sentence(NO_SOUND_TRACK), 12.0, DIM, w) }
+                if tracks.is_empty() { prose(mut v, "none", s.lang.sentence_of(NO_SOUND_TRACK), 12.0, DIM, w) }
                 let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
                 v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
-                say_in(mut v, "silences", "Remove pauses", 13.0, SOFT)
+                say_in(mut v, "silences", s.lang.say("Remove pauses"), 13.0, SOFT)
                 let plan = s.silence_plan
-                let words: str = if plan.count > 0 { "${plan.count} ${if plan.count == 1 { "pause" } else { "pauses" }}, ${tenth(plan.seconds)} s." } else if plan.why.len() > 0 { sentence(plan.why) } else { sentence(NO_PAUSES) }
+                let n = plan.count
+                let words: str = if n > 0 {
+                    let pauses = match s.lang { .En => if n == 1 { "pause" } else { "pauses" }, .Es => if n == 1 { "pausa" } else { "pausas" } }
+                    "$n $pauses, ${tenth(plan.seconds)} s."
+                } else if plan.why.len() > 0 { s.lang.sentence_of(plan.why) } else { s.lang.sentence_of(NO_PAUSES) }
                 prose(mut v, "found", words, 12.0, if plan.count > 0 { WHITE } else if plan.why == SOUND_UNREAD { ERROR } else { DIM }, w)
-                if plan.count > 0 && plan.note.len() > 0 { prose(mut v, "note", plan.note, 11.0, AMBER, w) }
-                dial(mut v, "pause", "Shortest pause", "${brief_seconds(s.pause_min)} s", w, pause_share(s.pause_min).to_f32(), .LetGo) { x => .PauseMin(x) }
-                dial(mut v, "air", "Air each side", "${brief_seconds(s.pause_air)} s", w, air_share(s.pause_air).to_f32(), .LetGo) { x => .PauseAir(x) }
-                stamp_button(mut v, "remove", "REMOVE PAUSES", 13.0, plan.count > 0, .RemoveSilences)
+                if plan.count > 0 && plan.note.len() > 0 { prose(mut v, "note", s.lang.heard(plan.note), 11.0, AMBER, w) }
+                dial(mut v, "pause", s.lang.say("Shortest pause"), "${brief_seconds(s.pause_min)} s", w, pause_share(s.pause_min).to_f32(), .LetGo) { x => .PauseMin(x) }
+                dial(mut v, "air", s.lang.say("Air each side"), "${brief_seconds(s.pause_air)} s", w, air_share(s.pause_air).to_f32(), .LetGo) { x => .PauseAir(x) }
+                stamp_button(mut v, "remove", s.lang.say("REMOVE PAUSES"), 13.0, plan.count > 0, .RemoveSilences)
             }
         }
     }

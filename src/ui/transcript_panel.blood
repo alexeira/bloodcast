@@ -370,8 +370,12 @@ fn tx_prose(mut v: ui.View<Msg>, key: str, words: str, size: f32, color: u32, w:
 @derive(Eq, Show)
 pub struct FillerChoice { pub from: u64, pub to: u64, pub text: str, pub kind: FillerKind, pub on: bool }
 
-fn filler_kind_name(k: FillerKind) -> str {
-    match k { .Clear => "Clear", .Optional => "Maybe", .Repeated => "Repeat" }
+fn filler_kind_name(k: FillerKind, lang: Lang) -> str {
+    match k { .Clear => lang.say("Clear").to_owned(), .Optional => lang.say("Maybe").to_owned(), .Repeated => lang.say("Repeat").to_owned() }
+}
+
+fn word_count(n: u64, lang: Lang) -> str {
+    match lang { .En => if n == 1 { "1 word" } else { "$n words" }, .Es => if n == 1 { "1 palabra" } else { "$n palabras" } }
 }
 
 fn draw_transcript_rows(s: State, transcript: TranscriptLayout, mut v: ui.View<Msg>, w: f32) {
@@ -417,22 +421,22 @@ fn draw_transcript_rows(s: State, transcript: TranscriptLayout, mut v: ui.View<M
             v.row("pick", ui.Box { w: .Fixed(w), h: .Fixed(21.0), align: .Center, gap: 8.0 }) { v =>
                 match picked {
                     .Some(r) => {
-                        say_in(mut v, "n", "${r.to - r.from} ${if r.to - r.from == 1 { "word" } else { "words" }} · ${tenth(secs)} s", 11.0, WHITE)
+                        say_in(mut v, "n", "${word_count(r.to - r.from, s.lang)} · ${tenth(secs)} s", 11.0, WHITE)
                         v.space()
-                        if heard_total > 0 { link(mut v, "cut", "Cut", 12.0, .Captions(.CutWords)) }
-                        if cut_total > 0 { link(mut v, "restore", "Restore", 12.0, .Captions(.RestoreWords)) }
+                        if heard_total > 0 { link(mut v, "cut", s.lang.say("Cut"), 12.0, .Captions(.CutWords)) }
+                        if cut_total > 0 { link(mut v, "restore", s.lang.say("Restore"), 12.0, .Captions(.RestoreWords)) }
                     }
-                    .None => say_in(mut v, "hint", "Cutting words cuts the video.", 11.0, DIM)
+                    .None => say_in(mut v, "hint", s.lang.say("Cutting words cuts the video."), 11.0, DIM)
                 }
             }
             v.row("pick2", ui.Box { w: .Fixed(w), h: .Fixed(19.0), align: .Center }) { v =>
                 match picked {
                     .Some(_) => {
-                        if pause > 0.0 && heard_total > 0 { say_in(mut v, "pause", "${tenth(pause)} s of silence goes too.", 11.0, AMBER) } else if heard_total == 0 && cut_total > 0 {
-                            say_in(mut v, "hint2", "Restore brings these words back.", 11.0, DIM)
+                        if pause > 0.0 && heard_total > 0 { say_in(mut v, "pause", match s.lang { .En => "${tenth(pause)} s of silence goes too.", .Es => "También se van ${tenth(pause)} s de silencio." }, 11.0, AMBER) } else if heard_total == 0 && cut_total > 0 {
+                            say_in(mut v, "hint2", s.lang.say("Restore brings these words back."), 11.0, DIM)
                         }
                     }
-                    .None => say_in(mut v, "hint2", "Click or drag; shift adds.", 11.0, DIM)
+                    .None => say_in(mut v, "hint2", s.lang.say("Click or drag; shift adds."), 11.0, DIM)
                 }
             }
         }
@@ -485,9 +489,9 @@ fn draw_transcript_rows(s: State, transcript: TranscriptLayout, mut v: ui.View<M
             }
         }
         v.row("tx-foot", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, gap: 8.0 }) { v =>
-            say_in(mut v, "n", if count == 1 { "1 word" } else { "$count words" }, 11.0, DIM)
+            say_in(mut v, "n", word_count(count, s.lang), 11.0, DIM)
             v.space()
-            link(mut v, "fillers", "Filler words", 12.0, .Captions(.FindFillers))
+            link(mut v, "fillers", s.lang.say("Filler words"), 12.0, .Captions(.FindFillers))
         }
     }
 }
@@ -517,7 +521,7 @@ pub fn State.filler_rows(s: State, w: f32) -> u64 {
     let n = s.caps.filler.len()
     if n == 0 { return 0 }
     let columns = (w / (12.0 * 0.6)).to_u64().to_f64()
-    let note_lines = if s.caps.filler_note.is_empty() { 0 } else { wrap_text(sentence(s.caps.filler_note), columns) { piece => letters_of(piece) }.len() }
+    let note_lines = if s.caps.filler_note.is_empty() { 0 } else { wrap_text(s.lang.sentence_of(s.caps.filler_note), columns) { piece => letters_of(piece) }.len() }
     let budget = std.f32.max(s.transcript_rows().to_f32() * TRANSCRIPT_ROW - note_lines.to_f32() * 17.0 - if note_lines > 0 { 4.0 } else { 0.0 }, FILLER_ROW)
     std.num.max<u64>((budget / FILLER_ROW).to_u64(), 1)
 }
@@ -533,11 +537,11 @@ pub fn draw_filler_preview(s: State, mut v: ui.View<Msg>, w: f32) {
     let avail = w - 49.0
     v.col("fillers", ui.Box { w: .Fixed(w), gap: 6.0 }) { v =>
         v.row("fhead", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center }) { v =>
-            say_in(mut v, "title", if n == 0 { "NO CLEAR FILLERS" } else { "FILLER WORDS" }, 13.0, WHITE)
+            say_in(mut v, "title", if n == 0 { s.lang.say("NO CLEAR FILLERS") } else { s.lang.say("FILLER WORDS") }, 13.0, WHITE)
             v.space()
-            if n > 0 { say_in(mut v, "count", "$chosen of $n chosen.", 11.0, DIM) }
+            if n > 0 { say_in(mut v, "count", match s.lang { .En => "$chosen of $n chosen.", .Es => "$chosen de $n elegidas." }, 11.0, DIM) }
         }
-        if !s.caps.filler_note.is_empty() { tx_prose(mut v, "note", sentence(s.caps.filler_note), 12.0, AMBER, w) }
+        if !s.caps.filler_note.is_empty() { tx_prose(mut v, "note", s.lang.sentence_of(s.caps.filler_note), 12.0, AMBER, w) }
         v.col("flist", ui.Box { w: .Fixed(w), h: .Fixed(rows.to_f32() * FILLER_ROW) }) { v =>
             if n == 0 {
                 v.row_at("empty", 0, ui.Box { w: .Fixed(w), h: .Fixed(FILLER_ROW) }) { v => }
@@ -583,7 +587,7 @@ pub fn draw_filler_preview(s: State, mut v: ui.View<Msg>, w: f32) {
                         }
                     }
                     v.row("bot", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, gap: 6.0 }) { v =>
-                        say_in(mut v, "k", filler_kind_name(c.kind), 10.0, DIM)
+                        say_in(mut v, "k", filler_kind_name(c.kind, s.lang), 10.0, DIM)
                         v.space()
                         let sh = hot || v.hover_within(v.scope_id().child("sw"))
                         switch(mut v, "sw", c.on, true, sh, .Captions(.ToggleFiller(i)))
@@ -594,13 +598,16 @@ pub fn draw_filler_preview(s: State, mut v: ui.View<Msg>, w: f32) {
         }
         let at_last = first + rows < n
         let at_top = first > 0
-        if at_top || at_last { say_in(mut v, "scroll", "Scroll for more.", 11.0, DIM) } else { say_in(mut v, "hint", "Click a time to go there.", 11.0, DIM) }
+        if at_top || at_last { say_in(mut v, "scroll", s.lang.say("Scroll for more."), 11.0, DIM) } else { say_in(mut v, "hint", s.lang.say("Click a time to go there."), 11.0, DIM) }
         let lang_name = filler_language_name(s.caps.filler_language.clone())
-        tx_prose(mut v, "language", if lang_name == "unclear" { "Language unclear." } else { sentence("$lang_name words") }, 11.0, DIM, w)
+        let spoken = if lang_name == "unclear" { s.lang.say("Language unclear.").to_owned() } else {
+            sentence(match s.lang { .En => "$lang_name words", .Es => "palabras en ${s.lang.say(lang_name)}" })
+        }
+        tx_prose(mut v, "language", spoken, 11.0, DIM, w)
         v.row("factions", ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, gap: 12.0 }) { v =>
-            link(mut v, "close", "Close", 13.0, .Captions(.CloseFillers))
+            link(mut v, "close", s.lang.say("Close"), 13.0, .Captions(.CloseFillers))
             v.space()
-            remove_link(mut v, "remove", 13.0, chosen > 0, false, .Captions(.RemoveFillers), .Captions(.RemoveFillers))
+            remove_link(mut v, "remove", 13.0, chosen > 0, false, .Captions(.RemoveFillers), .Captions(.RemoveFillers), s.lang)
         }
     }
 }

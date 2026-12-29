@@ -116,30 +116,37 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
                 mid(mut v, "size", cx, cy - 11.0, words, 14.0, WHITE)
             } else {
                 // Whatever is under the words may be busy, so they bring their own ground.
-                fill(mut v, "plate", x - 168.0, y + 68.0, 336.0, 80.0, ui.Color.from_rgb(VOID, 0.86))
+                let how = s.drop_words(t.kind)
+                let plate_w = std.f32.max(336.0, text_w(how, MONO, 13.0) + 28.0)
+                fill(mut v, "plate", x - plate_w / 2.0, y + 68.0, plate_w, 80.0, ui.Color.from_rgb(VOID, 0.86))
                 put(mut v, "drop", std.f32.max(x - DROP / 2.0, 0.0), std.f32.max(y - DROP / 2.0, 0.0), DROP, DROP) { v => picture(mut v, "p", S_BLOB, DROP, DROP) }
-                mid(mut v, "name", x, y + 74.0, cut(t.name, 40), 17.0, WHITE)
+                let name = if t.kind is .Window { t.name.clone() } else { s.lang.heard(t.name) }
+                mid(mut v, "name", x, y + 74.0, cut(name, 40), 17.0, WHITE)
                 mid(mut v, "size", x, y + 100.0, "${t.spot.w.to_u64()}×${t.spot.h.to_u64()}", 13.0, SOFT)
-                mid(mut v, "how", x, y + 122.0, s.drop_words(t.kind), 13.0, if s.near_on { WHITE } else { EMBER })
+                mid(mut v, "how", x, y + 122.0, how, 13.0, if s.near_on { WHITE } else { EMBER })
             }
         } else {
             fill(mut v, "all", 0.0, 0.0, w, h, dark)
             // Over an editor no bar says that windows are being chosen.
-            if s.shot.aim is .Some(_) && s.pick == .Some(.Window) && n == 0 { mid(mut v, "other", w / 2.0, 40.0, "Click a window. Space chooses an area.", 13.0, SOFT) }
+            if s.shot.aim is .Some(_) && s.pick == .Some(.Window) && n == 0 { mid(mut v, "other", w / 2.0, 40.0, s.lang.say("Click a window. Space chooses an area."), 13.0, SOFT) }
             if s.pick == .Some(.Area) {
                 let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
                 let cover: Option<Spot> = if s.frozen is .Some(_) { .None } else { s.bar_cover() }
                 let (x, y) = if cover is .Some(cover) { clear_of(d, cover, cx, cy, DROP_WORDS / k, 12.0 / k, 12.0 / k) } else { (cx, cy) }
                 let (x, y) = (((x - d.x) * k).to_f32() + ox, ((y - d.y) * k).to_f32() + oy)
                 let shot = if s.frozen is .Some(f) { f.what is .Shot } else { s.shooting() }
-                let ask = if shot { "Drag over the part to capture." } else { "Drag over the part to record." }
+                let ask = if shot { s.lang.say("Drag over the part to capture.") } else { s.lang.say("Drag over the part to record.") }
                 // Where the picture could not be put over its own screen, it says whose it is.
                 let other = if s.frozen is .Some(f) { f.elsewhere } else { false }
                 // The words lie on the frame itself, which may be any colour.
-                if s.frozen is .Some(_) { fill(mut v, "under", x - 190.0, y - 22.0, 380.0, if other { 62.0 } else { 42.0 }, ui.Color.from_rgb(VOID, 0.86)) }
+                let under_w = std.f32.max(380.0, text_w(ask, MONO, 17.0) + 40.0)
+                if s.frozen is .Some(_) { fill(mut v, "under", x - under_w / 2.0, y - 22.0, under_w, if other { 62.0 } else { 42.0 }, ui.Color.from_rgb(VOID, 0.86)) }
                 mid(mut v, "ask", x, y - 12.0, ask, 17.0, WHITE)
-                if other { mid(mut v, "whose", x, y + 16.0, "This is your other screen, ${d.w.to_u64()}×${d.h.to_u64()}.", 13.0, SOFT) }
-                if s.shot.aim is .Some(_) { mid(mut v, "other", x, y + 16.0, "Space chooses a window.", 13.0, SOFT) }
+                if other {
+                    let size = "${d.w.to_u64()}×${d.h.to_u64()}"
+                    mid(mut v, "whose", x, y + 16.0, match s.lang { .En => "This is your other screen, $size.", .Es => "Esta es tu otra pantalla, $size." }, 13.0, SOFT)
+                }
+                if s.shot.aim is .Some(_) { mid(mut v, "other", x, y + 16.0, s.lang.say("Space chooses a window."), 13.0, SOFT) }
             }
         }
     }
@@ -158,10 +165,17 @@ fn draw_veil(s: State, n: u64, mut v: ui.View<Msg>) {
 /// What the drop says a press will do. The shortcut's choice names the key that changes what is chosen.
 fn State.drop_words(s: State, kind: SourceKind) -> str {
     let aimed = s.shot.aim is .Some(_)
-    if s.near_on { return if s.shooting() { "Press to take the picture.".clone() } else if stop_keys().is_empty() { "Press to record.".clone() } else { "Press to record. ${stop_keys()} stops it." } }
-    if !s.locked && kind is .Window { return if aimed { "Click to keep it. Space: area.".clone() } else { "Click the window to keep it.".clone() } }
-    if aimed { return if kind is .Window { "Press the drop. Space: area.".clone() } else { "Press the drop. Space: window.".clone() } }
-    if s.shooting() { "Press the drop to take the picture.".clone() } else { "Press the drop to record.".clone() }
+    let keys = stop_keys()
+    let words: view str = if s.near_on {
+        if s.shooting() { s.lang.say("Press to take the picture.") } else if keys.is_empty() { s.lang.say("Press to record.") } else {
+            return match s.lang { .En => "Press to record. $keys stops it.", .Es => "Pulsa para grabar. $keys la detiene." }
+        }
+    } else if !s.locked && kind is .Window {
+        if aimed { s.lang.say("Click to keep it. Space: area.") } else { s.lang.say("Click the window to keep it.") }
+    } else if aimed {
+        if kind is .Window { s.lang.say("Press the drop. Space: area.") } else { s.lang.say("Press the drop. Space: window.") }
+    } else if s.shooting() { s.lang.say("Press the drop to take the picture.") } else { s.lang.say("Press the drop to record.") }
+    words.to_owned()
 }
 
 /// Where the middle of the bar is, from the top of a display `h` points high.
@@ -240,19 +254,19 @@ fn choice<T: std.Eq>(mut v: ui.View<Msg>, key: str, word: str, value: T, now: T,
 fn render_label(s: State) -> str {
     if s.job is .Some(_) {
         if s.job_state is .Some(.Running { share, .. }) { return "${(share * 100.0).to_u64()}%" }
-    } else if s.job_state is .Some(.Done { .. }) { return "DONE" }
-    "RENDER"
+    } else if s.job_state is .Some(.Done { .. }) { return s.lang.say("DONE").to_owned() }
+    s.lang.say("RENDER").to_owned()
 }
 
 fn section_title(s: State) -> str {
     match s.section {
-        .Backdrop => "BACKDROP"
-        .Zoom => "ZOOM"
-        .Pointer => "POINTER"
-        .Audio => "AUDIO"
-        .Camera => "CAMERA"
-        .Cover => if s.cover.page is .Marks { "MARK" } else { "COVER" }
-        .Text => "TEXT"
+        .Backdrop => s.lang.say("BACKDROP")
+        .Zoom => s.lang.say("ZOOM")
+        .Pointer => s.lang.say("POINTER")
+        .Audio => s.lang.say("AUDIO")
+        .Camera => s.lang.say("CAMERA")
+        .Cover => if s.cover.page is .Marks { s.lang.say("MARK") } else { s.lang.say("COVER") }
+        .Text => s.lang.say("TEXT")
     }
 }
 
@@ -291,17 +305,17 @@ fn draw_rail(s: State, mut v: ui.View<Msg>, w: f32) {
     let high = std.f32.clamp(room / count.to_f32(), 38.0, RAIL_ITEM_H)
     for section in sections {
         let (key, label, icon) = match section {
-            .Backdrop => ("backdrop", "BACKDROP", Icon.Backdrop)
-            .Zoom => ("zoom", "ZOOM", Icon.Zoom)
-            .Pointer => ("pointer", "POINTER", Icon.Pointer)
-            .Audio => ("audio", "AUDIO", Icon.Sound)
-            .Camera => ("camera", "CAMERA", Icon.Camera)
-            .Cover => ("cover", "COVER", Icon.Cover)
-            .Text => ("text", "TEXT", Icon.Text)
+            .Backdrop => ("backdrop", s.lang.say("BACKDROP"), Icon.Backdrop)
+            .Zoom => ("zoom", s.lang.say("ZOOM"), Icon.Zoom)
+            .Pointer => ("pointer", s.lang.say("POINTER"), Icon.Pointer)
+            .Audio => ("audio", s.lang.say("AUDIO"), Icon.Sound)
+            .Camera => ("camera", s.lang.say("CAMERA"), Icon.Camera)
+            .Cover => ("cover", s.lang.say("COVER"), Icon.Cover)
+            .Text => ("text", s.lang.say("TEXT"), Icon.Text)
         }
         if section is .Cover {
             rail_item(mut v, w, key, label, icon, current == .Cover && s.cover.page is .Covers, section, high)
-            rail_piece(mut v, w, "mark", "MARK", Icon.Mark, current == .Cover && s.cover.page is .Marks, .CoverPage(.Marks), high)
+            rail_piece(mut v, w, "mark", s.lang.say("MARK"), Icon.Mark, current == .Cover && s.cover.page is .Marks, .CoverPage(.Marks), high)
         } else {
             rail_item(mut v, w, key, label, icon, current == section, section, high)
         }
@@ -342,47 +356,47 @@ fn draw_backdrop_panel(s: State, mut v: ui.View<Msg>, w: f32) {
                             v.stack("f", ui.Box { w: .Fixed(cell), h: .Fixed(tall) }) { v =>
                                 if image_cell {
                                     if l.image > 0 { picture(mut v, "p", S_BACKDROP_IMAGE, cell, tall) } else {
-                                        v.col("ph", ui.Box { w: .Fixed(cell), h: .Fixed(tall), align: .Center, justify: .Center }) { v => say_in(mut v, "t", "IMAGE", 11.0, DIM) }
+                                        v.col("ph", ui.Box { w: .Fixed(cell), h: .Fixed(tall), align: .Center, justify: .Center }) { v => say_in(mut v, "t", s.lang.say("IMAGE"), 11.0, DIM) }
                                     }
                                 } else { picture(mut v, "p", S_SWATCH + i.to_u32(), cell, tall) }
                                 v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
                             }
-                            say_in(mut v, "n", if image_cell { "Image" } else { BACKDROPS[i] }, 12.0, tone(on, hot, true, DIM))
+                            say_in(mut v, "n", if image_cell { s.lang.say("Image") } else { s.lang.say(BACKDROPS[i]) }, 12.0, tone(on, hot, true, DIM))
                         }
                     }
                 }
             }
             if l.image > 0 {
                 v.row("another", ui.Box { w: .Fixed(w), align: .Center }) { v =>
-                    say_in(mut v, "n", "Image ${l.image}", 12.0, DIM)
+                    say_in(mut v, "n", match s.lang { .En => "Image ${l.image}", .Es => "Imagen ${l.image}" }, 12.0, DIM)
                     v.space()
-                    link(mut v, "pick", "Choose another image", 12.0, .BackdropImage)
+                    link(mut v, "pick", s.lang.say("Choose another image"), 12.0, .BackdropImage)
                 }
             }
             // An image keeps its own colours: the colour controls would do nothing to it, so they are hidden.
             if !(l.background == 7) {
                 v.row("ground", ui.Box { w: .Fixed(w), align: .Center }) { v =>
-                    say_in(mut v, "l", "Ground", 12.0, SOFT)
+                    say_in(mut v, "l", s.lang.say("Ground"), 12.0, SOFT)
                     v.space()
-                    link(mut v, "original", "Original colours", 12.0, .OriginalColours, l.colours)
+                    link(mut v, "original", s.lang.say("Original colours"), 12.0, .OriginalColours, l.colours)
                 }
                 draw_colours(s, mut v, "groundc", .Ground, l.ground_here(), w)
                 // A plain solid is its ground alone: ink would do nothing there.
                 if !(l.background == 6) {
-                    v.row("ink", ui.Box { w: .Fixed(w), align: .Center }) { v => say_in(mut v, "l", "Ink", 12.0, SOFT) }
+                    v.row("ink", ui.Box { w: .Fixed(w), align: .Center }) { v => say_in(mut v, "l", s.lang.say("Ink"), 12.0, SOFT) }
                     draw_colours(s, mut v, "inkc", .Ink, l.ink_here(), w)
                 }
             }
             let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
             v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
-            dial(mut v, "pad", "Margin", "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32(), .LetGo) { x => .Turn { knob: .Padding, share: x } }
-            dial(mut v, "rad", "Corners", "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32(), .LetGo) { x => .Turn { knob: .Radius, share: x } }
-            dial(mut v, "sha", "Shadow", "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32(), .LetGo) { x => .Turn { knob: .Shadow, share: x } }
+            dial(mut v, "pad", s.lang.say("Margin"), "${std.f64.round(l.padding * 100.0).to_u64()}%", w, s.share(.Padding).to_f32(), .LetGo) { x => .Turn { knob: .Padding, share: x } }
+            dial(mut v, "rad", s.lang.say("Corners"), "${std.f64.round(l.radius * 1000.0).to_u64()}", w, s.share(.Radius).to_f32(), .LetGo) { x => .Turn { knob: .Radius, share: x } }
+            dial(mut v, "sha", s.lang.say("Shadow"), "${std.f64.round(l.shadow * 100.0).to_u64()}%", w, s.share(.Shadow).to_f32(), .LetGo) { x => .Turn { knob: .Shadow, share: x } }
             v.row("shape", ui.Box { gap: 18.0 }) { v =>
                 choice(mut v, "wide", "16:9", l.shape, Shape.Wide, .Canvas(.Wide))
                 choice(mut v, "square", "1:1", l.shape, Shape.Square, .Canvas(.Square))
                 choice(mut v, "tall", "9:16", l.shape, Shape.Tall, .Canvas(.Tall))
-                choice(mut v, "same", "ORIGINAL", l.shape, Shape.Source, .Canvas(.Source))
+                choice(mut v, "same", s.lang.say("ORIGINAL"), l.shape, Shape.Source, .Canvas(.Source))
             }
         }
     }
@@ -399,8 +413,8 @@ fn draw_zoom_panel(s: State, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
-fn tile_name(i: u64) -> str {
-    match i { 0 => "OFF", 1 => "RING", 2 => "RIPPLE", 3 => "PULSE", 4 => "STREAKS", _ => "SPLATTER" }
+fn tile_name(i: u64, lang: Lang) -> view str {
+    match i { 0 => lang.say("OFF"), 1 => lang.say("RING"), 2 => lang.say("RIPPLE"), 3 => lang.say("PULSE"), 4 => lang.say("STREAKS"), _ => lang.say("SPLATTER") }
 }
 
 fn tile_splash(i: u64) -> Option<SplashKind> {
@@ -416,13 +430,13 @@ fn draw_pointer_panel(s: State, mut v: ui.View<Msg>, w: f32) {
                 let key_rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
                 v.rect("keys-rule", ui.Box { h: .Fixed(1.0), style: key_rule })
             }
-            dial(mut v, "cursor", "Cursor size", "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
-            dial(mut v, "glide", "Pointer smoothing", "${std.f64.round(s.share(.Smoothing) * 100.0).to_u64()}%", w, s.share(.Smoothing).to_f32(), .LetGo) { x => .Turn { knob: .Smoothing, share: x } }
-            dial(mut v, "blur", "Motion blur", "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
+            dial(mut v, "cursor", s.lang.say("Cursor size"), "${tenth(l.cursor)}×", w, s.share(.Cursor).to_f32(), .LetGo) { x => .Turn { knob: .Cursor, share: x } }
+            dial(mut v, "glide", s.lang.say("Pointer smoothing"), "${std.f64.round(s.share(.Smoothing) * 100.0).to_u64()}%", w, s.share(.Smoothing).to_f32(), .LetGo) { x => .Turn { knob: .Smoothing, share: x } }
+            dial(mut v, "blur", s.lang.say("Motion blur"), "${std.f64.round(l.blur * 100.0).to_u64()}%", w, s.share(.Blur).to_f32(), .LetGo) { x => .Turn { knob: .Blur, share: x } }
             let rule = v.style(ui.Style { bg: .Some(rgb(LINE)) })
             v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
             v.row("splashHead", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center }) { v =>
-                say_in(mut v, "l", "Splash on click", 13.0, SOFT)
+                say_in(mut v, "l", s.lang.say("Splash on click"), 13.0, SOFT)
                 v.space()
                 let opened = s.picker_at(.Splash)
                 let hot = v.is_hovered(v.scope_id().child("swatch"))
@@ -465,7 +479,7 @@ fn draw_pointer_panel(s: State, mut v: ui.View<Msg>, w: f32) {
                                 picture(mut v, "p", S_TILE + i.to_u32(), cell, tall)
                                 v.rect("edge", ui.Box { w: .Fixed(cell), h: .Fixed(tall), style: frame })
                             }
-                            let label = tile_name(i)
+                            let label = tile_name(i, s.lang)
                             let st = ink(mut v, COND, 10.0, tone(on, hot, true, DIM))
                             v.col("cap", ui.Box { w: .Fixed(cell), h: .Fixed(16.0), gap: 1.0 }) { v =>
                                 v.text("lbl", label, st)
@@ -480,8 +494,8 @@ fn draw_pointer_panel(s: State, mut v: ui.View<Msg>, w: f32) {
 
 fn draw_text_section(s: State, mut v: ui.View<Msg>, w: f32) {
     v.row("pages", ui.Box { w: .Fixed(w), gap: 16.0 }) { v =>
-        tab(mut v, "titles", "TITLES", s.text_page is .Titles, .TextPage(.Titles), 0.0, 12.0)
-        tab(mut v, "captions", "CAPTIONS", s.text_page is .Captions, .TextPage(.Captions), 0.0, 12.0)
+        tab(mut v, "titles", s.lang.say("TITLES"), s.text_page is .Titles, .TextPage(.Titles), 0.0, 12.0)
+        tab(mut v, "captions", s.lang.say("CAPTIONS"), s.text_page is .Captions, .TextPage(.Captions), 0.0, 12.0)
     }
     match s.text_page {
         .Titles => draw_text_panel(s, mut v, w)
@@ -495,36 +509,37 @@ fn draw_zoom_controls(s: State, mut v: ui.View<Msg>, w: f32) {
         let z = s.project.zooms[i]
         v.row("which", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0 }) { v =>
             say_in(mut v, "n", "Zoom ${i + 1}", 13.0, EMBER)
-            say_in(mut v, "t", "${clock(s.place(z.start))} to ${clock(s.place(z.end))}", 12.0, DIM)
+            let (from, to) = (clock(s.place(z.start)), clock(s.place(z.end)))
+            say_in(mut v, "t", match s.lang { .En => "$from to $to", .Es => "$from a $to" }, 12.0, DIM)
             v.space()
-            remove_link(mut v, "cut", 13.0, true, false, .CutZoom, .CutZoom)
+            remove_link(mut v, "cut", 13.0, true, false, .CutZoom, .CutZoom, s.lang)
         }
-        dial(mut v, "depth", "This zoom", "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
+        dial(mut v, "depth", s.lang.say("This zoom"), "${tenth(z.scale)}×", w, s.share(.Depth).to_f32(), .LetGo) { x => .Turn { knob: .Depth, share: x } }
         v.row("aim", ui.Box { gap: 18.0, align: .Center }) { v =>
-            say_in(mut v, "l", "Camera", 13.0, SOFT)
+            say_in(mut v, "l", s.lang.say("Camera"), 13.0, SOFT)
             v.space()
-            tab(mut v, "follow", "FOLLOW", !z.manual, .Manual(false))
-            tab(mut v, "manual", "MANUAL", z.manual, .Manual(true))
+            tab(mut v, "follow", s.lang.say("FOLLOW"), !z.manual, .Manual(false))
+            tab(mut v, "manual", s.lang.say("MANUAL"), z.manual, .Manual(true))
         }
-        if z.manual { say_in(mut v, "hint", "Drag the frame on the picture.", 12.0, DIM) }
+        if z.manual { say_in(mut v, "hint", s.lang.say("Drag the frame on the picture."), 12.0, DIM) }
     } else {
-        say_in(mut v, "none", "Click a zoom to edit it, or", 13.0, DIM)
-        say_in(mut v, "none2", "its empty lane to add one.", 13.0, DIM)
-        link(mut v, "add", "Add a zoom here", 13.0, .AddZoom)
+        say_in(mut v, "none", s.lang.say("Click a zoom to edit it, or"), 13.0, DIM)
+        say_in(mut v, "none2", s.lang.say("its empty lane to add one."), 13.0, DIM)
+        link(mut v, "add", s.lang.say("Add a zoom here"), 13.0, .AddZoom)
     }
 }
 
 /// How the zooms and the camera move over the whole recording.
 fn draw_zoom_motion(s: State, mut v: ui.View<Msg>, w: f32) {
     let l = s.project.look
-    dial(mut v, "amount", "Amount (all zooms)", "${tenth(s.project.zoom_scale())}×", w, s.share(.Amount).to_f32(), .LetGo) { x => .Turn { knob: .Amount, share: x } }
+    dial(mut v, "amount", s.lang.say("Amount (all zooms)"), "${tenth(s.project.zoom_scale())}×", w, s.share(.Amount).to_f32(), .LetGo) { x => .Turn { knob: .Amount, share: x } }
     // The named feels, and under them any speed in between.
     v.col("speed", ui.Box { w: .Fixed(w), gap: 4.0 }) { v =>
-        say_in(mut v, "l", "How the camera moves", 13.0, SOFT)
+        say_in(mut v, "l", s.lang.say("How the camera moves"), 13.0, SOFT)
         v.row("feels", ui.Box { w: .Fixed(w), gap: 13.0, align: .Center }) { v =>
             for i in 0..4u64 {
                 let (name, speed, soft) = FEELS[i]
-                v.row_at("f", i, ui.Box { w: .Hug }) { v => tab(mut v, "t", name, l.camera_speed == speed && l.soft_start == soft, .Motion { speed, soft }) }
+                v.row_at("f", i, ui.Box { w: .Hug }) { v => tab(mut v, "t", s.lang.say(name), l.camera_speed == speed && l.soft_start == soft, .Motion { speed, soft }) }
             }
             v.space()
             say_in(mut v, "value", "${tenth(l.camera_speed)}×", 12.0, DIM)
@@ -541,7 +556,7 @@ fn draw_render_fields(s: State, mut v: ui.View<Msg>, w: f32) {
     let gif = r.codec is .Gif
     let short = if gif { s.gif_short } else { r.short }
     let fps = if gif { s.gif_fps } else { r.fps }
-    say_in(mut v, "a", "Size", 13.0, DIM)
+    say_in(mut v, "a", s.lang.say("Size"), 13.0, DIM)
     v.row("short", ui.Box { gap: 18.0 }) { v =>
         if gif {
             choice(mut v, "480", "480P", short, 480u64, .Short(480))
@@ -553,7 +568,7 @@ fn draw_render_fields(s: State, mut v: ui.View<Msg>, w: f32) {
             choice(mut v, "2160", "4K", short, 2160u64, .Short(2160))
         }
     }
-    say_in(mut v, "b", "Frames a second", 13.0, DIM)
+    say_in(mut v, "b", s.lang.say("Frames a second"), 13.0, DIM)
     v.row("fps", ui.Box { gap: 18.0 }) { v =>
         if gif {
             choice(mut v, "10", "10", fps, 10u64, .Fps(10))
@@ -566,17 +581,18 @@ fn draw_render_fields(s: State, mut v: ui.View<Msg>, w: f32) {
             choice(mut v, "120", "120", fps, 120u64, .Fps(120))
         }
     }
-    say_in(mut v, "c", "Format", 13.0, DIM)
+    say_in(mut v, "c", s.lang.say("Format"), 13.0, DIM)
     v.row("codec", ui.Box { gap: 18.0 }) { v =>
-        choice(mut v, "hevc", "H.265 FASTEST", r.codec, Codec.Hevc, .Kind(.Hevc))
+        choice(mut v, "hevc", s.lang.say("H.265 FASTEST"), r.codec, Codec.Hevc, .Kind(.Hevc))
         choice(mut v, "h264", "H.264", r.codec, Codec.H264, .Kind(.H264))
         choice(mut v, "gif", "GIF", r.codec, Codec.Gif, .Kind(.Gif))
     }
     if gif {
-        prose(mut v, "gif-loop", "Loops for ever and has no sound.", 12.0, DIM, w)
+        prose(mut v, "gif-loop", s.lang.say("Loops for ever and has no sound."), 12.0, DIM, w)
         let lasted = s.project.kept().length()
         if lasted > GIF_LONG_SECONDS {
-            prose(mut v, "gif-long", "This video lasts ${tenth(lasted)} s. GIFs grow quickly: the file may be many megabytes.", 12.0, AMBER, w)
+            let long = tenth(lasted)
+            prose(mut v, "gif-long", match s.lang { .En => "This video lasts $long s. GIFs grow quickly: the file may be many megabytes.", .Es => "Este video dura $long s. Los GIF crecen rápido: el archivo puede pesar muchos megabytes." }, 12.0, AMBER, w)
         }
     }
     if s.job is .Some(_) {
@@ -585,32 +601,37 @@ fn draw_render_fields(s: State, mut v: ui.View<Msg>, w: f32) {
         v.row("run", ui.Box { w: .Fixed(w), align: .Center }) { v =>
             say_in(mut v, "p", "${(share * 100.0).to_u64()}%", 14.0, WHITE)
             v.space()
-            if seconds > 0.3 { say_in(mut v, "x", "${tenth(share * s.job_length / seconds)}× real time", 12.0, DIM) }
+            if seconds > 0.3 {
+                let times = tenth(share * s.job_length / seconds)
+                say_in(mut v, "x", match s.lang { .En => "$times× real time", .Es => "$times× tiempo real" }, 12.0, DIM)
+            }
         }
-        link(mut v, "stop", "Cancel", 13.0, .Cancel)
+        link(mut v, "stop", s.lang.say("Cancel"), 13.0, .Cancel)
         return
     }
-    stamp_button(mut v, "go", "RENDER", 15.0, true, .Render)
+    stamp_button(mut v, "go", s.lang.say("RENDER"), 15.0, true, .Render)
     match s.job_state {
         .Some(.Done { seconds, .. }) => {
             v.row("done", ui.Box { w: .Fixed(w), align: .Center, gap: 6.0 }) { v =>
                 say_in(mut v, "s", "${tenth(s.job_length / seconds)}×", 13.0, WHITE)
-                say_in(mut v, "t", "Real time. Took ${tenth(seconds)} s.", 12.0, WHITE)
+                let took = tenth(seconds)
+                say_in(mut v, "t", match s.lang { .En => "Real time. Took $took s.", .Es => "Tiempo real. Tardó $took s." }, 12.0, WHITE)
             }
             v.row("acts", ui.Box { w: .Fixed(w), align: .Center, gap: 14.0 }) { v =>
-                link(mut v, "show", "Show in ${file_manager()} ↗", 13.0, .Reveal)
+                let manager = file_manager()
+                link(mut v, "show", match s.lang { .En => "Show in $manager ↗", .Es => "Ver en ${s.lang.say(manager)} ↗" }, 13.0, .Reveal)
                 if s.job_copied_at >= 0.0 && s.time - s.job_copied_at < 2.5 {
-                    say_in(mut v, "copied", "Copied", 13.0, EMBER)
+                    say_in(mut v, "copied", s.lang.say("Copied"), 13.0, EMBER)
                 } else {
-                    if s.copies_files { link(mut v, "copy", "Copy", 13.0, .Copy) }
+                    if s.copies_files { link(mut v, "copy", s.lang.say("Copy"), 13.0, .Copy) }
                 }
             }
-            if s.job_note.len() > 0 { prose(mut v, "note", sentence(s.job_note), 12.0, ERROR, w) }
+            if s.job_note.len() > 0 { prose(mut v, "note", s.lang.sentence_of(s.job_note), 12.0, ERROR, w) }
         }
         .Some(.Failed(why)) => if why != "cancelled" {
-            prose(mut v, "bad", sentence(why), 13.0, ERROR, w)
+            prose(mut v, "bad", s.lang.sentence_of(why), 13.0, ERROR, w)
             // Some H.264 encoders stop short of 4K at 120.
-            if r.codec is .H264 && r.fps == 120 { say_in(mut v, "else", "Try H.265, or 60 frames.", 12.0, SOFT) }
+            if r.codec is .H264 && r.fps == 120 { say_in(mut v, "else", s.lang.say("Try H.265, or 60 frames."), 12.0, SOFT) }
         }
         _ => {}
     }
@@ -634,7 +655,7 @@ fn draw_render_overlay(s: State, mut v: ui.View<Msg>) {
             v.on_click(.Nothing)
             v.row("head", ui.Box { w: .Fixed(inside), h: .Fixed(24.0), align: .Center }) { v =>
                 let st = ink(mut v, COND, 13.0, WHITE)
-                v.text("t", "RENDER", st)
+                v.text("t", s.lang.say("RENDER"), st)
                 v.space()
                 let hot = v.is_hovered(v.scope_id().child("close"))
                 v.stack("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { v =>
@@ -710,8 +731,6 @@ fn draw_scissors_line(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// The words over a removed stretch shown in place.
-const BRING_BACK: str = "Click to bring back."
 
 
 /// How long what the cut `i` took from the video is.
@@ -732,10 +751,13 @@ fn draw_click_words(s: State, mut v: ui.View<Msg>) {
             if i >= s.project.cuts.len() { return }
             let c = s.project.cuts[i]
             let middle = (s.vein_x(std.num.max<f64>(c.start, s.project.from)) + s.vein_x(std.num.min<f64>(c.end, s.project.to))) / 2.0
-            if s.cuts_shown { (BRING_BACK.clone(), middle) } else { ("${tenth(s.removed_by(i))} s removed. Drag to move, click to bring back.", s.vein_x(c.start)) }
+            if s.cuts_shown { (s.lang.say("Click to bring back.").to_owned(), middle) } else {
+                let gone = tenth(s.removed_by(i))
+                (match s.lang { .En => "$gone s removed. Drag to move, click to bring back.", .Es => "Se quitaron $gone s. Arrastra para mover, clic para recuperar." }, s.vein_x(c.start))
+            }
         }
-        .SplitPin(t) => ("Drag to move, click to join.", s.vein_x(t))
-        _ => if next { (s.hint(), s.vein_x(made[made.len() - 1])) } else { return }
+        .SplitPin(t) => (s.lang.say("Drag to move, click to join.").to_owned(), s.vein_x(t))
+        _ => if next { (s.lang.heard(s.hint()), s.vein_x(made[made.len() - 1])) } else { return }
     }
     let wide = text_w(words, MONO, 12.0) + 22.0
     let x = std.f32.clamp(middle - wide / 2.0, MARGIN, s.win.w - MARGIN - wide)
@@ -753,7 +775,10 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
             }
             say_in(mut v, "name", cut(s.project.take.name, 40), 13.0, DIM)
             v.space()
-            if s.notice.len() > 0 { say_in(mut v, "notice", sentence(s.notice), 13.0, ERROR) } else if s.remark.len() > 0 { say_in(mut v, "remark", sentence(s.remark), 13.0, SOFT) } else if s.texts_unshown() > 0 { say_in(mut v, "unshown", "${s.texts_unshown()} more in the Text list.", 13.0, AMBER) }
+            if s.notice.len() > 0 { say_in(mut v, "notice", s.lang.sentence_of(s.notice), 13.0, ERROR) } else if s.remark.len() > 0 { say_in(mut v, "remark", s.lang.sentence_of(s.remark), 13.0, SOFT) } else if s.texts_unshown() > 0 {
+                let more = s.texts_unshown()
+                say_in(mut v, "unshown", match s.lang { .En => "$more more in the Text list.", .Es => "$more más en la lista de Texto." }, 13.0, AMBER)
+            }
             if s.pill_shows() {
                 update_pill(mut v, s.pill_words())
                 v.spacer("gup", .Fixed(10.0), .Fixed(1.0))
@@ -844,7 +869,7 @@ fn draw_edit(s: State, mut v: ui.View<Msg>) {
                     let a = s.vein_x(z.start)
                     let b = s.vein_x(z.end)
                     if b - a < 58.0 { continue }
-                    let words = if b - a > 128.0 { if z.manual { "${tenth(z.scale)}× manual" } else { "${tenth(z.scale)}× follow" } } else { "${tenth(z.scale)}×" }
+                    let words = if b - a > 128.0 { "${tenth(z.scale)}× ${if z.manual { s.lang.say("manual") } else { s.lang.say("follow") }}" } else { "${tenth(z.scale)}×" }
                     let unseen = (s.project.cuts.find_index { c => c.start <= z.start && c.end >= z.end }) is .Some(_)
                     lane_word(mut v, "z", i, a, b, words, if unseen { DIM } else { 0xfff1ee })
                 }

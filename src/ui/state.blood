@@ -129,6 +129,8 @@ pub enum Msg {
     SheetRestart
     SheetFolder
     SheetCountdown(u64)
+    /// A choice of `LANGUAGE_CHOICES`.
+    SheetLanguage(u64)
     SheetLicences
     SheetNews
     SheetBackAbout
@@ -375,6 +377,9 @@ pub struct NewsUi {
 
 pub struct State {
     pub screen: Screen = .Home
+    /// The language the interface speaks now, and the system's, which it speaks unless the settings say.
+    pub lang: Lang = .En
+    pub system_lang: Lang = .En
     /// The shot mode, the card and what is being edited about a shot.
     pub shot: ShotDesk = ShotDesk {}
     pub allowed: bool = true
@@ -629,7 +634,7 @@ pub struct State {
 pub struct Target { pub kind: SourceKind, pub id: u32, pub pid: i32, pub name: str, pub spot: Spot }
 
 /// What `State.new` builds: the saved settings and the bundled notes, seeded for a fresh or existing install.
-fn State.open_at(path: str, existed: bool) -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
+fn State.open_at(path: str, existed: bool, system: Lang) -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let painter = Painter.new()?
     let settings = Settings.load(path)
     let changed = settings.adopt(VERSION, existed)
@@ -638,8 +643,10 @@ fn State.open_at(path: str, existed: bool) -> State needs { Native, std.sys.Env,
     let s = State { painter: move painter, casts: casts(settings.folder), update: Updates.new(), settings: move settings, settings_file: path.clone(), styles: move styles, styles_file: move styles_file }
     s.main_screen = main_display().spot
     s.system = system_words()
+    s.system_lang = system
+    s.lang = language_for(s.settings.language, system)
     let since = s.settings.seen_news_version.clone()
-    s.news_book = NewsBook.load(asset_dir(), VERSION, since)
+    s.news_book = NewsBook.load(asset_dir(), VERSION, since, s.lang)
     s.program = program_file()
     s.ready_models()
     s.check_folder()
@@ -657,17 +664,25 @@ fn State.open_at(path: str, existed: bool) -> State needs { Native, std.sys.Env,
 pub fn State.new() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     let path = settings_file()
     let existed = if path.is_empty() { false } else { std.sys.Fs.exists(path) ?? false }
-    State.open_at(path, existed)?
+    State.open_at(path, existed, system_language())?
 }
 
-/// A tour never reads the user's settings. Without `BLOODCAST_TOUR_SETTINGS` it starts with defaults
+/// Speaks the language the settings keep, at once: what was read for the old one is read again.
+pub fn State.speak(mut s: State) needs { Native, std.sys.Fs } {
+    let lang = language_for(s.settings.language, s.system_lang)
+    if lang == s.lang { return }
+    s.lang = lang
+    s.news_book = NewsBook.load(asset_dir(), VERSION, s.news_book.baseline, lang)
+}
+
+/// A tour never reads the user's settings, and speaks English until its script says otherwise. Without `BLOODCAST_TOUR_SETTINGS` it starts with defaults
 /// and keeps nothing; with it, that temp file is read and written like a real install.
 pub fn State.new_tour() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
     match std.sys.Env.var("BLOODCAST_TOUR_SETTINGS") {
         .Some(path) => {
             let existed = std.sys.Fs.exists(path) ?? false
-            State.open_at(path, existed)?
+            State.open_at(path, existed, .En)?
         }
-        .None => State.open_at("", false)?
+        .None => State.open_at("", false, .En)?
     }
 }

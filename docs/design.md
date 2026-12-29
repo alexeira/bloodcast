@@ -42,3 +42,8 @@ pointer stays an arrow over them. Store the one open list in `State.list`.
 - One word for one thing: `Remove` (never delete), `Cancel`, `Close`, `Download`, `Search`,
   `Rename`. `Trash` stays for recordings, because that is where they go.
 - Use `↗` only on what opens outside the app.
+- The interface speaks English and Spanish. A fixed text is written in English where it is used, inside
+  `lang.say`, and its Spanish goes in `src/spanish.blood`: neutral, `tú`, short. A sentence with a name or a
+  number is written once for each language, in a `match`; never put one together from pieces. Messages that
+  agents hear too stay in English where they are made, and the interface translates them as it shows them.
+  `scripts/check.sh` fails on a text with no Spanish.

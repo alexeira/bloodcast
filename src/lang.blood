@@ -1,0 +1,101 @@
+/// The language of the interface. English is written where it is used and is its own key: `say` looks it up in
+/// `spanish.blood`, and what has no translation stays in English. A sentence with a number or a name in it is
+/// written once for each language, by a `match` where it is made. Agents, the terminal and the logs are not
+/// part of this: they are always told in English.
+namespace bloodcast
+
+@derive(Copy, Eq, Show)
+pub enum Lang { En, Es }
+
+/// `english` in the language `l`.
+pub fn Lang.say(l: Lang, english: str) -> view str {
+    if l == .En { return english }
+    let es = spanish(english)
+    if es.is_empty() { english } else { es }
+}
+
+/// `message`, made in English somewhere that agents hear too, as a person reads it: whole, or one sentence
+/// after another, or with the names and numbers it carries.
+pub fn Lang.heard(l: Lang, message: str) -> str {
+    if l == .En { return message.clone() }
+    let es = spanish(message)
+    if !es.is_empty() { return es.to_owned() }
+    // Several sentences said at once.
+    let at: u64 = 0
+    while true {
+        let stop = try { message.find_from(". ", at)? } catch { std.NotFound { .. } => break }
+        let first = spanish("${message[0..stop + 1]}")
+        if !first.is_empty() { return "$first ${l.heard("${message[stop + 2..message.len()]}")}" }
+        at = stop + 1
+    }
+    for pair in SPANISH_PATTERNS {
+        let (english, translated) = pair
+        if said_as(message, english, translated) is .Some(words) { return words }
+    }
+    message.clone()
+}
+
+/// `heard` as a sentence of the interface, cut to `most` letters before it is closed.
+pub fn Lang.sentence_of(l: Lang, message: str, most: u64 = 100000) -> str {
+    if l == .En { return sentence(cut(message, most)) }
+    sentence(cut(l.heard(message), most))
+}
+
+/// `translated` with its `{}` filled by what `message` has where `english` has them.
+fn said_as(message: str, english: str, translated: str) -> Option<str> {
+    let parts = english.split("{}")
+    if !message.starts_with(parts[0]) { return .None }
+    let at = parts[0].len()
+    let found: Vec<str> = []
+    for i in 1..parts.len() {
+        let next = parts[i]
+        let end = if i + 1 == parts.len() {
+            if message.len() < at + next.len() || !message.ends_with(next) { return .None }
+            message.len() - next.len()
+        } else {
+            try { message.find_from(next, at)? } catch { std.NotFound { .. } => return .None }
+        }
+        // A name, a number, one of the table's words or several of them.
+        found.push(std.text.join([listed(word) for word in "${message[at..end]}".split(", ")], ", "))
+        at = end + next.len()
+    }
+    let slots = translated.split("{}")
+    let out = slots[0].clone()
+    for i in 1..slots.len() {
+        if i <= found.len() { out.push(found[i - 1]) }
+        out.push(slots[i])
+    }
+    .Some(out)
+}
+
+fn listed(word: str) -> str {
+    let es = spanish(word)
+    if es.is_empty() { word.clone() } else { es.to_owned() }
+}
+
+/// The language for a system that prefers these, the first first: the first of them that the app speaks.
+/// Each is a tag or a locale: `es-ES`, `es_AR.UTF-8`, `en`.
+pub fn Lang.of_preferred(tags: Vec<str>) -> Lang {
+    for tag in tags {
+        let end: u64 = 0
+        while end < tag.len() && tag.byte(end) != '-' && tag.byte(end) != '_' && tag.byte(end) != '.' && tag.byte(end) != '@' { end += 1 }
+        if end != 2 { continue }
+        let (a, b) = (tag.byte(0) | 32, tag.byte(1) | 32)
+        if a == 'e' && b == 's' { return .Es }
+        if a == 'e' && b == 'n' { return .En }
+    }
+    .En
+}
+
+/// The locale whose words a program on Linux shows: the first of these that says anything.
+pub fn posix_language(lc_all: str, lc_messages: str, lang: str) -> str {
+    if !lc_all.is_empty() { lc_all.clone() } else if !lc_messages.is_empty() { lc_messages.clone() } else { lang.clone() }
+}
+
+/// The choices of the settings: what is kept for each, which for the system's is nothing.
+pub const LANGUAGE_CHOICES: [str; 3] = ["", "en", "es"]
+
+/// The language to speak for what the settings keep, on a system that speaks `system`.
+pub fn language_for(kept: str, system: Lang) -> Lang {
+    if kept == "es" { .Es } else if kept == "en" { .En } else { system }
+}
