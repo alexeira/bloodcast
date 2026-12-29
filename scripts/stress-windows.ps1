@@ -332,7 +332,7 @@ Phase "paths" {
   $drive = $d.Substring(0, 1)
   $forms = [ordered]@{
     "slashes forward" = $d.Replace('\', '/'); "slashes mixed" = $d.Replace('\work\', '/work\').Replace('\paths\', '\paths/'); "a backslash at the end" = "$d\"; "two backslashes at the end" = "$d\\"; "a slash at the end" = "$d/"
-    "\\?\" = "\\?\$d"; "UNC forward" = "//localhost/$drive`$$($d.Substring(2).Replace('\', '/'))"; "UNC" = "\\localhost\$drive`$$($d.Substring(2))"; "\\?\UNC" = "\\?\UNC\localhost\$drive`$$($d.Substring(2))"; "relative" = "paths\forms.cast"; "relative with .\" = ".\paths\forms.cast"
+    "\\?\" = "\\?\$d"; "UNC forward" = "//$env:COMPUTERNAME/$drive`$$($d.Substring(2).Replace('\', '/'))"; "UNC" = "\\$env:COMPUTERNAME\$drive`$$($d.Substring(2))"; "\\?\UNC" = "\\?\UNC\$env:COMPUTERNAME\$drive`$$($d.Substring(2))"; "relative" = "paths\forms.cast"; "relative with .\" = ".\paths\forms.cast"
   }
   foreach ($kind in $forms.Keys) {
     $at = $forms[$kind]
@@ -407,7 +407,8 @@ Phase "probe-unc" {
   $drive = $d.Substring(0, 1)
   $rest = $d.Substring(2)
   foreach ($url in "$d\screen.mp4", "\\localhost\stress\probe.cast\screen.mp4", "//localhost/stress/probe.cast/screen.mp4", "\\$env:COMPUTERNAME\stress\probe.cast\screen.mp4", "\\127.0.0.1\stress\probe.cast\screen.mp4",
-      "\\localhost\$drive`$$rest\screen.mp4", "\\?\UNC\localhost\stress\probe.cast\screen.mp4", "file://localhost/stress/probe.cast/screen.mp4") {
+      "\\localhost\$drive`$$rest\screen.mp4", "\\?\UNC\localhost\stress\probe.cast\screen.mp4", "file://localhost/stress/probe.cast/screen.mp4",
+      "//$env:COMPUTERNAME/stress/probe.cast/screen.mp4", "\\$env:COMPUTERNAME\stress\probe.cast/screen.mp4", "\\$env:COMPUTERNAME\$drive`$$rest\screen.mp4", "//$env:COMPUTERNAME/$drive`$$($rest.Replace('\', '/'))/screen.mp4") {
     $reader = [IntPtr]::Zero
     Write-Host ("probe {0}: 0x{1:X8}, exists {2}" -f $url, [Stress.Mf]::MFCreateSourceReaderFromURL($url, [IntPtr]::Zero, [ref]$reader), (Test-Path -LiteralPath $url))
   }
@@ -714,6 +715,24 @@ Phase "tour" {
     $r = Wait-Tool (Start-Tool $words) 90
     Expect "tour $name" $r | Out-Null
     Note "tour $name`: $($r.code) in $([int]$r.seconds) s $(Cut-Text "$($r.err)" 200)"
+  }
+  $render = "wait 5; click 1169 80; wait 1; "
+  foreach ($name in "hevc", "quit", "done", "held") {
+    $d = "$shots\$name.cast"; New-Cast $d
+    $made = "$shots\$name 1080p.mp4"
+    $steps = switch ($name) {
+      "hevc" { "click 1015 341; wait 5; shot $at/render-hevc.png" }
+      "quit" { "click 1105 303; wait 0.3; click 1015 341; wait 0.5" }
+      default { "click 1105 303; wait 0.3; click 1015 341; wait 40; shot $at/render-$name.png" }
+    }
+    $hold = $null
+    if ($name -eq "held") { [IO.File]::WriteAllText($made, "an earlier render"); $hold = Hold $made "Read" }
+    try { $r = Wait-Tool (Start-Tool "tour", "$render$steps", $d) 120 } finally { if ($hold) { $hold.Dispose() } }
+    Expect "tour render $name" $r | Out-Null
+    Note "tour render $name`: $($r.code) $(Cut-Text $r.err 200); left: $((Get-ChildItem $shots -File -Filter "$name *" | ForEach-Object { "[$($_.Name) $($_.Length)]" }) -join ' ')"
+    $parts = @(Get-ChildItem $shots -Filter "$name *.part")
+    if ($parts -and $name -ne "held") { Fail "tour render $name`: left behind: $(($parts | ForEach-Object Name) -join ', ')" }
+    if ($name -eq "done" -and -not (Test-Path -LiteralPath $made)) { Fail "tour render done: the app made no video" }
   }
   Get-ChildItem $shots -Filter *.png | Copy-Item -Destination $out
 }
