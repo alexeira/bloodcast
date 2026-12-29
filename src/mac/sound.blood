@@ -158,24 +158,27 @@ fn input_device(mic: str) -> u32 needs { Mac, Audio, std.Unsafe } {
     property_of(SYSTEM_OBJECT, PropertyAt { selector: DEVICE_OF_UID, scope: GLOBAL_SCOPE, element: 0 }, uid.raw()) ?? 0
 }
 
-/// A setting of the input of `device`: the one for the whole of it, else the larger of its two first channels'.
-fn input_setting(device: u32, selector: u32) -> Option<u32> needs { Mac, Audio, std.Unsafe } {
+/// A setting of the input of `device`: the one for the whole of it, else those of its two first channels.
+fn input_setting(device: u32, selector: u32) -> (Option<u32>, Option<u32>) needs { Mac, Audio, std.Unsafe } {
     let at = PropertyAt { selector, scope: INPUT_SCOPE, element: 0 }
-    if property_of(device, at, 0) is .Some(v) { return .Some(v) }
-    let out: Option<u32> = .None
-    for element in [1u32, 2] {
-        at.element = element
-        // The bits of floats from 0 to 1 are in the order of the floats.
-        if property_of(device, at, 0) is .Some(v) { out = .Some(std.num.max<u32>(v, out ?? 0)) }
-    }
-    out
+    if property_of(device, at, 0) is .Some(v) { return (.Some(v), .None) }
+    at.element = 1
+    let one = property_of(device, at, 0)
+    at.element = 2
+    (one, property_of(device, at, 0))
 }
 
 /// Whether the system has the input of `device` muted, or turned all the way down.
 fn input_muted(device: u32) -> bool needs { Mac, Audio, std.Unsafe } {
     if device == 0 { return false }
-    let mute: Option<bool> = if input_setting(device, MUTE) is .Some(v) { .Some(v != 0) } else { .None }
-    let volume: Option<f64> = if input_setting(device, VOLUME) is .Some(bits) {
+    let (one, two) = input_setting(device, MUTE)
+    let mute = bloodcast.muted_channels(
+        if one is .Some(v) { .Some(v != 0) } else { .None },
+        if two is .Some(v) { .Some(v != 0) } else { .None })
+    // The bits of floats from 0 to 1 are in the order of the floats, and the louder channel is the one heard.
+    let (left, right) = input_setting(device, VOLUME)
+    let loudest: Option<u32> = if left is .Some(a) { .Some(std.num.max<u32>(a, right ?? 0)) } else { right }
+    let volume: Option<f64> = if loudest is .Some(bits) {
         let cell = std.ffi.MutPtr.from_raw<u32>(Mac.calloc(1, 4))
         defer Mac.free(cell.raw())
         cell.write(bits)
