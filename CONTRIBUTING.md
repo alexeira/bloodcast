@@ -73,6 +73,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
 | `install.sh`, `scripts/disk-image.sh` | the two ways to install it on a Mac |
+| `install.ps1`, `scripts/check-install.ps1` | the one line that installs it on Windows, and its check |
 | `scripts/windows-app.ps1` | the app for Windows, in a zip |
 
 ## Making a change
