@@ -19,16 +19,18 @@
     $length = [int]$signature[$at + 1]
     if ($length -lt 1 -or $length -gt 33 -or $at + 2 + $length -gt $signature.Length) { return $null }
     $number = [byte[]]$signature[($at + 2)..($at + 1 + $length)]
-    if ($length -eq 33) {
-      if ($number[0] -ne 0) { return $null }
-      $number = [byte[]]$number[1..32]
+    if ($number[0] -ge 0x80) { return $null }
+    if ($number[0] -eq 0) {
+      if ($length -eq 1 -or $number[1] -lt 0x80) { return $null }
+      $number = [byte[]]$number[1..($length - 1)]
     }
+    if ($number.Length -gt 32) { return $null }
     $whole = New-Object byte[] 32
     [Array]::Copy($number, 0, $whole, 32 - $number.Length, $number.Length)
     @{ Bytes = $whole; Next = $at + 2 + $length }
   }
 
-  function Test-Signed($file, $signatureFile) {
+  function Test-Signed([byte[]]$words, $signatureFile) {
     $signature = [IO.File]::ReadAllBytes($signatureFile)
     if ($signature.Length -lt 8 -or $signature.Length -gt 72 -or $signature[0] -ne 0x30 -or $signature[1] -ne $signature.Length - 2) { return $false }
     $r = Get-SignatureNumber $signature 2
@@ -41,13 +43,24 @@
     $key = [Security.Cryptography.CngKey]::Import($blob, [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
     $check = New-Object Security.Cryptography.ECDsaCng $key
     try {
-      $check.VerifyData([IO.File]::ReadAllBytes($file), [byte[]]($r.Bytes + $s.Bytes), [Security.Cryptography.HashAlgorithmName]::SHA256)
+      $check.VerifyData($words, [byte[]]($r.Bytes + $s.Bytes), [Security.Cryptography.HashAlgorithmName]::SHA256)
     } finally { $check.Dispose(); $key.Dispose() }
   }
 
   function Test-Open {
     $inside = $place + "\"
     [bool](Get-Process Bloodcast, bloodcast-cli -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) })
+  }
+
+  function Get-InstalledBuild {
+    try { [uint64](Get-Content -Raw -LiteralPath (Join-Path $place "RELEASE.json") | ConvertFrom-Json).build } catch { [uint64]0 }
+  }
+
+  function Move-Folder($from, $to) {
+    for ($try = 1; ; $try++) {
+      try { [IO.Directory]::Move($from, $to); return } catch { if ($try -ge 10) { throw } }
+      Start-Sleep -Milliseconds 300
+    }
   }
 
   function Add-Shortcut {
@@ -61,29 +74,39 @@
   function Install-Bloodcast($work) {
     if (-not [Environment]::Is64BitOperatingSystem) { throw "bloodcast needs a 64-bit Windows." }
     Write-Host "`n  downloading bloodcast"
-    foreach ($name in $description, "$description.sig", $pack) { Get-Piece $name $work }
+    foreach ($name in $description, "$description.sig") { Get-Piece $name $work }
     $told = Join-Path $work $description
-    if (-not (Test-Signed $told "$told.sig")) { throw "the release is not signed by bloodcast. nothing was installed." }
-    $release = Get-Content -Raw -LiteralPath $told | ConvertFrom-Json
+    $words = [IO.File]::ReadAllBytes($told)
+    if (-not (Test-Signed $words "$told.sig")) { throw "the release is not signed by bloodcast. nothing was installed." }
+    $release = [Text.Encoding]::UTF8.GetString($words) | ConvertFrom-Json
     if ($release.system -ne "windows") { throw "the release is not for Windows. nothing was installed." }
     if ([Environment]::OSVersion.Version.Build -lt $release.windows) { throw "bloodcast needs Windows 11." }
+    if ([uint64]$release.build -lt (Get-InstalledBuild)) { throw "a newer bloodcast is installed already. nothing was changed." }
+    Get-Piece $pack $work
     $zip = Join-Path $work $pack
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $release.sha256) { throw "the download arrived damaged. nothing was installed." }
+    if ((Get-Item -LiteralPath $zip).Length -ne $release.size -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $release.sha256) { throw "the download arrived damaged. nothing was installed." }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $parent = Split-Path $place
     New-Item -ItemType Directory -Force $parent | Out-Null
-    $new = Join-Path $parent ".bloodcast-new-$PID"
-    $old = Join-Path $parent ".bloodcast-old-$PID"
+    $new = Join-Path $parent ".bloodcast-new-$([Guid]::NewGuid())"
+    $old = Join-Path $parent ".bloodcast-old-$([Guid]::NewGuid())"
     try {
       [IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
-      if (Test-Open) { throw "bloodcast is open. close it and try again." }
-      if (Test-Path -LiteralPath $place) { Move-Item -LiteralPath $place $old }
-      try { Move-Item -LiteralPath (Join-Path $new "Bloodcast") $place } catch {
-        if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old $place }
-        throw
+      $app = Join-Path $new "Bloodcast"
+      foreach ($file in "Bloodcast.exe", "bloodcast-cli.exe", "vcruntime140.dll", "RELEASE.json", "assets\mark.png") {
+        if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) { throw "the app is not whole: $file is missing. nothing was installed." }
       }
+      if (Test-Open) { throw "bloodcast is open. close it and try again." }
+      $before = Test-Path -LiteralPath $place
+      if ($before) { Move-Folder $place $old }
+      try { Move-Folder $app $place } catch {
+        $why = $_.Exception.Message
+        if ($before) { try { Move-Folder $old $place } catch { throw "bloodcast could not be put in place: $why the one you had is whole in $old" } }
+        throw "bloodcast could not be put in place: $why nothing was changed."
+      }
+      Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
     } finally {
-      foreach ($left in $new, $old) { Remove-Item -Recurse -Force -LiteralPath $left -ErrorAction SilentlyContinue }
+      Remove-Item -Recurse -Force -LiteralPath $new -ErrorAction SilentlyContinue
     }
     Add-Shortcut
     Write-Host "  bloodcast $($release.version) is in $place, and its signature is good."
@@ -98,18 +121,23 @@
     Write-Host "`n  bloodcast is gone. your recordings and settings are where they were.`n"
   }
 
+  $turn = New-Object Threading.Mutex $false, "Local\bloodcast-install"
+  $mine = $false
   $protocols = [Net.ServicePointManager]::SecurityProtocol
   $work = Join-Path ([IO.Path]::GetTempPath()) "bloodcast-install-$([Guid]::NewGuid())"
   New-Item -ItemType Directory $work | Out-Null
   try {
+    try { $mine = $turn.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+    if (-not $mine) { throw "bloodcast is being installed in another window." }
     [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
     if (Test-Open) { throw "bloodcast is open. close it and try again." }
     if ($env:BLOODCAST_REMOVE) { Remove-Bloodcast } else { Install-Bloodcast $work }
   } catch {
     Write-Host "`n  $($_.Exception.Message)`n" -ForegroundColor Red
-    $global:LASTEXITCODE = 1
     if ($env:BLOODCAST_STRICT) { throw }
   } finally {
+    if ($mine) { $turn.ReleaseMutex() }
+    $turn.Dispose()
     [Net.ServicePointManager]::SecurityProtocol = $protocols
     Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
   }

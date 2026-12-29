@@ -1,5 +1,6 @@
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+Remove-Item Env:BLOODCAST_REMOVE -ErrorAction SilentlyContinue
 $script = Join-Path $PSScriptRoot "..\install.ps1"
 $place = Join-Path $env:LOCALAPPDATA "Programs\Bloodcast"
 $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Bloodcast.lnk"
@@ -23,6 +24,8 @@ function New-Feed($name) {
 
 function Get-Print { (Get-ChildItem -Recurse -File $place | Get-FileHash | ForEach-Object { $_.Hash }) -join "" }
 
+if ((Test-Path $place) -or (Test-Path $shortcut)) { throw "check-install: there is a bloodcast here already, and this would take it away" }
+
 New-Item -ItemType Directory -Force (Join-Path $lab "good") | Out-Null
 try {
   foreach ($file in "update-windows.json", "update-windows.json.sig", "Bloodcast-windows.zip") {
@@ -41,8 +44,9 @@ try {
   Stop-Unless ($said -eq "" -and (Get-Print) -eq $whole) "replaces the one there was $said"
 
   $feed = New-Feed "changed"
-  $words = [IO.File]::ReadAllText("$feed\update-windows.json").Replace('"build":2', '"build":3')
-  [IO.File]::WriteAllText("$feed\update-windows.json", $words)
+  $words = [IO.File]::ReadAllBytes("$feed\update-windows.json")
+  $words[$words.Length - 3] = $words[$words.Length - 3] -bxor 1
+  [IO.File]::WriteAllBytes("$feed\update-windows.json", $words)
   $said = Install-From $feed
   Stop-Unless ($said -like "*not signed*" -and (Get-Print) -eq $whole) "refuses a description that was changed"
 
@@ -52,6 +56,7 @@ try {
   $raw = $other.SignData([IO.File]::ReadAllBytes("$feed\update-windows.json"), [Security.Cryptography.HashAlgorithmName]::SHA256)
   $halves = foreach ($from in 0, 32) {
     $half = [byte[]]$raw[$from..($from + 31)]
+    while ($half.Length -gt 1 -and $half[0] -eq 0) { $half = [byte[]]$half[1..($half.Length - 1)] }
     if ($half[0] -ge 0x80) { $half = [byte[]](@(0) + $half) }
     , [byte[]](@(2, $half.Length) + $half)
   }
@@ -74,6 +79,21 @@ try {
   $said = Install-From $feed
   Stop-Unless ($said -like "*damaged*" -and (Get-Print) -eq $whole) "refuses a download with one bit changed"
 
+  $label = "$place\RELEASE.json"
+  $kept = [IO.File]::ReadAllBytes($label)
+  [IO.File]::WriteAllText($label, '{"version":"99.0.0","build":209912310000}')
+  $said = Install-From (Join-Path $lab "good")
+  $still = [IO.File]::ReadAllText($label)
+  [IO.File]::WriteAllBytes($label, $kept)
+  Stop-Unless ($said -like "*newer*" -and $still -like "*99.0.0*" -and (Get-Print) -eq $whole) "does not go back to an older one"
+
+  $turn = New-Object Threading.Mutex $true, "Local\bloodcast-install"
+  $other = Start-Job -ArgumentList $script, (Join-Path $lab "good") { param($script, $feed) $env:BLOODCAST_STRICT = "1"; $env:BLOODCAST_FEED = $feed; $env:BLOODCAST_DO_NOT_OPEN = "1"; try { Get-Content -Raw $script | Invoke-Expression; "" } catch { $_.Exception.Message } }
+  $said = "$($other | Wait-Job | Receive-Job)"
+  $turn.ReleaseMutex()
+  $turn.Dispose()
+  Stop-Unless ($said -like "*another window*") "waits for no other installer: $said"
+
   $said = Install-From "http://127.0.0.1:9"
   Stop-Unless ($said -like "*could not be downloaded*" -and (Get-Print) -eq $whole) "says that there is no connection"
 
@@ -84,6 +104,12 @@ try {
   $open.WaitForExit()
   Stop-Unless ($said -like "*is open*" -and (Get-Print) -eq $whole) "does not touch one that is open"
 
+  $held = [IO.File]::Open("$place\assets\mark.png", "Open", "Read", "None")
+  $said = Install-From (Join-Path $lab "good")
+  $held.Dispose()
+  Stop-Unless ($said -like "*nothing was changed*" -or $said -like "*denied*" -or $said -like "*in use*" -or $said -like "*used by*") "says so when a file is held: $said"
+  Stop-Unless ((Get-Print) -eq $whole) "keeps the one there was when a file is held"
+
   $env:BLOODCAST_REMOVE = "1"
   $said = Install-From $published
   Remove-Item Env:BLOODCAST_REMOVE
@@ -91,4 +117,5 @@ try {
   Stop-Unless (-not (Get-ChildItem -Force (Split-Path $place) -Filter ".bloodcast-*")) "leaves nothing behind"
 } finally {
   Remove-Item -Recurse -Force $lab -ErrorAction SilentlyContinue
+  foreach ($name in "FEED", "REMOVE", "STRICT", "DO_NOT_OPEN") { Remove-Item "Env:BLOODCAST_$name" -ErrorAction SilentlyContinue }
 }
