@@ -46,6 +46,7 @@ const IN_MEMORY: u32 = 1
 const IN_FILE: u32 = 2
 const ON_CARD: u32 = 3
 const HEADER_META: u32 = 1
+const CROP_META: u32 = 2
 const POINTER_META: u32 = 5
 const BROKEN_CHUNK: u32 = 1
 /// Rows one after another, which the processor can read. The other layouts are the graphics card's own.
@@ -60,7 +61,8 @@ struct Settled { stream: u64, format: u32, w: u32, h: u32, changes: u32 }
 
 /// What the pictures may come as. A compositor that only shares memory of the graphics card needs the first; one that
 /// has none in rows takes the second.
-pub fn offers() -> Vec<Vec<u8>> {
+/// `seen_through` asks for alpha first, which a window's round corners need.
+pub fn offers(seen_through: bool = false) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for on_card in [true, false] {
         let o = PodObject.new(FORMAT_OBJECT, ENUM_FORMAT)
@@ -68,7 +70,11 @@ pub fn offers() -> Vec<Vec<u8>> {
         let raw: u32 = 1
         o.put(1, Pod.ids([video]))
         o.put(2, Pod.ids([raw]))
-        o.put(VIDEO_FORMAT, Pod.ids([BGRX, BGRX, BGRA, RGBX, RGBA], CHOICE_ENUM))
+        if seen_through {
+            o.put(VIDEO_FORMAT, Pod.ids([BGRA, BGRA, BGRX, RGBA, RGBX], CHOICE_ENUM))
+        } else {
+            o.put(VIDEO_FORMAT, Pod.ids([BGRX, BGRX, BGRA, RGBX, RGBA], CHOICE_ENUM))
+        }
         if on_card { o.put(VIDEO_MODIFIER, Pod.long(IN_ROWS), MANDATORY) }
         o.put(VIDEO_SIZE, Pod.rectangles([(1920, 1080), (1, 1), (16384, 16384)], CHOICE_RANGE))
         o.put(VIDEO_RATE, Pod.fractions([(0, 1), (0, 1), (240, 1)], CHOICE_RANGE))
@@ -86,11 +92,14 @@ fn wants() -> Vec<Vec<u8>> {
     let header = PodObject.new(META_OBJECT, META)
     header.put(1, Pod.ids([HEADER_META]))
     header.put(2, Pod.ints([32]))
+    let crop = PodObject.new(META_OBJECT, META)
+    crop.put(1, Pod.ids([CROP_META]))
+    crop.put(2, Pod.ints([16]))
     let pointer = PodObject.new(META_OBJECT, META)
     pointer.put(1, Pod.ids([POINTER_META]))
     // niri offers exactly 384 pixels: without it in the range, the pointer is left out without a word.
     pointer.put(2, Pod.ints([pointer_room(64), pointer_room(1), pointer_room(1024)], CHOICE_RANGE))
-    [buffers.bytes(), header.bytes(), pointer.bytes()]
+    [buffers.bytes(), header.bytes(), crop.bytes(), pointer.bytes()]
 }
 
 /// Calls `use_them` with a C array of `params`.
@@ -137,7 +146,7 @@ pub struct Capture {
 }
 
 /// Joins the stream that was granted.
-pub fn Capture.open(g: Granted) -> Capture needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+pub fn Capture.open(g: Granted, seen_through: bool = false) -> Capture needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     Pipewire.init(0, 0)
     let turning = Pipewire.new_loop(c"bloodcast", 0)
     let context = Pipewire.new_context(Pipewire.inner_loop(turning), 0, 0)
@@ -161,7 +170,7 @@ pub fn Capture.open(g: Granted) -> Capture needs { Services, std.Unsafe } fails 
     let connect_itself: u32 = 1
     let to_nothing_else: u32 = 128
     let node = g.node
-    let joined = with_params(offers()) { list, count => Pipewire.connect(stream, input, node, connect_itself | to_nothing_else, list, count) }
+    let joined = with_params(offers(seen_through)) { list, count => Pipewire.connect(stream, input, node, connect_itself | to_nothing_else, list, count) }
     if joined < 0 { fail bloodcast.Fault { why: "PipeWire did not hand over the screen (${joined})" } }
     Capture { turning, context, core, stream, settled, hook, events }
 }
@@ -188,6 +197,9 @@ pub struct Look {
     pub format: u32
     pub picture: u64 = 0
     pub stride: u64 = 0
+    /// The part of the buffer that holds what is shared, where the compositor says so, as GNOME does for a window:
+    /// left, top, width and height.
+    pub crop: Option<(u64, u64, u64, u64)> = .None
     /// Where the pointer is in the picture, or nothing when it is away or unsaid.
     pub pointer: Option<(i32, i32)> = .None
     pub shape: Option<Shape> = .None
@@ -262,6 +274,11 @@ pub fn Capture.next(c: Capture) -> Option<Look> needs { Services, std.Unsafe } {
             let stated = peek64(at + 8).cast_signed()
             if stated <= now && now - stated < 1_000_000_000 { look.at_ns = stated }
             broken = (peek32(at) & 2) != 0
+        }
+        if kind == CROP_META && room >= 16 {
+            let (cw, ch) = (peek32(at + 8).to_u64(), peek32(at + 12).to_u64())
+            let (cx, cy) = (peek_i32(at), peek_i32(at + 4))
+            if cw > 0 && ch > 0 && cx >= 0 && cy >= 0 && cx.to_u64() + cw <= look.w && cy.to_u64() + ch <= look.h { look.crop = .Some((cx.to_u64(), cy.to_u64(), cw, ch)) }
         }
         if kind == POINTER_META && room >= 28 && peek32(at) != 0 {
             look.pointer = .Some((peek_i32(at + 8), peek_i32(at + 12)))

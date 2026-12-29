@@ -56,6 +56,12 @@
     try { [uint64](Get-Content -Raw -LiteralPath (Join-Path $place "RELEASE.json") | ConvertFrom-Json).build } catch { [uint64]0 }
   }
 
+  function Test-Foreign {
+    if (-not (Test-Path -LiteralPath $place)) { return $false }
+    if ((Test-Path -LiteralPath (Join-Path $place "Bloodcast.exe") -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $place "RELEASE.json") -PathType Leaf)) { return $false }
+    [bool](Get-ChildItem -Force -LiteralPath $place | Select-Object -First 1)
+  }
+
   function Move-Folder($from, $to) {
     for ($try = 1; ; $try++) {
       try { [IO.Directory]::Move($from, $to); return } catch { if ($try -ge 10) { throw } }
@@ -131,6 +137,7 @@
     if (-not $mine) { throw "bloodcast is being installed in another window." }
     [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
     if (Test-Open) { throw "bloodcast is open. close it and try again." }
+    if (Test-Foreign) { throw "$place holds something that is not bloodcast. move it and try again. nothing was changed." }
     if ($env:BLOODCAST_REMOVE) { Remove-Bloodcast } else { Install-Bloodcast $work }
   } catch {
     Write-Host "`n  $($_.Exception.Message)`n" -ForegroundColor Red

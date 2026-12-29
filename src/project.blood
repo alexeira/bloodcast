@@ -12,8 +12,22 @@ pub const LARGEST_ZOOM: f64 = 4.0
 /// Where a finished file of the recording in `dir` goes: beside its folder, with its name and `tail`.
 pub fn beside_cast(dir: str, tail: str) -> str {
     let name = std.path.normalize(dir)
-    "${name[0..name.len() - 5]} $tail"
+    // Normalizing joins the two slashes that a computer of the network starts with.
+    let network = if dir.starts_with("//") { "/" } else { "" }
+    "$network${name[0..name.len() - 5]} $tail"
 }
+
+/// A path written the way Windows does, as the rest of the program takes one: with `/`, without the `\\?\` before a
+/// drive or a computer of the network, and without a slash at its end.
+pub fn windows_path(path: str) -> str {
+    let p = path.replace("\\", "/")
+    if p.starts_with("//?/UNC/") { p = "//${p[8..p.len()]}" } else if p.starts_with("//?/") { p = "${p[4..p.len()]}" }
+    while p.len() > 1 && p.ends_with("/") && !p.ends_with(":/") { p = "${p[0..p.len() - 1]}" }
+    p
+}
+
+/// A path that was given to the program, as this system writes them.
+pub fn given_path(path: str) -> str { if std.os.target() is .Windows { windows_path(path) } else { path.clone() } }
 
 @derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum TrackKind { SystemAudio, Microphone, Camera }
@@ -329,7 +343,10 @@ pub fn Project.sounds(p: Project) -> Vec<Track> {
 
 /// Where the first sample of `t` falls, in samples from the start of a video that begins at `from`.
 /// Negative when the track started before.
-pub fn Track.shift(t: Track, from: f64) -> i64 { std.f64.round((t.offset - from) * MIX_RATE.to_f64()).to_i64() }
+pub fn Track.shift(t: Track, from: f64) -> i64 {
+    // A damaged offset would leave no room to count samples with.
+    std.f64.round(clamp(t.offset - from, -LONGEST, LONGEST) * MIX_RATE.to_f64()).to_i64()
+}
 
 /// Keeps a mix under `CEILING`: it turns down ahead of a peak and comes back slowly.
 pub struct Limiter { pub gain: f64 = 1.0 }

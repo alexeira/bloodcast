@@ -178,8 +178,9 @@ pub fn Project.volume_edges(p: Project) -> Vec<f64> {
 /// Writes the project as the oldest format that keeps all of it: whatever changes volumes says so here.
 fn Project.stamp(mut p: Project) { p.version = if (p.tracks.find_index { t => !t.volumes.is_empty() }) is .Some(_) { PROJECT_VERSION } else { 1 } }
 
-/// How many places divide the artery without anything removed: the splits, and where the pace or a volume changes.
-pub fn Project.divisions(p: Project) -> u64 { marks_in_force(p.from, p.to, p.cuts, p.splits, p.paces, p.volume_edges()).len() }
+/// How many places would divide the artery with nothing trimmed or cut away: the splits, and where the pace or a
+/// volume changes. Counted so, taking a trim or a cut away never brings more than the artery can show.
+pub fn Project.divisions(p: Project) -> u64 { marks_in_force(0.0, p.take.duration, [], p.splits, p.paces, p.volume_edges()).len() }
 
 /// Plays the track at `i` at `gain`, heard or not, from `start` to `end` of the recording, and leaves every other
 /// track and stretch as it was. Says no, changing nothing, when the artery could not show where it changes.
@@ -200,6 +201,29 @@ pub fn Project.set_volume_between(mut p: Project, i: u64, start: f64, end: f64, 
 pub fn Project.set_piece_volume(mut p: Project, i: u64, piece: Piece, gain: f64, sound: bool) -> bool {
     let (start, end) = reaching(p.from, p.to, p.take.duration, p.cuts, piece)
     p.set_volume_between(i, start, end, gain, sound)
+}
+
+/// How far past a trim a preview keeps the loudness of the video's end: more than half of its longest ramp.
+const PAST_TRIM: f64 = 0.25
+
+/// `tracks` as a preview is given them. It plays past the trims, where the render hears nothing, so a change that
+/// falls on a trim is moved out of the video, and no ramp reaches into it.
+pub fn Project.walled(p: Project, tracks: Vec<Track>) -> Vec<Track> {
+    let out = [t.clone() for t in tracks]
+    for i in 0..out.len() {
+        if out[i].volumes.is_empty() { continue }
+        let volumes = tidy_volumes(out[i].volumes)
+        if p.from > 0.0 {
+            let v = volume_at(volumes, p.from)
+            volumes = set_volume(volumes, grid_below(p.from) - PAST_TRIM, grid_above(p.from), v.gain, v.sound)
+        }
+        if p.to < p.take.duration {
+            let v = volume_at(volumes, p.to - 0.000001)
+            volumes = set_volume(volumes, grid_below(p.to), grid_above(p.to) + PAST_TRIM, v.gain, v.sound)
+        }
+        out[i].volumes = volumes.clone()
+    }
+    out
 }
 
 /// Has every track play from `start` to `end` as it does at the moment `at`: what a drag uncovers plays as the

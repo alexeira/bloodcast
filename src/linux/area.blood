@@ -3,8 +3,11 @@
 namespace bloodcast.linux
 
 /// How long our window over the screen may still be in the pictures after its choice, and how long they are read for.
-const UNMAPPED_NS: i64 = 250_000_000
 const CLOSING_NS: i64 = 500_000_000
+/// Past that, how long without a new picture says that the window has finished fading, and when to stop waiting for that
+/// on a screen that never rests.
+const QUIET_NS: i64 = 100_000_000
+const FADED_BY_NS: i64 = 1_500_000_000
 
 /// What the screen's thread and the one who shows the frame tell each other. The thread writes the first part before it
 /// posts `seen`, and the other the second before it posts `chosen`.
@@ -89,7 +92,9 @@ pub fn choose_on_frame(at: u64, file: str, capture: Capture, granted: Granted, s
             latest = .Some(move look)
         }
         if !shown && first != 0 && settled(now_ns() - first, now_ns() - last) {
-            if std.mem.replace(mut latest, .None) is .Some(frame) {
+            // Kept before anything can fail, so that it is given back however this ends.
+            kept = std.mem.replace(mut latest, .None)
+            if kept is .Some(frame) {
                 let pixels = rgba_of(frame, false)
                 defer Posix.free(pixels)
                 write_png(file, pixels, frame.w, frame.h)?
@@ -102,18 +107,19 @@ pub fn choose_on_frame(at: u64, file: str, capture: Capture, granted: Granted, s
                 cell.write(c)
                 let _ = Posix.post(c.seen)
                 shown = true
-                kept = .Some(move frame)
             }
         }
         if Posix.try_wait(chosen) == 0 {
             let since = now_ns()
-            while now_ns() - since < CLOSING_NS {
+            let newest = since
+            while now_ns() - since < CLOSING_NS || now_ns() - newest < QUIET_NS && now_ns() - since < FADED_BY_NS {
                 while capture.next() is .Some(look) {
                     trail.note(bloodcast.holds_at(gate), look)
-                    if look.picture == 0 || now_ns() - since < UNMAPPED_NS {
+                    if look.picture == 0 {
                         capture.done(look)
                         continue
                     }
+                    newest = now_ns()
                     if kept is .Some(old) { capture.done(old) }
                     kept = .Some(move look)
                 }
@@ -188,6 +194,36 @@ pub fn places_in(bytes: [u8], count: u64, what: u32 = 0) -> Vec<(i64, i64)> {
     out
 }
 
+/// What each of `count` outputs is called, which is also what Hyprland's portal calls the screen it shares.
+pub fn names_in(bytes: [u8], count: u64) -> Vec<str> {
+    let out: Vec<str> = ["" for _ in 0..count]
+    for (object, event, from, to) in messages(bytes) {
+        if object < place_id(0) || (object - place_id(0)) % 2 != 0 || event != 3 || to - from < 4 { continue }
+        let i = ((object - place_id(0)) / 2).to_u64()
+        let length = word(bytes, from).to_u64()
+        if i >= count || length == 0 || from + 4 + length > to { continue }
+        let name = std.text.from_utf8_slice(bytes[from + 4..from + 3 + length]) catch { std.Malformed { .. } => continue }
+        let _ = try out.replace(i, name.clone())
+    }
+    out
+}
+
+/// Where the screen that a portal shares begins and how large it is, in points. `name` is what the portal calls it, and
+/// `stated` where it says that it is: neither has to be there. Where `places_lie`, as with Hyprland's portal, which puts
+/// every screen at 0, 0, only the name tells. Nothing when it cannot be told.
+pub fn screen_in(places: Vec<(i64, i64)>, sizes: Vec<(i64, i64)>, names: Vec<str>, name: str, stated: Option<(i64, i64)>,
+    places_lie: bool) -> Option<(i32, i32, i32, i32)> {
+    let found = std.u64.MAX
+    for i in 0..names.len() { if !name.is_empty() && names[i] == name { found = i } }
+    if found == std.u64.MAX && !places_lie {
+        if stated is .Some((x, y)) { found = output_of(places, x, y).to_u64() }
+    }
+    if found >= sizes.len() || found >= places.len() { return .None }
+    let ((x, y), (w, h)) = (places[found], sizes[found])
+    if x == std.i64.MIN || w <= 0 || h <= 0 { return .None }
+    .Some((x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()))
+}
+
 /// Which of `places` is at `x`, `y`: the number the toolkit knows that output by, or all ones when none is, which leaves
 /// the choice to the compositor.
 pub fn output_of(places: Vec<(i64, i64)>, x: i64, y: i64) -> u32 {
@@ -247,23 +283,21 @@ fn exchange(socket: i32, ask: std.bytes.Bytes, until: u32, deadline: i64) -> std
 
 /// Which output of the compositor's is at `x`, `y` on the desktop: the number the toolkit knows it by.
 pub fn output_at(x: i64, y: i64) -> u32 needs { Services, std.Unsafe } {
-    let (places, _) = asked_outputs()
+    let (places, _, _) = asked_outputs()
     output_of(places, x, y)
 }
 
-/// How many points the output at `x`, `y` is, when the compositor says. Some portals give a screen's size in its
-/// pixels, which tells no scale and puts a pointer told in points somewhere else.
-pub fn points_at(x: i64, y: i64) -> Option<(i32, i32)> needs { Services, std.Unsafe } {
-    let (places, sizes) = asked_outputs()
-    let i = output_of(places, x, y).to_u64()
-    if i >= sizes.len() || sizes[i].0 <= 0 || sizes[i].1 <= 0 { return .None }
-    .Some((sizes[i].0.to_i32(), sizes[i].1.to_i32()))
+/// `screen_in` of what the compositor says now. Some portals give a screen's size in its pixels, which tells no scale
+/// and puts a pointer told in points somewhere else.
+pub fn screen_of(name: str, stated: Option<(i64, i64)>, places_lie: bool) -> Option<(i32, i32, i32, i32)> needs { Services, std.Unsafe } {
+    let (places, sizes, names) = asked_outputs()
+    screen_in(places, sizes, names, name, stated, places_lie)
 }
 
-/// Where each output is and how large, asked over the compositor's socket in the protocol's own words, because neither
+/// Where each output is, how large and what it is called, asked over the compositor's socket in the protocol's own words, because neither
 /// the toolkit nor the portal says. Nothing when it does not answer.
-fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>) needs { Services, std.Unsafe } {
-    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>) = ([], [])
+fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) needs { Services, std.Unsafe } {
+    let none: (Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<str>) = ([], [], [])
     let name = environment(c"WAYLAND_DISPLAY")
     let display = if name.is_empty() { "wayland-0" } else { name.clone() }
     let path = if display.starts_with("/") { display } else { "${environment(c"XDG_RUNTIME_DIR")}/$display" }
@@ -296,7 +330,7 @@ fn asked_outputs() -> (Vec<(i64, i64)>, Vec<(i64, i64)>) needs { Services, std.U
     say(mut ask, 1, sync, [last_sync])
     let said = exchange(socket, ask, last_sync, deadline)
     let size: u32 = 1
-    (places_in(said.view_of(), outputs.len()), places_in(said.view_of(), outputs.len(), size))
+    (places_in(said.view_of(), outputs.len()), places_in(said.view_of(), outputs.len(), size), names_in(said.view_of(), outputs.len()))
 }
 
 /// Has the next window to open cover the whole of the output `output`, over everything, with the keyboard. GNOME has no

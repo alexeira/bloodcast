@@ -32,6 +32,15 @@ try {
     Invoke-WebRequest -UseBasicParsing "$published/$file" -OutFile (Join-Path $lab "good\$file")
   }
 
+  New-Item -ItemType Directory $place | Out-Null
+  Set-Content "$place\mine.txt" "not bloodcast"
+  $said = Install-From (Join-Path $lab "good")
+  $env:BLOODCAST_REMOVE = "1"
+  $gone = Install-From (Join-Path $lab "good")
+  Remove-Item Env:BLOODCAST_REMOVE
+  Stop-Unless ($said -like "*not bloodcast*" -and $gone -like "*not bloodcast*" -and (Get-Content "$place\mine.txt") -eq "not bloodcast") "leaves a folder that is not bloodcast alone"
+  Remove-Item -Recurse -Force $place
+
   $said = Install-From $published
   Stop-Unless ($said -eq "" -and (Test-Path "$place\Bloodcast.exe") -and (Test-Path $shortcut)) "installs the published release $said"
   Stop-Unless (-not (Get-Item "$place\Bloodcast.exe" -Stream Zone.Identifier -ErrorAction SilentlyContinue)) "leaves no mark of the web"
