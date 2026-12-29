@@ -197,8 +197,10 @@ struct OpenCast { dir: str, project: Project, revision: str, note: str = "" }
 
 /// The folder `named`: a path, or the name of a recording in the folders where they are kept.
 fn cast_folder(named: str) -> str needs { Native, std.sys.Env, std.sys.Fs } fails { Fault } {
-    let bare = if named.ends_with("/") { "${named[0..named.len() - 1]}" } else { named.clone() }
-    if bare.contains("/") || bare.contains("\\") {
+    let plain = given_path(named)
+    let bare = if plain.ends_with("/") { "${plain[0..plain.len() - 1]}" } else { plain }
+    // A colon is in no name of a recording: it is a drive.
+    if bare.contains("/") || bare.contains("\\") || bare.contains(":") {
         if !bare.ends_with(".cast") { refuse("a recording is a folder that ends in .cast, and $named is not")? }
         if !(std.sys.Fs.exists("$bare/$PROJECT") ?? false) { refuse("there is no recording in $named")? }
         return bare
@@ -383,13 +385,22 @@ fn change_cast(dir: str, based_on: str, change: CastChange, pictures: Vec<Vec<u8
     }
 }
 
+/// Refuses a name that Windows cannot give a file: with `a:b.mp4` it would write a hidden part of a file called `a`.
+fn refuse_name(path: str) fails { Fault } {
+    if !(std.os.target() is .Windows) { return }
+    let why = cast_name_problem(base_name(path))
+    if !why.is_empty() { refuse("$path: $why")? }
+}
+
 /// A file that was asked for by name: of the kind it says, in a folder there is, and not there yet.
-fn new_file(path: str, ending: str) -> str needs { std.sys.Fs } fails { Fault } {
+fn new_file(named: str, ending: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = given_path(named)
+    refuse_name(path)?
     if !path.ends_with(ending) { refuse("$path does not end in $ending")? }
     if (std.sys.Fs.exists(path) ?? false) { refuse("$path is there already, and only a new file is written")? }
     let folder = std.path.parent(path) ?? "."
     if !(std.sys.Fs.exists(if folder.is_empty() { "." } else { folder }) ?? false) { refuse("there is no folder $folder")? }
-    path.clone()
+    path
 }
 
 /// What `name` can be in the name of a file.

@@ -17,6 +17,18 @@ fn area_named(word: str) -> Source needs { Native } fails { Fault } {
     Source { kind: .Area, id: main_display().id, name: "Area", detail: "", w: n[2].to_u64(), h: n[3].to_u64(), area: Spot { x: n[0], y: n[1], w: n[2], h: n[3] } }
 }
 
+/// Where `frame` and `export` write. They replace what is there, so never a folder nor anything of the recording in `dir`.
+fn out_path(dir: str, named: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let out = given_path(named)
+    refuse_name(out)?
+    let there = std.sys.Fs.stat(out) catch { std.sys.IoError { .. } => return out }
+    if there.kind is .Dir { refuse("$out is a folder")? }
+    let folder = std.path.parent(out) ?? ""
+    let holds = std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder })?
+    if std.text.eq_ignore_ascii_case(holds, std.sys.Fs.resolve(dir)?) { refuse("$out is part of the recording, which is not written over")? }
+    out
+}
+
 /// `transcribe DIR --model FILE [--language CODE]`: the words of a recording, one JSON object a line.
 fn transcribe(args: Vec<str>) needs { std.sys.Host, Native } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let model = ""
@@ -30,7 +42,8 @@ fn transcribe(args: Vec<str>) needs { std.sys.Host, Native } fails { Fault, std.
         }
     }
     if model.is_empty() { fail Fault { why: TRANSCRIBE_USAGE } }
-    let hearing = Hearing.start(Project.load(args[0])?, args[0], model, language)
+    let dir = given_path(args[0])
+    let hearing = Hearing.start(Project.load(dir)?, dir, model, language)
     loop {
         match hearing.look() {
             .Working { .. } => sleep_secs(1)
@@ -101,7 +114,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
         }
         "record" => {
             let secs = std.num.parse_u64(args[1]) ?? 5
-            let dir = args[2]
+            let dir = given_path(args[2])
             std.sys.Fs.make_dir_all(dir)?
             let _ = try std.sys.Fs.remove("$dir/$MOVIE")
             let inputs = Inputs { shortcuts: false, show_app: false }
@@ -147,16 +160,18 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
             for d in microphones() { say("${d.id}\t${d.name}") }
         }
         "frame" => {
-            let p = Project.load(args[1])?
+            let dir = given_path(args[1])
+            let p = Project.load(dir)?
             say_texts_left_out(p)
             let t = std.num.parse_f64(args[2])?
             let short = std.num.parse_u64(args[4]) ?? 1080
             let (w, h) = canvas(p.look, p.take, short, p.crop_box())
-            let took = still_png(p, args[1], t, w, h, args[3])?
+            let took = still_png(p, dir, t, w, h, out_path(dir, args[3])?)?
             say("${w}×${h} in ${took * 1000.0} ms of GPU")
         }
         "export" => {
-            let p = Project.load(args[1])?
+            let dir = given_path(args[1])
+            let p = Project.load(dir)?
             say_texts_left_out(p)
             let how = Render {
                 short: std.num.parse_u64(args[3]) ?? 1080
@@ -164,16 +179,17 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
                 skip: !args.contains("every")
                 fps: if args.contains("120fps") { 120 } else if args.contains("30fps") { 30 } else { 60 }
             }
-            let _ = try std.sys.Fs.remove(args[2])
+            let out = out_path(dir, args[2])?
+            let _ = try std.sys.Fs.remove(out)
             let start = now_ns()
-            let made = render(p, args[1], args[2], how) { _ => true }?
+            let made = render(p, dir, out, how) { _ => true }?
             let took = (now_ns() - start).to_f64() / 1_000_000_000.0
             say("${made.frames} frames (${made.written} encoded) in ${took} s: ${made.frames.to_f64() / took} fps, ${p.kept().length() / took}x real time, GPU ${made.gpu} s")
         }
         "stop" => if !tell_to_stop()? { fail Fault { why: "the app is not open" } }
         "shot" => if !tell_to_shoot()? { fail Fault { why: "the app is not open" } }
         "tour" => {
-            let open: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
+            let open: Option<str> = if args.len() > 2 { .Some(given_path(args[2])) } else { .None }
             let _ = run_app(open, .Some(args[1].clone()))?
         }
         _ => fail Fault { why: "there is no command ${args[0]}\n\n${usage()}" }
@@ -183,7 +199,7 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
 /// Runs what the arguments ask for and returns the exit status.
 pub fn command_line() -> u8 needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Tasks, std.os.Libc } {
     let args = std.os.args()
-    if args.len() > 0 && !args[0].ends_with(".cast") {
+    if args.len() > 0 && !given_path(args[0]).ends_with(".cast") {
         return try { cli(args)?; 0 } catch {
             Fault { why } => { std.sys.Stdio.eprintln("bloodcast: $why"); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodcast: $path: $kind"); 1 }
@@ -191,6 +207,6 @@ pub fn command_line() -> u8 needs { std.sys.Host, Native, ui.WindowHost, std.tas
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("bloodcast: this cast was saved by another version"); 1 }
         }
     }
-    let open: Option<str> = if args.len() > 0 { .Some(args[0].clone()) } else { .None }
+    let open: Option<str> = if args.len() > 0 { .Some(given_path(args[0])) } else { .None }
     try { run_app(open)? } catch { Fault { why } => { std.sys.Stdio.eprintln("bloodcast: $why"); 1 } }
 }
