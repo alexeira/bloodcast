@@ -3,7 +3,7 @@
 # Bloodcast
 
 A native screen recorder for macOS, Windows and Linux that moves the camera for you, written in [Blood](https://blood-lang.org).
-Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer. Then edit it
+Point at a window, press the drop, and every burst of clicks becomes a zoom that follows your pointer (on Linux, once [a rule](#linux) lets it see your clicks). Then edit it
 yourself, or [ask your agent](#let-your-agent-edit).
 
 **[bloodcast.alexeira.com](https://bloodcast.alexeira.com)**: see it, and record a take right on the page. [En español](https://bloodcast.alexeira.com/es/).
@@ -71,9 +71,9 @@ sudo cp ~/.local/share/bloodcast/app/linux/70-bloodcast.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger -s input
 ```
 
-**Keys from any app.** On GNOME and KDE turn on Keys from any app in the settings, under Recording, and your desktop gives
-keys to stop a recording and to take a screenshot, Ctrl+Shift+2 and Ctrl+Shift+1 if they are free. Anywhere else, bind keys of
-your desktop to `bloodcast stop` and `bloodcast shot`.
+**Keys from any app.** On GNOME and KDE turn on Keys from any app in the settings, under Recording, and your desktop asks
+whether to give keys to stop a recording and to take a screenshot, Ctrl+Shift+2 and Ctrl+Shift+1 if they are free. Anywhere
+else, or if you refuse, bind keys of your desktop to `bloodcast stop` and `bloodcast shot`.
 
 **Shortcuts on screen** take one more rule, `71-bloodcast-shortcuts.rules`, installed the same way. Think before you do: with it
 **any program you run can read everything you type**, passwords too. Bloodcast keeps only the shortcuts, but it cannot answer for the
@@ -125,7 +125,7 @@ touch ~/.config/bloodcast/skip-update-check
   closes in the middle of a recording, it offers to recover it, on a Mac, on Windows and on Linux.
 - **Takes screenshots** of a screen, a window or an area, with a backdrop, margin, corners and shadow
   of your choice, copied at once and saved when you want.
-- **Follows you.** Clicks become zooms, and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
+- **Follows you.** Clicks become zooms (on Linux with [a rule](#linux) for the mouse), and any zoom can be aimed by hand. The pointer is drawn again, smooth and sharp, and
   each click splashes. Arrows, boxes and spotlights point at what matters, for a moment or for the whole recording.
 - **Cuts, speeds and titles.** Take out any part and bring it back with a click, play the slow parts at up to 16×, or select
   words in the transcript and cut there; filler words are found for you, and nothing goes until you choose it. Write over
