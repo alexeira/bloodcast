@@ -1,0 +1,59 @@
+name: Stress Windows
+on:
+  push:
+    branches: [test/windows-stress]
+permissions:
+  contents: read
+concurrency:
+  group: stress-windows-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD: 0.0.25
+  INSTALLER_COMMIT_OF_BLOOD_TAG: 427981f4d5a53da52eaa1f70b75170bd23c2de46
+jobs:
+  stress:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: app
+        with:
+          path: stress-app
+          key: stress-app-${{ hashFiles('src/**', 'assets/**', 'package.blood', 'package.lock') }}
+      - name: Install Blood
+        if: steps.app.outputs.cache-hit != 'true'
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:INSTALLER_COMMIT_OF_BLOOD_TAG/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1" -MaximumRetryCount 4 -RetryIntervalSec 5
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+      - name: Build the app, its console copy and the shaders
+        if: steps.app.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $app = "$PWD\stress-app"
+          New-Item -ItemType Directory -Force "$app\assets\shaders" | Out-Null
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "the packages did not arrive" }
+          $env:BLOOD_CPU = "generic"
+          blood build bloodcast.main -o "$app\Bloodcast.exe"
+          if ($LASTEXITCODE -ne 0) { throw "the build failed" }
+          $script = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\windows-app.ps1", [ref]$null, [ref]$null)
+          $script.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in "Stop-Unless", "Copy-ForTerminals", "Get-Runtime" }, $false) | ForEach-Object { Invoke-Expression $_.Extent.Text }
+          Copy-ForTerminals "$app\Bloodcast.exe" "$app\bloodcast-cli.exe"
+          Copy-Item -Recurse assets\fonts, assets\mark.png, assets\icon.png, assets\news "$app\assets"
+          Copy-Item (Get-Runtime) $app
+          $baking = Start-Process "$app\Bloodcast.exe" "bake-shaders assets/shaders" -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
+          if ($baking.ExitCode -ne 0) { throw "the shaders were not compiled" }
+      - name: Stress
+        timeout-minutes: 14
+        run: scripts/stress-windows.ps1 -App "$PWD\stress-app" -Lab "$env:RUNNER_TEMP\stress"
+      - name: Keep logs and pictures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stress
+          path: ${{ runner.temp }}/stress/out
+          retention-days: 3
