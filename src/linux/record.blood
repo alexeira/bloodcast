@@ -85,8 +85,7 @@ fn Trail.note(mut t: Trail, holds: bloodcast.Holds, look: Look) {
     let .Some((x, y)) = look.pointer else { return }
     // niri leaves the pointer empty in the corner while it is outside the window being recorded.
     if t.bare && x == 0 && y == 0 {
-        t.x = -1.0
-        t.y = -1.0
+        t.gone()
         return
     }
     let (px, py) = t.in_part(x.to_f64() / look.w.to_f64(), y.to_f64() / look.h.to_f64())
@@ -122,24 +121,54 @@ fn Look.keep_part(mut look: Look, cut: bloodcast.Patch) {
 }
 
 /// Where a shared window is in its pictures. GNOME sends a buffer as large as the screen with the window in a corner
-/// of it. The movie keeps the room the window began with, so one that grows is cut and one that shrinks leaves black.
+/// of it. The movie keeps the room the window has as the countdown ends, so one that grows after is cut and one that
+/// shrinks leaves black.
 struct Framing {
-    /// How large the window was to begin with: nothing until the compositor says.
+    /// How large the window's room is: nothing until the compositor says.
     full: (u64, u64)
     /// Where the compositor last said the window begins.
     at: (u64, u64)
 }
 
-/// Leaves of `look` only the room of the window, with the pointer told from its corner.
-fn Framing.frame(mut f: Framing, mut look: Look) {
+/// Leaves of `look` only the room of the window, with the pointer told from its corner. The room follows the window
+/// until it is `fixed`.
+fn Framing.frame(mut f: Framing, mut look: Look, fixed: bool) {
     if look.crop is .Some((x, y, w, h)) {
-        if f.full.0 == 0 { f.full = (w, h) }
+        // A buffer without a picture may carry what an earlier one said.
+        if f.full.0 == 0 || !fixed && look.picture != 0 { f.full = (w, h) }
         f.at = (x, y)
     }
     if f.full.0 == 0 { return }
     let (x, y) = f.at
     if look.pointer is .Some((px, py)) { look.pointer = .Some((px - x.to_i32(), py - y.to_i32())) }
     look.keep_part(bloodcast.Patch { x, y, w: f.full.0, h: f.full.1 })
+}
+
+/// The pointer has left what is recorded: a press from now on is no click of it.
+fn Trail.gone(mut t: Trail) {
+    t.x = -1.0
+    t.y = -1.0
+}
+
+/// Draws the pointer, so far told against a movie `before` pixels, against one of `after`.
+fn Trail.resize(mut t: Trail, before: (u64, u64), after: (u64, u64)) {
+    t.cut = .Some(bloodcast.Patch { x: 0, y: 0, w: after.0, h: after.1 })
+    if t.x != -1.0 || t.y != -1.0 {
+        t.x = t.x * before.0.to_f64() / after.0.to_f64()
+        t.y = t.y * before.1.to_f64() / after.1.to_f64()
+    }
+}
+
+/// Opens the movie of a window anew when it is still empty and the window is not the size it was opened for.
+fn begin_as_it_is(dir: str, mut movies: Vec<Movie>, mut trail: Trail, look: Look, mut w: u64, mut h: u64) needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    let (wide, high) = (look.w / 2 * 2, look.h / 2 * 2)
+    if movies[0].written > 0 || (wide, high) == (w, h) || wide < 16 || high < 16 { return }
+    trail.resize((w, h), (wide, high))
+    w = wide
+    h = high
+    movies[0].close()
+    movies.clear()
+    movies.push(Movie.open("$dir/${bloodcast.MOVIE}", w, h, look.format)?)
 }
 
 fn Trail.moved(mut t: Trail, holds: bloodcast.Holds, at_ns: i64, x: f64, y: f64) {
@@ -279,7 +308,9 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
     let holes = bloodcast.Holes {}
     let polled: i64 = 0
     // Where the screen is and how large in points, for a pointer that is asked of Hyprland, and the picture that was for.
-    let spot = (granted.x, granted.y, granted.w, granted.h)
+    // A window is at no place that the portal knows: none until Hyprland is asked.
+    let spot: (i32, i32, i32, i32) = if o.window { (0, 0, 0, 0) } else { (granted.x, granted.y, granted.w, granted.h) }
+    let window = ""
     let picture: (u64, u64) = (0, 0)
     let asked: i64 = 0
     let weighed = opened
@@ -298,11 +329,18 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             let next = if first is .Some(_) { std.mem.replace(mut first, .None) } else { capture.next() }
             let .Some(look) = next else { break }
             let keep_it = false
-            if o.window { framing.frame(mut look) }
+            // GNOME says of a window the size of its monitor, so the scale is told by the buffer, before the cut.
+            let whole = look.w
+            let cropped = look.crop is .Some(_)
+            if o.window {
+                framing.frame(mut look, start != 0)
+                // Where the pointer comes beside the picture, none is one that has left the window: GNOME and KDE.
+                if granted.pointer == POINTER_APART && look.away { trail.gone() }
+            }
             trail.note(holds, look)
             if look.picture != 0 && (end == 0 || look.at_ns / 100 <= end) {
                 if movies.len() == 0 {
-                    scale = stream_scale(look.w, granted.w)
+                    scale = if o.window && cropped { window_scale(whole, granted.w) } else { stream_scale(whole, granted.w) }
                     // An area given by its numbers, as the command line does, is from the desktop's top left.
                     if cut is .None && o.aw > 0.0 {
                         let area = bloodcast.Spot { x: o.ax - granted.x.to_f64(), y: o.ay - granted.y.to_f64(), w: o.aw, h: o.ah }
@@ -334,6 +372,8 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
                     let at = seen - start
                     if at >= 0 && (movies[0].written == 0 || at > last) && bloodcast.take_frame(mut due, at) {
                         if movies[0].has_room() {
+                            // A window that changed during the countdown is recorded as it is now.
+                            if o.window { begin_as_it_is(o.dir, mut movies, mut trail, look, mut w, mut h)? }
                             movies[0].add(look, at * 100)?
                             dropped += holes.show(at)
                             last = at
@@ -359,6 +399,7 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             let at = resumed - start
             if movies[0].written == 0 || at > last {
                 let _ = bloodcast.take_frame(mut due, at)
+                if o.window { begin_as_it_is(o.dir, mut movies, mut trail, waiting, mut w, mut h)? }
                 movies[0].add(waiting, at * 100)?
                 dropped += holes.show(at)
                 last = at
@@ -367,11 +408,21 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
             stale = .None
         }
         let now = now_ns()
-        if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && spot.2 > 0 && now - polled > 8_000_000 {
+        if granted.pointer == POINTER_HIDDEN && !o.hyprland.is_empty() && (o.window || spot.2 > 0) && now - polled > 8_000_000 {
             polled = now
+            if o.window && trail.wide > 0 && now - asked > 250_000_000 {
+                asked = now
+                if hyprland_window(o.hyprland, window, (trail.wide, trail.high)) is .Some(found) {
+                    spot = (found.x, found.y, found.w, found.h)
+                    window = found.address.clone()
+                } else {
+                    spot = (0, 0, 0, 0)
+                    trail.gone()
+                }
+            }
             // After a change of resolution the screen is another size in points, as its picture is in pixels. A change
             // of scale alone shows in neither, so the compositor is asked again now and then, and as recording starts.
-            if picture != (trail.wide, trail.high) {
+            if !o.window && picture != (trail.wide, trail.high) {
                 if picture.0 != 0 {
                     spot.2 = sized_with(spot.2, picture.0, trail.wide)
                     spot.3 = sized_with(spot.3, picture.1, trail.high)
@@ -379,11 +430,11 @@ fn record(o: Order, cell: std.ffi.MutPtr<Cell>) -> Outcome needs { Services, std
                 picture = (trail.wide, trail.high)
                 asked = 0
             }
-            if !granted.screen.is_empty() && now - asked > 1_000_000_000 {
+            if !o.window && !granted.screen.is_empty() && now - asked > 1_000_000_000 {
                 asked = now
                 if screen_of(granted.screen, .None, (0, 0), true) is .Some((left, top, wide, high, _)) { spot = (left, top, wide, high) }
             }
-            if hyprland_pointer(o.hyprland) is .Some((x, y)) {
+            if spot.2 > 0 && hyprland_pointer(o.hyprland) is .Some((x, y)) {
                 let (px, py) = trail.in_part((x - spot.0.to_f64()) / spot.2.to_f64(), (y - spot.1.to_f64()) / spot.3.to_f64())
                 trail.moved(holds, now, px, py)
             }
