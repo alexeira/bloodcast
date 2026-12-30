@@ -324,3 +324,38 @@ test "what is said of settings that could not be read is whole in Spanish" {
         assert words.starts_with(start) && !words.contains("kept") && !words.contains("left") && words.contains(".json") == said.contains(".json")
     }
 }
+
+fn font_word(font: [u8], at: u64) -> u64 { std.bytes.load_u16_be(font, at).to_u64() }
+
+/// Whether the font has a letter of its own for `code`, as its table of UTF-16 letters says.
+fn font_has(font: [u8], code: u64) -> bool {
+    for i in 0..font_word(font, 4) {
+        let entry = 12 + i * 16
+        if std.bytes.load_u32_be(font, entry).to_u64() != 0x636d6170 { continue }
+        let map = std.bytes.load_u32_be(font, entry + 8).to_u64()
+        for k in 0..font_word(font, map + 2) {
+            let table = map + std.bytes.load_u32_be(font, map + 4 + k * 8 + 4).to_u64()
+            if font_word(font, table) != 4 { continue }
+            let segments = font_word(font, table + 6) / 2
+            for g in 0..segments {
+                let end = font_word(font, table + 14 + g * 2)
+                let start = font_word(font, table + 16 + segments * 2 + g * 2)
+                if code >= start && code <= end { return true }
+            }
+        }
+    }
+    false
+}
+
+test "every font of the interface has the letters of Spanish, which another font would draw wider" {
+    provide { std.sys.Host } {
+        let missing: Vec<str> = []
+        for file in ["openmono-cond-500", "openmono-kinky-400", "openmono-kinky-400i", "openmono-brand-700", "anton"] {
+            let font = std.sys.Fs.read("assets/fonts/$file.ttf")?
+            for letter in "ABCXYZabcxyz0189ÁÉÍÓÚÜÑáéíóúüñ¿¡·".chars() {
+                if !font_has(font.view_of(), letter.to_u64()) { missing.push("$file ${letter.to_u64()}") }
+            }
+        }
+        assert missing.is_empty()
+    }
+}
