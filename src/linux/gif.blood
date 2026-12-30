@@ -2,7 +2,7 @@
 namespace bloodcast.linux
 
 fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
-    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    needs { std.tasks.Tasks, Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -55,7 +55,7 @@ fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         let texts = p.texts_at_planned(shortcut_plan, poses, t)
         let marks = p.marks_showing(t)
         if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
-            g.extend(delay)?
+            g.extend(delay)
             continue
         }
         last_marks = marks
@@ -71,11 +71,14 @@ fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, c
         clock.stop()
         copy.send(target)
         if !copy.arrived(10 * A_SECOND_NS) { fail bloodcast.Fault { why: "the graphics card did not finish a frame" } }
-        let saved = try g.add_pixels(copy.open()?, w * 4, false, delay)
+        let pixels = copy.open()?
+        for y in 0..h { Posix.copy_out(mut g.frame.items.slice_mut(y * g.across * 4, (y * g.across + w) * 4), pixels + y * w * 4, w * 4) }
         copy.shut()
-        saved?
+        g.add(false, delay)?
         made.written += 1
     }
+    g.pack()?
+    if Posix.try_wait(cancel) == 0 { fail bloodcast.Fault { why: "cancelled" } }
     g.finish()?
     made.gpu = clock.total()
     made

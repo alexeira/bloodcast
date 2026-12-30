@@ -63,12 +63,16 @@ fn land(f: Flight, writer: Obj, input: Obj, adaptor: Obj, mut mix: Mix) -> f64
     took
 }
 
-/// Renders the kept part of `p`, whose recording is in `dir`, to `out`.
+/// Renders the kept part of `p`, whose recording is in `dir`, to `out`, as the movie or the GIF that `how` asks for.
 /// `tick` gets the share done and answers whether to carry on.
 pub fn render(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
+    needs { std.tasks.Tasks, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, std.Unsafe, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
+    if how.codec is .Gif { render_gif(p, dir, out, how, tick)? } else { render_movie(p, dir, out, how, tick)? }
+}
+
+fn render_movie(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
     needs { Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, std.Unsafe, std.sys.Fs, objc.BlockSys, objc.BlockRuntime } fails { bloodcast.Fault } {
     if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
-    if how.codec is .Gif { return render_gif(p, dir, out, how, tick)? }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -209,9 +213,11 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
     took
 }
 
-/// Renders the kept part of `p` as a GIF, frame by frame, from the same composed picture the movie uses.
-fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool) -> bloodcast.Rendered
-    needs { Mac, Gpu, Glyphs, Cinema, Depot, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+/// Renders the kept part of `p` as a GIF, frame by frame, from the same composed picture the movie uses. A job is
+/// followed by the address of its `cell`: what packs the pictures on many cores takes no `tick` that reaches memory.
+fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, tick: f64 -> bool, cell: u64 = 0) -> bloodcast.Rendered
+    needs { std.tasks.Tasks, Mac, Gpu, Glyphs, Cinema, Depot, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    if p.mark_problem() is .Some(why) { fail bloodcast.Fault { why } }
     let pool = Mac.pool_push()
     defer Mac.pool_pop(pool)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -267,8 +273,8 @@ fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         let texts = p.texts_at_planned(shortcut_plan, poses, t)
         let marks = p.marks_showing(t)
         if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
-            g.extend(bloodcast.gif_delay(i, how.fps))?
-            if !tick(i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
+            g.extend(bloodcast.gif_delay(i, how.fps))
+            if !tick(i.to_f64() / count.to_f64()) || !job_told(cell, i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
             continue
         }
         last_marks = marks
@@ -284,13 +290,14 @@ fn render_gif(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, t
         let _ = Gpu.lock(target, 1)
         let base = Gpu.base(target).raw()
         let row = Gpu.row_bytes(target)
-        let saved = try g.add_pixels(base, row, true, bloodcast.gif_delay(i, how.fps))
+        for y in 0..h { Mac.copy_memory(mut g.frame.items.slice_mut(y * g.across * 4, (y * g.across + w) * 4), base + y * row, w * 4) }
         let _ = Gpu.unlock(target, 1)
-        saved?
+        g.add(true, bloodcast.gif_delay(i, how.fps))?
         made.written += 1
-        if !tick(i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
+        if !tick(i.to_f64() / count.to_f64()) || !job_told(cell, i.to_f64() / count.to_f64()) { fail bloodcast.Fault { why: "cancelled" } }
     }
+    g.pack()?
+    if !tick(1.0) || !job_told(cell, 1.0) { fail bloodcast.Fault { why: "cancelled" } }
     g.finish()?
-    let _ = tick(1.0)
     made
 }
