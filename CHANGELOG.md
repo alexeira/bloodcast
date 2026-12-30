@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2-alpha
+
+- **Speech models have their place.** Models, in the settings, is where you download, change and remove them, and choose the language, without a recording open.
+- **Change the model whenever you want.** The captions say which one writes them, with Change beside it. What is already written stays until you write it again.
+- **Removing the one in use is safe.** Another on your computer takes its place, if there is one.
+- **Your agent uses your model.** Unless told otherwise, it writes captions with the one you chose.
+
 ## 0.9.1-alpha
 
 - **Bloodcast speaks Spanish.** It follows your system's language, or choose English or Español in the settings, under General.

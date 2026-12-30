@@ -67,7 +67,6 @@ pub enum CaptionMsg {
 pub struct CaptionHand { pub dy: f64, pub from_x: f64, pub from_y: f64, pub dragging: bool = false }
 
 pub struct CaptionDesk {
-    pub chosen: str = ""
     /// Choosing again while there are captions, and being asked whether to lose the changes to them.
     pub again: bool = false
     pub asking: bool = false
@@ -87,8 +86,9 @@ pub struct CaptionDesk {
     /// Where the subtitles were last saved.
     pub saved: str = ""
     pub hearing: Vec<Hearing> = []
+    /// The `id` of the model it listens with.
+    pub heard_by: str = ""
     pub share: f64 = 0.0
-    priv states: Vec<ModelState> = []
     pub hand: Option<CaptionHand> = .None
     /// The line a dragged caption snapped to, down the canvas, and where the caption is on the preview.
     pub level: Option<f64> = .None
@@ -135,20 +135,29 @@ pub fn State.ready_models(mut s: State) needs { Native } {
     if s.models.is_empty() { s.models.push(Models.new()) }
 }
 
-/// The models that can be chosen.
-pub fn State.catalog(s: State) -> Vec<SpeechModel> { if s.models.is_empty() { [] } else { s.models[0].catalog.clone() } }
-
 pub fn State.model_state(s: State, id: str) -> ModelState { if s.models.is_empty() { .Absent } else { s.models[0].state(id) } }
 
 /// Whether the model can be told which language to hear.
 pub fn takes_language(model: SpeechModel) -> bool { model.engine != "parakeet" && model.languages > 1 }
 
-/// The row of the model to use: the one picked, else the one used last, else the one recommended.
-pub fn State.chosen_model(s: State, models: Vec<SpeechModel>) -> u64 {
-    for id in [s.caps.chosen.clone(), s.settings.speech_model.clone()] {
-        if (models.find_index { m => m.id == id }) is .Some(i) { return i }
-    }
-    (models.find_index { m => m.recommended }) ?? 0
+/// Whether there is no model to offer.
+pub fn State.lacks_models(s: State) -> bool { s.models.is_empty() || s.models[0].catalog.is_empty() }
+
+/// The row of the model to use, which is the one agents use: the one chosen when it is on this computer, else another
+/// that is. With none here, the one chosen or the one recommended, to download.
+pub fn State.chosen_model(s: State) -> u64 {
+    if s.lacks_models() { return 0 }
+    let m = s.models[0]
+    m.ready_one(s.settings.speech_model) ?? (m.catalog.find_index { x => x.id == s.settings.speech_model }) ?? (m.catalog.find_index { x => x.recommended }) ?? 0
+}
+
+/// Whether the captions are being written with the model.
+pub fn State.hears_with(s: State, id: str) -> bool { !s.caps.hearing.is_empty() && s.caps.heard_by == id }
+
+/// The `id` of row `i` of the models.
+fn State.model_id(s: State, i: u64) -> Option<str> {
+    if s.models.is_empty() || i >= s.models[0].catalog.len() { return .None }
+    .Some(s.models[0].catalog[i].id.clone())
 }
 
 /// Every phrase of which the video has something, in the video's time.
@@ -167,7 +176,7 @@ pub fn State.lit_phrase(s: State) -> Option<u64> {
 pub fn State.caption_rows(s: State) -> u64 {
     let room = s.win.h - TOP - s.foot() - s.lane_h()
     // Everything of the panel and around it that is not a row: with and without the field of a picked phrase.
-    let used: f32 = (if s.caps.picked is .Some(_) { 262.0 } else { 186.0 }) + (if s.caps.asking { 40.0 } else { 0.0 })
+    let used: f32 = (if s.caps.picked is .Some(_) { 262.0 } else { 186.0 }) + (if s.caps.asking { 40.0 } else { 0.0 }) + MODEL_ROW + 8.0
     std.num.clamp<u64>(((room - used) / CAPTION_ROW).to_u64(), 3, 40)
 }
 
@@ -247,22 +256,27 @@ pub fn State.go_to_phrase(mut s: State, i: u64) needs { Native } {
     s.seek(kept.shown(heard[0].start))
 }
 
-fn State.choose_model(mut s: State, i: u64) needs { std.sys.Fs } {
-    let models = s.catalog()
-    if i >= models.len() { return }
-    s.caps.chosen = models[i].id.clone()
-    s.settings.speech_model = models[i].id.clone()
+fn State.choose_model(mut s: State, id: str) needs { std.sys.Fs } {
+    if s.settings.speech_model == id { return }
+    s.settings.speech_model = id.clone()
     s.keep()
+}
+
+/// Removes a model, but not the one that is writing. When it was the one chosen none is, so another on this
+/// computer takes its place.
+fn State.unload_model(mut s: State, id: str) needs { Native, std.sys.Fs } {
+    if s.hears_with(id) { return }
+    if s.models[0].remove(id) && s.settings.speech_model == id { s.choose_model("") }
 }
 
 fn State.write_captions(mut s: State) needs { Native, std.sys.Fs } {
     if !s.caps.hearing.is_empty() || s.job is .Some(_) || !s.has_voice() { return }
-    let models = s.catalog()
-    if models.is_empty() { return }
-    let model = models[s.chosen_model(models)].clone()
+    if s.lacks_models() { return }
+    let model = s.models[0].catalog[s.chosen_model()].clone()
     let .Some(path) = s.models[0].path(model.id) else { return }
     let language = if takes_language(model) { s.settings.speech_language.clone() } else { "auto" }
     s.caps.written_language = language.clone()
+    s.caps.heard_by = model.id.clone()
     s.caps.failed = ""
     s.caps.share = 0.0
     s.caps.asking = false
@@ -296,30 +310,43 @@ fn State.take_words(mut s: State, words: Vec<Word>) needs { std.sys.Fs } {
     s.save()
 }
 
-/// Moves on with downloads and with the writing. Says whether the screen shows something new.
+/// Whether the models are on screen, in the settings or beside the captions.
+fn State.shows_models(s: State) -> bool {
+    s.sheet is .Some(.Models) || s.screen is .Edit && s.section is .Text && s.text_page is .Captions
+}
+
+/// Moves on with a download, and looks at the disk while the models are on screen. Says whether they show
+/// something new.
+pub fn State.watch_models(mut s: State) -> bool needs { Native } {
+    if s.models.is_empty() { return false }
+    s.models[0].turn()
+    if !s.shows_models() { return false }
+    s.models[0].look_again()
+    if s.models[0].changes == s.models_seen { return false }
+    s.models_seen = s.models[0].changes
+    s.dirty = true
+    true
+}
+
+/// Moves on with the writing. Says whether the screen shows something new.
 pub fn State.watch_captions(mut s: State) -> bool needs { Native, std.sys.Fs } {
-    for m in mut s.models { m.turn() }
-    if s.screen != .Edit || !(s.section is .Text && s.text_page is .Captions) && s.caps.hearing.is_empty() { return false }
-    let states = [s.model_state(m.id) for m in s.catalog()]
-    let changed = states != s.caps.states
-    s.caps.states = move states
-    if !s.caps.hearing.is_empty() {
-        match s.caps.hearing[0].look() {
-            .Working { share } => {
-                changed = changed || share != s.caps.share
-                s.caps.share = share
-            }
-            .Done { words } => {
-                s.caps.hearing = []
-                s.take_words(words.clone())
-                s.measure_texts()
-                changed = true
-            }
-            .Failed { why } => {
-                s.caps.failed = why.clone()
-                s.caps.hearing = []
-                changed = true
-            }
+    if s.caps.hearing.is_empty() { return false }
+    let changed = false
+    match s.caps.hearing[0].look() {
+        .Working { share } => {
+            changed = share != s.caps.share
+            s.caps.share = share
+        }
+        .Done { words } => {
+            s.caps.hearing = []
+            s.take_words(words.clone())
+            s.measure_texts()
+            changed = true
+        }
+        .Failed { why } => {
+            s.caps.failed = why.clone()
+            s.caps.hearing = []
+            changed = true
         }
     }
     if changed { s.dirty = true }
@@ -548,22 +575,13 @@ pub fn State.turn_caption(mut s: State, k: Knob, share: f64) {
 pub fn State.on_captions(mut s: State, msg: CaptionMsg) needs { Native, std.sys.Fs } {
     s.dirty = true
     match msg {
-        .Model(i) => s.choose_model(i)
-        .Fetch(i) => {
-            s.choose_model(i)
-            let models = s.catalog()
-            if i < models.len() { s.models[0].fetch(models[i].id) }
+        .Model(i) => if s.model_id(i) is .Some(id) { s.choose_model(id) }
+        .Fetch(i) => if s.model_id(i) is .Some(id) {
+            s.choose_model(id)
+            s.models[0].fetch(id)
         }
-        .Unfetch(i) => {
-            let models = s.catalog()
-            if i < models.len() { s.models[0].cancel(models[i].id) }
-        }
-        .Unload(i) => {
-            let models = s.catalog()
-            // Windows keeps a file that is being read.
-            s.stop_writing()
-            if i < models.len() { s.models[0].remove(models[i].id) }
-        }
+        .Unfetch(i) => if s.model_id(i) is .Some(id) { s.models[0].cancel(id) }
+        .Unload(i) => if s.model_id(i) is .Some(id) { s.unload_model(id) }
         .Language(i) => if i < 12 {
             s.settings.speech_language = LANGUAGE_CODES[i].clone()
             s.keep()

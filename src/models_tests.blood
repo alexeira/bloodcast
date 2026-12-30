@@ -196,7 +196,7 @@ test "a download is checked, named, trusted next time by its size and mark, and 
             serve_models(listener, mut server, mut silent_ones, mut unmarked, body.view_of()) { x, _ => model_settled(x, "small") }?
             assert unmarked.state("small") == .Ready && server.seen.len() == 1
 
-            unmarked.remove("small")
+            let _ = unmarked.remove("small")
             assert unmarked.state("small") == .Absent && models_left(dir)? == 0
         }
     }
@@ -222,7 +222,7 @@ test "a download goes on where it was cut, at once or the next time the app open
             assert m.state("cut") == .Ready && std.sys.Fs.read("$dir/cut.bin")? == body
             assert server.seen.len() == 2 && server.seen[1].contains("Range: bytes=50000-\r\n")
 
-            m.remove("cut")
+            let _ = m.remove("cut")
             std.sys.Fs.write("$dir/cut.bin.part", body_bytes(2).slice(0, 80_000))?
             let again = Models.of([test_model("cut", port, body.view_of())], dir)
             assert again.state("cut") == .Absent
@@ -259,7 +259,7 @@ test "a server that ignores the range is read from the start, and a redirect is 
             assert server.seen.len() == 2 && server.seen[1].starts_with("GET /over/there ") && server.seen[1].contains("Range: bytes=80000-")
             assert !server.seen[1].contains("Cookie")
 
-            m.remove("whole")
+            let _ = m.remove("whole")
             let away = Server { port, answers: [.Moved("http://cdn.example/whole.bin")] }
             m.fetch("whole")
             serve_models(listener, mut away, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "whole") }?
@@ -352,8 +352,8 @@ test "one model downloads at a time, cancel is quick and keeps the part, and rem
             m.fetch("first")
             serve_models(listener, mut server, mut silent_ones, mut m, body.view_of()) { x, _ => model_settled(x, "first") }?
             assert m.state("first") == .Ready && server.seen[2].contains("Range: bytes=60000-\r\n")
-            m.remove("first")
-            m.remove("second")
+            let _ = m.remove("first")
+            let _ = m.remove("second")
             assert models_left(dir)? == 0
         }
     }
@@ -375,4 +375,22 @@ test "a file that cannot be written is not called a cut download" {
         }
     }
     assert end == .Failed("the model cannot be written. is the disk full?") && asked == 1
+}
+
+test "what cannot be removed of a model is told, whether it is whole or half downloaded" {
+    provide { std.sys.Host, std.Unsafe } { provide { bloodcast.mac.Services } {
+        for left in ["held.bin", "held.bin.part"] {
+            let tmp = std.r#test.TempDir.with_prefix("bc-held")?
+            defer tmp.close_quiet()
+            let dir = tmp.path()
+            // A folder with something in it cannot be erased as a file.
+            std.sys.Fs.make_dir_all("$dir/$left")?
+            std.sys.Fs.write("$dir/$left/x", [1])?
+            let m = Models.of([test_model("held", 1, body_bytes(1).view_of())], dir)
+            assert !m.remove("held") && m.stuck == "held"
+            std.sys.Fs.remove_tree("$dir/$left")?
+            std.sys.Fs.write("$dir/$left", [1])?
+            assert m.remove("held") && m.stuck.is_empty() && models_left(dir)? == 0
+        }
+    } }
 }

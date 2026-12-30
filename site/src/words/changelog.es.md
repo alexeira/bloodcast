@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.9.2-alpha
+
+- **Los modelos de voz tienen su sitio.** En los ajustes, en Modelos, los descargas, los cambias, los quitas y eliges el idioma, sin tener una grabación abierta.
+- **Cambia de modelo cuando quieras.** Los subtítulos dicen cuál los escribe, con Cambiar al lado. Lo que ya está escrito se queda hasta que lo vuelvas a crear.
+- **Quitar el que está en uso no rompe nada.** Otro que tengas en tu equipo ocupa su lugar, si lo hay.
+- **Tu agente usa tu modelo.** Si no le dices otra cosa, crea los subtítulos con el que elegiste.
+
 ## 0.9.1-alpha
 
 - **Bloodcast en español.** Usa el idioma de tu sistema, o elige English o Español en los ajustes, en General.

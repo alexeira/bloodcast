@@ -207,7 +207,7 @@ Changes the edits of a recording: all of the list, in order, or nothing if one i
 Writes captions from the voice of a recording, on this computer. Needs a speech model: see list_models. Its job ends with the captions in the recording.
 
 - `recording` (string, needed): Its name or the path of its .cast folder
-- `model` (string): The id of a downloaded model. Without it, the recommended one that is ready
+- `model` (string): The id of a downloaded model. Without it, the one chosen in the settings, or the recommended one that is ready
 - `language` (string): A code such as es, or auto
 - `replace` (boolean): Write them again although the ones there were changed by hand
 

@@ -226,7 +226,7 @@ On Windows and Linux, Ctrl takes the place of Cmd.
 | Cut a stretch out | the scissors, click where it starts and where it ends, and Backspace. Click the pin on the join to bring it back |
 | Change the speed | click a piece of the artery and choose |
 | Write on the video | T, then drag the text on the picture |
-| Write captions | Text on the rail, CAPTIONS, get a model, WRITE CAPTIONS |
+| Write captions | Text on the rail, CAPTIONS, download the model, WRITE CAPTIONS |
 | Undo, redo | Cmd Z, Shift Cmd Z |
 | Render | Cmd E, or RENDER |
 
@@ -249,7 +249,8 @@ On Windows and Linux, Ctrl takes the place of Cmd.
 | Crop the recording | Backdrop on the rail, crop, and drag the frame or type its numbers. LOCK keeps the ratio, reset clears it |
 | Change the pointer and the click splash | Pointer on the rail |
 | Open what a selection belongs to | click a zoom, a text, a caption, the camera or the pointer, and its section opens |
-| Change settings | the gear: General, Recording, Agents, Updates and About |
+| Change settings | the gear: General, Recording, Models, Agents, Updates and About |
+| Change the speech model or its language | the gear, Models, or Change beside the model in CAPTIONS |
 | Hide part of the picture | Cover on the rail: ADD COVER, drag its frame, then BLUR, PIXELS or SOLID |
 | Point at something | Cover on the rail, MARK, then add an arrow, a box or a spotlight |
 | Set volume, or take out silences | Audio on the rail: the volume of each track, and REMOVE PAUSES |
