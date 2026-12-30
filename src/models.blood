@@ -363,17 +363,18 @@ fn Models.erase(m: Models, i: u64) -> bool needs { Native } {
     let _ = model_disk(.Erase(files.whole.clone()))
     if model_disk(.Size(files.whole.clone())) is .Number(_) { return false }
     for path in [files.mark.clone(), files.part.clone()] { let _ = model_disk(.Erase(path.clone())) }
-    true
+    !(model_disk(.Size(files.part.clone())) is .Number(_))
 }
 
-/// Cancels and deletes everything of the model. False when its file stays, and then the model does too: `stuck` names it.
+/// Cancels and deletes everything of the model. Captions that another Bloodcast is writing with it fail. False when something of it stays: `stuck` names it then.
 pub fn Models.remove(mut m: Models, id: str) -> bool needs { Native } {
     let i = m.index(id) ?? return true
     m.stuck = ""
     m.cancel(id)
     // Windows keeps a file that is still open: it goes again when the download lets go.
-    if m.fetcher is .Some(_) && m.fetching == id { m.removed = true }
-    let gone = m.erase(i)
+    let letting_go = m.fetcher is .Some(_) && m.fetching == id
+    if letting_go { m.removed = true }
+    let gone = m.erase(i) || letting_go
     if !gone { m.stuck = id.clone() }
     m.stands(i, .Absent)
     m.look_at(i)
@@ -400,7 +401,7 @@ pub fn Models.turn(mut m: Models) needs { Native } {
         let wanted = !m.stopped
         if l.end is .Some(end) {
             m.fetcher = .None
-            if m.removed { let _ = m.erase(i) }
+            if m.removed && !m.erase(i) { m.stuck = id.clone() }
             if wanted {
                 m.stands(i, match end {
                     .Ready => .Ready
@@ -441,7 +442,7 @@ pub fn models_command(words: Vec<str>) needs { Native, std.sys.Stdio } fails { F
         }
         return
     }
-    if (what != "fetch" && what != "remove") || words.len() < 2 { fail Fault { why: "usage: bloodcast models [list | fetch ID... | remove ID]" } }
+    if (what != "fetch" && what != "remove") || words.len() < 2 { fail Fault { why: "usage: bloodcast models [list | fetch ID... | remove ID, when nothing is writing with it]" } }
     for i in 1..words.len() { if m.index(words[i]) is .None { fail Fault { why: "there is no model ${words[i]}" } } }
     if what == "remove" {
         if !m.remove(words[1]) { fail Fault { why: "${words[1]}: $NOT_REMOVED" } }
