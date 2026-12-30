@@ -265,6 +265,8 @@ pub struct Models {
     priv stopped: bool
     priv removed: bool
     priv looked_ns: i64
+    /// Grows each time a model stands differently on this computer.
+    pub changes: u64 = 0
     /// Whether `src/pretend.blood` says what the states are.
     pub rigged: bool = false
 }
@@ -289,13 +291,30 @@ fn Models.files(m: Models, i: u64) -> ModelFiles { model_files(m.dir, m.catalog[
 
 fn Models.busy_with(m: Models, id: str) -> bool { m.fetcher is .Some(_) && m.fetching == id && !m.stopped }
 
+fn Models.stands(mut m: Models, i: u64, move state: ModelState) {
+    if m.states[i] == state { return }
+    m.states[i] = state
+    m.changes += 1
+}
+
+/// The row of the model to use of those on this computer: `wanted` when it is one, else the recommended, else any.
+pub fn Models.ready_one(m: Models, wanted: str = "") -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..m.catalog.len() {
+        if m.states[i] != .Ready { continue }
+        if m.catalog[i].id == wanted { return .Some(i) }
+        if best is .None || m.catalog[i].recommended { best = .Some(i) }
+    }
+    best
+}
+
 /// Takes from the disk whether model `i` is there, unless something is being done about it.
 fn Models.look_at(mut m: Models, i: u64) needs { Native } {
     if m.rigged { return }
     let id = m.catalog[i].id.clone()
     if m.busy_with(id) || m.waiting.contains(id) { return }
     let ready = model_ready(m.catalog[i], m.files(i), { step => model_disk(step) })
-    if ready { m.states[i] = .Ready } else if m.states[i] == .Ready { m.states[i] = .Absent }
+    if ready { m.stands(i, .Ready) } else if m.states[i] == .Ready { m.stands(i, .Absent) }
 }
 
 /// Cheap: it reads only what `turn` left.
@@ -316,7 +335,7 @@ pub fn Models.fetch(mut m: Models, id: str) needs { Native } {
     m.look_at(i)
     if m.states[i] == .Ready || m.busy_with(id) || m.waiting.contains(id) { return }
     let got = if model_disk(.Size(m.files(i).part.clone())) is .Number(n) { n } else { 0 }
-    m.states[i] = .Fetching { got }
+    m.stands(i, .Fetching { got })
     m.waiting.push(id.clone())
     m.start_next()
 }
@@ -330,7 +349,7 @@ pub fn Models.cancel(mut m: Models, id: str) needs { Native } {
         if m.fetcher is .Some(f) { f.stop() }
         m.stopped = true
     }
-    if was_wanted || m.states[i] != .Ready { m.states[i] = .Absent }
+    if was_wanted || m.states[i] != .Ready { m.stands(i, .Absent) }
 }
 
 fn Models.erase(m: Models, i: u64) needs { Native } {
@@ -347,7 +366,7 @@ pub fn Models.remove(mut m: Models, id: str) needs { Native } {
     // Windows keeps a file that is still open: it goes again when the download lets go.
     if m.fetcher is .Some(_) && m.fetching == id { m.removed = true }
     m.erase(i)
-    m.states[i] = .Absent
+    m.stands(i, .Absent)
 }
 
 fn Models.start_next(mut m: Models) needs { Native } {
@@ -372,24 +391,27 @@ pub fn Models.turn(mut m: Models) needs { Native } {
             m.fetcher = .None
             if m.removed { m.erase(i) }
             if wanted {
-                m.states[i] = match end {
+                m.stands(i, match end {
                     .Ready => .Ready
                     .Stopped => .Absent
                     .Failed(why) => .Failed { why: why.clone() }
-                }
+                })
             } else if !m.waiting.contains(id) {
                 m.look_at(i)
             }
         } else if wanted {
-            m.states[i] = if l.checking { .Checking } else { .Fetching { got: l.got } }
+            m.stands(i, if l.checking { .Checking } else { .Fetching { got: l.got } })
         }
     }
     m.start_next()
+}
+
+/// Looks at the disk again, at most once a second.
+pub fn Models.look_again(mut m: Models) needs { Native } {
     let now = now_ns()
-    if now - m.looked_ns >= LOOK_AGAIN_NS {
-        m.looked_ns = now
-        for i in 0..m.catalog.len() { m.look_at(i) }
-    }
+    if now - m.looked_ns < LOOK_AGAIN_NS { return }
+    m.looked_ns = now
+    for i in 0..m.catalog.len() { m.look_at(i) }
 }
 
 fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }

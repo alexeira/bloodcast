@@ -1,0 +1,102 @@
+/// The speech models: the Models tab of the settings, and the line of the captions' panel that leads to it.
+namespace bloodcast
+
+fn size_words(bytes: u64) -> str {
+    if bytes < 1000000000 { return "${(bytes + 500000) / 1000000} MB" }
+    let tenths = bytes / 100000000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// What can be done with the model.
+fn model_action(s: State, i: u64, model: SpeechModel, mut v: ui.View<Msg>) {
+    match s.model_state(model.id) {
+        .Absent => link(mut v, "get", s.lang.say("Download"), 12.0, .Captions(.Fetch(i)))
+        .Fetching { .. } => link(mut v, "stop", s.lang.say("Cancel"), 12.0, .Captions(.Unfetch(i)))
+        .Checking => say_in(mut v, "check", s.lang.say("Checking…"), 11.0, SOFT)
+        .Ready => link(mut v, "drop", s.lang.say("Remove"), 12.0, .Captions(.Unload(i)))
+        .Failed { .. } => link(mut v, "get", s.lang.say("Retry"), 12.0, .Captions(.Fetch(i)))
+    }
+}
+
+/// Its size and languages, and how it stands on this computer.
+fn model_line(s: State, model: SpeechModel, chosen: bool, mut v: ui.View<Msg>, w: f32) {
+    let n = model.languages
+    let many = match s.lang { .En => "$n languages", .Es => "$n idiomas" }
+    v.row("line", ui.Box { w: .Fixed(w), h: .Fixed(14.0), align: .Center }) { v =>
+        match s.model_state(model.id) {
+            .Fetching { got } => {
+                let share = if model.bytes > 0 { std.num.min<f64>(got.to_f64() / model.bytes.to_f64(), 1.0) } else { 0.0 }
+                bar(mut v, "bar", std.f32.min(w - 92.0, 320.0), 9.0, share.to_f32(), false)
+                let done = (share * 100.0).to_u64()
+                say_in(mut v, "p", match s.lang { .En => " $done% of ${size_words(model.bytes)}", .Es => " $done% de ${size_words(model.bytes)}" }, 11.0, WHITE)
+            }
+            .Failed { why } => say_in(mut v, "why", s.lang.sentence_of(why, (w / 6.6).to_u64() - 1), 11.0, ERROR)
+            state => {
+                say_in(mut v, "size", "${size_words(model.bytes)} · $many", 11.0, DIM)
+                if state is .Ready { say_in(mut v, "here", " · ${if chosen { s.lang.say("In use") } else { s.lang.say("On this computer") }}", 11.0, WHITE) }
+            }
+        }
+    }
+}
+
+fn model_card(s: State, i: u64, model: SpeechModel, chosen: bool, mut v: ui.View<Msg>, w: f32) {
+    let inner = w - 28.0
+    let hot = v.hover_within(v.id_at("model", i))
+    let ground = v.style(ui.Style { bg: .Some(rgb(VOID)), border_w: 1.0, border: .Some(rgb(edge_tone(chosen, hot))), radius: PANEL_ROUND })
+    v.col_at("model", i, ui.Box { w: .Fixed(w), gap: 3.0, pad: ui.Insets.xy(14.0, 8.0), style: ground }) { v =>
+        v.on_click(.Captions(.Model(i)))
+        v.row("name", ui.Box { w: .Fixed(inner), align: .Center, gap: 10.0 }) { v =>
+            let st = ink(mut v, BOLD, 13.0, WHITE)
+            v.text("n", model.name, st)
+            if model.recommended { say_in(mut v, "best", s.lang.say("Recommended"), 11.0, MUTED) }
+            v.space()
+            model_action(s, i, model, mut v)
+        }
+        say_in(mut v, "about", s.lang.sentence_of(model.about), 11.0, MUTED)
+        model_line(s, model, chosen, mut v, inner)
+        if model.engine == "parakeet" { say_in(mut v, "credit", sentence(s.lang.say("Parakeet TDT 0.6B v3 by NVIDIA, CC BY 4.0")), 10.0, MUTED) }
+    }
+}
+
+fn draw_caption_language(s: State, model: SpeechModel, mut v: ui.View<Msg>, w: f32) {
+    if !takes_language(model) {
+        v.row("language", ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center, gap: 10.0 }) { v =>
+            say_in(mut v, "l", s.lang.say("Language"), 13.0, SOFT)
+            v.space()
+            say_in(mut v, "own", s.lang.say("The model hears which."), 12.0, DIM)
+        }
+        return
+    }
+    let now = LANGUAGE_CODES.find_index { c => c == s.settings.speech_language } ?? 0
+    drop_row(mut v, "language", s.lang.say("Language"), s.lang.say(LANGUAGE_WORDS[now]), .Language, s.list is .Some(l) && l.of is .Language, w)
+}
+
+fn draw_models(s: State, mut v: ui.View<Msg>) {
+    sheet_title(mut v, s.lang.say("Models"))
+    say_in(mut v, "promise", s.lang.say("They write your captions on this computer. Your voice never leaves it."), 12.0, SOFT)
+    v.spacer("s1", .Fill, .Fixed(14.0))
+    if s.models.is_empty() { return }
+    let models = s.models[0].catalog
+    let chosen = s.chosen_model()
+    v.col("models", ui.Box { w: .Fixed(INNER), gap: 8.0 }) { v =>
+        for i in 0..models.len() { model_card(s, i, models[i], i == chosen, mut v, INNER) }
+    }
+    v.spacer("s2", .Fill, .Fixed(10.0))
+    draw_caption_language(s, models[chosen], mut v, INNER)
+    v.space()
+    say_in(mut v, "where", s.lang.say("Captions are written in the editor, under Text › Captions."), 12.0, MUTED)
+}
+
+/// The height of `model_row`, which the lists above it leave free.
+pub const MODEL_ROW: f32 = 24.0
+
+/// The model that writes the captions, and the way to change it.
+fn model_row(s: State, mut v: ui.View<Msg>, w: f32) {
+    if s.models.is_empty() { return }
+    v.row("model", ui.Box { w: .Fixed(w), h: .Fixed(MODEL_ROW), align: .Center, gap: 10.0 }) { v =>
+        say_in(mut v, "l", s.lang.say("Model"), 13.0, SOFT)
+        v.space()
+        say_in(mut v, "n", s.models[0].catalog[s.chosen_model()].name, 13.0, DIM)
+        link(mut v, "change", s.lang.say("Change"), 13.0, .SettingsModels)
+    }
+}
