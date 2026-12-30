@@ -582,7 +582,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     if !(std.os.target() is .Linux) || script is .Some(_) { return run_until(open, script) { false }? }
     let ending = std.sys.Signals.open([.Term, .Hup]) catch { std.sys.IoError { .. } => return run_until(open, script) { false }? }
     defer ending.close() ?? ()
-    run_until(open, script) { (std.sys.Signals.try_recv(ending) ?? .None) is .Some(_) }?
+    // A dialog of the system hears it too, and the app has to know after that.
+    let heard = bloodcast.linux.new_mark()
+    run_until(open, script) {
+        if (std.sys.Signals.try_recv(ending) ?? .None) is .Some(_) { bloodcast.linux.set_mark(heard) }
+        bloodcast.linux.is_marked(heard)
+    }?
 }
 
 /// `ended` says whether the session is closing.
@@ -667,14 +672,14 @@ fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 ne
             s.asking_folder = false
             if !touring {
                 let start_in = if s.settings.folder.is_empty() || s.folder_lost { library_dir() } else { s.settings.folder.clone() }
-                if choose_folder(start_in, s.lang) is .Some(path) { s.set_folder(path) }
+                if choose_folder(start_in, s.lang, { => ended() }) is .Some(path) { s.set_folder(path) }
                 r.invalidate(.Bar)
             }
         }
         if s.asking_image {
             s.asking_image = false
             if !touring {
-                if choose_image(s.lang) is .Some(path) {
+                if choose_image(s.lang, { => ended() }) is .Some(path) {
                     if s.screen is .ShotEdit { s.shot_take_image(path); r.invalidate(.Main) } else {
                         s.take_backdrop_image(path)
                         r.invalidate(.Main)
@@ -705,7 +710,7 @@ fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 ne
         bell.recording(s.screen is .Counting | .Recording)
         if bell.screens_only() != s.screens_only { s.screens_only = !s.screens_only; r.invalidate(.Bar) }
         let rang = bell.rang()
-        if rang == .Stop && s.screen is .Recording { s.end() }
+        if rang == .Stop && s.screen is .Counting | .Recording { s.stop() }
         if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }
         if s.sheet is .Some(_) && !touring {
             s.stop_keys = bell.keys()
@@ -740,7 +745,7 @@ fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 ne
         if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
         // The session is closing: a recording is kept whole, and not left to be recovered.
         if ended() {
-            if s.screen is .Recording { s.end() }
+            s.wind_up()
             break
         }
         // The desktop has ended, and no window of ours can open any more. One that is only slow answers in a while.
@@ -748,7 +753,7 @@ fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 ne
             asked_at = s.time
             deserted = if desktop_there() { 0 } else { deserted + 1 }
             if deserted >= 3 {
-                if s.screen is .Recording { s.end() }
+                s.wind_up()
                 break
             }
         }
