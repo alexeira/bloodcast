@@ -63,6 +63,7 @@ fn over_sheet() -> State needs { Native } fails { Fault } {
     s.cameras = [Device { id: "c1", name: "FaceTime" }]
     s.settings.mic_on = true
     s.settings.camera_on = true
+    s.pretend_models()
     s
 }
 
@@ -84,6 +85,7 @@ fn over_cast() -> State needs { Native, std.sys.Fs } fails { Fault, std.sys.IoEr
     s.project.captions = .Some(Captions { phrases: [Caption { words: [Word { start: 1.0, end: 1.5, text: "one" }, Word { start: 1.6, end: 2.0, text: "two" }] }], style: CaptionStyle { size: 0.05 } })
     s.poses = s.project.poses()
     s.camera_path = s.project.filmed_path(s.poses)
+    s.pretend_models()
     s.begin_history()
     s
 }
@@ -275,4 +277,44 @@ test "the link to the finished file fits beside Copy in the render popover, what
             assert text_w(reveal_words(lang, manager), MONO, 13.0) + 14.0 + text_w(lang.say("Copy"), MONO, 13.0) <= 224.0
         }
     }
+}
+
+test "the models have their room however they stand, in both languages, and an empty list says so" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = over_cast()?
+        s.section = .Text
+        s.text_page = .Captions
+        s.project.captions = .None
+        let w = ui.Scene.open<Msg>(16384u64, 1240.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = RealText {}
+        let bad: Vec<str> = []
+        let states = [ModelState.Absent, .Fetching { got: 81_000_000 }, .Checking, .Ready, .Failed { why: "not enough free space. this model needs 774 MB" }, .Failed { why: "the folder for models cannot be written" }]
+        let ids: Vec<str> = []
+        for m in s.models[0].catalog { ids.push(m.id.clone()) }
+        for lang in [Lang.En, .Es] {
+            s.lang = lang
+            for k in 0..states.len() + 3 {
+                for id in ids { s.models[0].pretend_state(id, if k < states.len() { states[k].clone() } else { .Ready }) }
+                s.models[0].stuck = if k == states.len() { "parakeet-v3" } else { "" }
+                s.caps.hearing = if k == states.len() + 1 { [Hearing.pretend(0.3, "")] } else { [] }
+                s.caps.heard_by = "parakeet-v3"
+                let _ = s.watch_models()
+                if k == states.len() + 2 { s.models[0].catalog = [] }
+                for on_tab in [true, false] {
+                    s.sheet = if on_tab { .Some(.Models) } else { .None }
+                    w.invalidate()
+                    let _ = w.step_with(s, mut sh, text, { s, mut v => draw(if on_tab { Win.Sheet } else { Win.Main }, s, mut v) })
+                    let place = if on_tab { ui.Id.root().child("sheet").child("panel").child("body").child("content") } else { ui.Id.root().child("window").child("edit").child("mid").child("side").child("panel") }
+                    let r = w.rect_of(place) ?? fail Fault { why: "the models are not drawn" }
+                    if over_edge(w, place, r.x + r.w - (if on_tab { PAD } else { 0.0 })) is .Some(over) { bad.push("$k in $lang, tab $on_tab: $over ends past the edge") }
+                    if cramped(w) is .Some(what) { bad.push("$k in $lang, tab $on_tab: $what") }
+                }
+            }
+            s.models = []
+            s.pretend_models()
+        }
+        if !bad.is_empty() { fail Fault { why: std.text.join(bad, "; ") } }
+    } } }
 }

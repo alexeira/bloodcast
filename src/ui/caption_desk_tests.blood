@@ -370,3 +370,39 @@ test "a recording saved without captions loads as before, and the subtitles are 
         assert std.json.decode<Project>(text)?.captions is .None
     } } }
 }
+
+test "removing a model does not stop the captions being written, and the one writing them stays" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.pretend_models()
+        s.models[0].pretend_state("whisper-base", .Ready)
+        s.models[0].pretend_state("whisper-turbo", .Ready)
+        caption(mut s, .Model(0))
+        caption(mut s, .Write)
+        assert s.hears_with("whisper-base")
+        caption(mut s, .Unload(2))
+        assert s.model_state("whisper-turbo") is .Absent && s.hears_with("whisper-base")
+        caption(mut s, .Unload(0))
+        assert s.model_state("whisper-base") is .Ready && s.hears_with("whisper-base")
+        wait_for_words(mut s)
+        assert s.has_captions()
+        caption(mut s, .Unload(0))
+        assert s.model_state("whisper-base") is .Absent
+    } } }
+}
+
+test "a chosen model that is gone gives its place to one that is here, until it is back" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = cutting_cast()?
+        s.pretend_models()
+        s.models[0].pretend_state("whisper-base", .Ready)
+        s.models[0].pretend_state("whisper-turbo", .Ready)
+        caption(mut s, .Model(2))
+        s.models[0].pretend_state("whisper-turbo", .Absent)
+        assert s.chosen_model() == 0
+        caption(mut s, .Write)
+        assert s.hears_with("whisper-base")
+        s.models[0].pretend_state("whisper-turbo", .Ready)
+        assert s.chosen_model() == 2
+    } } }
+}

@@ -13,6 +13,7 @@ fn model_action(s: State, i: u64, model: SpeechModel, mut v: ui.View<Msg>) {
         .Absent => link(mut v, "get", s.lang.say("Download"), 12.0, .Captions(.Fetch(i)))
         .Fetching { .. } => link(mut v, "stop", s.lang.say("Cancel"), 12.0, .Captions(.Unfetch(i)))
         .Checking => say_in(mut v, "check", s.lang.say("Checking…"), 11.0, SOFT)
+        .Ready if s.hears_with(model.id) => say_in(mut v, "busy", s.lang.say("Writing captions…"), 11.0, SOFT)
         .Ready => link(mut v, "drop", s.lang.say("Remove"), 12.0, .Captions(.Unload(i)))
         .Failed { .. } => link(mut v, "get", s.lang.say("Retry"), 12.0, .Captions(.Fetch(i)))
     }
@@ -31,6 +32,7 @@ fn model_line(s: State, model: SpeechModel, chosen: bool, mut v: ui.View<Msg>, w
                 say_in(mut v, "p", match s.lang { .En => " $done% of ${size_words(model.bytes)}", .Es => " $done% de ${size_words(model.bytes)}" }, 11.0, WHITE)
             }
             .Failed { why } => say_in(mut v, "why", s.lang.sentence_of(why, (w / 6.6).to_u64() - 1), 11.0, ERROR)
+            _ if s.models[0].stuck == model.id => say_in(mut v, "stuck", s.lang.sentence_of(NOT_REMOVED), 11.0, ERROR)
             state => {
                 say_in(mut v, "size", "${size_words(model.bytes)} · $many", 11.0, DIM)
                 if state is .Ready { say_in(mut v, "here", " · ${if chosen { s.lang.say("In use") } else { s.lang.say("On this computer") }}", 11.0, WHITE) }
@@ -75,7 +77,10 @@ fn draw_models(s: State, mut v: ui.View<Msg>) {
     sheet_title(mut v, s.lang.say("Models"))
     say_in(mut v, "promise", s.lang.say("They write your captions on this computer. Your voice never leaves it."), 12.0, SOFT)
     v.spacer("s1", .Fill, .Fixed(14.0))
-    if s.models.is_empty() { return }
+    if s.lacks_models() {
+        say_in(mut v, "none", s.lang.say("There are no models to choose from."), 12.0, MUTED)
+        return
+    }
     let models = s.models[0].catalog
     let chosen = s.chosen_model()
     v.col("models", ui.Box { w: .Fixed(INNER), gap: 8.0 }) { v =>
@@ -92,7 +97,7 @@ pub const MODEL_ROW: f32 = 24.0
 
 /// The model that writes the captions, and the way to change it.
 fn model_row(s: State, mut v: ui.View<Msg>, w: f32) {
-    if s.models.is_empty() { return }
+    if s.lacks_models() { return }
     v.row("model", ui.Box { w: .Fixed(w), h: .Fixed(MODEL_ROW), align: .Center, gap: 10.0 }) { v =>
         say_in(mut v, "l", s.lang.say("Model"), 13.0, SOFT)
         v.space()

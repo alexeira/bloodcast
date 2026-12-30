@@ -267,9 +267,13 @@ pub struct Models {
     priv looked_ns: i64
     /// Grows each time a model stands differently on this computer.
     pub changes: u64 = 0
+    /// The model that could not be removed, until something else is asked of it.
+    pub stuck: str = ""
     /// Whether `src/pretend.blood` says what the states are.
     pub rigged: bool = false
 }
+
+pub const NOT_REMOVED: str = "its file could not be removed"
 
 /// The catalog and the folder of this computer. Only looks at the disk.
 pub fn Models.new() -> Models needs { Native } {
@@ -332,6 +336,7 @@ pub fn Models.path(m: Models, id: str) -> Option<str> {
 
 pub fn Models.fetch(mut m: Models, id: str) needs { Native } {
     let i = m.index(id) ?? return
+    if m.stuck == id { m.stuck = "" }
     m.look_at(i)
     if m.states[i] == .Ready || m.busy_with(id) || m.waiting.contains(id) { return }
     let got = if model_disk(.Size(m.files(i).part.clone())) is .Number(n) { n } else { 0 }
@@ -352,21 +357,27 @@ pub fn Models.cancel(mut m: Models, id: str) needs { Native } {
     if was_wanted || m.states[i] != .Ready { m.stands(i, .Absent) }
 }
 
-fn Models.erase(m: Models, i: u64) needs { Native } {
-    if m.rigged { return }
+fn Models.erase(m: Models, i: u64) -> bool needs { Native } {
+    if m.rigged { return true }
     let files = m.files(i)
-    // The mark first: without it the model is not ready, whatever else stays.
-    for path in [files.mark.clone(), files.part.clone(), files.whole.clone()] { let _ = model_disk(.Erase(path.clone())) }
+    let _ = model_disk(.Erase(files.whole.clone()))
+    if model_disk(.Size(files.whole.clone())) is .Number(_) { return false }
+    for path in [files.mark.clone(), files.part.clone()] { let _ = model_disk(.Erase(path.clone())) }
+    true
 }
 
-/// Cancels and deletes everything of the model.
-pub fn Models.remove(mut m: Models, id: str) needs { Native } {
-    let i = m.index(id) ?? return
+/// Cancels and deletes everything of the model. False when its file stays, and then the model does too: `stuck` names it.
+pub fn Models.remove(mut m: Models, id: str) -> bool needs { Native } {
+    let i = m.index(id) ?? return true
+    m.stuck = ""
     m.cancel(id)
     // Windows keeps a file that is still open: it goes again when the download lets go.
     if m.fetcher is .Some(_) && m.fetching == id { m.removed = true }
-    m.erase(i)
+    let gone = m.erase(i)
+    if !gone { m.stuck = id.clone() }
     m.stands(i, .Absent)
+    m.look_at(i)
+    gone
 }
 
 fn Models.start_next(mut m: Models) needs { Native } {
@@ -389,7 +400,7 @@ pub fn Models.turn(mut m: Models) needs { Native } {
         let wanted = !m.stopped
         if l.end is .Some(end) {
             m.fetcher = .None
-            if m.removed { m.erase(i) }
+            if m.removed { let _ = m.erase(i) }
             if wanted {
                 m.stands(i, match end {
                     .Ready => .Ready
@@ -433,7 +444,7 @@ pub fn models_command(words: Vec<str>) needs { Native, std.sys.Stdio } fails { F
     if (what != "fetch" && what != "remove") || words.len() < 2 { fail Fault { why: "usage: bloodcast models [list | fetch ID... | remove ID]" } }
     for i in 1..words.len() { if m.index(words[i]) is .None { fail Fault { why: "there is no model ${words[i]}" } } }
     if what == "remove" {
-        m.remove(words[1])
+        if !m.remove(words[1]) { fail Fault { why: "${words[1]}: $NOT_REMOVED" } }
         return
     }
     for i in 1..words.len() { m.fetch(words[i]) }

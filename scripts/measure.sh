@@ -1,5 +1,5 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -eu -o pipefail
 
 usage() {
   echo "usage: scripts/measure.sh PROGRAM RECORDING.cast [--record SECONDS]" >&2
