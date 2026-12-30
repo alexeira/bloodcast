@@ -220,7 +220,7 @@ pub fn GifWriter.add(mut g: GifWriter, bgra: bool, delay: u16) needs { std.sys.F
 }
 
 /// Packs the pictures that wait, all at once, and writes them in their order.
-fn GifWriter.pack(mut g: GifWriter) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+pub fn GifWriter.pack(mut g: GifWriter) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let packed = std.tasks.par_map_dynamic(g.waiting.view_of(), 1) { p => gif_packed(p) }
     g.waiting.clear()
     g.flush()?
@@ -268,9 +268,9 @@ fn gif_packed(p: GifPicture) -> Vec<u8> {
     out
 }
 
-/// Colours by their 15 bits, with the sums of the pixels of each.
+/// Colours by their 15 bits, with the sums of the pixels of each. Of `most` there are `votes` more than of all the others.
 @derive(Copy)
-struct GifBucket { key: u32, n: u64, r: u64, g: u64, b: u64 }
+struct GifBucket { key: u32, n: u64, r: u64, g: u64, b: u64, most: u32 = 0, votes: u64 = 0 }
 
 @derive(Copy)
 struct GifBox { start: u64, len: u64, weight: u64, axis: u64 = 0, lo: u64 = 0, hi: u64 = 0, worth: u64 = 0 }
@@ -284,7 +284,8 @@ fn gif_axis_of(key: u32, axis: u64) -> u64 { ((key >> (10 - axis * 5).to_u32()) 
 /// that they do it alike in every picture.
 fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
     if gif_exact(p.pixels.view_of(), most) is .Some((palette, picks)) { return (palette.clone(), picks.clone(), true) }
-    let palette = gif_palette(p.pixels.view_of(), most)
+    let (palette, flats) = gif_palette(p.pixels.view_of(), most)
+    let flat = GifPlaces.of(palette[0..flats])
     let picks: Vec<u8> = Vec.with_capacity(p.pixels.len())
     let clear = (palette.len() & 255).to_u8()
     let near: Vec<u16> = std.Vec.filled<u16>(262144, 0)
@@ -293,6 +294,7 @@ fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
         for x in 0..p.w {
             let c = line[x]
             if c == GIF_KEEP { picks.push(clear); continue }
+            if flat.find(c) is .Some(i) { picks.push(i); continue }
             let off = (BAYER[((p.y + y) & 3) * 4 + ((p.x + x) & 3)] - 8) * GIF_DITHER / 8
             let r = std.num.clamp<i32>((c >> 16).to_i32() + off, 0, 255).to_u32()
             let g = std.num.clamp<i32>(((c >> 8) & 255).to_i32() + off, 0, 255).to_u32()
@@ -305,10 +307,35 @@ fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
     (palette, picks, false)
 }
 
+/// Where each of up to 256 colours is.
+struct GifPlaces { keys: Vec<u32>, vals: Vec<u8> }
+
+fn GifPlaces.of(colours: [u32]) -> GifPlaces {
+    let g = GifPlaces { keys: std.Vec.filled<u32>(1024, NO_ENTRY), vals: std.Vec.filled<u8>(1024, 0) }
+    for i in 0..colours.len() { g.keep(colours[i], i.to_u8()) }
+    g
+}
+
+fn GifPlaces.home(g: GifPlaces, c: u32) -> u64 {
+    let at = ((c.to_u64() * 2654435761u64) >> 12) & 1023
+    while g.keys[at] != NO_ENTRY && g.keys[at] != c { at = (at + 1) & 1023 }
+    at
+}
+
+fn GifPlaces.keep(mut g: GifPlaces, c: u32, i: u8) {
+    let at = g.home(c)
+    g.keys[at] = c
+    g.vals[at] = i
+}
+
+fn GifPlaces.find(g: GifPlaces, c: u32) -> Option<u8> {
+    let at = g.home(c)
+    if g.keys[at] == c { .Some(g.vals[at]) } else { .None }
+}
+
 /// The same when the picture has no more colours than fit, each kept as it is.
 fn gif_exact(pixels: [u32], most: u64) -> Option<(Vec<u32>, Vec<u8>)> {
-    let keys = std.Vec.filled<u32>(1024, NO_ENTRY)
-    let vals = std.Vec.filled<u8>(1024, 0)
+    let places = GifPlaces.of([])
     let palette: Vec<u32> = []
     let picks: Vec<u8> = Vec.with_capacity(pixels.len())
     let holes = false
@@ -317,16 +344,13 @@ fn gif_exact(pixels: [u32], most: u64) -> Option<(Vec<u32>, Vec<u8>)> {
     for c in pixels {
         if c == GIF_KEEP { holes = true; picks.push(0); continue }
         if c != last {
-            let at = ((c.to_u64() * 2654435761u64) >> 12) & 1023
-            while keys[at] != NO_ENTRY && keys[at] != c { at = (at + 1) & 1023 }
-            if keys[at] == NO_ENTRY {
+            last = c
+            if places.find(c) is .Some(i) { pick = i } else {
                 if palette.len() == most { return .None }
-                keys[at] = c
-                vals[at] = palette.len().to_u8()
+                pick = palette.len().to_u8()
+                places.keep(c, pick)
                 palette.push(c)
             }
-            last = c
-            pick = vals[at]
         }
         picks.push(pick)
     }
@@ -354,8 +378,9 @@ fn gif_box(buckets: Vec<GifBucket>, start: u64, len: u64, weight: u64) -> GifBox
     GifBox { start, len, weight, axis, lo: lo[axis], hi: hi[axis], worth: weight * span * span }
 }
 
-/// Median cut: the box worth most is split where its longest side has half of its pixels on each hand.
-fn gif_palette(pixels: [u32], most: u64) -> Vec<u32> {
+/// Median cut: the box worth most is split where its longest side has half of its pixels on each hand. The colour of a
+/// flat area is kept as it is, so that it is the same in every picture. Says how many of those there are, which go first.
+fn gif_palette(pixels: [u32], most: u64) -> (Vec<u32>, u64) {
     let place = std.Vec.filled<u16>(32768, 0)
     let buckets: Vec<GifBucket> = []
     let total: u64 = 0
@@ -368,7 +393,8 @@ fn gif_palette(pixels: [u32], most: u64) -> Vec<u32> {
         }
         let at = place[key.to_u64()].to_u64() - 1
         let s = buckets[at]
-        buckets[at] = GifBucket { key, n: s.n + 1, r: s.r + (c >> 16).to_u64(), g: s.g + ((c >> 8) & 255).to_u64(), b: s.b + (c & 255).to_u64() }
+        let (most, votes): (u32, u64) = if c == s.most { (c, s.votes + 1) } else if s.votes == 0 { (c, 1) } else { (s.most, s.votes - 1) }
+        buckets[at] = GifBucket { key, n: s.n + 1, r: s.r + (c >> 16).to_u64(), g: s.g + ((c >> 8) & 255).to_u64(), b: s.b + (c & 255).to_u64(), most, votes }
         total += 1
     }
     let boxes: Vec<GifBox> = [gif_box(buckets, 0, buckets.len(), total)]
@@ -400,17 +426,22 @@ fn gif_palette(pixels: [u32], most: u64) -> Vec<u32> {
         boxes.push(gif_box(buckets, i, box.start + box.len - i, box.weight - sum))
     }
     let palette: Vec<u32> = []
+    let mixed: Vec<u32> = []
     for box in boxes {
         let (n, r, g, b) = (0u64, 0u64, 0u64, 0u64)
+        let flat = buckets[box.start]
         for i in box.start..box.start + box.len {
+            if buckets[i].votes > flat.votes { flat = buckets[i] }
             n += buckets[i].n
             r += buckets[i].r
             g += buckets[i].g
             b += buckets[i].b
         }
-        palette.push((((r + n / 2) / n << 16) | ((g + n / 2) / n << 8) | (b + n / 2) / n).to_u32())
+        if flat.votes * 2 >= n { palette.push(flat.most) } else { mixed.push((((r + n / 2) / n << 16) | ((g + n / 2) / n << 8) | (b + n / 2) / n).to_u32()) }
     }
-    palette
+    let flats = palette.len()
+    palette.append_copy(mixed)
+    (palette, flats)
 }
 
 fn gif_nearest(palette: [u32], key: u64) -> u64 {
@@ -526,6 +557,7 @@ fn gif_lzw(mut out: Vec<u8>, picks: [u8], alike: [u8], min: u64) {
         prefix = k
     }
     bits.put(mut out, prefix.to_u64(), width)
+    if next == (1u64 << width) && width < 12 { width += 1 }
     bits.put(mut out, clear + 1, width)
     if bits.count > 0 { bits.byte(mut out, (bits.hold & 255).to_u8()) }
     out[bits.head] = (out.len() - bits.head - 1).to_u8()

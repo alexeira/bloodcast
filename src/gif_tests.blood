@@ -17,7 +17,7 @@ fn gif_lzw_entry(code: u64, clear: u64, entries: Vec<Vec<u8>>) -> Vec<u8> {
     entries[code - clear - 2].clone()
 }
 
-fn gif_lzw_decode(data: [u8], min: u64) -> Vec<u8> {
+fn gif_lzw_decode(data: [u8], min: u64) -> Vec<u8> fails { Fault } {
     let clear = 1u64 << min
     let end = clear + 1
     let entries: Vec<Vec<u8>> = []
@@ -41,7 +41,7 @@ fn gif_lzw_decode(data: [u8], min: u64) -> Vec<u8> {
             prev = -1
             continue
         }
-        if code == end { break }
+        if code == end { return out }
         if prev < 0 {
             if code < clear { out.push(code.to_u8()) } else { break }
             prev = code.to_i64()
@@ -66,7 +66,7 @@ fn gif_lzw_decode(data: [u8], min: u64) -> Vec<u8> {
         for b in entry { out.push(b) }
         prev = code.to_i64()
     }
-    out
+    fail Fault { why: "the picture does not say where it ends" }
 }
 
 /// Decodes the GIF `data` into its frames as full RGB canvases, with each stored rectangle.
@@ -145,7 +145,7 @@ fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
             }
             at += n
         }
-        let indices = gif_lzw_decode(compressed.view_of(), min)
+        let indices = gif_lzw_decode(compressed.view_of(), min)?
         if indices.len() < rw * rh { fail Fault { why: "short picture ${indices.len()} of ${rw * rh}" } }
         for y in 0..rh {
             for x in 0..rw {
@@ -418,5 +418,29 @@ test "many pictures packed at once come out in their order, each with its time" 
         let seen = gif_seen(gif_file(frames.clone(), 9, 9)?.view_of())?
         assert seen.frames.len() == frames.len()
         for i in 0..frames.len() { assert seen.frames[i] == frames[i].0 && seen.delays[i] == i + 1 }
+    }
+}
+
+
+test "the end of a picture is written as wide as it is read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let shades: [u8; 4] = [10, 80, 160, 240]
+        for n in 2..90u64 {
+            let line = gif_rgb(n, 1) { x, _ => (shades[(x * x + x / 3) % 4], 0u8, 0u8) }
+            let seen = gif_seen(gif_file([(line.clone(), 5)], n, 1)?.view_of())?
+            assert seen.frames[0] == line
+        }
+    }
+}
+
+test "a flat area over which something passed is as it was, in a picture of too many colours" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let photo = gif_rgb(64, 48) { x, y => if y >= 24 && x >= 50 { ((32 + x % 3).to_u8(), (40 + y % 3).to_u8(), 40u8) } else if y < 24 { ((x * 4).to_u8(), (y * 10).to_u8(), ((x * 7 + y * 5) % 256).to_u8()) } else { (39u8, 41u8, 46u8) } }
+        let over = photo.clone()
+        for x in 20..26u64 { over = gif_with(over, 64, x, 36, 250) }
+        let seen = gif_seen(gif_file([(photo.clone(), 5), (over, 5), (photo.clone(), 5)], 64, 48)?.view_of())?
+        assert seen.frames.len() == 3 && seen.frames[2] == seen.frames[0]
+        let at = (36 * 64 + 22) * 3
+        assert seen.frames[2][at] == 39 && seen.frames[2][at + 1] == 41 && seen.frames[2][at + 2] == 46
     }
 }
