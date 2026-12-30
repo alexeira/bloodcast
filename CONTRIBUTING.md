@@ -98,6 +98,8 @@ and mean nothing to the compiler. Tests sit beside what they test.
   ./bloodcast tour "wait 1; click 246 749; wait 1; shot after.png" some.cast
   ```
 
+- `scripts/measure.sh PROGRAM RECORDING.cast` times the renders of a program, and what it costs to have it open. On a Mac at rest, run it
+  on the program before and after a change. `--record 10` films the screen for ten seconds too, and says which frames were lost.
 - What an agent or a script can ask for is listed in `src/agent/tools.blood`, and the terminal, MCP, HTTP and the guide all
   follow from it. After changing it or the guide, `scripts/agent-guide.sh` writes `docs/agents.md` again.
 - A new version changes `package.blood`, `VERSION` in `src/update.blood`, `CHANGELOG.md` and
