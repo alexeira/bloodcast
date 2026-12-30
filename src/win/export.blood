@@ -49,7 +49,7 @@ fn free_frame(movie: Movie) -> FreeFrame needs { Com, Kernel, std.Unsafe } fails
 }
 
 fn render_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
-    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    needs { std.tasks.Tasks, Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
     if how.codec is .Gif { return render_gif_now(p, dir, out, how, cancel, share)? }
     let gpu = open_gpu()?
     defer close_gpu(gpu)
@@ -216,7 +216,7 @@ struct Desk {
 @c_fn("bloodcast_win_render")
 fn render_thread(at: u64) -> u32 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, Services } {
+        provide { std.sys.Host, Services, std.tasks.PoolTasks } {
             let desk = std.ffi.MutPtr.from_raw<Desk>(at)
             let d = desk.read()
             let began = now_ns()
@@ -348,7 +348,7 @@ pub fn still_png(p: bloodcast.Project, dir: str, t: f64, w: u64, h: u64, out: st
 
 /// Renders the kept part of `p` as a GIF from the same composed pictures the movie uses.
 fn render_gif_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render, cancel: u64, share: std.ffi.MutPtr<f64>) -> bloodcast.Rendered
-    needs { Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
+    needs { std.tasks.Tasks, Services, std.sys.Fs, std.Unsafe } fails { bloodcast.Fault } {
     let gpu = open_gpu()?
     defer close_gpu(gpu)
     let (w, h) = bloodcast.canvas(p.look, p.take, how.short, p.crop_box())
@@ -398,7 +398,7 @@ fn render_gif_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Rende
         let texts = p.texts_at_planned(shortcut_plan, poses, t)
         let marks = p.marks_showing(t)
         if how.skip && !joined && !fresh && !changed && i > 0 && i - last_at < hold && cursor == last_cursor && pose.still(last) && texts == last_texts && marks == last_marks {
-            g.extend(bloodcast.gif_delay(i, how.fps))?
+            g.extend(bloodcast.gif_delay(i, how.fps))
             share.write(i.to_f64() / count.to_f64())
             if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }
             continue
@@ -421,9 +421,9 @@ fn render_gif_now(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Rende
         check(Com.i5(method(gpu.context, 14), gpu.context, copy, 0, for_reading, 0, mapped), "read the frame")?
         let rows = peek64(mapped)
         let pitch = peek32(mapped + 8).to_u64()
-        let saved = try g.add_pixels(rows, pitch, false, bloodcast.gif_delay(i, how.fps))
+        for y in 0..h { Kernel.copy_memory(mut g.frame.items.slice_mut(y * g.across * 4, (y * g.across + w) * 4), rows + y * pitch, w * 4) }
         let _ = Com.i2(method(gpu.context, 15), gpu.context, copy, 0)
-        saved?
+        g.add(false, bloodcast.gif_delay(i, how.fps))?
         made.written += 1
         share.write(i.to_f64() / count.to_f64())
         if Kernel.wait(cancel, 0) == 0 { fail bloodcast.Fault { why: "cancelled" } }

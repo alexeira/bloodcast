@@ -83,6 +83,7 @@ fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
     let rects: Vec<(u64, u64, u64, u64)> = []
     let looping: Option<u64> = .None
     let delay: u64 = 0
+    let clear: Option<u64> = .None
     while at < data.len() {
         let kind = data[at].to_u64()
         at += 1
@@ -94,6 +95,7 @@ fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
             if label == 0xF9 && at + 6 <= data.len() {
                 let size = data[at].to_u64()
                 if size != 4 { fail Fault { why: "bad control block" } }
+                clear = if data[at + 1] & 1 != 0 { .Some(data[at + 4].to_u64()) } else { .None }
                 delay = gif_u16(data, at + 2)
                 at += 1 + size + 1
             } else {
@@ -148,6 +150,7 @@ fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
         for y in 0..rh {
             for x in 0..rw {
                 let index = indices[y * rw + x].to_u64()
+                if clear == .Some(index) { continue }
                 let c = index * 3
                 let (r, gg, bl) = if c + 2 < palette.len() { (palette[c], palette[c + 1], palette[c + 2]) } else { (0u8, 0u8, 0u8) }
                 let o = ((y0 + y) * w + x0 + x) * 3
@@ -166,10 +169,18 @@ fn gif_decode(data: [u8]) -> GifSeen fails { Fault } {
     GifSeen { w, h, looping, delays, frames, rects }
 }
 
-fn gif_file(frames: Vec<(Vec<u8>, u16)>, w: u64, h: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+fn gif_file(frames: Vec<(Vec<u8>, u16)>, w: u64, h: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
     let path = "/gif-test-${std.perf.now_ns()}.gif"
     let g = GifWriter.create(path, w, h)?
-    for i in 0..frames.len() { g.add_rgb(frames[i].0.view_of(), frames[i].1)? }
+    for i in 0..frames.len() {
+        let rgb = frames[i].0
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3u64 { g.frame[(y * g.across + x) * 4 + c] = rgb[(y * w + x) * 3 + (if i % 2 == 0 { 2 - c } else { c })] }
+            }
+        }
+        g.add(i % 2 == 0, frames[i].1)?
+    }
     g.finish()?
     let data = std.sys.Fs.read(path)?
     let _ = try std.sys.Fs.remove(path)
@@ -218,7 +229,7 @@ test "GIF limits are the ones the interface and agents share" {
 }
 
 test "GIF beside the recording never replaces a file that is there" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/a.cast")?
         assert gif_beside("/a.cast", 720) == "/a 720p.gif"
         std.sys.Fs.write("/a 720p.gif", [1])?
@@ -230,7 +241,7 @@ test "GIF beside the recording never replaces a file that is there" {
 }
 
 test "one-colour frames keep their exact colour, delays and the endless loop" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let rgb = gif_rgb(8, 6) { _, _ => (12u8, 34u8, 56u8) }
         let data = gif_file([(rgb.clone(), 7)], 8, 6)?
         let seen = gif_seen(data.view_of())?
@@ -248,7 +259,7 @@ test "one-colour frames keep their exact colour, delays and the endless loop" {
 }
 
 test "a solid colour followed by another colour is two frames with their own pixels" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let green = gif_rgb(10, 8) { _, _ => (0u8, 200u8, 0u8) }
         let blue = gif_rgb(10, 8) { _, _ => (0u8, 0u8, 220u8) }
         let seen = gif_seen(gif_file([(green.clone(), 5), (blue.clone(), 5)], 10, 8)?.view_of())?
@@ -261,7 +272,7 @@ test "a solid colour followed by another colour is two frames with their own pix
 }
 
 test "frames with different palettes composite to what each frame on its own quantized to" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let first = gif_rgb(32, 32) { x, y => ((x * 8 + y).to_u8(), (y * 8).to_u8(), (x * 7 + y * 3).to_u8()) }
         let second = gif_rgb(32, 32) { x, y => ((200 - x * 5).to_u8(), ((x * 9 + y * 5) % 256).to_u8(), (y * 7 + 40).to_u8()) }
         let alone_first = gif_seen(gif_file([(first.clone(), 5)], 32, 32)?.view_of())?
@@ -276,7 +287,7 @@ test "frames with different palettes composite to what each frame on its own qua
 }
 
 test "a stillness keeps the frame already on screen until the change" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let a = gif_rgb(6, 5) { _, _ => (10u8, 20u8, 30u8) }
         let b = gif_rgb(6, 5) { _, _ => (200u8, 80u8, 40u8) }
         for fps in GIF_RATES {
@@ -293,7 +304,7 @@ test "a stillness keeps the frame already on screen until the change" {
 }
 
 test "a delay past 65535 is carried by a still duplicate instead of overflowing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let a = gif_rgb(4, 3) { _, _ => (30u8, 60u8, 90u8) }
         let seen = gif_seen(gif_file([(a.clone(), 65535), (a.clone(), 10)], 4, 3)?.view_of())?
         assert seen.frames.len() == 2
@@ -307,7 +318,7 @@ test "a delay past 65535 is carried by a still duplicate instead of overflowing"
 }
 
 test "a single frame and a frame with more than 256 colours decode as written" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let two = gif_rgb(5, 3) { x, y => if (x + y) % 2 == 0 { (255u8, 0u8, 0u8) } else { (0u8, 0u8, 255u8) } }
         let one = gif_seen(gif_file([(two.clone(), 4)], 5, 3)?.view_of())?
         assert one.frames.len() == 1 && one.w == 5 && one.h == 3 && one.delays == [4u64]
@@ -335,7 +346,7 @@ test "a single frame and a frame with more than 256 colours decode as written" {
 }
 
 test "a changed frame stores only its changed rectangle and paints over the last one" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let first = gif_rgb(16, 12) { _, _ => (0u8, 0u8, 0u8) }
         let second = gif_rgb(16, 12) { x, y => if x == 4 && y == 5 { (255u8, 255u8, 0u8) } else { (0u8, 0u8, 0u8) } }
         let data = gif_file([(first, 5), (second, 5)], 16, 12)?
@@ -356,7 +367,7 @@ test "GIF limit errors name the sizes and rates a GIF accepts" {
 }
 
 test "a busy 256-colour picture fills the LZW table and still decodes exactly" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let fixed = gif_rgb(128, 128) { x, y =>
             let n = (x * 73 + y * 151 + (x * y) % 17) % 256
             (((n / 16) * 16).to_u8(), (((n / 16) * 13 + (n % 16) * 3) % 256).to_u8(), ((n * 5 + 30) % 256).to_u8())
@@ -366,5 +377,46 @@ test "a busy 256-colour picture fills the LZW table and still decodes exactly" {
         let equal = true
         for i in 0..fixed.len() { if seen.frames[0][i] != fixed[i] { equal = false; break } }
         assert equal
+    }
+}
+
+
+fn gif_with(rgb: Vec<u8>, w: u64, x: u64, y: u64, c: u8) -> Vec<u8> {
+    let out = rgb.clone()
+    for k in 0..3u64 { out[(y * w + x) * 3 + k] = c }
+    out
+}
+
+test "the noise of a still picture is not drawn, and what drifts away little by little is" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let still = gif_rgb(13, 7) { _, _ => (100u8, 100u8, 100u8) }
+        let noisy = gif_rgb(13, 7) { x, y => if (x + y) % 2 == 0 { (105u8, 95u8, 100u8) } else { (100u8, 100u8, 103u8) } }
+        let seen = gif_seen(gif_file([(still.clone(), 5), (noisy.clone(), 5), (still.clone(), 5)], 13, 7)?.view_of())?
+        assert seen.frames.len() == 1 && seen.delays == [15u64]
+        let fading: Vec<(Vec<u8>, u16)> = []
+        for i in 0..10u64 { fading.push((gif_rgb(13, 7) { _, _ => ((100 + i * 2).to_u8(), 100u8, 100u8) }, 5)) }
+        let faded = gif_seen(gif_file(fading, 13, 7)?.view_of())?
+        let last = faded.frames[faded.frames.len() - 1][0].to_u64()
+        assert faded.frames.len() > 1 && last >= 113 && last <= 118
+    }
+}
+
+test "what stays between two changes is left as it was, whatever the order of the bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let first = gif_rgb(21, 9) { x, y => ((x * 12).to_u8(), (y * 28).to_u8(), 60u8) }
+        let second = gif_with(gif_with(first.clone(), 21, 1, 1, 255), 21, 20, 8, 0)
+        let seen = gif_seen(gif_file([(first.clone(), 5), (second.clone(), 5)], 21, 9)?.view_of())?
+        assert seen.rects[1] == (1u64, 1u64, 20u64, 8u64)
+        assert seen.frames[0] == first && seen.frames[1] == second
+    }
+}
+
+test "many pictures packed at once come out in their order, each with its time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let frames: Vec<(Vec<u8>, u16)> = []
+        for i in 0..GIF_BATCH * 2 + 3 { frames.push((gif_rgb(9, 9) { x, _ => ((i * 13).to_u8(), (x * 20).to_u8(), 7u8) }, (i + 1).to_u16())) }
+        let seen = gif_seen(gif_file(frames.clone(), 9, 9)?.view_of())?
+        assert seen.frames.len() == frames.len()
+        for i in 0..frames.len() { assert seen.frames[i] == frames[i].0 && seen.delays[i] == i + 1 }
     }
 }

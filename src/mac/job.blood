@@ -15,6 +15,18 @@ struct JobCell {
     /// Address of a flag that only the interface writes.
     cancel: u64
     finished: u64
+    began: i64
+}
+
+/// Notes the share done in the job at `at`, when there is one. Says whether to carry on.
+fn job_told(at: u64, share: f64) -> bool needs { Mac, std.Unsafe } {
+    if at == 0 { return true }
+    let cell = std.ffi.MutPtr.from_raw<JobCell>(at)
+    let c = cell.read()
+    c.share = share
+    c.seconds = (now_ns() - c.began).to_f64() / 1_000_000_000.0
+    cell.write(c)
+    std.ffi.MutPtr.from_raw<u64>(c.cancel).read() == 0
 }
 
 @derive(std.Json)
@@ -49,19 +61,16 @@ fn kept(at: u64, len: u64) -> str needs { std.Unsafe } {
 @target(os: "macos")
 @c_fn("bloodcast_on_render")
 pub fn on_render(ctx: std.ffi.Ptr<u8>) {
-    provide { std.Unsafe, std.sys.Host, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { std.tasks.PoolTasks, std.Unsafe, std.sys.Host, Mac, Gpu, Glyphs, Cinema, Audio, Mixer, Depot, objc.BlockSys, objc.DarwinBlockRuntime } {
         let cell = std.ffi.MutPtr.from_raw<JobCell>(ctx.raw())
-        let start = now_ns()
         let first = cell.read()
         let failed = try {
             let order = std.json.decode<Order>(kept(first.order, first.order_len))?
-            let made = render(order.project, order.dir, order.out, order.how) { share =>
-                let c = cell.read()
-                c.share = share
-                c.seconds = (now_ns() - start).to_f64() / 1_000_000_000.0
-                cell.write(c)
-                std.ffi.MutPtr.from_raw<u64>(c.cancel).read() == 0
-            }?
+            let made = if order.how.codec is .Gif {
+                render_gif(order.project, order.dir, order.out, order.how, { _ => true }, cell.raw())?
+            } else {
+                render_movie(order.project, order.dir, order.out, order.how) { share => job_told(cell.raw(), share) }?
+            }
             let c = cell.read()
             c.frames = made.frames
             c.written = made.written
@@ -72,7 +81,7 @@ pub fn on_render(ctx: std.ffi.Ptr<u8>) {
             std.json.Bad { .. } => "the project could not be read"
         }
         let c = cell.read()
-        c.seconds = (now_ns() - start).to_f64() / 1_000_000_000.0
+        c.seconds = (now_ns() - c.began).to_f64() / 1_000_000_000.0
         if failed.len() > 0 {
             let (at, len) = keep(failed)
             c.why = at
@@ -89,7 +98,7 @@ pub fn Job.start(p: bloodcast.Project, dir: str, out: str, how: bloodcast.Render
     let cell = std.ffi.MutPtr.from_raw<JobCell>(Mac.calloc(1, std.mem.size_of<JobCell>()))
     let cancel = std.ffi.MutPtr.from_raw<u64>(Mac.calloc(1, 8))
     let finished = Mac.sema_new(0)
-    cell.write(JobCell { order, order_len, share: 0.0, seconds: 0.0, frames: 0, written: 0, why: 0, why_len: 0, cancel: cancel.raw(), finished: finished.raw })
+    cell.write(JobCell { order, order_len, share: 0.0, seconds: 0.0, frames: 0, written: 0, why: 0, why_len: 0, cancel: cancel.raw(), finished: finished.raw, began: now_ns() })
     Work.run(Work.global_queue(25, 0), std.ffi.Ptr.from_raw<u8>(cell.raw()), Work.on_render_ptr())
     Job { cell, cancel, finished }
 }

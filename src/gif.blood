@@ -41,29 +41,49 @@ pub fn gif_beside(dir: str, short: u64) -> str needs { std.sys.Fs } {
     "$stem $n.gif"
 }
 
-const EMPTY_KEY: u32 = 0xFFFF_FFFF
-const LZW_EMPTY: u32 = 0xFFFF_FFFF
-const FLUSH_AT: u64 = 64 * 1024
+/// A pixel of a picture that stays as it is on screen. No colour has its top byte.
+const GIF_KEEP: u32 = 0xFF00_0000
+/// How far a channel may drift from what was drawn before the pixel is drawn again: the noise that a recorded
+/// video has where nothing moves, which nobody sees and which would make every pixel of every frame new.
+const GIF_STILL: u32 = 5
+/// How strongly the pixels of a gradient alternate between the two colours nearest to theirs.
+const GIF_DITHER: i32 = 4
+/// How far apart, squared, two colours of a palette may be to stand for each other where that repeats what came
+/// before. Not when the picture keeps every colour as it was given.
+const GIF_ALIKE: i32 = 150
+/// How many of those a colour has at most.
+const GIF_STAND_INS: u64 = 4
+/// The pictures packed at once, each on a core of its own.
+const GIF_BATCH: u64 = 8
+const GIF_LONGEST: u64 = 65535
+const NO_ENTRY: u32 = 0xFFFF_FFFF
 const BAYER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
 
-@derive(Copy)
-struct Bucket { b: u32, n: u64, r: u64, g: u64, bl: u64 }
+/// What changed on screen, in the rectangle that holds it, and for how long it shows.
+struct GifPicture { x: u64, y: u64, w: u64, h: u64, pixels: Vec<u32>, delay: u64 }
 
-@derive(Copy)
-struct CutBox { start: u64, len: u64, weight: u64 }
+/// Writes a GIF as its frames arrive. A picture waits with others until there are enough to pack at once.
+pub struct GifWriter {
+    priv raw: i32 = -1
+    priv out: Vec<u8>
+    priv w: u64
+    priv h: u64
+    /// The pixels of a row as they are kept, a multiple of the eight that are looked at together.
+    pub across: u64
+    /// The colours given for what is on screen, each since it was last drawn.
+    priv shown: Vec<u32>
+    /// The pixels of the frame to `add`, four bytes each, in rows of `across`.
+    pub frame: Vec<u8>
+    /// Those of them that are new.
+    priv next: Vec<u32>
+    priv waiting: Vec<GifPicture> = []
+    priv started: bool = false
+}
 
 fn gif_send(raw: i32, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let fd = std.os.from_raw(raw)
     let failed = false
     std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { .. } => { failed = true } }
-    let _ = std.os.into_raw(fd)
-    !failed
-}
-
-fn gif_patch(raw: i32, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    let fd = std.os.from_raw(raw)
-    let failed = false
-    let moved: u64 = std.sys.Fs.write_at(fd, at, bytes) catch { std.sys.IoError { .. } => { failed = true; 0u64 } }
     let _ = std.os.into_raw(fd)
     !failed
 }
@@ -74,627 +94,440 @@ fn gif_shut(raw: i32) needs { std.sys.Fs } {
     try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
 }
 
-fn gif_palette_bits(entries: u64) -> u64 {
-    if entries <= 2 { return 1 }
-    if entries <= 4 { return 2 }
-    if entries <= 8 { return 3 }
-    if entries <= 16 { return 4 }
-    if entries <= 32 { return 5 }
-    if entries <= 64 { return 6 }
-    if entries <= 128 { return 7 }
-    8
-}
-
-pub struct GifWriter {
-    priv raw: i32 = -1
-    priv out: Vec<u8>
-    priv flushed: u64 = 0
-    priv w: u64
-    priv h: u64
-    priv rgb: Vec<u8>
-    priv idx: Vec<u8>
-    priv prev: Vec<u32>
-    priv rect: Vec<u8>
-    priv palette: Vec<u32>
-    priv exact_keys: Vec<u32>
-    priv exact_vals: Vec<u32>
-    priv counts: Vec<u64>
-    priv sum_r: Vec<u64>
-    priv sum_g: Vec<u64>
-    priv sum_b: Vec<u64>
-    priv used: Vec<u32>
-    priv buckets: Vec<Bucket>
-    priv boxes: Vec<CutBox>
-    priv lut: Vec<u16>
-    priv lut_used: Vec<u32>
-    priv keys: Vec<u32>
-    priv vals: Vec<u16>
-    priv bitbuf: u64 = 0
-    priv bitcount: u64 = 0
-    priv block: Vec<u8>
-    priv frames: u64 = 0
-    priv last_gce: u64 = 0
-    priv last_delay: u16 = 0
-    priv last_frame: bool = false
-}
-
 pub fn GifWriter.create(path: str, w: u64, h: u64) -> GifWriter needs { std.sys.Fs } fails { Fault } {
     if w == 0 || h == 0 || w > 65535 || h > 65535 { fail Fault { why: "a GIF is at most 65535 pixels each way" } }
     let opened = std.sys.Fs.open(path, .CreateNew) catch {
         std.sys.IoError { .. } => fail Fault { why: "could not create $path" }
     }
-    let raw = std.os.into_raw(opened)
-    let pixels = w * h
+    let across = (w + 7) / 8 * 8
     let g = GifWriter {
-        raw, out: Vec.with_capacity(FLUSH_AT + 1024), w, h
-        rgb: std.Vec.zeroed_u8(pixels * 3)
-        idx: std.Vec.zeroed_u8(pixels)
-        prev: std.Vec.filled<u32>(pixels, 0)
-        rect: Vec.with_capacity(pixels)
-        palette: Vec.with_capacity(256)
-        exact_keys: std.Vec.filled<u32>(1024, EMPTY_KEY)
-        exact_vals: std.Vec.filled<u32>(1024, 0)
-        counts: std.Vec.filled<u64>(32768, 0)
-        sum_r: std.Vec.filled<u64>(32768, 0)
-        sum_g: std.Vec.filled<u64>(32768, 0)
-        sum_b: std.Vec.filled<u64>(32768, 0)
-        used: Vec.with_capacity(4096)
-        buckets: Vec.with_capacity(4096)
-        boxes: Vec.with_capacity(256)
-        lut: std.Vec.filled<u16>(32768, 0)
-        lut_used: Vec.with_capacity(4096)
-        keys: std.Vec.filled<u32>(8192, LZW_EMPTY)
-        vals: std.Vec.filled<u16>(8192, 0)
-        block: Vec.with_capacity(256)
+        raw: std.os.into_raw(opened), out: [], w, h, across
+        shown: std.Vec.filled<u32>(across * h, 0), next: std.Vec.filled<u32>(across * h, 0), frame: std.Vec.zeroed_u8(across * h * 4)
     }
-    try { g.write_head()? } catch { Fault { why } => {
-        g.close()
-        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
-        fail Fault { why: why.clone() }
-    } }
+    g.out.push_str("GIF89a")
+    g.out.push_u16_le(w.to_u16())
+    g.out.push_u16_le(h.to_u16())
+    // The NETSCAPE extension loops for ever: 0 repeats.
+    for b in [0x70u8, 0, 0, 0x21, 0xFF, 0x0B] { g.out.push(b) }
+    g.out.push_str("NETSCAPE2.0")
+    for b in [0x03u8, 0x01, 0, 0, 0] { g.out.push(b) }
     g
 }
 
-fn GifWriter.live(g: GifWriter) -> bool { g.raw >= 0 }
-
-fn GifWriter.position(g: GifWriter) -> u64 { g.flushed + g.out.len() }
-
 pub fn GifWriter.close(mut g: GifWriter) needs { std.sys.Fs } {
-    if g.raw >= 0 { gif_shut(g.raw) }
+    gif_shut(g.raw)
     g.raw = -1
 }
 
 /// Closes an unfinished file and removes it.
 pub fn GifWriter.discard(mut g: GifWriter, path: str) needs { std.sys.Fs } {
-    if !g.live() { return }
+    if g.raw < 0 { return }
     g.close()
     try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
 }
 
-/// Writes the trailer, flushes what is left and closes the file. On failure the writer is left open
-/// so the caller can remove the unfinished file.
-pub fn GifWriter.finish(mut g: GifWriter) needs { std.sys.Fs } fails { Fault } {
+/// Packs what waits, writes the trailer and closes the file. On failure the writer is left open so the
+/// caller can remove the unfinished file.
+pub fn GifWriter.finish(mut g: GifWriter) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     if g.raw < 0 { return }
-    g.put_byte(0x3B)?
+    g.pack()?
+    g.out.push(0x3B)
     g.flush()?
-    gif_shut(g.raw)
-    g.raw = -1
+    g.close()
+}
+
+fn GifWriter.send(g: GifWriter, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    if !gif_send(g.raw, bytes) { fail Fault { why: "could not write the GIF: the disk may be full" } }
 }
 
 fn GifWriter.flush(mut g: GifWriter) needs { std.sys.Fs } fails { Fault } {
-    if g.out.is_empty() { return }
-    if !gif_send(g.raw, g.out.view_of()) { fail Fault { why: "could not write the GIF: the disk may be full" } }
-    g.flushed += g.out.len()
+    g.send(g.out.view_of())?
     g.out.clear()
 }
 
-fn GifWriter.put_byte(mut g: GifWriter, value: u8) needs { std.sys.Fs } fails { Fault } {
-    g.out.push(value)
-    if g.out.len() >= FLUSH_AT { g.flush()? }
+/// Keeps the last picture on screen for `extra` hundredths more.
+pub fn GifWriter.extend(mut g: GifWriter, extra: u16) {
+    let n = g.waiting.len()
+    if n > 0 { g.waiting[n - 1].delay += extra.to_u64() }
 }
 
-fn GifWriter.put_word(mut g: GifWriter, value: u64) needs { std.sys.Fs } fails { Fault } {
-    g.put_byte((value & 255).to_u8())?
-    g.put_byte(((value >> 8) & 255).to_u8())?
+/// Eight pixels of `frame` from the byte `at`, as `0xRRGGBB`.
+@inline
+fn gif_eight(frame: [u8], at: u64, bgra: bool) -> simd<u32, 8> {
+    let c = std.simd.u32x8.load(frame, at)
+    let low = std.simd.u32x8.splat(255)
+    let green = c & std.simd.u32x8.splat(0xFF00)
+    if bgra { c & std.simd.u32x8.splat(0xFF_FFFF) } else { ((c & low) << 16) | green | ((c >> 16) & low) }
 }
 
-fn GifWriter.write_head(mut g: GifWriter) needs { std.sys.Fs } fails { Fault } {
-    g.out.push_str("GIF89a")
-    g.out.push_u16_le(g.w.to_u16())
-    g.out.push_u16_le(g.h.to_u16())
-    g.out.push(0x70)
-    g.out.push(0)
-    g.out.push(0)
-    // The NETSCAPE extension loops for ever: 0 repeats.
-    g.out.push(0x21)
-    g.out.push(0xFF)
-    g.out.push(0x0B)
-    g.out.push_str("NETSCAPE2.0")
-    g.out.push(0x03)
-    g.out.push(0x01)
-    g.out.push(0x00)
-    g.out.push(0x00)
-    g.out.push(0x00)
-    g.flush()?
+/// How far the channel at bit `by` of each pixel is from the other's.
+@inline
+fn gif_apart(a: simd<u32, 8>, b: simd<u32, 8>, by: u32) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(255)
+    let (x, y) = ((a >> by) & low, (b >> by) & low)
+    std.simd.u32x8.max(x, y) - std.simd.u32x8.min(x, y)
 }
 
-/// Adds a frame of straight RGBA or BGRA pixels at `at`, about `row` bytes per row.
-pub fn GifWriter.add_pixels(mut g: GifWriter, at: u64, row: u64, bgra: bool, delay: u16) needs { std.Unsafe, std.sys.Fs } fails { Fault } {
-    let base = std.ffi.MutPtr.from_raw<u8>(at)
-    for y in 0..g.h {
-        let line = base.byte_add(y * row)
-        let dst = y * g.w * 3
-        for x in 0..g.w {
-            let p = x * 4
-            let c0 = line.read_at(p)
-            let c1 = line.read_at(p + 1)
-            let c2 = line.read_at(p + 2)
-            let o = dst + x * 3
-            g.rgb[o] = if bgra { c2 } else { c0 }
-            g.rgb[o + 1] = c1
-            g.rgb[o + 2] = if bgra { c0 } else { c2 }
-        }
-    }
-    g.push_frame(delay)?
-}
-
-/// Adds a frame of packed RGB, three bytes a pixel.
-pub fn GifWriter.add_rgb(mut g: GifWriter, pixels: [u8], delay: u16) needs { std.sys.Fs } fails { Fault } {
-    if pixels.len() < g.w * g.h * 3 { fail Fault { why: "the frame is too short" } }
-    for i in 0..pixels.len() { g.rgb[i] = pixels[i] }
-    g.push_frame(delay)?
-}
-
-/// How long the current last picture stays on screen, extending its graphic control block. When
-/// its delay would pass 65535 hundredths a still duplicate carries the rest.
-pub fn GifWriter.extend(mut g: GifWriter, extra: u16) needs { std.sys.Fs } fails { Fault } {
-    if !g.last_frame || extra == 0 { return }
-    let left = extra.to_u64()
-    while left > 0 {
-        let room = 65535u64 - g.last_delay.to_u64()
-        if room > 0 {
-            let add = std.num.min<u64>(room, left)
-            let now = (g.last_delay.to_u64() + add).to_u16()
-            g.last_delay = now
-            g.patch_delay(now)?
-            left -= add
-        }
-        if left > 0 {
-            let share = std.num.min<u64>(left, 65535)
-            let color = g.prev[0]
-            g.write_hold(color, share.to_u16())?
-            left -= share
-        }
-    }
-}
-
-fn GifWriter.patch_delay(mut g: GifWriter, delay: u16) needs { std.sys.Fs } fails { Fault } {
-    let lo = (delay & 255).to_u8()
-    let hi = (delay >> 8).to_u8()
-    let at = g.last_gce + 4
-    if at >= g.flushed && at + 2 <= g.flushed + g.out.len() {
-        let i = at - g.flushed
-        g.out[i] = lo
-        g.out[i + 1] = hi
-        return
-    }
-    let pair: [u8; 2] = [lo, hi]
-    if !gif_patch(g.raw, at, pair) { fail Fault { why: "could not update the GIF" } }
-}
-
-fn GifWriter.push_frame(mut g: GifWriter, delay: u16) needs { std.sys.Fs } fails { Fault } {
-    let n = g.w * g.h
-    for i in 0..1024u64 { g.exact_keys[i] = EMPTY_KEY }
-    g.palette.clear()
-    let overflow = false
-    let p: u64 = 0
-    while p < n {
-        let color = (g.rgb[p * 3].to_u32() << 16) | (g.rgb[p * 3 + 1].to_u32() << 8) | g.rgb[p * 3 + 2].to_u32()
-        if g.exact_find(color) is .None {
-            if g.palette.len() == 256 { overflow = true; break }
-            g.exact_insert(color, g.palette.len().to_u32())
-            g.palette.push(color)
-        }
-        p += 1
-    }
-    if !overflow {
-        for i in 0..n {
-            let color = (g.rgb[i * 3].to_u32() << 16) | (g.rgb[i * 3 + 1].to_u32() << 8) | g.rgb[i * 3 + 2].to_u32()
-            g.idx[i] = (g.exact_find(color) ?? 0).to_u8()
-        }
-    } else {
-        g.quantize()
-    }
-    let x0 = g.w
-    let y0 = g.h
-    let x1: u64 = 0
-    let y1: u64 = 0
+/// Leaves in `next` what of a row is new, and `GIF_KEEP` where it is as `shown`. Says whether anything is.
+fn gif_row(frame: [u8], mut next: [u32], mut shown: [u32], bgra: bool, whole: bool) -> bool {
+    let still = std.simd.u32x8.splat(GIF_STILL)
+    let keep = std.simd.u32x8.splat(GIF_KEEP)
     let any = false
-    if g.frames > 0 {
-        for y in 0..g.h {
-            for x in 0..g.w {
-                let i = y * g.w + x
-                let shown = g.palette[g.idx[i].to_u64()]
-                if shown != g.prev[i] {
-                    if x < x0 { x0 = x }
-                    if y < y0 { y0 = y }
-                    if x + 1 > x1 { x1 = x + 1 }
-                    if y + 1 > y1 { y1 = y + 1 }
-                    any = true
-                }
-            }
-        }
+    let n = next.len()
+    let x: u64 = 0
+    while x < n {
+        let c = gif_eight(frame, x * 4, bgra)
+        let s = std.simd.u32x8.load_slice(shown, x)
+        let far = std.simd.u32x8.max(std.simd.u32x8.max(gif_apart(c, s, 0), gif_apart(c, s, 8)), gif_apart(c, s, 16))
+        let new = if whole { std.simd.boolx8.splat(true) } else { far > still }
+        if std.simd.boolx8.any(new) { any = true }
+        std.simd.u32x8.store_slice(std.simd.u32x8.select(new, c, keep), mut next, x)
+        std.simd.u32x8.store_slice(std.simd.u32x8.select(new, c, s), mut shown, x)
+        x += 8
     }
-    if g.frames > 0 && !any {
-        g.extend(delay)?
-        g.frames += 1
+    any
+}
+
+/// Adds the frame in `frame`, of RGBA or BGRA pixels: finds what of it is new, and has that wait to be packed. The
+/// last picture always waits, as it may have to last longer.
+pub fn GifWriter.add(mut g: GifWriter, bgra: bool, delay: u16) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let (w, h) = (g.w, g.h)
+    let (x0, y0, x1, y1) = (w, h, 0u64, 0u64)
+    let whole = !g.started
+    for y in 0..h {
+        let (from, to) = (y * g.across, (y + 1) * g.across)
+        if !gif_row(g.frame[from * 4..to * 4], mut g.next.items.slice_mut(from, to), mut g.shown.items.slice_mut(from, to), bgra, whole) { continue }
+        let line = g.next[from..from + w]
+        let first: u64 = 0
+        while first < w && line[first] == GIF_KEEP { first += 1 }
+        if first == w { continue }
+        let last = w
+        while line[last - 1] == GIF_KEEP { last -= 1 }
+        if y0 == h { y0 = y }
+        y1 = y + 1
+        x0 = std.num.min<u64>(x0, first)
+        x1 = std.num.max<u64>(x1, last)
+    }
+    g.started = true
+    if y1 == 0 {
+        g.extend(delay)
         return
     }
-    let lx = if g.frames == 0 { 0 } else { x0 }
-    let ly = if g.frames == 0 { 0 } else { y0 }
-    let rx = if g.frames == 0 { g.w } else { x1 }
-    let ry = if g.frames == 0 { g.h } else { y1 }
-    g.rect.clear()
-    for y in ly..ry {
-        for x in lx..rx { g.rect.push(g.idx[y * g.w + x]) }
-    }
-    g.write_image(lx, ly, rx - lx, ry - ly, delay)?
-    for i in 0..n { g.prev[i] = g.palette[g.idx[i].to_u64()] }
-    g.frames += 1
+    if g.waiting.len() == GIF_BATCH { g.pack()? }
+    let pixels: Vec<u32> = Vec.with_capacity((x1 - x0) * (y1 - y0))
+    for y in y0..y1 { for c in g.next[y * g.across + x0..y * g.across + x1] { pixels.push(c) } }
+    g.waiting.push(GifPicture { x: x0, y: y0, w: x1 - x0, h: y1 - y0, pixels, delay: delay.to_u64() })
 }
 
-fn GifWriter.exact_home(g: GifWriter, color: u32) -> u64 {
-    ((color.to_u64() * 2654435761u64) >> 3) & 1023
+/// Packs the pictures that wait, all at once, and writes them in their order.
+fn GifWriter.pack(mut g: GifWriter) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let packed = std.tasks.par_map_dynamic(g.waiting.view_of(), 1) { p => gif_packed(p) }
+    g.waiting.clear()
+    g.flush()?
+    for bytes in packed { g.send(bytes.view_of())? }
 }
 
-fn GifWriter.exact_find(g: GifWriter, color: u32) -> Option<u64> {
-    let h = g.exact_home(color)
-    while g.exact_keys[h] != EMPTY_KEY {
-        if g.exact_keys[h] == color { return .Some(g.exact_vals[h].to_u64()) }
-        h = (h + 1) & 1023
-    }
-    .None
+fn gif_control(mut out: Vec<u8>, delay: u64, clear: Option<u64>) {
+    out.push(0x21)
+    out.push(0xF9)
+    out.push(4)
+    out.push(if clear is .Some(_) { 5 } else { 4 })
+    out.push_u16_le(delay.to_u16())
+    out.push((clear ?? 0).to_u8())
+    out.push(0)
 }
 
-fn GifWriter.exact_insert(mut g: GifWriter, color: u32, index: u32) {
-    let h = g.exact_home(color)
-    while g.exact_keys[h] != EMPTY_KEY { h = (h + 1) & 1023 }
-    g.exact_keys[h] = color
-    g.exact_vals[h] = index
+/// A picture as a GIF holds it: its control block, its colours and its pixels. One pixel that stays as it is follows
+/// for the time past the longest that a picture can last.
+fn gif_packed(p: GifPicture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.pixels.len() / 2 + 1024)
+    let holes = p.pixels.contains(GIF_KEEP)
+    let (palette, picks, exact) = gif_colours(p, if holes { 255 } else { 256 })
+    let clear = palette.len()
+    let bits: u64 = 1
+    while (1u64 << bits) < clear + (if holes { 1 } else { 0 }) { bits += 1 }
+    gif_control(mut out, std.num.min<u64>(p.delay, GIF_LONGEST), if holes { .Some(clear) } else { .None })
+    out.push(0x2C)
+    for n in [p.x, p.y, p.w, p.h] { out.push_u16_le(n.to_u16()) }
+    out.push((0x80 | (bits - 1)).to_u8())
+    for i in 0..1u64 << bits {
+        let c = if i < clear { palette[i] } else { 0 }
+        out.push((c >> 16).to_u8())
+        out.push(((c >> 8) & 255).to_u8())
+        out.push((c & 255).to_u8())
+    }
+    let alike = gif_alike(palette.view_of(), if exact { -1 } else { GIF_ALIKE })
+    gif_lzw(mut out, picks.view_of(), alike.view_of(), std.num.max<u64>(bits, 2))
+    let left = p.delay - std.num.min<u64>(p.delay, GIF_LONGEST)
+    while left > 0 {
+        let share = std.num.min<u64>(left, GIF_LONGEST)
+        gif_control(mut out, share, .Some(0))
+        for b in [0x2Cu8, 0, 0, 0, 0, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 2, 2, 0x44, 0x01, 0] { out.push(b) }
+        left -= share
+    }
+    out
 }
 
-fn gif_axis_of(b: u32, axis: u64) -> u64 {
-    if axis == 0 { ((b >> 10) & 31).to_u64() } else if axis == 1 { ((b >> 5) & 31).to_u64() } else { (b & 31).to_u64() }
+/// Colours by their 15 bits, with the sums of the pixels of each.
+@derive(Copy)
+struct GifBucket { key: u32, n: u64, r: u64, g: u64, b: u64 }
+
+@derive(Copy)
+struct GifBox { start: u64, len: u64, weight: u64, axis: u64 = 0, lo: u64 = 0, hi: u64 = 0, worth: u64 = 0 }
+
+fn gif_key(c: u32) -> u32 { ((c >> 9) & 0x7C00) | ((c >> 6) & 0x3E0) | ((c >> 3) & 31) }
+
+fn gif_axis_of(key: u32, axis: u64) -> u64 { ((key >> (10 - axis * 5).to_u32()) & 31).to_u64() }
+
+/// The palette of a picture, of at most `most` colours, and the entry of each pixel: one past the last for
+/// those that stay. Says whether every colour is as it was given. Pixels alternate by their place on the screen, so
+/// that they do it alike in every picture.
+fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
+    if gif_exact(p.pixels.view_of(), most) is .Some((palette, picks)) { return (palette.clone(), picks.clone(), true) }
+    let palette = gif_palette(p.pixels.view_of(), most)
+    let picks: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    let clear = (palette.len() & 255).to_u8()
+    let near: Vec<u16> = std.Vec.filled<u16>(262144, 0)
+    for y in 0..p.h {
+        let line = p.pixels[y * p.w..(y + 1) * p.w]
+        for x in 0..p.w {
+            let c = line[x]
+            if c == GIF_KEEP { picks.push(clear); continue }
+            let off = (BAYER[((p.y + y) & 3) * 4 + ((p.x + x) & 3)] - 8) * GIF_DITHER / 8
+            let r = std.num.clamp<i32>((c >> 16).to_i32() + off, 0, 255).to_u32()
+            let g = std.num.clamp<i32>(((c >> 8) & 255).to_i32() + off, 0, 255).to_u32()
+            let b = std.num.clamp<i32>((c & 255).to_i32() + off, 0, 255).to_u32()
+            let key = (((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)).to_u64()
+            if near[key] == 0 { near[key] = (gif_nearest(palette.view_of(), key) + 1).to_u16() }
+            picks.push((near[key] - 1).to_u8())
+        }
+    }
+    (palette, picks, false)
 }
 
-fn GifWriter.quantize(mut g: GifWriter) {
-    for b in g.lut_used { g.lut[b] = 0 }
-    g.lut_used.clear()
-    for b in g.used {
-        g.counts[b] = 0
-        g.sum_r[b] = 0
-        g.sum_g[b] = 0
-        g.sum_b[b] = 0
-    }
-    g.used.clear()
-    g.buckets.clear()
-    g.boxes.clear()
-    let n = g.w * g.h
-    for i in 0..n {
-        let r = g.rgb[i * 3].to_u64()
-        let gg = g.rgb[i * 3 + 1].to_u64()
-        let bl = g.rgb[i * 3 + 2].to_u64()
-        let b = (((r >> 3) << 10) | ((gg >> 3) << 5) | (bl >> 3)).to_u32()
-        if g.counts[b] == 0 { g.used.push(b) }
-        g.counts[b] += 1
-        g.sum_r[b] += r
-        g.sum_g[b] += gg
-        g.sum_b[b] += bl
-    }
-    let total = n
-    for b in g.used {
-        g.buckets.push(Bucket { b, n: g.counts[b], r: g.sum_r[b], g: g.sum_g[b], bl: g.sum_b[b] })
-    }
-    g.boxes.push(CutBox { start: 0, len: g.buckets.len(), weight: total })
-    while g.boxes.len() < 256 {
-        let pick: u64 = g.boxes.len()
-        let best: u64 = 0
-        for i in 0..g.boxes.len() {
-            if g.boxes[i].len > 1 && (pick == g.boxes.len() || g.boxes[i].weight > best) {
-                pick = i
-                best = g.boxes[i].weight
+/// The same when the picture has no more colours than fit, each kept as it is.
+fn gif_exact(pixels: [u32], most: u64) -> Option<(Vec<u32>, Vec<u8>)> {
+    let keys = std.Vec.filled<u32>(1024, NO_ENTRY)
+    let vals = std.Vec.filled<u8>(1024, 0)
+    let palette: Vec<u32> = []
+    let picks: Vec<u8> = Vec.with_capacity(pixels.len())
+    let holes = false
+    let last = NO_ENTRY
+    let pick: u8 = 0
+    for c in pixels {
+        if c == GIF_KEEP { holes = true; picks.push(0); continue }
+        if c != last {
+            let at = ((c.to_u64() * 2654435761u64) >> 12) & 1023
+            while keys[at] != NO_ENTRY && keys[at] != c { at = (at + 1) & 1023 }
+            if keys[at] == NO_ENTRY {
+                if palette.len() == most { return .None }
+                keys[at] = c
+                vals[at] = palette.len().to_u8()
+                palette.push(c)
             }
+            last = c
+            pick = vals[at]
         }
-        if pick == g.boxes.len() { break }
-        let start = g.boxes[pick].start
-        let len = g.boxes[pick].len
-        let weight = g.boxes[pick].weight
-        let first = g.buckets[start].b
-        let lo0 = gif_axis_of(first, 0)
-        let hi0 = lo0
-        let lo1 = gif_axis_of(first, 1)
-        let hi1 = lo1
-        let lo2 = gif_axis_of(first, 2)
-        let hi2 = lo2
-        for i in start..start + len {
-            let b = g.buckets[i].b
-            let c0 = gif_axis_of(b, 0)
-            let c1 = gif_axis_of(b, 1)
-            let c2 = gif_axis_of(b, 2)
-            lo0 = std.num.min<u64>(lo0, c0)
-            hi0 = std.num.max<u64>(hi0, c0)
-            lo1 = std.num.min<u64>(lo1, c1)
-            hi1 = std.num.max<u64>(hi1, c1)
-            lo2 = std.num.min<u64>(lo2, c2)
-            hi2 = std.num.max<u64>(hi2, c2)
+        picks.push(pick)
+    }
+    if holes {
+        let clear = palette.len().to_u8()
+        for i in 0..pixels.len() { if pixels[i] == GIF_KEEP { picks[i] = clear } }
+    }
+    .Some((palette, picks))
+}
+
+/// Measures a box along its longest side. A few pixels of a colour far from the rest are worth as much as many alike.
+fn gif_box(buckets: Vec<GifBucket>, start: u64, len: u64, weight: u64) -> GifBox {
+    let lo: [u64; 3] = [31, 31, 31]
+    let hi: [u64; 3] = [0, 0, 0]
+    for i in start..start + len {
+        for a in 0..3u64 {
+            let v = gif_axis_of(buckets[i].key, a)
+            lo[a] = std.num.min<u64>(lo[a], v)
+            hi[a] = std.num.max<u64>(hi[a], v)
         }
-        let axis: u64 = if hi0 - lo0 >= hi1 - lo1 && hi0 - lo0 >= hi2 - lo2 {
-            0
-        } else if hi1 - lo1 >= hi2 - lo2 { 1 } else { 2 }
-        let spans = [hi0 - lo0, hi1 - lo1, hi2 - lo2]
-        let lo = [lo0, lo1, lo2][axis]
-        let hi = [hi0, hi1, hi2][axis]
-        if spans[axis] == 0 { break }
+    }
+    let axis: u64 = 0
+    for a in 1..3u64 { if hi[a] - lo[a] > hi[axis] - lo[axis] { axis = a } }
+    let span = hi[axis] - lo[axis]
+    GifBox { start, len, weight, axis, lo: lo[axis], hi: hi[axis], worth: weight * span * span }
+}
+
+/// Median cut: the box worth most is split where its longest side has half of its pixels on each hand.
+fn gif_palette(pixels: [u32], most: u64) -> Vec<u32> {
+    let place = std.Vec.filled<u16>(32768, 0)
+    let buckets: Vec<GifBucket> = []
+    let total: u64 = 0
+    for c in pixels {
+        if c == GIF_KEEP { continue }
+        let key = gif_key(c)
+        if place[key.to_u64()] == 0 {
+            buckets.push(GifBucket { key, n: 0, r: 0, g: 0, b: 0 })
+            place[key.to_u64()] = buckets.len().to_u16()
+        }
+        let at = place[key.to_u64()].to_u64() - 1
+        let s = buckets[at]
+        buckets[at] = GifBucket { key, n: s.n + 1, r: s.r + (c >> 16).to_u64(), g: s.g + ((c >> 8) & 255).to_u64(), b: s.b + (c & 255).to_u64() }
+        total += 1
+    }
+    let boxes: Vec<GifBox> = [gif_box(buckets, 0, buckets.len(), total)]
+    while boxes.len() < most {
+        let pick: u64 = 0
+        for i in 1..boxes.len() { if boxes[i].worth > boxes[pick].worth { pick = i } }
+        let box = boxes[pick]
+        if box.worth == 0 { break }
+        let axis = box.axis
         let along = [0u64; 32]
-        for i in start..start + len {
-            let b = g.buckets[i].b
-            along[gif_axis_of(b, axis)] += g.buckets[i].n
+        for i in box.start..box.start + box.len { along[gif_axis_of(buckets[i].key, axis)] += buckets[i].n }
+        let mid = box.lo
+        let sum = along[mid]
+        while sum * 2 < box.weight && mid + 1 < box.hi {
+            mid += 1
+            sum += along[mid]
         }
-        let sum: u64 = 0
-        let mid: u64 = lo
-        for c in lo..=hi {
-            sum += along[c]
-            mid = c
-            if sum * 2 >= weight { break }
-        }
-        if mid >= hi { mid = if hi > lo { hi - 1 } else { lo } }
-        let i = start
-        let j = start + len
-        let left_weight: u64 = 0
+        let i = box.start
+        let j = box.start + box.len
         while i < j {
-            let b = g.buckets[i].b
-            if gif_axis_of(b, axis) <= mid {
-                left_weight += g.buckets[i].n
-                i += 1
-            } else {
+            if gif_axis_of(buckets[i].key, axis) <= mid { i += 1 } else {
                 j -= 1
-                let t = g.buckets[i]
-                g.buckets[i] = g.buckets[j]
-                g.buckets[j] = t
+                let t = buckets[i]
+                buckets[i] = buckets[j]
+                buckets[j] = t
             }
         }
-        let left = i - start
-        if left == 0 || left == len { break }
-        g.boxes[pick].len = left
-        g.boxes[pick].weight = left_weight
-        g.boxes.push(CutBox { start: i, len: len - left, weight: weight - left_weight })
+        boxes[pick] = gif_box(buckets, box.start, i - box.start, sum)
+        boxes.push(gif_box(buckets, i, box.start + box.len - i, box.weight - sum))
     }
-    g.palette.clear()
-    for box in g.boxes {
-        let rsum: u64 = 0
-        let gsum: u64 = 0
-        let bsum: u64 = 0
-        let count: u64 = 0
+    let palette: Vec<u32> = []
+    for box in boxes {
+        let (n, r, g, b) = (0u64, 0u64, 0u64, 0u64)
         for i in box.start..box.start + box.len {
-            let b = g.buckets[i]
-            rsum += b.r
-            gsum += b.g
-            bsum += b.bl
-            count += b.n
+            n += buckets[i].n
+            r += buckets[i].r
+            g += buckets[i].g
+            b += buckets[i].b
         }
-        if count > 0 {
-            let r = ((rsum + count / 2) / count).to_u32()
-            let gg = ((gsum + count / 2) / count).to_u32()
-            let bl = ((bsum + count / 2) / count).to_u32()
-            g.palette.push((r << 16) | (gg << 8) | bl)
-        }
+        palette.push((((r + n / 2) / n << 16) | ((g + n / 2) / n << 8) | (b + n / 2) / n).to_u32())
     }
-    for y in 0..g.h {
-        for x in 0..g.w {
-            let i = y * g.w + x
-            let off = (BAYER[(y & 3) * 4 + (x & 3)] - 8) * 2
-            let r = std.num.clamp<i32>(g.rgb[i * 3].to_i32() + off, 0, 255).to_u64() >> 3
-            let gg = std.num.clamp<i32>(g.rgb[i * 3 + 1].to_i32() + off, 0, 255).to_u64() >> 3
-            let bl = std.num.clamp<i32>(g.rgb[i * 3 + 2].to_i32() + off, 0, 255).to_u64() >> 3
-            let b = (r << 10) | (gg << 5) | bl
-            let entry = g.lut[b]
-            if entry == 0 {
-                let best = g.nearest(b)
-                let set = (best + 1).to_u16()
-                g.lut[b] = set
-                g.lut_used.push(b.to_u32())
-                g.idx[i] = best.to_u8()
-            } else {
-                g.idx[i] = (entry - 1).to_u8()
-            }
-        }
-    }
+    palette
 }
 
-fn GifWriter.nearest(g: GifWriter, b: u64) -> u64 {
-    if g.palette.len() <= 1 { return 0 }
-    let r = (((b >> 10) & 31) * 8 + 4).to_i32()
-    let gg = (((b >> 5) & 31) * 8 + 4).to_i32()
-    let bl = ((b & 31) * 8 + 4).to_i32()
+fn gif_nearest(palette: [u32], key: u64) -> u64 {
+    let r = (((key >> 12) & 63) * 4 + 2).to_i32()
+    let g = (((key >> 6) & 63) * 4 + 2).to_i32()
+    let b = ((key & 63) * 4 + 2).to_i32()
     let best: u64 = 0
-    let far: i64 = std.i64.MAX
-    for p in 0..g.palette.len() {
-        let c = g.palette[p]
-        let dr = r - ((c >> 16) & 255).to_i32()
-        let dg = gg - ((c >> 8) & 255).to_i32()
-        let db = bl - (c & 255).to_i32()
-        let d = (dr * dr + dg * dg + db * db).to_i64()
-        if d < far { far = d; best = p }
+    let far = std.i32.MAX
+    for i in 0..palette.len() {
+        let c = palette[i]
+        let dr = r - (c >> 16).to_i32()
+        let dg = g - ((c >> 8) & 255).to_i32()
+        let db = b - (c & 255).to_i32()
+        let d = dr * dr + dg * dg + db * db
+        if d < far { far = d; best = i }
     }
     best
 }
 
-fn GifWriter.write_gce(mut g: GifWriter, delay: u16) needs { std.sys.Fs } fails { Fault } {
-    g.last_gce = g.position()
-    g.put_byte(0x21)?
-    g.put_byte(0xF9)?
-    g.put_byte(0x04)?
-    g.put_byte(0x04)?
-    g.put_byte((delay & 255).to_u8())?
-    g.put_byte((delay >> 8).to_u8())?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.last_delay = delay
-    g.last_frame = true
+/// The bits of the codes, in the blocks of at most 255 bytes that a GIF keeps them in.
+struct GifBits { hold: u64 = 0, count: u64 = 0, head: u64 }
+
+fn GifBits.byte(mut b: GifBits, mut out: Vec<u8>, value: u8) {
+    if out.len() - b.head == 256 {
+        out[b.head] = 255
+        b.head = out.len()
+        out.push(0)
+    }
+    out.push(value)
 }
 
-/// A one-pixel picture of the colour already on screen, to carry a delay past 65535.
-fn GifWriter.write_hold(mut g: GifWriter, color: u32, delay: u16) needs { std.sys.Fs } fails { Fault } {
-    g.write_gce(delay)?
-    g.put_byte(0x2C)?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.put_byte(1)?
-    g.put_byte(0)?
-    g.put_byte(1)?
-    g.put_byte(0)?
-    g.put_byte(0x80)?
-    g.put_byte(((color >> 16) & 255).to_u8())?
-    g.put_byte(((color >> 8) & 255).to_u8())?
-    g.put_byte((color & 255).to_u8())?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.put_byte(0)?
-    g.put_byte(2)?
-    g.put_byte(2)?
-    g.put_byte(0x44)?
-    g.put_byte(0x01)?
-    g.put_byte(0)?
+fn GifBits.put(mut b: GifBits, mut out: Vec<u8>, code: u64, width: u64) {
+    b.hold |= code << b.count
+    b.count += width
+    while b.count >= 8 {
+        b.byte(mut out, (b.hold & 255).to_u8())
+        b.hold >>= 8
+        b.count -= 8
+    }
 }
 
-fn GifWriter.write_image(mut g: GifWriter, x0: u64, y0: u64, rw: u64, rh: u64, delay: u16) needs { std.sys.Fs } fails { Fault } {
-    let bits = gif_palette_bits(g.palette.len())
-    g.write_gce(delay)?
-    g.put_byte(0x2C)?
-    g.put_word(x0)?
-    g.put_word(y0)?
-    g.put_word(rw)?
-    g.put_word(rh)?
-    g.put_byte((0x80 | (bits - 1)).to_u8())?
-    let entries = 1u64 << bits
-    for i in 0..entries {
-        if i < g.palette.len() {
-            let c = g.palette[i]
-            g.out.push(((c >> 16) & 255).to_u8())
-            g.out.push(((c >> 8) & 255).to_u8())
-            g.out.push((c & 255).to_u8())
-        } else {
-            g.out.push(0)
-            g.out.push(0)
-            g.out.push(0)
+/// For each colour of the palette, those that may stand for it, the nearest first, and itself where there are no more.
+fn gif_alike(palette: [u32], most: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256 * GIF_STAND_INS)
+    for i in 0..256u64 {
+        let found: [u8; 4] = [i.to_u8(), i.to_u8(), i.to_u8(), i.to_u8()]
+        let far: [i32; 4] = [most + 1, most + 1, most + 1, most + 1]
+        if i < palette.len() {
+            for j in 0..palette.len() {
+                if j == i { continue }
+                let d = gif_far(palette[i], palette[j])
+                let at = GIF_STAND_INS
+                while at > 0 && d < far[at - 1] { at -= 1 }
+                if at == GIF_STAND_INS { continue }
+                let k = GIF_STAND_INS - 1
+                while k > at { far[k] = far[k - 1]; found[k] = found[k - 1]; k -= 1 }
+                far[at] = d
+                found[at] = j.to_u8()
+            }
         }
+        for k in 0..GIF_STAND_INS { out.push(found[k]) }
     }
-    g.write_lzw(if bits < 2 { 2 } else { bits })?
-    if g.out.len() >= FLUSH_AT { g.flush()? }
+    out
 }
 
-
-fn GifWriter.dict_reset(mut g: GifWriter) {
-    for i in 0..8192u64 { g.keys[i] = LZW_EMPTY }
+fn gif_far(a: u32, b: u32) -> i32 {
+    let r = (a >> 16).to_i32() - (b >> 16).to_i32()
+    let g = ((a >> 8) & 255).to_i32() - ((b >> 8) & 255).to_i32()
+    let bl = (a & 255).to_i32() - (b & 255).to_i32()
+    r * r + g * g + bl * bl
 }
 
-fn GifWriter.dict_slot(g: GifWriter, key: u32) -> u64 {
-    ((key.to_u64() * 40503u64) >> 4) & 8191
-}
+fn gif_slot(key: u32) -> u64 { ((key.to_u64() * 2654435761u64) >> 15) & 8191 }
 
-fn GifWriter.dict_find(g: GifWriter, key: u32) -> Option<u16> {
-    let h = g.dict_slot(key)
-    while g.keys[h] != LZW_EMPTY {
-        if g.keys[h] == key { return .Some(g.vals[h]) }
-        h = (h + 1) & 8191
-    }
-    .None
-}
-
-fn GifWriter.dict_add(mut g: GifWriter, key: u32, value: u16) {
-    let h = g.dict_slot(key)
-    while g.keys[h] != LZW_EMPTY { h = (h + 1) & 8191 }
-    g.keys[h] = key
-    g.vals[h] = value
-}
-
-fn GifWriter.block_byte(mut g: GifWriter, value: u8) needs { std.sys.Fs } fails { Fault } {
-    g.block.push(value)
-    if g.block.len() == 255 { g.flush_block()? }
-}
-
-fn GifWriter.flush_block(mut g: GifWriter) needs { std.sys.Fs } fails { Fault } {
-    let n = g.block.len()
-    if n == 0 { return }
-    g.put_byte(n.to_u8())?
-    for i in 0..n {
-        let b = g.block[i]
-        g.put_byte(b)?
-    }
-    g.block.clear()
-}
-
-fn GifWriter.emit(mut g: GifWriter, code: u64, width: u64) needs { std.sys.Fs } fails { Fault } {
-    g.bitbuf |= (code & ((1u64 << width) - 1)) << g.bitcount
-    g.bitcount += width
-    while g.bitcount >= 8 {
-        let b = (g.bitbuf & 255).to_u8()
-        g.bitbuf >>= 8
-        g.bitcount -= 8
-        g.block_byte(b)?
-    }
-}
-
-fn GifWriter.flush_bits(mut g: GifWriter) needs { std.sys.Fs } fails { Fault } {
-    if g.bitcount > 0 {
-        let b = (g.bitbuf & 255).to_u8()
-        g.bitbuf = 0
-        g.bitcount = 0
-        g.block_byte(b)?
-    }
-}
-
-fn GifWriter.write_lzw(mut g: GifWriter, min_bits: u64) needs { std.sys.Fs } fails { Fault } {
-    g.put_byte(min_bits.to_u8())?
-    g.dict_reset()
-    g.bitbuf = 0
-    g.bitcount = 0
-    g.block.clear()
-    let clear = 1u64 << min_bits
-    let end = clear + 1
+fn gif_lzw(mut out: Vec<u8>, picks: [u8], alike: [u8], min: u64) {
+    out.push(min.to_u8())
+    let bits = GifBits { head: out.len() }
+    out.push(0)
+    let keys = std.Vec.filled<u32>(8192, NO_ENTRY)
+    let vals = std.Vec.filled<u16>(8192, 0)
+    let clear = 1u64 << min
     let next = clear + 2
-    let width = min_bits + 1
-    g.emit(clear, width)?
-    let n = g.rect.len()
-    if n > 0 {
-        let prefix = g.rect[0].to_u64()
-        for i in 1..n {
-            let k = g.rect[i].to_u64()
-            let key = (prefix.to_u32() << 8) | k.to_u32()
-            if g.dict_find(key) is .Some(code) {
-                prefix = code.to_u64()
-                continue
-            }
-            g.emit(prefix, width)?
-            if next < 4096 {
-                g.dict_add(key, next.to_u16())
-                next += 1
-                if next > (1u64 << width) && width < 12 { width += 1 }
-                if next == 4096 {
-                    g.emit(clear, width)?
-                    g.dict_reset()
-                    next = clear + 2
-                    width = min_bits + 1
-                }
-            }
-            prefix = k
+    let width = min + 1
+    bits.put(mut out, clear, width)
+    let prefix = picks[0].to_u32()
+    for i in 1..picks.len() {
+        let k = picks[i].to_u32()
+        let key = (prefix << 8) | k
+        let at = gif_slot(key)
+        while keys[at] != NO_ENTRY && keys[at] != key { at = (at + 1) & 8191 }
+        if keys[at] == key { prefix = vals[at].to_u32(); continue }
+        let stood = false
+        for j in 0..GIF_STAND_INS {
+            let other = alike[k.to_u64() * GIF_STAND_INS + j].to_u32()
+            if other == k { break }
+            let want = (prefix << 8) | other
+            let to = gif_slot(want)
+            while keys[to] != NO_ENTRY && keys[to] != want { to = (to + 1) & 8191 }
+            if keys[to] == want { prefix = vals[to].to_u32(); stood = true; break }
         }
-        g.emit(prefix, width)?
+        if stood { continue }
+        bits.put(mut out, prefix.to_u64(), width)
+        keys[at] = key
+        vals[at] = next.to_u16()
+        next += 1
+        if next > (1u64 << width) && width < 12 { width += 1 }
+        if next == 4096 {
+            bits.put(mut out, clear, width)
+            for j in 0..8192u64 { keys[j] = NO_ENTRY }
+            next = clear + 2
+            width = min + 1
+        }
+        prefix = k
     }
-    g.emit(end, width)?
-    g.flush_bits()?
-    g.flush_block()?
-    g.put_byte(0)?
+    bits.put(mut out, prefix.to_u64(), width)
+    bits.put(mut out, clear + 1, width)
+    if bits.count > 0 { bits.byte(mut out, (bits.hold & 255).to_u8()) }
+    out[bits.head] = (out.len() - bits.head - 1).to_u8()
+    out.push(0)
 }
