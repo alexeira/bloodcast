@@ -26,6 +26,7 @@ const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 4.0, 8.0]
 const NO_PIECE: str = "Click a piece of the timeline first."
 const ONE_PIECE: str = "Cut the video first: a piece has to stay."
 
+
 @derive(Copy, Eq, Show)
 pub enum Tool { Cut, Text, Undo, Redo, Played, Play, Total, Rate(u64), Dial, Sound, Remove, Cuts }
 
@@ -78,19 +79,24 @@ pub fn rate_name(rate: f64) -> str {
 fn State.tool_words(s: State, tool: Tool) -> str {
     let cmd = if std.os.target() is .Windows { "Ctrl" } else { "Cmd" }
     let piece = s.selected_piece() is .Some(_)
-    match tool {
-        .Cut => if s.tool { "Put the scissors away   Esc." } else { "Cut with the scissors   C cuts at the playhead." }
-        .Text => "Add a text   T."
-        .Undo => "Undo   $cmd Z."
-        .Redo => "Redo   $cmd Shift Z."
-        .Play => if s.player.playing() { "Pause   Space." } else { "Play   Space." }
-        .Rate(i) => if piece { "Play this piece at ${rate_name(SPEEDS[i])}." } else { NO_PIECE.clone() }
-        .Dial => if piece { "Any speed, from 0.25× to 16×." } else { NO_PIECE.clone() }
-        .Sound => if s.selected_pace() is .Some(p) { if p.sound { "Mute this piece." } else { "Hear this piece." } } else { NO_PIECE.clone() }
-        .Remove => if s.removable_piece() is .Some(_) { "Remove this piece   Backspace." } else if piece { ONE_PIECE.clone() } else { NO_PIECE.clone() }
-        .Cuts => if s.project.cuts.is_empty() { "Nothing has been cut." } else if s.cuts_shown { "Hide what was cut." } else { "Show what was cut." }
+    let no_piece = s.lang.say(NO_PIECE)
+    let words: view str = match tool {
+        .Cut => if s.tool { s.lang.say("Put the scissors away   Esc.") } else { s.lang.say("Cut with the scissors   C cuts at the playhead.") }
+        .Text => s.lang.say("Add a text   T.")
+        .Undo => return match s.lang { .En => "Undo   $cmd Z.", .Es => "Deshacer   $cmd Z." }
+        .Redo => return match s.lang { .En => "Redo   $cmd Shift Z.", .Es => "Rehacer   $cmd Shift Z." }
+        .Play => if s.player.playing() { s.lang.say("Pause   Space.") } else { s.lang.say("Play   Space.") }
+        .Rate(i) => if piece {
+            let rate = rate_name(SPEEDS[i])
+            return match s.lang { .En => "Play this piece at $rate.", .Es => "Reproducir este trozo a $rate." }
+        } else { no_piece }
+        .Dial => if piece { s.lang.say("Any speed, from 0.25× to 16×.") } else { no_piece }
+        .Sound => if s.selected_pace() is .Some(p) { if p.sound { s.lang.say("Mute this piece.") } else { s.lang.say("Hear this piece.") } } else { no_piece }
+        .Remove => if s.removable_piece() is .Some(_) { s.lang.say("Remove this piece   Backspace.") } else if piece { s.lang.say(ONE_PIECE) } else { no_piece }
+        .Cuts => if s.project.cuts.is_empty() { s.lang.say("Nothing has been cut.") } else if s.cuts_shown { s.lang.say("Hide what was cut.") } else { s.lang.say("Show what was cut.") }
         .Played | .Total => ""
     }
+    words.to_owned()
 }
 
 /// A square to press at `x`, `y`, with `icon` in it. Without `msg` it is faint and does nothing. Says whether the
@@ -148,7 +154,7 @@ fn draw_run(s: State, mut v: ui.View<Msg>) {
     }
     // With its ends trimmed the video is shorter than the timeline.
     if s.shown_length() - kept > 0.05 && !s.cuts_shown {
-        put(mut v, "keeps", tool_place(.Total, w).0, line + 21.0, 110.0, 14.0) { v => say_in(mut v, "t", "Keeps ${tenth(kept)} s", 11.0, DIM) }
+        put(mut v, "keeps", tool_place(.Total, w).0, line + 21.0, 110.0, 14.0) { v => say_in(mut v, "t", match s.lang { .En => "Keeps ${tenth(kept)} s", .Es => "Quedan ${tenth(kept)} s" }, 11.0, DIM) }
     }
 
     for i in 0..SPEEDS.len() {
@@ -209,8 +215,8 @@ fn State.list_names(s: State, of: PickOf) -> Vec<str> {
     match of {
         .Mics => s.choices(.Mics)
         .Cameras => s.choices(.Cameras)
-        .TextFont | .CaptionFont => [w.clone() for w in FACE_WORDS]
-        .Language => [w.clone() for w in LANGUAGE_WORDS]
+        .TextFont | .CaptionFont => [s.lang.say(w).to_owned() for w in FACE_WORDS]
+        .Language => [s.lang.say(w).to_owned() for w in LANGUAGE_WORDS]
     }
 }
 

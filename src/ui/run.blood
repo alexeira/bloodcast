@@ -300,6 +300,7 @@ fn State.pretend(mut s: State, fake: Fake) needs { Native, std.sys.Env, std.sys.
         }
         .Denied => { s.allowed = false }
         .Reduced => { s.calm = true; s.lane_glides = false }
+        .Language(kept) => { s.settings.language = kept.clone(); s.speak() }
         .Notice(words) => { s.notice = words.clone() }
         .Level(x) => { s.level = x }
         .Lost => { s.folder_lost = true }
@@ -578,6 +579,19 @@ const SHOT_QUIT_WAIT_MS: u64 = 5_000
 
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
+    if !(std.os.target() is .Linux) || script is .Some(_) { return run_until(open, script) { false }? }
+    let ending = std.sys.Signals.open([.Term, .Hup]) catch { std.sys.IoError { .. } => return run_until(open, script) { false }? }
+    defer ending.close() ?? ()
+    // A dialog of the system hears it too, and the app has to know after that.
+    let heard = bloodcast.linux.new_mark()
+    run_until(open, script) {
+        if (std.sys.Signals.try_recv(ending) ?? .None) is .Some(_) { bloodcast.linux.set_mark(heard) }
+        bloodcast.linux.is_marked(heard)
+    }?
+}
+
+/// `ended` says whether the session is closing.
+fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
     if !touring && !desktop_there() { fail Fault { why: "there is no desktop here to open a window on" } }
     if !touring { hold_pointers() }
@@ -632,6 +646,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
     let painted = -1.0
     let marked: Option<Win> = .None
     let lifted = false
+    let spoke = s.lang
     let carried = false
     let deserted: u64 = 0
     let asked_at = 0.0
@@ -649,18 +664,22 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             s.jot()
         }
         if s.turn_shot() { r.invalidate_all() }
+        if s.lang != spoke {
+            spoke = s.lang
+            r.invalidate_all()
+        }
         if s.asking_folder {
             s.asking_folder = false
             if !touring {
                 let start_in = if s.settings.folder.is_empty() || s.folder_lost { library_dir() } else { s.settings.folder.clone() }
-                if choose_folder(start_in) is .Some(path) { s.set_folder(path) }
+                if choose_folder(start_in, s.lang, { => ended() }) is .Some(path) { s.set_folder(path) }
                 r.invalidate(.Bar)
             }
         }
         if s.asking_image {
             s.asking_image = false
             if !touring {
-                if choose_image() is .Some(path) {
+                if choose_image(s.lang, { => ended() }) is .Some(path) {
                     if s.screen is .ShotEdit { s.shot_take_image(path); r.invalidate(.Main) } else {
                         s.take_backdrop_image(path)
                         r.invalidate(.Main)
@@ -686,11 +705,12 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         // Turning it off and on asks again after a refusal.
         if s.settings.stop_anywhere && !keys_on { bell.again() }
         keys_on = s.settings.stop_anywhere
-        if s.settings.stop_anywhere { bell.want() }
+        if s.settings.stop_anywhere { bell.want(s.lang) }
         bell.busy(s.shot_refused())
+        bell.recording(s.screen is .Counting | .Recording)
         if bell.screens_only() != s.screens_only { s.screens_only = !s.screens_only; r.invalidate(.Bar) }
         let rang = bell.rang()
-        if rang == .Stop && s.screen is .Recording { s.end() }
+        if rang == .Stop && s.screen is .Counting | .Recording { s.stop() }
         if rang == .Shot || rang == .ShotShortcut && s.settings.stop_anywhere { s.shot_ask(.Area, true) }
         if s.sheet is .Some(_) && !touring {
             s.stop_keys = bell.keys()
@@ -710,7 +730,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
             r.invalidate(.Bar)
         }
         s.watch_menu(mut r)
-        if s.refocus && s.sheet is .None { s.refocus = false; if !touring { focus_own(if s.screen is .Edit | .ShotEdit { "Bloodcast" } else { "Bloodcast controls" }) } }
+        if s.refocus && s.sheet is .None { s.refocus = false; if !touring { focus_own(if s.screen is .Edit | .ShotEdit { "Bloodcast" } else { window_title("Bloodcast controls") }) } }
         if (s.level - heard).abs() > 0.04 {
             heard = s.level
             r.invalidate(.Bar)
@@ -723,12 +743,17 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         s.standing = [r.slot_id(i) for i in 0..r.open_count()]
         if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
+        // The session is closing: a recording is kept whole, and not left to be recovered.
+        if ended() {
+            s.wind_up()
+            break
+        }
         // The desktop has ended, and no window of ours can open any more. One that is only slow answers in a while.
         if !touring && s.time - asked_at > 1.0 && !s.standing.contains(.Bar) && !s.standing.contains(.Hud) {
             asked_at = s.time
             deserted = if desktop_there() { 0 } else { deserted + 1 }
             if deserted >= 3 {
-                if s.screen is .Recording { s.end() }
+                s.wind_up()
                 break
             }
         }
@@ -890,23 +915,23 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         if !touring {
             // Windows raises a panel each time it is dressed, which would put it over the veil of a shot.
             if s.shot.aim is .None {
-                bar_dressed = s.bar_shows() && (bar_dressed || dress_panel("Bloodcast controls", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-                sheet_dressed = s.sheet is .Some(_) && !(s.screen is .Edit) && (sheet_dressed || dress_panel("Bloodcast settings", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                bar_dressed = s.bar_shows() && (bar_dressed || dress_panel(window_title("Bloodcast controls"), PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                sheet_dressed = s.sheet is .Some(_) && !(s.screen is .Edit) && (sheet_dressed || dress_panel(window_title("Bloodcast settings"), PLATE_LEVEL, WINDOW_ROUND.to_f64()))
                 if s.sheet is .None { s.sheet_up = false } else if r.find_slot(.Sheet) is .Some(_) { s.sheet_up = true }
-                hud_dressed = busy && (hud_dressed || dress_panel("Recording", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
-                strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel("Bloodcast windows", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                hud_dressed = busy && (hud_dressed || dress_panel(window_title("Recording"), PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                strip_dressed = s.bar_shows() && s.strip_shows() && (strip_dressed || dress_panel(window_title("Bloodcast windows"), PLATE_LEVEL, WINDOW_ROUND.to_f64()))
                 menu_dressed = s.bar_shows() && !(s.menu is .Shut) && (menu_dressed || dress_panel("Bloodcast menu", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
                 devices_dressed = s.bar_shows() && s.open_line() is .Some(_) && (devices_dressed || dress_panel("Bloodcast devices", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
                 if s.bubble_shows() { s.dress_bubble(r.find_slot(.Bubble) is .Some(_)) }
-                card_dressed = s.shot_card_shows() && (card_dressed || dress_panel("Bloodcast shot", PLATE_LEVEL, WINDOW_ROUND.to_f64()))
+                card_dressed = s.shot_card_shows() && (card_dressed || dress_panel(window_title("Bloodcast shot"), PLATE_LEVEL, WINDOW_ROUND.to_f64()))
             }
             // Dressed just now, or before: the next turn shows them.
             if !(s.screen is .Home) { s.bar_up = false } else if s.bar_shows() && r.find_slot(.Bar) is .Some(_) { s.bar_up = true }
             if !busy { s.hud_up = false } else if r.find_slot(.Hud) is .Some(_) { s.hud_up = true }
             if !s.shot_card_shows() { s.shot.card_up = false } else if r.find_slot(.Card) is .Some(_) { s.shot.card_up = true }
             tinted = tinted || tint_title_bar("Bloodcast", VOID, LINE)
-            if s.bar_shows() { list_in_taskbar("Bloodcast controls") }
-            if busy { list_in_taskbar("Recording") }
+            if s.bar_shows() { list_in_taskbar(window_title("Bloodcast controls")) }
+            if busy { list_in_taskbar(window_title("Recording")) }
             if close_pressed("Bloodcast") {
                 if s.screen is .Edit { s.leave() } else if s.screen is .ShotEdit { s.shot_leave() }
             }

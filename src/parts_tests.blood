@@ -24,3 +24,52 @@ test "a render that cannot take its place says both files" {
     let said = not_replaced("/v/a.mp4", "/v/.a.part")
     assert said.contains("write /v/a.mp4:") && said.ends_with("in /v/.a.part")
 }
+
+test "the later files of a name are numbered before its ending" {
+    assert numbered_name("/a b/Demo 1080p.mp4", 1) == "/a b/Demo 1080p.mp4"
+    assert numbered_name("/a b/Demo 1080p.mp4", 2) == "/a b/Demo 1080p 2.mp4"
+    assert numbered_name("x.gif", 11) == "x 11.gif"
+}
+
+test "a render asked for by name goes over nothing that appeared meanwhile" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("bloodcast-keep")?.keep()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let out = "$root/X.mp4"
+        let part = part_named(out, 41)
+        std.sys.write_text(part, "video")?
+        let (file, note) = keep_render(part, out, false)?
+        assert file == out && note.is_empty() && !std.sys.Fs.exists(part)?
+
+        std.sys.write_text(out, "mine")?
+        std.sys.write_text(numbered_name(out, 2), "mine too")?
+        std.sys.write_text(part, "video")?
+        let (beside, said) = keep_render(part, out, false)?
+        assert beside == "$root/X 3.mp4" && said.contains(beside) && said.contains("left as it is")
+        assert std.sys.Fs.read_text(out)? == "mine" && std.sys.Fs.read_text(numbered_name(out, 2))? == "mine too"
+        assert std.sys.Fs.read_text(beside)? == "video" && !std.sys.Fs.exists(part)?
+
+        std.sys.write_text(part, "without links")?
+        assert !claim_and_move(part, out)?
+        assert std.sys.Fs.read_text(out)? == "mine"
+        let free = "$root/Y.mp4"
+        assert claim_and_move(part, free)?
+        assert std.sys.Fs.read_text(free)? == "without links"
+
+        std.sys.write_text(part, "new")?
+        let (over, quiet) = keep_render(part, out, true)?
+        assert over == out && quiet.is_empty() && std.sys.Fs.read_text(out)? == "new"
+    }
+}
+
+test "a video named without an ending has a part of its own too" {
+    assert part_named("/a.b/ab", 7) == "/a.b/ab 7.part" && part_named("/v/demo.webm", 7) == "/v/demo 7.webm.part"
+}
+
+test "the half written renders of a bare name are found where the program is" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("k 99.mp4.part", "half")?
+        std.sys.write_text("k.mp4", "whole")?
+        assert render_parts("k.mp4").len() == 1 && render_parts("k.mp4")[0].1 == 99
+    }
+}

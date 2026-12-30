@@ -18,6 +18,8 @@ blood pkg fetch
 BLOOD_CPU=$any_apple_silicon blood build -o "$app/Contents/MacOS/Bloodcast"
 cp -R assets/fonts assets/mark.png assets/news "$app/Contents/Resources/"
 cp NOTICE "$app/Contents/Resources/"
+spanish_permission_words=assets/es.lproj
+cp -R "$spanish_permission_words" "$app/Contents/Resources/"
 helper=$app/Contents/MacOS/bloodcast-ears
 if [ -z "${BLOODCAST_WITHOUT_EARS:-}" ]; then
   scripts/ears.sh "$helper"
@@ -37,6 +39,10 @@ set_plist() {
 }
 set_plist CFBundleName string Bloodcast
 set_plist CFBundleIdentifier string dev.bloodcast.app
+set_plist CFBundleDevelopmentRegion string en
+set_plist CFBundleLocalizations array ""
+set_plist CFBundleLocalizations: string en
+set_plist CFBundleLocalizations: string es
 set_plist CFBundleExecutable string Bloodcast
 set_plist CFBundleIconFile string Bloodcast
 set_plist CFBundlePackageType string APPL

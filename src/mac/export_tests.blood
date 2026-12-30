@@ -172,3 +172,92 @@ test "the preview goes on with the sound where the movie of a recovered recordin
         }
     }
 }
+
+test "the preview's sound is as loud in each piece as the export's, across a join too" {
+    provide { std.sys.Host, std.Unsafe, Mac, Gpu, Cinema, Audio, Mixer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-preview-volume")?.keep()
+        still_recording(dir)?
+        let tape = Tape { url: blank_file("$dir/${bloodcast.SOUND_FILE}").raw }
+        let data = Mac.calloc(PIECE * 2, 4)
+        for i in 0..300u64 {
+            fill(data, true)
+            tape.hear(bloodcast.Holds {}, data, PIECE, 2, RATE, (i * 10_000_000).to_i64())
+        }
+        Mac.free(data)
+        assert tape.close()
+        let track = bloodcast.Track { kind: .SystemAudio, file: bloodcast.SOUND_FILE, volumes: [bloodcast.Volume { start: 0.5, end: 1.0, gain: 0.25 }, bloodcast.Volume { start: 2.0, end: 2.5, sound: false }] }
+        let sounds: Vec<bloodcast.Track> = [track]
+        let kept = bloodcast.kept_pieces(0.0, 3.0, [bloodcast.Cut { start: 1.5, end: 2.0 }])
+        let (whole, lanes) = composed(dir, sounds, kept)
+        let err: u64 = 0
+        let reader = Cinema.reader_init(Mac.alloc(Cinema.AVAssetReader()), whole, mut err) ?? fail fault("no reader", .None)
+        let settings = Mac.dict_new(Mac.NSMutableDictionary())
+        Mac.dict_set(settings, int(LINEAR_PCM), constant(c"AVFormatIDKey"))
+        Mac.dict_set(settings, int(RATE), constant(c"AVSampleRateKey"))
+        Mac.dict_set(settings, int(2), constant(c"AVNumberOfChannelsKey"))
+        Mac.dict_set(settings, int(32), constant(c"AVLinearPCMBitDepthKey"))
+        Mac.dict_set(settings, yes(true), constant(c"AVLinearPCMIsFloatKey"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsNonInterleaved"))
+        Mac.dict_set(settings, yes(false), constant(c"AVLinearPCMIsBigEndianKey"))
+        let output = Mixer.sound_output(Mac.alloc(Mixer.AVAssetReaderAudioMixOutput()), Cinema.tracks(whole, constant(c"AVMediaTypeAudio")), settings)
+        // The reader's output takes the mix as the player's item does.
+        set_volumes(output, lanes, [bloodcast.SOUND_FILE], sounds, kept)
+        Cinema.reader_add(reader, output)
+        assert Cinema.reader_start(reader)
+        let total = 5 * RATE / 2
+        let voice = Voice { reader, output, gain: 1.0, volumes: [], shift: 0, slot: bloodcast.SoundSlot { last: total.to_i64() } }
+        let read = Mac.calloc(total * 2, 4)
+        voice.add(read, 0, total)
+        let samples = std.ffi.MutPtr.from_raw<f32>(read)
+        let as_track = loudness(samples, 0.2)
+        assert as_track > 0.4
+        // Seconds of the video: the cut takes 0.5 s, so the silent piece starts at the join.
+        for (at, level) in [(0.7f64, 0.25f64), (1.2, 1.0), (1.7, 0.0), (2.2, 1.0)] {
+            assert std.f64.abs(loudness(samples, at) / as_track - level) < 0.02
+        }
+        Mac.free(read)
+        voice.close()
+    }
+}
+
+test "an export leaves what was there until its video is whole" {
+    provide { std.sys.Host, std.Unsafe } { provide { Services } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcast-export-over")?.keep()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let out = "$dir/out.mp4"
+        std.sys.write_text(out, "what was there")?
+        let p = bloodcast.Project.blank()
+        p.take.w = 640
+        p.take.h = 360
+        p.take.duration = 10.0
+        p.to = 10.0
+        // There is no recording yet, so the render fails.
+        let failed = try { let _ = bloodcast.export_to(p, dir, out, bloodcast.Render { short: 360 }) { _ => true }?; false } catch { bloodcast.Fault { .. } => true }
+        assert failed
+        assert std.sys.Fs.read_text(out)? == "what was there" && bloodcast.render_parts(out).is_empty()
+        still_recording(dir)?
+        let (made, note) = bloodcast.export_to(p, dir, out, bloodcast.Render { short: 360 }) { _ => true }?
+        assert made.frames == 600 && note.is_empty() && std.sys.Fs.stat(out)?.len > 1000 && bloodcast.render_parts(out).is_empty()
+        // A file that appears during the render stays, and the video goes beside it.
+        let later = "$dir/later.mp4"
+        let (_, said) = bloodcast.export_to(p, dir, later, bloodcast.Render { short: 360 }) { _ =>
+            let _ = try std.sys.write_text(later, "appeared")
+            true
+        }?
+        assert std.sys.Fs.read_text(later)? == "appeared" && said.contains("$dir/later 2.mp4")
+        assert std.sys.Fs.stat("$dir/later 2.mp4")?.len > 1000
+        // Whole, but with no way to its place: it stays where the message says.
+        let taken = "$dir/taken.mp4"
+        std.sys.write_text(taken, "a file at first")?
+        let why = try {
+            let _ = bloodcast.export_to(p, dir, taken, bloodcast.Render { short: 360 }) { _ =>
+                let _ = try std.sys.Fs.remove(taken)
+                let _ = try std.sys.Fs.make_dir_all("$taken/in the way")
+                true
+            }?
+            ""
+        } catch { bloodcast.Fault { why } => why.clone() }
+        let parts = bloodcast.render_parts(taken)
+        assert parts.len() == 1 && why.contains(parts[0].0) && std.sys.Fs.stat(parts[0].0)?.len > 1000
+    } }
+}

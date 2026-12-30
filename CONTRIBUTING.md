@@ -76,6 +76,7 @@ and mean nothing to the compiler. Tests sit beside what they test.
 | `src/mac/living.blood` | the artery and the drop |
 | `src/ui/` | the state, with a file for each thing the app does; then views, painting and loop |
 | `docs/design.md` | the rules for controls and words in the interface |
+| `src/lang.blood`, `src/spanish.blood` | the language of the interface, and its Spanish |
 | `src/ui/tour.blood` | drives the real interface from a script, without showing a window |
 | `src/agent/` | the tools for agents and scripts: `tools.blood` lists them, `pilot.blood` does them, and MCP, HTTP and the terminal carry them |
 | `src/update.blood`, `scripts/release.sh` | signed updates, and how they are made |
@@ -99,8 +100,8 @@ and mean nothing to the compiler. Tests sit beside what they test.
 
 - What an agent or a script can ask for is listed in `src/agent/tools.blood`, and the terminal, MCP, HTTP and the guide all
   follow from it. After changing it or the guide, `scripts/agent-guide.sh` writes `docs/agents.md` again.
-- A new version changes `package.blood`, `VERSION` in `src/update.blood` and `CHANGELOG.md`. Then `scripts/news.sh` writes what
-  the app tells of it.
+- A new version changes `package.blood`, `VERSION` in `src/update.blood`, `CHANGELOG.md` and
+  `site/src/words/changelog.es.md`. Then `scripts/news.sh` writes what the app tells of it in both languages.
 - Comments say what the code cannot: a reason, a limit of the system, a workaround.
 
 ## The website

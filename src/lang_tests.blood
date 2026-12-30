@@ -1,0 +1,361 @@
+namespace bloodcast
+
+test "a Mac and Windows are spoken to in the first language they prefer that the app has" {
+    assert Lang.of_preferred(["es-ES", "en-GB"]) == .Es
+    assert Lang.of_preferred(["fr-FR", "es-419", "en"]) == .Es
+    assert Lang.of_preferred(["en-US", "es-ES"]) == .En
+    assert Lang.of_preferred(["es-MX"]) == .Es
+    assert Lang.of_preferred(["de-DE"]) == .En
+    assert Lang.of_preferred([]) == .En
+}
+
+test "Linux goes by the first of LC_ALL, LC_MESSAGES and LANG that says anything, after what LANGUAGE lists" {
+    assert Lang.of_preferred(posix_languages("", "", "", "es_AR.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("", "", "es_ES.UTF-8", "en_US.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("", "en_US.UTF-8", "es_ES.UTF-8", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "C", "", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "", "", "est_EE.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("", "", "", "")) == .En
+    assert Lang.of_preferred(posix_languages("es:en", "", "", "en_US.UTF-8")) == .Es
+    assert Lang.of_preferred(posix_languages("fr:en", "", "", "es_ES.UTF-8")) == .En
+    assert Lang.of_preferred(posix_languages("es", "C", "", "en_US.UTF-8")) == .En
+}
+
+test "the settings win over the system, and nothing kept follows it" {
+    assert language_for("", .Es) == .Es
+    assert language_for("en", .Es) == .En
+    assert language_for("es", .En) == .Es
+}
+
+test "what has no Spanish stays in English, and English is never looked up" {
+    assert Lang.Es.say("Remove") == "Quitar"
+    assert Lang.Es.say("a word nobody translated") == "a word nobody translated"
+    assert Lang.Es.heard("a fault nobody translated: 7") == "a fault nobody translated: 7"
+    assert Lang.En.say("Remove") == "Remove"
+    assert Lang.En.sentence_of("could not write to /tmp/x") == "Could not write to /tmp/x."
+}
+
+test "a sentence with a number or a name in it reads whole in both languages" {
+    assert ago(180.0) == "3 minutes ago"
+    assert ago(180.0, .Es) == "hace 3 minutos"
+    assert Lang.Es.sentence_of("this recording has 3 covers showing at once at 2 s, more than 8: shorten or remove one") == "Hay 3 zonas tapadas a la vez en el segundo 2, más de 8: acorta o quita una."
+    assert Lang.Es.heard("cannot rename it: it is being rendered") == "no se puede renombrar: se está exportando"
+    assert Lang.Es.heard("not recorded: your microphone, your camera. see if the system lets bloodcast use them.") == "no se grabó: tu micrófono, tu cámara. revisa que el sistema deje a bloodcast usarlos."
+}
+
+test "sentences said one after another are each translated" {
+    let said = "shortcuts were not kept: Linux does not let apps read the keyboard. The guide says how to allow it. saved to Videos/Bloodcast: the save folder cannot be used."
+    assert Lang.Es.heard(said) == "no se guardaron atajos: Linux no deja que las apps lean el teclado. La guía explica cómo permitirlo. guardado en Videos/Bloodcast: no se puede usar la carpeta elegida."
+}
+
+test "one and several are said apart in both languages" {
+    assert ago(3600.0) == "1 hour ago" && ago(7200.0) == "2 hours ago"
+    assert ago(3600.0, .Es) == "hace 1 hora" && ago(7200.0, .Es) == "hace 2 horas"
+    assert word_count(1, .Es) == "1 palabra" && word_count(2, .Es) == "2 palabras"
+}
+
+// What is drawn alike in every language.
+const SAME_EVERYWHERE: [str; 13] = ["Bloodcast", "BLOODCAST", "Zoom", "+ zoom", "GIF", "H.264", "Open Mono", "Anton", "GitHub ↗", "blood-lang.org ↗", "Hex", "ana@example.com", "hunter2!"]
+
+
+// Where a text is drawn: the call, the arguments before its words, and how many of them are words.
+const DRAWN: [(str, u64, u64); 14] = [
+    ("say_in(mut v, ", 1, 1), ("link(mut v, ", 1, 1), ("tab(mut v, ", 1, 1), ("stamp_button(mut v, ", 1, 1),
+    ("choice(mut v, ", 1, 1), ("prose(mut v, ", 1, 1), ("tx_prose(mut v, ", 1, 1), ("dial(mut v, ", 1, 1),
+    ("toggle_row(mut v, ", 1, 2), ("drop_row(mut v, ", 1, 2), ("sheet_title(mut v, ", 0, 1), ("stamp(mut v, ", 1, 1),
+    ("demo_tag(mut v, ", 2, 1), ("v.text(", 1, 1)
+]
+
+// Where a message is made that a person may read.
+const MADE: [str; 14] = ["why: \"", "why = \"", "notice = \"", "note: \"", "problem: \"", ".Failed(\"", ".Other(\"", "return .Some(\"", "remark = \"", "many = \"", "return (\"\", \"", "why.is_empty() { \"", "\"cancelled\" { \"", "Reader.of(\"$$dir/$${bloodcast.MOVIE}\", \""]
+
+// Said to the terminal, a tour or a build, never in the interface.
+// The last is put together in two ways, and each has its pattern.
+const FOR_NO_WINDOW: [str; 8] = ["usage: bloodcast models [list | fetch ID... | remove ID]", "there is no model 7", "the model 7 is not ready", "this is for Linux. here, 7 stops a recording", "the download stopped half way", "there is no 7 encoder: GStreamer's plugins for one are not installed7", "could not 7 (7)", "the graphics card could not 7 (error 7)"]
+const NO_WINDOW_FILES: [str; 6] = ["cli.blood", "spanish.blood", "pretend.blood", "news_page.blood", "tour.blood", "bake.blood"]
+
+fn among(list: [str], word: str) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}
+
+/// The literal that begins at the quote at `at` of `line`, and where it ends.
+fn literal_at(line: str, at: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let i = at + 1
+    // A quote inside `${...}` does not end it.
+    let depth: u64 = 0
+    while i < line.len() && (depth > 0 || line.byte(i) != '"') {
+        if line.byte(i) == '\\' && i + 1 < line.len() { i += 1 }
+        if line.byte(i) == '{' && (depth > 0 || line.byte(i - 1) == '$') { depth += 1 }
+        if line.byte(i) == '}' && depth > 0 { depth -= 1 }
+        out.push_byte(line.byte(i))
+        i += 1
+    }
+    (std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }, i + 1)
+}
+
+/// The arguments of the call whose first begins at `at`, each as written.
+fn arguments(line: str, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = at
+    let i = at
+    let depth: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '"' { i = literal_at(line, i).1; continue }
+        if c == '(' || c == '{' || c == '[' { depth += 1 }
+        if c == ')' || c == '}' || c == ']' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if c == ',' && depth == 0 {
+            out.push(line[from..i].trim())
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(line[from..std.num.min<u64>(i, line.len())].trim())
+    out
+}
+
+/// `words` with a `7` where a value is put in.
+fn filled_in(words: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < words.len() {
+        let c = words.byte(i)
+        if c != '$' { out.push_byte(c); i += 1; continue }
+        i += 1
+        if i < words.len() && words.byte(i) == '{' {
+            let depth: u64 = 0
+            while i < words.len() {
+                if words.byte(i) == '{' { depth += 1 }
+                if words.byte(i) == '}' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+            }
+        } else {
+            while i < words.len() && (words.byte(i) == '_' || (words.byte(i) | 32) >= 'a' && (words.byte(i) | 32) <= 'z') { i += 1 }
+        }
+        out.push_byte('7')
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+/// Whether there is a word in `words`: a lone letter is a unit, a key or a size.
+fn has_words(words: str) -> bool {
+    for i in 1..words.len() {
+        if (words.byte(i - 1) | 32) >= 'a' && (words.byte(i - 1) | 32) <= 'z' && (words.byte(i) | 32) >= 'a' && (words.byte(i) | 32) <= 'z' { return true }
+    }
+    false
+}
+
+fn same_everywhere(words: str) -> bool {
+    let bare = filled_in(words).replace("7", "").trim()
+    !has_words(bare) || among(SAME_EVERYWHERE, bare)
+}
+
+/// Whether Spanish says all of `said` in Spanish: nothing with words in it is left as it was.
+fn wholly(said: str) -> bool {
+    let .Some(kept) = left_as_said(said) else { return false }
+    for piece in kept { if !same_everywhere(piece) { return false } }
+    true
+}
+
+/// Notes a message put together in English that would not be read whole in Spanish.
+fn made(said: str, mut missing: Vec<str>) {
+    if has_words(said) && said.contains(" ") && !among(FOR_NO_WINDOW, said) && !wholly(said) { missing.push("message: $said") }
+}
+
+/// What one line of the interface says that has no Spanish.
+fn untranslated(line: str, mut missing: Vec<str>) {
+    let at: u64 = 0
+    while true {
+        let found = try { line.find_from(".say(\"", at)? } catch { std.NotFound { .. } => break }
+        let (words, end) = literal_at(line, found + 5)
+        if spanish(words).is_empty() { missing.push("say: $words") }
+        at = end
+    }
+    for marker in MADE {
+        let from: u64 = 0
+        while true {
+            let found = try { line.find_from(marker, from)? } catch { std.NotFound { .. } => break }
+            let (words, end) = literal_at(line, found + marker.len() - 1)
+            let said = filled_in(words)
+            made(said, mut missing)
+            from = end
+        }
+    }
+    // The Mac adds the system's reason after what was being done, and Windows its number.
+    for (marker, before, after) in [("fault(\"", "", ": 7"), ("check(", "could not ", " (7)"), ("check_gl(", "the graphics card could not ", " (error 7)")] {
+        let found = try { line.find(marker)? } catch { std.NotFound { .. } => continue }
+        if found > 0 && (line.byte(found - 1) == '_' || (line.byte(found - 1) | 32) >= 'a' && (line.byte(found - 1) | 32) <= 'z') { continue }
+        let i = found + marker.len() - (if marker.ends_with("\"") { 1 } else { 0 })
+        while i < line.len() && line.byte(i) != '"' { i += 1 }
+        if i < line.len() { made("$before${filled_in(literal_at(line, i).0)}$after", mut missing) }
+    }
+    // One of several messages, chosen on one line.
+    if line.contains(".remark = if ") {
+        let i: u64 = 0
+        while i < line.len() {
+            if line.byte(i) != '"' { i += 1; continue }
+            let (words, end) = literal_at(line, i)
+            made(filled_in(words), mut missing)
+            i = end
+        }
+    }
+    if line.starts_with("const ") || line.starts_with("pub const ") {
+        let found = try { line.find(": str = \"")? } catch { std.NotFound { .. } => return }
+        let (words, _) = literal_at(line, found + 8)
+        // Sentences have spaces; names of files, kinds and keys have none.
+        if words.contains(" ") && !words.contains("=") && !words.starts_with("Bloodcast ") && spanish(words).is_empty() && !among(FOR_NO_WINDOW, words) { missing.push("const: $words") }
+        return
+    }
+    if line.trim().starts_with("fn ") || line.trim().starts_with("pub fn ") { return }
+    for call in DRAWN {
+        let (name, before, count) = call
+        let from: u64 = 0
+        while true {
+            let found = try { line.find_from(name, from)? } catch { std.NotFound { .. } => break }
+            from = found + name.len()
+            // `tx_prose(` is not also `prose(`.
+            if found > 0 && (line.byte(found - 1) == '_' || (line.byte(found - 1) | 32) >= 'a' && (line.byte(found - 1) | 32) <= 'z') { continue }
+            let args = arguments(line, from)
+            for k in before..std.num.min<u64>(before + count, args.len()) {
+                let arg = args[k]
+                // A sentence written once for each language.
+                if arg.contains(".Es =>") { continue }
+                let i: u64 = 0
+                while i < arg.len() {
+                    if arg.byte(i) != '"' { i += 1; continue }
+                    let (words, end) = literal_at(arg, i)
+                    let looked_up = i >= 4 && arg[i - 4..i] == "say("
+                    if !looked_up && !same_everywhere(words) { missing.push("not looked up: $words  in: ${line.trim()}") }
+                    i = end
+                }
+            }
+        }
+    }
+}
+
+test "every text of the interface has its Spanish" {
+    provide { std.sys.SystemFs } {
+        let missing: Vec<str> = []
+        let files: u64 = 0
+        for folder in ["src", "src/ui", "src/mac", "src/win", "src/linux"] {
+            for entry in std.sys.Fs.list(folder)? {
+                let name = entry.name.clone()
+                if !name.ends_with(".blood") || name.ends_with("_tests.blood") || name.ends_with("_check.blood") || among(NO_WINDOW_FILES, name) { continue }
+                files += 1
+                for line in std.sys.Fs.read_text("$folder/$name")?.lines() {
+                    if !line.trim().starts_with("//") { untranslated(line, mut missing) }
+                }
+            }
+        }
+        assert files > 100
+        for m in missing { dbg(m.clone()) }
+        assert missing.is_empty()
+    }
+}
+
+test "the words chosen among, which the interface looks up by name, have their Spanish" {
+    let lists: Vec<str> = []
+    for w in FACE_WORDS { lists.push(w.clone()) }
+    for w in LANGUAGE_WORDS { lists.push(w.clone()) }
+    for w in BACKDROPS { lists.push(w.clone()) }
+    for f in FEELS { lists.push(f.0.clone()) }
+    for w in NEWS_WORDS { lists.push(w.clone()) }
+    for w in ASKS { lists.push(w.clone()) }
+    for w in HOW_MANY { lists.push(w.clone()) }
+    for w in ["OFF", "3 S", "5 S", "10 S", "RING", "RIPPLE", "PULSE", "STREAKS", "SPLATTER", "english", "spanish", "portuguese", "french", "german", "italian"] { lists.push(w.clone()) }
+    for k in [MarkKind.Blur, .Pixels, .Solid, .Arrow, .Box, .Spotlight] { lists.push(k.word()) }
+    for t in [UpdateTrouble.Offline, .ReadOnly, .Translocation, .NoRoom, .Damaged, .NotWhole, .Unsigned, .NotReplaced] { lists.push(t.words()) }
+    for way in ways_in("bloodcast") { lists.push(way.name.clone()) }
+    let missing = [w.clone() for w in lists if spanish(w).is_empty()]
+    for m in missing { dbg(m.clone()) }
+    assert missing.is_empty()
+}
+
+test "the message that says the most of a sentence is the one that reads it" {
+    assert Lang.Es.heard("could not create the movie: disk full") == "no se pudo crear el video: disk full"
+    assert Lang.Es.heard("read C:/p.png: it has no pixels") == "C:/p.png no tiene píxeles"
+    assert Lang.Es.heard("could not start recording (0x80004005)") == "no se pudo empezar a grabar (0x80004005)"
+    assert Lang.Es.heard("could not frobnicate (0x80004005)") == "could not frobnicate (0x80004005)"
+    assert Lang.Es.heard("recovered: 0:12 of it was safe.") == "recuperada: se salvaron 0:12."
+    assert Lang.Es.heard("/tmp/a.cast has no recording") == "/tmp/a.cast no tiene grabación"
+}
+
+test "a name the user gave stays as it was written, whatever it says" {
+    assert Lang.Es.heard("there is a style called \"Shadow\" already") == "ya hay un estilo llamado \"Shadow\""
+    assert Lang.Es.heard("a recording called \"Screen\" is already there") == "ya hay una grabación llamada \"Screen\""
+    assert Lang.Es.heard("Files is no longer on screen") == "Files ya no está en pantalla"
+    assert Lang.Es.heard("could not write to /Users/ana/Shadow") == "no se pudo escribir en /Users/ana/Shadow"
+}
+
+test "two notices are each translated when the first carries a name" {
+    let said = "the image of style \"Demo\" is missing: the rest was applied. not recorded: your camera. see if the system lets bloodcast use it."
+    assert Lang.Es.heard(said) == "falta la imagen del estilo \"Demo\": se aplicó lo demás. no se grabó: tu cámara. revisa que el sistema deje a bloodcast usarlo."
+}
+
+test "a word to choose among says what the thing chosen is called" {
+    for (name, on_tab) in [("Box", "BOX"), ("Solid", "SOLID"), ("Arrow", "ARROW"), ("Spotlight", "SPOTLIGHT"), ("Blur", "BLUR"), ("Pixels", "PIXELS")] {
+        assert std.text.eq_fold(Lang.Es.say(name), Lang.Es.say(on_tab))
+    }
+}
+
+test "no window that is looked up by its title has another one in Spanish" {
+    for title in ["Bloodcast", "Bloodcast sheet", "Bloodcast marks", "Bloodcast camera", "Bloodcast controls", "Bloodcast windows", "Bloodcast settings", "Bloodcast shot", "Bloodcast menu", "Bloodcast devices"] {
+        assert Lang.Es.say(title) == title
+    }
+}
+
+test "a screenshot of a window keeps the name of its app, and the app's own names are translated" {
+    let window = Shot { file: "", w: 1, h: 1, scale: 1.0, name: "Files", window: true }
+    assert shot_title(.Es, window) == "Files"
+    let screen = Shot { file: "", w: 1, h: 1, scale: 1.0, name: "Display 2" }
+    assert shot_title(.Es, screen) == "Pantalla 2"
+}
+
+test "what is said of settings that could not be read is whole in Spanish" {
+    for (said, start) in [("the settings could not be read. kept as settings.damaged.json.", "No se pudieron leer"), ("a newer Bloodcast saved the settings. kept as settings.newer 2.json.", "Los ajustes son de"),
+        ("the settings could not be read. they were left alone.", "No se pudieron leer"), ("a newer Bloodcast saved the settings. they were left alone.", "Los ajustes son de")] {
+        let words = Lang.Es.sentence_of(said)
+        assert words.starts_with(start) && !words.contains("kept") && !words.contains("left") && words.contains(".json") == said.contains(".json")
+    }
+}
+
+fn font_word(font: [u8], at: u64) -> u64 { std.bytes.load_u16_be(font, at).to_u64() }
+
+/// Whether the font has a letter of its own for `code`, as its table of UTF-16 letters says.
+fn font_has(font: [u8], code: u64) -> bool {
+    for i in 0..font_word(font, 4) {
+        let entry = 12 + i * 16
+        if std.bytes.load_u32_be(font, entry).to_u64() != 0x636d6170 { continue }
+        let map = std.bytes.load_u32_be(font, entry + 8).to_u64()
+        for k in 0..font_word(font, map + 2) {
+            let table = map + std.bytes.load_u32_be(font, map + 4 + k * 8 + 4).to_u64()
+            if font_word(font, table) != 4 { continue }
+            let segments = font_word(font, table + 6) / 2
+            for g in 0..segments {
+                let end = font_word(font, table + 14 + g * 2)
+                let start = font_word(font, table + 16 + segments * 2 + g * 2)
+                if code >= start && code <= end { return true }
+            }
+        }
+    }
+    false
+}
+
+test "every font of the interface has the letters of Spanish, which another font would draw wider" {
+    provide { std.sys.Host } {
+        let missing: Vec<str> = []
+        for file in ["openmono-cond-500", "openmono-kinky-400", "openmono-kinky-400i", "openmono-brand-700", "anton"] {
+            let font = std.sys.Fs.read("assets/fonts/$file.ttf")?
+            for letter in "ABCXYZabcxyz0189ÁÉÍÓÚÜÑáéíóúüñ¿¡·".chars() {
+                if !font_has(font.view_of(), letter.to_u64()) { missing.push("$file ${letter.to_u64()}") }
+            }
+        }
+        assert missing.is_empty()
+    }
+}

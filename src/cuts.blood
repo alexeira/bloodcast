@@ -219,6 +219,8 @@ pub fn mix_sample(seconds: f64) -> i64 { std.f64.round(seconds * MIX_RATE.to_f64
 @derive(Copy, Eq, Show)
 pub struct SoundSlot {
     pub from: f64 = 0.0
+    /// Where the piece ends in the recording.
+    pub to: f64 = std.f64.MAX
     pub first: i64 = 0
     pub last: i64 = 0
     pub fade_in: bool = false
@@ -233,15 +235,20 @@ pub fn Kept.slot(k: Kept, i: u64) -> SoundSlot {
     let p = k.pieces[i]
     let followed = i + 1 < k.pieces.len()
     let last = if followed { mix_sample(k.pieces[i + 1].at) } else if k.to - p.to > SAME || p.rate != 1.0 { mix_sample(k.length()) } else { std.i64.MAX }
-    SoundSlot { from: p.from, first: mix_sample(p.at), last, fade_in: i > 0, fade_out: followed, rate: p.rate, sound: p.sound }
+    SoundSlot { from: p.from, to: p.to, first: mix_sample(p.at), last, fade_in: i > 0, fade_out: followed, rate: p.rate, sound: p.sound }
 }
 
-/// What the sample `at` of the mix, within this slot, is multiplied by to fade at the joins.
-pub fn SoundSlot.gain(s: SoundSlot, at: i64) -> f64 {
+/// What the sample `at` of the mix, within this slot, is multiplied by: the fade at the joins, and the volumes of
+/// the track's pieces, ramped over the same few milliseconds. The one arithmetic of every mixer.
+pub fn SoundSlot.gain(s: SoundSlot, at: i64, volumes: Vec<Volume> = []) -> f64 {
     let k = 1.0
     if s.fade_in { k = std.num.min<f64>(k, ((at - s.first).to_f64() + 0.5) / JOIN_FADE.to_f64()) }
     if s.fade_out { k = std.num.min<f64>(k, ((s.last - at).to_f64() - 0.5) / JOIN_FADE.to_f64()) }
-    k
+    if volumes.is_empty() { return k }
+    let step = s.rate / MIX_RATE.to_f64()
+    let t = s.from + ((at - s.first).to_f64() + 0.5) * step
+    // Past the piece is another one's sound, or none, which this one must not ramp toward.
+    k * piece_gain(volumes, t, JOIN_FADE.to_f64() / 2.0 * step, s.from, s.to)
 }
 
 /// `cuts` and one more, merged with those it overlaps or touches. The new one is cut short where it would

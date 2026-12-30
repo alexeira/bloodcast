@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1-alpha
+
+- **Bloodcast speaks Spanish.** It follows your system's language, or choose English or Español in the settings, under General.
+- **Volume for one piece.** Split the video, click a track's waves, and set the volume of that piece or mute it, without touching the rest.
+- **Settings that are not lost.** If their file is damaged, Bloodcast says so and keeps it aside, instead of starting over in silence.
+- **Exports whole or not at all.** A video that is stopped halfway no longer leaves half a file, nor replaces the one you had.
+- **Recordings that survive a logout on Linux.** Closing the session ends a recording well and keeps it.
+- **Clearer about windows on Linux.** When your desktop lists none to record, Bloodcast says why instead of showing an empty list.
+
 ## 0.9.0-alpha
 
 - **Bloodcast on Linux.** Record, edit and render on a 64-bit PC with Wayland, with zooms, covers, marks, captions from your voice, GIF and your agent. Tried on GNOME, KDE Plasma, niri, sway and Hyprland.
