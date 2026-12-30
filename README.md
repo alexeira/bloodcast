@@ -36,8 +36,6 @@ for you alone and adds it to the start menu.
 
 ### Linux
 
-**It comes with 0.9.0, which is not out yet.** Until then there is nothing to download here.
-
 On a 64-bit PC with Wayland, the same line as on a Mac installs it for you alone, under `~/.local`, and checks its signature:
 
 ```sh

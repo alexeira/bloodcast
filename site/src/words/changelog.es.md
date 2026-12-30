@@ -11,6 +11,7 @@
 - **También en Linux se recupera una grabación que se cortó.** Si la app o el equipo se apagan a mitad de una, la barra te ofrece recuperarla.
 - **Avisos mientras grabas.** En Mac, Windows y Linux, Bloodcast avisa si el micrófono está silenciado en el sistema (en Linux, si no llega nada de él), y cuando el disco está casi lleno termina bien la grabación y la conserva.
 - **Las zonas tapadas en blanco salen en blanco.** Una zona lisa blanca salía negra desde la 0.8.1.
+- **Las capturas se ven como se guardan.** La tarjeta y el editor las muestran nítidas, las pequeñas a su tamaño, y es más fácil tomar las esquinas de un área.
 
 ## 0.8.2-alpha
 
