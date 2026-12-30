@@ -49,7 +49,7 @@ const GIF_STILL: u32 = 5
 /// How strongly the pixels of a gradient alternate between the two colours nearest to theirs.
 const GIF_DITHER: i32 = 4
 /// How far apart, squared, two colours of a palette may be to stand for each other where that repeats what came
-/// before. Not when the picture keeps every colour as it was given.
+/// before. Not a colour kept as it was given.
 const GIF_ALIKE: i32 = 150
 /// How many of those a colour has at most.
 const GIF_STAND_INS: u64 = 4
@@ -242,7 +242,7 @@ fn gif_control(mut out: Vec<u8>, delay: u64, clear: Option<u64>) {
 fn gif_packed(p: GifPicture) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(p.pixels.len() / 2 + 1024)
     let holes = p.pixels.contains(GIF_KEEP)
-    let (palette, picks, exact) = gif_colours(p, if holes { 255 } else { 256 })
+    let (palette, picks, given) = gif_colours(p, if holes { 255 } else { 256 })
     let clear = palette.len()
     let bits: u64 = 1
     while (1u64 << bits) < clear + (if holes { 1 } else { 0 }) { bits += 1 }
@@ -256,7 +256,7 @@ fn gif_packed(p: GifPicture) -> Vec<u8> {
         out.push(((c >> 8) & 255).to_u8())
         out.push((c & 255).to_u8())
     }
-    let alike = gif_alike(palette.view_of(), if exact { -1 } else { GIF_ALIKE })
+    let alike = gif_alike(palette.view_of(), given)
     gif_lzw(mut out, picks.view_of(), alike.view_of(), std.num.max<u64>(bits, 2))
     let left = p.delay - std.num.min<u64>(p.delay, GIF_LONGEST)
     while left > 0 {
@@ -280,10 +280,10 @@ fn gif_key(c: u32) -> u32 { ((c >> 9) & 0x7C00) | ((c >> 6) & 0x3E0) | ((c >> 3)
 fn gif_axis_of(key: u32, axis: u64) -> u64 { ((key >> (10 - axis * 5).to_u32()) & 31).to_u64() }
 
 /// The palette of a picture, of at most `most` colours, and the entry of each pixel: one past the last for
-/// those that stay. Says whether every colour is as it was given. Pixels alternate by their place on the screen, so
+/// those that stay. Says how many colours are as they were given, which go first. Pixels alternate by their place on the screen, so
 /// that they do it alike in every picture.
-fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
-    if gif_exact(p.pixels.view_of(), most) is .Some((palette, picks)) { return (palette.clone(), picks.clone(), true) }
+fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, u64) {
+    if gif_exact(p.pixels.view_of(), most) is .Some((palette, picks)) { return (palette.clone(), picks.clone(), palette.len()) }
     let (palette, flats) = gif_palette(p.pixels.view_of(), most)
     let flat = GifPlaces.of(palette[0..flats])
     let picks: Vec<u8> = Vec.with_capacity(p.pixels.len())
@@ -304,7 +304,7 @@ fn gif_colours(p: GifPicture, most: u64) -> (Vec<u32>, Vec<u8>, bool) {
             picks.push((near[key] - 1).to_u8())
         }
     }
-    (palette, picks, false)
+    (palette, picks, flats)
 }
 
 /// Where each of up to 256 colours is.
@@ -483,13 +483,14 @@ fn GifBits.put(mut b: GifBits, mut out: Vec<u8>, code: u64, width: u64) {
     }
 }
 
-/// For each colour of the palette, those that may stand for it, the nearest first, and itself where there are no more.
-fn gif_alike(palette: [u32], most: i32) -> Vec<u8> {
+/// For each colour of the palette, those that may stand for it, the nearest first, and itself where there are no more. Nothing
+/// stands for the first `given`.
+fn gif_alike(palette: [u32], given: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(256 * GIF_STAND_INS)
     for i in 0..256u64 {
         let found: [u8; 4] = [i.to_u8(), i.to_u8(), i.to_u8(), i.to_u8()]
-        let far: [i32; 4] = [most + 1, most + 1, most + 1, most + 1]
-        if i < palette.len() {
+        let far: [i32; 4] = [GIF_ALIKE + 1, GIF_ALIKE + 1, GIF_ALIKE + 1, GIF_ALIKE + 1]
+        if i >= given && i < palette.len() {
             for j in 0..palette.len() {
                 if j == i { continue }
                 let d = gif_far(palette[i], palette[j])
