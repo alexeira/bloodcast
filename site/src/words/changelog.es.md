@@ -1,5 +1,14 @@
 # Cambios
 
+## 0.9.1-alpha
+
+- **Bloodcast en español.** Usa el idioma de tu sistema, o elige English o Español en los ajustes, en General.
+- **Volumen para un solo trozo.** Divide el video, haz clic en las ondas de una pista y ajusta o silencia ese trozo, sin tocar el resto.
+- **Ajustes que no se pierden.** Si su archivo está dañado, Bloodcast te avisa y lo guarda aparte, en vez de empezar de cero en silencio.
+- **Exportaciones completas o ninguna.** Un video que se corta a medias ya no deja medio archivo ni reemplaza el que tenías.
+- **Grabaciones que sobreviven al cierre de sesión en Linux.** Al cerrar la sesión, la grabación termina bien y se conserva.
+- **Más claro con las ventanas en Linux.** Si tu escritorio no da ninguna para grabar, Bloodcast te dice por qué en vez de mostrar una lista vacía.
+
 ## 0.9.0-alpha
 
 - **Bloodcast en Linux.** Graba, edita y exporta en un PC de 64 bits con Wayland, con zooms, zonas tapadas, marcas, subtítulos a partir de tu voz, GIF y tu agente. Probado en GNOME, KDE Plasma, niri, sway y Hyprland.
