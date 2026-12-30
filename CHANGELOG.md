@@ -11,6 +11,7 @@
 - **A recording cut short can be saved on Linux too.** If the app or the computer goes down in the middle of one, the bar offers to recover it.
 - **Warnings while you record.** On Mac, Windows and Linux, Bloodcast says when your microphone is muted in the system (on Linux, when nothing comes from it), and ends a recording well, and keeps it, when the disk is almost full.
 - **White covers are white.** A white solid cover came out black since 0.8.1.
+- **Screenshots look as they are saved.** The card and the editor show them sharp, a small one at its own size, and the corners of an area are easier to take.
 
 ## 0.8.2-alpha
 
