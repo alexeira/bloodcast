@@ -579,6 +579,14 @@ const SHOT_QUIT_WAIT_MS: u64 = 5_000
 
 /// Runs the app until its window closes, or a scripted tour of it until the script ends.
 pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
+    if !(std.os.target() is .Linux) || script is .Some(_) { return run_until(open, script) { false }? }
+    let ending = std.sys.Signals.open([.Term, .Hup]) catch { std.sys.IoError { .. } => return run_until(open, script) { false }? }
+    defer ending.close() ?? ()
+    run_until(open, script) { (std.sys.Signals.try_recv(ending) ?? .None) is .Some(_) }?
+}
+
+/// `ended` says whether the session is closing.
+fn run_until(open: Option<str>, script: Option<str>, ended: () -> bool) -> u8 needs { std.sys.Host, Native, ui.WindowHost } fails { Fault } {
     let touring = script is .Some(_)
     if !touring && !desktop_there() { fail Fault { why: "there is no desktop here to open a window on" } }
     if !touring { hold_pointers() }
@@ -694,6 +702,7 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         keys_on = s.settings.stop_anywhere
         if s.settings.stop_anywhere { bell.want(s.lang) }
         bell.busy(s.shot_refused())
+        bell.recording(s.screen is .Counting | .Recording)
         if bell.screens_only() != s.screens_only { s.screens_only = !s.screens_only; r.invalidate(.Bar) }
         let rang = bell.rang()
         if rang == .Stop && s.screen is .Recording { s.end() }
@@ -729,6 +738,11 @@ pub fn run_app(open: Option<str>, script: Option<str> = .None) -> u8 needs { std
         }
         s.standing = [r.slot_id(i) for i in 0..r.open_count()]
         if s.gone is .Some(win) && !s.standing.contains(win) { s.gone = .None }
+        // The session is closing: a recording is kept whole, and not left to be recovered.
+        if ended() {
+            if s.screen is .Recording { s.end() }
+            break
+        }
         // The desktop has ended, and no window of ours can open any more. One that is only slow answers in a while.
         if !touring && s.time - asked_at > 1.0 && !s.standing.contains(.Bar) && !s.standing.contains(.Hud) {
             asked_at = s.time
