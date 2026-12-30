@@ -111,9 +111,10 @@ export const es: typeof en = {
     },
     windows: {
       title: "En Windows",
-      text: "Windows 11, 64 bits. Se ha probado menos que la de Mac.",
-      button: "Descargar el zip",
-      steps: ["Extráelo todo en una carpeta tuya, como Documentos.", "Abre Bloodcast.exe. No está firmado, así que elige Más información y luego Ejecutar de todas formas."],
+      text: "Windows 11, 64 bits. Pega esto en PowerShell: comprueba la firma de la versión e instala la app solo para ti. Se ha probado menos que la de Mac.",
+      copy: "Copiar el comando de instalación para Windows",
+      steps: ["Bloodcast se abre al terminar y queda en el menú Inicio.", "Apunta a una ventana y pulsa la gota."],
+      zip: ["O usa el ", "zip", ". No está firmado, así que al abrir Bloodcast.exe elige Más información y luego Ejecutar de todas formas. Antes puedes ", "leer el script", "."],
       wrong: "¿Algo va mal en el tuyo? ",
       report: "Cuéntame qué tarjeta gráfica tiene",
     },

@@ -129,7 +129,11 @@ check_and_install_on_linux() {
   [ "$(sha256sum "$work/$pack" | cut -d' ' -f1)" = "$(said_of_linux sha256)" ] || stop "the download arrived damaged. nothing was installed."
   tar -xzf "$work/$pack" -C "$work"
   "$work/Bloodcast/install.sh"
-  printf '\n  bloodcast %s is in your menu, and its signature is good.\n\n' "$(said_of_linux version)"
+  if ldd "$work/Bloodcast/bloodcast" | grep -q 'not found'; then
+    printf '\n  bloodcast %s is installed, and its signature is good.\n  it does not open yet: install first what is missing above.\n\n' "$(said_of_linux version)"
+  else
+    printf '\n  bloodcast %s is in your menu, and its signature is good.\n\n' "$(said_of_linux version)"
+  fi
 }
 
 put_it_in_place() {

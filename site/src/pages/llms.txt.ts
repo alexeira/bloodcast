@@ -1,4 +1,4 @@
-import { DEB, DMG, INSTALL, RENDERS, REPO, SITE, VERSION, WINDOWS_ZIP } from "../data/app.ts";
+import { DEB, DMG, INSTALL, INSTALL_WINDOWS, RENDERS, REPO, SITE, VERSION, WINDOWS_ZIP } from "../data/app.ts";
 import { en } from "../words/en.ts";
 
 const text = `# Bloodcast
@@ -17,7 +17,8 @@ ${en.graph.features.map((line) => `- ${line}`).join("\n")}
 
 - Mac: \`${INSTALL}\`
 - Mac, disk image: ${DMG}
-- Windows: ${WINDOWS_ZIP}
+- Windows, in PowerShell: \`${INSTALL_WINDOWS}\`
+- Windows, zip: ${WINDOWS_ZIP}
 - Linux: \`${INSTALL}\`
 - Linux, package for Debian 12, Ubuntu 24.04 and later: ${DEB}
 
