@@ -156,6 +156,11 @@ fn portal_owner(bus: u64) -> str needs { Services, std.Unsafe } {
 /// Asks the portal for `method` and waits for its answer. `arguments` are GVariant text up to where the token
 /// goes, and `closing` is what comes after it: a tuple of one ends in a comma. The user may take as long as they like in the dialog; `stopped` gives up.
 fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: str, stop: u64, closing: str = "})") -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
+    d.ask_until(interface, method, arguments, stop, closing, { => false })?
+}
+
+/// `ask` for a thread that others cannot stop: `ended` is asked while it waits.
+fn Desk.ask_until(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, arguments: str, stop: u64, closing: str, ended: () -> bool) -> u64 needs { Services, std.Unsafe } fails { bloodcast.Fault } {
     d.asked += 1
     let token = "${d.mark}_${d.asked}"
     provide { std.mem.Arena } {
@@ -179,8 +184,9 @@ fn Desk.ask(mut d: Desk, interface: std.ffi.CStr, method: std.ffi.CStr, argument
         loop {
             while Gio.turn_context(d.context, 0) != 0 {}
             if std.ffi.MutPtr.from_raw<Answer>(cell).read().arrived != 0 { break }
-            if stop != 0 && Posix.try_wait(stop) == 0 {
-                let _ = Posix.post(stop)
+            let stopped = stop != 0 && Posix.try_wait(stop) == 0
+            if stopped || ended() {
+                if stopped { let _ = Posix.post(stop) }
                 // Takes the dialog down.
                 let closed = Gio.call(d.bus, PORTAL, path, c"org.freedesktop.portal.Request", c"Close", 0, 0, 0, 5_000, 0, mut error)
                 if closed != 0 { Gio.drop_value(closed) } else { let _ = error_words(error) }

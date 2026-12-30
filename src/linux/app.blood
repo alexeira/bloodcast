@@ -150,11 +150,11 @@ pub fn reveal_file(path: str) needs { Services, std.Unsafe } {
 pub fn quoted(words: str) -> str { "'${words.replace("\\", "\\\\").replace("'", "\\'")}'" }
 
 /// What the user picked in the dialog that `options` describe, or nothing when they changed their mind.
-fn choose(title: str, options: str) -> Option<str> needs { Services, std.Unsafe } {
+fn choose(title: str, options: str, ended: () -> bool) -> Option<str> needs { Services, std.Unsafe } {
     try {
         let d = Desk.open()?
         defer d.close()
-        let answer = d.ask(FILES, c"OpenFile", "('', ${quoted(title)}, {$options", 0)?
+        let answer = d.ask_until(FILES, c"OpenFile", "('', ${quoted(title)}, {$options", 0, "})", { => ended() })?
         defer Gio.drop_value(answer)
         let uris = Gio.lookup(answer, c"uris", 0)
         if uris == 0 { return .None }
@@ -167,19 +167,19 @@ fn choose(title: str, options: str) -> Option<str> needs { Services, std.Unsafe 
         if error != 0 { let _ = error_words(error) }
         if path.is_empty() { .None } else { .Some(path) }
     } catch { bloodcast.Fault { why } => {
-        if why != NOTHING_CHOSEN { say_error("bloodcast: $why\n") }
+        if why != NOTHING_CHOSEN && why != "cancelled" { say_error("bloodcast: $why\n") }
         .None
     } }
 }
 
 /// The system's own dialog for a folder, starting at `start`. Waits for the answer.
-pub fn choose_folder(start: str, lang: bloodcast.Lang) -> Option<str> needs { Services, std.Unsafe } {
-    choose(lang.say("Where recordings go"), "'directory': <true>, 'current_folder': <b${quoted(start)}>, ")
+pub fn choose_folder(start: str, lang: bloodcast.Lang, ended: () -> bool) -> Option<str> needs { Services, std.Unsafe } {
+    choose(lang.say("Where recordings go"), "'directory': <true>, 'current_folder': <b${quoted(start)}>, ", { => ended() })
 }
 
-pub fn choose_image(lang: bloodcast.Lang) -> Option<str> needs { Services, std.Unsafe } {
+pub fn choose_image(lang: bloodcast.Lang, ended: () -> bool) -> Option<str> needs { Services, std.Unsafe } {
     let images = lang.say("Images")
-    choose(lang.say("A picture for the backdrop"), "'filters': <[('$images', [(uint32 1, 'image/*')])]>, ")
+    choose(lang.say("A picture for the backdrop"), "'filters': <[('$images', [(uint32 1, 'image/*')])]>, ", { => ended() })
 }
 
 /// Whether the user asked the desktop for less motion.
@@ -221,3 +221,8 @@ pub fn note_display(host: u64) needs { Services, std.Unsafe } {
 
 pub fn this_process_id() -> i64 needs { Errands } { Errands.own_pid().to_i64() }
 pub fn process_running(pid: i64) -> bool needs { Errands } { pid > 0 && Errands.signal(pid.to_i32(), 0) == 0 }
+
+/// A yes that stays, for whoever asks more than once.
+pub fn new_mark() -> u64 needs { Posix } { block(8) }
+pub fn set_mark(at: u64) needs { std.Unsafe } { poke64(at, 1) }
+pub fn is_marked(at: u64) -> bool needs { std.Unsafe } { peek64(at) != 0 }
