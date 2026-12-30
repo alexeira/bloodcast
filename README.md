@@ -56,7 +56,7 @@ It takes PipeWire, GStreamer with its plugins, and the desktop portal of your de
 # Arch
 sudo pacman -S --needed gst-plugins-{base,good,bad,ugly} gst-libav gst-plugin-{pipewire,va} libsoup3 libglvnd wl-clipboard
 # Fedora
-sudo dnf install gstreamer1-plugins-{good,bad-free} gstreamer1-plugin-{libav,openh264} pipewire-gstreamer libsoup3 wl-clipboard
+sudo dnf install gstreamer1-plugins-{good,bad-free} gstreamer1-plugin-{libav,openh264} pipewire-gstreamer libsoup3 libglvnd-opengl wl-clipboard
 ```
 
 Fedora leaves H.265 out: render in H.264 there, or add the codecs of RPM Fusion.
