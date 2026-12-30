@@ -109,9 +109,10 @@ export const en = {
     },
     windows: {
       title: "On Windows",
-      text: "Windows 11, 64-bit. It has been tried less than the one for Mac.",
-      button: "Download the zip",
-      steps: ["Extract all of it to a folder of yours, such as Documents.", "Open Bloodcast.exe. It is not signed, so choose More info, then Run anyway."],
+      text: "Windows 11, 64-bit. Paste this in PowerShell: it checks the signature of the release and installs the app for you alone. It has been tried less than the one for Mac.",
+      copy: "Copy the install command for Windows",
+      steps: ["Bloodcast opens when it is done, and stays in the Start menu.", "Point at a window and press the drop."],
+      zip: ["Or take the ", "zip", ". It is not signed, so when you open Bloodcast.exe choose More info, then Run anyway. You can ", "read the script", " first."],
       wrong: "Something wrong on yours? ",
       report: "Say which graphics card it has",
     },

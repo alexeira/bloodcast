@@ -10,6 +10,8 @@ export const VERSION = changelog.match(/^## (\S+)/m)![1];
 export const INSTALL = "curl -fsSL https://raw.githubusercontent.com/alexeira/bloodcast/main/install.sh | sh";
 /** The same, broken where a person would. */
 export const INSTALL_LINES = INSTALL.replace(" https", " \\\n  https").replace(" | sh", " \\\n  | sh");
+export const INSTALL_WINDOWS = "irm https://raw.githubusercontent.com/alexeira/bloodcast/main/install.ps1 | iex";
+export const INSTALL_WINDOWS_LINES = INSTALL_WINDOWS.replace(" https", " `\n  https").replace(" | iex", " |\n  iex");
 export const DMG = `${LATEST}/Bloodcast.dmg`;
 export const WINDOWS_ZIP = `${LATEST}/Bloodcast-windows.zip`;
 export const DEB = `${LATEST}/bloodcast_amd64.deb`;
