@@ -43,14 +43,14 @@ fn Line.opens(l: Line) -> Menu {
     }
 }
 
-fn Line.label(l: Line) -> str {
+fn Line.label(l: Line, lang: Lang) -> view str {
     match l {
-        .Folder => "Save to"
-        .Countdown => "Countdown"
-        .Microphone => "Microphone"
-        .Camera => "Camera"
-        .Version => "Version"
-        .SettingsMenu => "Settings…"
+        .Folder => lang.say("Save to")
+        .Countdown => lang.say("Countdown")
+        .Microphone => lang.say("Microphone")
+        .Camera => lang.say("Camera")
+        .Version => lang.say("Version")
+        .SettingsMenu => lang.say("Settings…")
     }
 }
 
@@ -71,10 +71,10 @@ pub fn State.open_line(s: State) -> Option<u64> {
 
 /// The rows of a submenu: none first, then each device, or the system's microphone when none is listed.
 pub fn State.choices(s: State, of: Menu) -> Vec<str> {
-    let out: Vec<str> = ["None"]
+    let out: Vec<str> = [s.lang.say("None").to_owned()]
     if of is .Mics {
         for m in s.mics { out.push(m.name.clone()) }
-        if s.mics.len() == 0 { out.push("System default") }
+        if s.mics.len() == 0 { out.push(s.lang.say("System default").to_owned()) }
     } else if of is .Cameras {
         for c in s.cameras { out.push(c.name.clone()) }
     }
@@ -104,27 +104,30 @@ fn State.line_value(s: State, l: Line) -> str {
         .Countdown => "${s.settings.countdown} s"
         .Microphone => s.mic_words()
         .Camera => s.camera_words()
-        .Version => version_words(if s.update.release() is .Some(r) { r.version.clone() } else { "" }, s.update.looked())
+        .Version => version_words(if s.update.release() is .Some(r) { r.version.clone() } else { "" }, s.update.looked(), s.lang)
         .SettingsMenu => "".clone()
     }
 }
 
 /// The version of this copy, and what is known of a newer one.
-pub fn version_words(newer: str, looked: Looked) -> str {
-    if !newer.is_empty() { return "${cut(newer, 16)} is out" }
+pub fn version_words(newer: str, looked: Looked, lang: Lang = .En) -> str {
+    if !newer.is_empty() {
+        let which = cut(newer, 16)
+        return match lang { .En => "$which is out", .Es => "Salió la $which" }
+    }
     match looked {
         .Unasked => VERSION.clone()
-        .Looking => "looking…"
-        .Latest => "$VERSION, latest"
-        .NoAnswer => "could not look"
+        .Looking => lang.say("looking…").to_owned()
+        .Latest => match lang { .En => "$VERSION, latest", .Es => "$VERSION, al día" }
+        .NoAnswer => lang.say("could not look").to_owned()
     }
 }
 
 fn words_w(s: str) -> f32 { text_w(s, MONO, MENU_TEXT) }
 
 /// The room in a menu row `wide` points that is left of its value.
-fn value_room(wide: f32, l: Line) -> f32 {
-    wide - 2.0 * (MENU_PAD + ROW_PAD) - words_w(l.label()) - 2.0 * ROW_GAP - (if l.opens() is .Rows { 0.0 } else { ROW_GAP + CHEVRON_W })
+fn value_room(wide: f32, l: Line, lang: Lang) -> f32 {
+    wide - 2.0 * (MENU_PAD + ROW_PAD) - words_w(l.label(lang)) - 2.0 * ROW_GAP - (if l.opens() is .Rows { 0.0 } else { ROW_GAP + CHEVRON_W })
 }
 
 fn name_room(wide: f32) -> f32 { wide - 2.0 * (MENU_PAD + ROW_PAD) - 2.0 * ROW_GAP - CHOSEN_DOT }
@@ -138,7 +141,7 @@ pub fn State.menu_wide(s: State) -> f32 {
         let widest = match l {
             .Countdown => words_w("10 s")
             .Folder => words_w(s.line_value(l))
-            .Version => words_w(version_words("", .Latest))
+            .Version => words_w(version_words("", .Latest, s.lang))
             .SettingsMenu => 0.0
             .Microphone | .Camera => {
                 let most: f32 = 0.0
@@ -146,7 +149,7 @@ pub fn State.menu_wide(s: State) -> f32 {
                 most
             }
         }
-        needs = std.f32.max(needs, widest - value_room(0.0, l))
+        needs = std.f32.max(needs, widest - value_room(0.0, l, s.lang))
     }
     menu_fit(needs)
 }
@@ -393,7 +396,7 @@ fn draw_menu(s: State, mut v: ui.View<Msg>) {
                 .Version => .Version
                 .SettingsMenu => .SettingsOpen
             }
-            menu_row(mut v, i, l.label(), cut_middle(s.line_value(l), value_room(wide, l)), lit, !(l.opens() is .Rows), false, l is .SettingsMenu, msg)
+            menu_row(mut v, i, l.label(s.lang), cut_middle(s.line_value(l), value_room(wide, l, s.lang)), lit, !(l.opens() is .Rows), false, l is .SettingsMenu, msg)
         }
     }
     menu_pointer(mut v, false)

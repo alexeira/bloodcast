@@ -1,0 +1,146 @@
+namespace bloodcast
+
+fn volume_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+/// The sound from the second 2 to the second 6 of ten, at half.
+fn halved() -> Vec<Volume> { [Volume { start: 2.0, end: 6.0, gain: 0.5 }] }
+
+/// What the mix is multiplied by at `seconds` of a video with nothing cut.
+fn gain_at(volumes: Vec<Volume>, seconds: f64) -> f64 { kept_pieces(0.0, 10.0, []).slot(0).gain(mix_sample(seconds), volumes) }
+
+test "a piece is heard at its gain inside it, as the track outside, and ramps across each edge" {
+    let v = halved()
+    assert gain_at(v, 1.99) == 1.0 && volume_near(gain_at(v, 2.01), 0.5) && volume_near(gain_at(v, 4.0), 0.5) && volume_near(gain_at(v, 5.99), 0.5) && gain_at(v, 6.01) == 1.0
+    assert std.f64.abs(gain_at(v, 2.0) - 0.75) < 0.01 && std.f64.abs(gain_at(v, 6.0) - 0.75) < 0.01
+    // No step from one sample to the next is one that would click.
+    for edge in [2.0f64, 6.0] {
+        let at = mix_sample(edge)
+        for i in at - 400..at + 400 {
+            let slot = kept_pieces(0.0, 10.0, []).slot(0)
+            assert std.f64.abs(slot.gain(i + 1, v) - slot.gain(i, v)) < 0.003
+        }
+    }
+    let silent: Vec<Volume> = [Volume { start: 2.0, end: 6.0, sound: false }]
+    assert gain_at(silent, 4.0) == 0.0 && gain_at(silent, 1.0) == 1.0
+}
+
+test "a silent piece up to a cut lets none of itself out, and a faster one keeps its own moments" {
+    let silent: Vec<Volume> = [Volume { start: 2.0, end: 4.0, sound: false }]
+    let cut = kept_pieces(0.0, 10.0, [Cut { start: 4.0, end: 6.0 }])
+    let before = cut.slot(0)
+    for at in before.last - 400..before.last { assert at < mix_sample(2.5) || before.gain(at, silent) == 0.0 }
+    assert cut.slot(1).gain(cut.slot(1).first + 1_000, silent) == 1.0
+    // At twice the speed, the second 3 of the recording is 1.5 s into the video.
+    let fast = kept_pieces(0.0, 10.0, [], [Pace { start: 0.0, end: 10.0, rate: 2.0 }])
+    assert fast.slot(0).gain(mix_sample(1.5), silent) == 0.0 && fast.slot(0).gain(mix_sample(3.0), silent) == 1.0
+}
+
+/// What the preview multiplies by once every ramp that ended by `t` has run.
+fn heard(first: f64, ramps: Vec<VolumeRamp>, t: f64) -> f64 {
+    let now = first
+    for r in ramps { if r.end <= t { now = r.to } }
+    now
+}
+
+test "the preview's ramps come to the same loudness as the mix, and never overlap" {
+    let kept = kept_pieces(0.0, 10.0, [Cut { start: 7.0, end: 8.0 }])
+    let volumes: Vec<Volume> = [Volume { start: 2.0, end: 6.0, gain: 0.5 }, Volume { start: 6.0, end: 7.0, sound: false }, Volume { start: 8.0, end: 10.0, gain: 2.0 }]
+    let (first, ramps) = volume_ramps(kept, volumes, 0.03)
+    assert first == 1.0
+    let level = first
+    let done = 0.0
+    for r in ramps {
+        assert r.start >= done - 0.0000001 && r.end > r.start && r.from == level
+        level = r.to
+        done = r.end
+    }
+    assert heard(first, ramps, 1.0) == 1.0 && heard(first, ramps, 4.0) == 0.5 && heard(first, ramps, 6.5) == 0.0 && heard(first, ramps, 8.5) == 2.0
+}
+
+fn two_tracks() -> Project {
+    let p = Project.blank()
+    p.take.duration = 10.0
+    p.to = 10.0
+    p.tracks = [Track { kind: .SystemAudio, file: SOUND_FILE, gain: 1.5 }, Track { kind: .Microphone, file: MIC_FILE }]
+    p
+}
+
+test "a piece of one track leaves the other track and the rest of its own alone" {
+    let p = two_tracks()
+    p.set_piece_volume(1, Piece { start: 3.0, end: 6.0 }, 0.5, true)
+    assert p.tracks[0].volumes.is_empty() && p.tracks[0].gain == 1.5 && p.tracks[1].gain == 1.0
+    assert p.tracks[1].volumes == [Volume { start: 3.0, end: 6.0, gain: 0.5 }]
+    // Back to how the track is, nothing is left of it.
+    p.set_piece_volume(1, Piece { start: 3.0, end: 6.0 }, 1.0, true)
+    assert p.tracks[1].volumes.is_empty()
+}
+
+test "a recording without volumes is written as before, and one with them as a format older apps refuse" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v.cast")?
+        let p = two_tracks()
+        p.save("/v.cast")?
+        let plain = std.sys.Fs.read_text("/v.cast/cast.json")?
+        assert plain.contains("\"version\":1") && !plain.contains("volumes")
+        assert Project.load("/v.cast")?.tracks[1].volumes.is_empty()
+        p.set_piece_volume(1, Piece { start: 3.0, end: 6.0 }, 1.0, false)
+        p.save("/v.cast")?
+        let saved = Project.load("/v.cast")?
+        assert saved.version == 2 && saved.tracks[1].volumes == [Volume { start: 3.0, end: 6.0, sound: false }]
+        p.set_piece_volume(1, Piece { start: 3.0, end: 6.0 }, 1.0, true)
+        p.save("/v.cast")?
+        assert Project.load("/v.cast")?.version == 1
+    }
+}
+
+test "a track silent from one end to the other lets nothing out at either" {
+    let silent: Vec<Volume> = [Volume { start: 0.0, end: 10.0, sound: false }]
+    let slot = kept_pieces(0.0, 10.0, []).slot(0)
+    for at in [0i64, 1, 60, 479_879, 479_999, 480_100] { assert slot.gain(at, silent) == 0.0 }
+    // The video's first sample too, when it is trimmed and the stretch is not.
+    assert kept_pieces(3.0, 10.0, []).slot(0).gain(0, [Volume { start: 3.0, end: 4.0, sound: false }]) == 0.0
+}
+
+/// What the preview multiplies by at `t`, along the ramp that `t` is in if it is in one.
+fn previewed(first: f64, ramps: Vec<VolumeRamp>, t: f64) -> f64 {
+    let now = first
+    for r in ramps {
+        if t >= r.end { now = r.to } else if t > r.start { now = r.from + (r.to - r.from) * (t - r.start) / (r.end - r.start) }
+    }
+    now
+}
+
+test "the preview keeps a change of volume that falls inside the fade of a join" {
+    // Four times as fast, with 1 to 2 cut out: the silent tenth of a second lasts 25 ms after the join.
+    let kept = kept_pieces(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }], [Pace { start: 0.0, end: 10.0, rate: 4.0 }])
+    let silent: Vec<Volume> = [Volume { start: 2.0, end: 2.1, sound: false }]
+    let (first, ramps) = volume_ramps(kept, silent, 0.03)
+    let after = kept.slot(1)
+    for t in [0.253f64, 0.256, 0.26] { assert after.gain(mix_sample(t), silent) == 0.0 && previewed(first, ramps, t) == 0.0 }
+    assert volume_near(previewed(first, ramps, 0.32), 1.0)
+    // And one that ends just before a join.
+    let late: Vec<Volume> = [Volume { start: 0.9, end: 0.98, gain: 0.5 }]
+    let (from, near) = volume_ramps(kept_pieces(0.0, 10.0, [Cut { start: 1.0, end: 2.0 }]), late, 0.03)
+    assert volume_near(previewed(from, near, 0.94), 0.5)
+}
+
+test "stretches that overlap, touch or run backwards are tidied" {
+    let tidy = tidy_volumes([Volume { start: 4.0, end: 2.0, gain: 9.0 }, Volume { start: 3.0, end: 5.0, gain: 4.0 }, Volume { start: 6.0, end: 6.001, gain: 0.5 }])
+    assert tidy == [Volume { start: 2.0, end: 5.0, gain: 4.0 }]
+}
+
+test "a change on a trim is heard in the preview as in the render" {
+    let p = two_tracks()
+    p.from = 3.0041
+    p.to = 8.0
+    p.tracks[1].volumes = [Volume { start: 3.0, end: 4.0, sound: false }, Volume { start: 8.0, end: 9.0, gain: 0.5 }]
+    let whole = kept_pieces(0.0, 10.0, [])
+    let heard = p.walled(p.tracks)[1].volumes
+    let video = kept_pieces(p.from, p.to, [])
+    let first = mix_sample(p.from)
+    for at in 0..600i64 { assert whole.slot(0).gain(first + at, heard) == video.slot(0).gain(at, p.tracks[1].volumes) }
+    let last = mix_sample(p.to)
+    for at in last - 600..last { assert whole.slot(0).gain(at, heard) == 1.0 }
+    let (start, ramps) = volume_ramps(whole, heard, 0.03)
+    assert previewed(start, ramps, 3.0042) == 0.0 && previewed(start, ramps, 7.999) == 1.0
+}

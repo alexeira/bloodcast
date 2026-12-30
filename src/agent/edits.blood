@@ -4,7 +4,7 @@
 namespace bloodcast
 
 /// How a text looks. What is left out stays as it was, or as a new text has it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 pub struct TextStyle {
     pub x: Option<f64> = .None
@@ -24,7 +24,7 @@ pub struct TextStyle {
     pub box_opacity: Option<f64> = .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 @std.Json(tag: "op", rename_all: "snake_case", deny_unknown_fields)
 pub enum Edit {
     Trim { from: Option<f64> = .None, to: Option<f64> = .None }
@@ -63,6 +63,8 @@ pub enum Edit {
         mirror: Option<bool> = .None, in_zoom: Option<f64> = .None, near: Option<NearPointer> = .None, shadow: Option<f64> = .None
     }
     Track { kind: TrackKind, enabled: Option<bool> = .None, gain: Option<f64> = .None }
+    /// One sound track in one stretch of the recording: `gain` times the track's volume, or silent.
+    TrackVolume { kind: TrackKind, start: f64, end: f64, gain: f64 = 1.0, sound: bool = true }
     /// Takes out every pause of `min` seconds or more, leaving `air` seconds on each side.
     RemoveSilences { min: f64 = SILENCE_PAUSE, air: f64 = SILENCE_AIR }
     /// Cuts the words `from` through `to - 1` of all the captions' words, without clipping their neighbours.
@@ -100,6 +102,8 @@ const BACKGROUNDS: u64 = 7
 const IMAGE_BACKGROUND: u64 = 7
 pub const LOUDEST_GAIN: f64 = 4.0
 const NO_CAPTIONS: str = "this recording has no captions: write_captions makes them from its voice"
+/// How far a time may be from a trim or the end of the recording and still be it: they are told to the millisecond.
+const AS_TOLD: f64 = 0.001001
 
 fn refuse(why: str) fails { Fault } { fail Fault { why: why.clone() } }
 
@@ -295,7 +299,9 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             let paces = paced_piece(p.from, p.to, long, p.cuts, p.paces, s, asked_within("rate", .Some(rate), 1.0, SLOWEST, FASTEST)?, sound)
             let length = kept_pieces(p.from, p.to, p.cuts, paces).length()
             if length < LEAST_KEPT - 0.000001 && length < p.kept().length() { refuse(KEEP_SOME)? }
+            let before = p.divisions()
             p.paces = paces
+            if p.divisions() > MAX_SPLITS && p.divisions() > before { refuse(SPLITS_FULL)? }
         }
         .AddZoom { start, end, scale, x, y } => p.place_zoom(aimed(Zoom { start, end, scale: p.zoom_scale() }, scale, x, y, .None)?)?
         .ChangeZoom { index, start, end, scale, x, y, follow } => {
@@ -398,6 +404,19 @@ fn Project.apply(mut p: Project, edit: Edit, mut images: Vec<u64>, mut styles: V
             p.tracks[i].enabled = enabled ?? p.tracks[i].enabled
             p.tracks[i].gain = asked_within("gain", gain, p.tracks[i].gain, 0.0, LOUDEST_GAIN)?
         }
+        .TrackVolume { kind, start, end, gain, sound } => {
+            if kind is .Camera { refuse("the camera has no sound")? }
+            let i = p.tracks.find_index { t => t.kind == kind } ?? fail Fault { why: "nothing like that was recorded: get_recording lists the tracks there are" }
+            let s = stretch_of(start, end, long)?
+            // Trims and the recording's end are not on the grid: an end that is one of them covers it whole.
+            let (begin, until) = (on_cut_grid(s.start), on_cut_grid(s.end))
+            for edge in [p.from, p.to, long] {
+                if std.f64.abs(s.start - edge) <= AS_TOLD { begin = grid_below(edge) }
+                if std.f64.abs(s.end - edge) <= AS_TOLD { until = grid_above(edge) }
+            }
+            if until <= begin { refuse("$start to $end is shorter than a frame: a stretch of volume lasts at least 1/60 s")? }
+            if !p.set_volume_between(i, begin, until, asked_within("gain", .Some(gain), 1.0, 0.0, LOUDEST_GAIN)?, sound) { refuse(SPLITS_FULL)? }
+        }
         .RemoveSilences { min, air } => {
             let pause = asked_within("min", .Some(min), SILENCE_PAUSE, LEAST_PAUSE, MOST_PAUSE)?
             let airing = asked_within("air", .Some(air), SILENCE_AIR, LEAST_AIR, MOST_AIR)?
@@ -496,6 +515,7 @@ pub fn Project.edited_by_with(p: Project, edits: Vec<Edit>, images: Vec<u64> = [
     let out = p.clone()
     out.cuts = cuts_in_force(out.from, out.to, out.cuts)
     out.paces = tidy_paces(out.paces)
+    for i in 0..out.tracks.len() { out.tracks[i].volumes = tidy_volumes(out.tracks[i].volumes) }
     let left = images.clone()
     let uses = styles.clone()
     let notes: Vec<str> = []

@@ -1,5 +1,35 @@
 namespace bloodcast
 
+/// Text measured as the app's fonts set it: monospaced for the most, condensed for the words to choose.
+@derive(Copy)
+struct RealText {}
+
+fn real_outline(font: ui.Font) -> ui.OutlineText { ui.OutlineText { advance: if font.face == COND { 6.825 } else { 7.8 } } }
+
+impl ui.engine.TextSystem for RealText {
+    fn line(t: RealText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics { real_outline(font).line(font, bytes, at, len) }
+    fn wrap(t: RealText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics { real_outline(font).wrap(font, bytes, at, len, width) }
+    fn empty(t: RealText, font: ui.Font) -> ui.engine.GlyphMetrics { real_outline(font).empty(font) }
+}
+
+/// A text of the frame that has less room than its words take, if any.
+fn cramped<M>(w: ui.Scene<M>) -> Option<str> {
+    for i in 0..w.slab.v.decl.id.len() {
+        let len = w.slab.v.decl.text_len[i]
+        if len == 0 { continue }
+        let font = w.slab.v.decl.font[i]
+        let wants = real_outline(font).line(font, w.slab.v.decl.bytes, w.slab.v.decl.text_at[i], len)
+        if w.rect_of(w.slab.v.decl.id[i]) is .Some(r) && (r.w + 0.5 < wants.w || r.h > wants.h * 1.9) {
+            let from = w.slab.v.decl.text_at[i].to_u64()
+            let words = std.bytes.Bytes.new()
+            for k in from..from + len.to_u64() { words.push_byte(w.slab.v.decl.bytes[k]) }
+            let said = std.text.from_utf8_slice(words.view_of()) catch { std.Malformed { .. } => "" }
+            return .Some("'$said' has ${r.w} by ${r.h} and needs ${wants.w}")
+        }
+    }
+    .None
+}
+
 /// The greatest amount by which a node inside `root` ends past `limit`, if any.
 fn over_edge<M>(w: ui.Scene<M>, root: ui.Id, limit: f32) -> Option<f32> {
     let .Some(root_ix) = w.slab.v.decl.find(root) else { return .None }
@@ -82,10 +112,27 @@ test "no control of the editor panels ends past their right edge" {
         let w = ui.Scene.open<Msg>(16384u64, 1240.0, 800.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
+        let text = RealText {}
         let panel = ui.Id.root().child("window").child("edit").child("mid").child("side").child("panel")
-        let cases: Vec<str> = ["backdrop", "zoom", "pointer", "audio", "camera", "cover-list", "cover-picked", "mark-list", "mark-arrow", "mark-box", "mark-spotlight", "text-list", "text-picked", "text-more", "captions-choose", "captions-done", "captions-fix", "captions-look", "captions-fillers", "crop"]
-        for name in cases {
+        let cases: Vec<str> = ["backdrop", "zoom", "pointer", "audio", "camera", "cover-list", "cover-picked", "mark-list", "mark-arrow", "mark-box", "mark-spotlight", "text-list", "text-picked", "text-more", "captions-choose", "captions-done", "captions-fix", "captions-look", "captions-fillers", "crop", "cropped", "captions-saved", "style", "style-deleting", "piece-volume", "render-done", "captions-asking", "style-naming", "captions-picked", "captions-many", "cropped-large", "render-long"]
+        let bad: Vec<str> = []
+        for lang in [Lang.En, .Es] { for name in cases {
+            s.lang = lang
+            s.project.crop = .None
+            s.project.splits = []
+            s.project.tracks[0].volumes = []
+            s.track = .None
+            s.caps.saved = ""
+            s.caps.asking = false
+            s.caps.tx_pick = .None
+            s.project.cuts = []
+            s.project.take.w = 1920
+            s.project.take.h = 1080
+            s.job_length = 0.0
+            s.styles = Styles {}
+            s.style_desk = StyleDesk {}
+            s.render_open = false
+            s.job_state = .None
             let saved = s.project.captions.clone()
             s.section = .Backdrop
             s.cover = CoverDesk {}
@@ -123,14 +170,50 @@ test "no control of the editor panels ends past their right edge" {
                     s.caps.filler = [FillerChoice { from: 0, to: 1, text: "um".clone(), kind: .Clear, on: true }]
                 }
                 "crop" => { s.cropping = true; s.section = .Backdrop }
+                "cropped" => s.project.crop = .Some(Crop { x: 0.1, y: 0.1, w: 0.5, h: 0.5 })
+                "captions-saved" => { s.section = .Text; s.text_page = .Captions; s.project.captions = saved.clone(); s.caps.saved = "/over.srt" }
+                "style" => { s.styles.items = [Style { name: "Demo" }]; s.style_desk.picked = .Some("Demo") }
+                "style-deleting" => { s.styles.items = [Style { name: "Demo" }]; s.style_desk.picked = .Some("Demo"); s.style_desk.deleting = true }
+                "piece-volume" => {
+                    s.section = .Audio
+                    s.project.splits = [8.0]
+                    s.project.tracks[0].volumes = [Volume { start: 0.0, end: 8.0, gain: 1.5 }]
+                    s.track = .Some(.SystemAudio)
+                    s.track_moment = .Some(2.0)
+                }
+                "render-done" => { s.render_open = true; s.job_state = .Some(.Done { seconds: 4.0, frames: 100 }) }
+                "captions-asking" => { s.section = .Text; s.text_page = .Captions; s.project.captions = saved.clone(); s.caps.asking = true }
+                "style-naming" => { s.styles.items = [Style { name: "Demo" }]; s.style_desk.naming = .Some(.Rename); s.style_desk.picked = .Some("Demo") }
+                "captions-picked" => {
+                    s.section = .Text; s.text_page = .Captions; s.project.captions = saved.clone()
+                    s.project.cuts = [Cut { start: 1.0, end: 1.5 }]
+                    s.caps.tx_layout = transcript_layout(caption_words_flat((s.project.captions ?? Captions {}).phrases), s.project.kept(), SIDE - 44.0)
+                    s.caps.tx_stale = false
+                    s.caps.tx_pick = .Some(WordRange { from: 0, to: 2 })
+                }
+                "captions-many" => {
+                    s.section = .Text; s.text_page = .Captions; s.caps.fix = true
+                    let phrases = [Caption { words: [Word { start: 1.0, end: 1.5, text: "one" }] } for _ in 0..1000u64]
+                    s.project.captions = .Some(Captions { phrases, style: CaptionStyle { size: 0.05 } })
+                    s.caps.first = 990
+                }
+                "cropped-large" => {
+                    s.project.take.w = 2667
+                    s.project.take.h = 2000
+                    s.project.crop = .Some(Crop { x: 0.0, y: 0.0, w: 0.9, h: 0.9 })
+                }
+                "render-long" => { s.render_open = true; s.job_length = 1234.0; s.job_state = .Some(.Done { seconds: 123.4, frames: 100 }) }
                 _ => {}
             }
             w.invalidate()
             let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Main, s, mut v) })
             let head = w.rect_of(panel.child("head")) ?? fail Fault { why: "$name has no panel head" }
-            if over_edge(w, panel, head.x + head.w) is .Some(over) { fail Fault { why: "$name ends $over past the right edge" } }
+            if over_edge(w, panel, head.x + head.w) is .Some(over) { bad.push("$name in $lang ends $over past the right edge") }
+            if cramped(w) is .Some(what) { bad.push("$name in $lang: $what") }
             s.project.captions = saved
-        }
+        } }
+        for b in bad { dbg(b.clone()) }
+        assert bad.is_empty()
     } } }
 }
 
@@ -147,4 +230,49 @@ test "a word to choose stays on one line where it has too little room" {
         let r = w.rect_of(ui.Id.root().child("word").child("t")) ?? fail Fault { why: "the word is not drawn" }
         assert r.h < 2.0 * 14.0
     } }
+}
+
+test "the words of the bar, the recording's panel and the settings have their room in both languages" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = over_sheet()?
+        let w = ui.Scene.open<Msg>(16384u64, 1240.0, 800.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = RealText {}
+        let bad: Vec<str> = []
+        for lang in [Lang.En, .Es] {
+            s.lang = lang
+            s.screen = .Home
+            s.sure = .None
+            for tab in [SettingsTab.General, .Recording, .Agents, .Updates, .About, .Licences] {
+                s.sheet = .Some(tab)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Sheet, s, mut v) })
+                if cramped(w) is .Some(what) { bad.push("$tab in $lang: $what") }
+            }
+            s.sheet = .None
+            for win in [Win.Bar, .Menu] {
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(win, s, mut v) })
+                if cramped(w) is .Some(what) { bad.push("$win in $lang: $what") }
+            }
+            s.screen = .Recording
+            for ask in [Ask.Again, .Discard] {
+                s.sure = .Some((ask, 0.0))
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(.Hud, s, mut v) })
+                if cramped(w) is .Some(what) { bad.push("the recording bar in $lang: $what") }
+            }
+        }
+        for b in bad { dbg(b.clone()) }
+        assert bad.is_empty()
+    } } }
+}
+
+test "the link to the finished file fits beside Copy in the render popover, whatever opens it" {
+    for lang in [Lang.En, .Es] {
+        for manager in ["Finder", "Explorer", "Files"] {
+            assert text_w(reveal_words(lang, manager), MONO, 13.0) + 14.0 + text_w(lang.say("Copy"), MONO, 13.0) <= 224.0
+        }
+    }
 }

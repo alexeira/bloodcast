@@ -214,3 +214,37 @@ test "showing Bloodcast in recordings is off first, survives saving, and reaches
         assert !Inputs {}.show_app && !Inputs { shortcuts: false }.show_app
     }
 }
+
+test "a settings file that cannot be taken in is kept beside, under a name of its own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        for (text, kind) in [("{\"countdown\": ", "damaged"), ("{\"version\": 9, \"countdown\": 10}", "newer")] {
+            for name in ["settings.$kind.json", "settings.$kind 2.json"] {
+                std.sys.write_text("/h/settings.json", text)?
+                let (said, writable) = Settings.set_aside("/h/settings.json")
+                assert writable && said.ends_with("kept as $name.") && !std.sys.Fs.exists("/h/settings.json")?
+                assert std.sys.Fs.read_text("/h/$name")? == text
+            }
+        }
+        for text in ["{\"sound_on\": true}", std.json.encode(Settings {})] {
+            std.sys.write_text("/h/settings.json", text)?
+            assert Settings.set_aside("/h/settings.json") == ("", true) && std.sys.Fs.read_text("/h/settings.json")? == text
+        }
+        assert Settings.set_aside("/h/missing.json") == ("", true)
+    }
+}
+
+test "the app says once that the settings were damaged, goes on with the defaults and loses nothing" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/h")?
+            let broken = "{\"countdown\": 10,"
+            std.sys.write_text("/h/settings.json", broken)?
+            let s = State.open_at("/h/settings.json", true, .En)?
+            assert s.notice.contains("could not be read") && s.settings.countdown == 3
+            assert std.sys.Fs.read_text("/h/settings.damaged.json")? == broken
+            let again = State.open_at("/h/settings.json", true, .En)?
+            assert again.notice.is_empty()
+        }
+    } }
+}

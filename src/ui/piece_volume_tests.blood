@@ -1,0 +1,153 @@
+namespace bloodcast
+
+/// The x of the recording's moment `t` of `lane_cast`, which lasts ten seconds.
+fn lane_x(s: State, t: f64) -> f32 { MARGIN + (s.win.w - 2.0 * MARGIN) * (s.on_artery(t) / s.span()).to_f32() }
+
+/// Clicks the waves of the track in row `row`, at the moment `t`.
+fn click_waves(mut s: State, row: u64, t: f64) needs { Native, std.sys.Env, std.sys.Fs } {
+    let x = lane_x(s, t)
+    let y = s.wave_top() + (row.to_f32() + 0.5) * WAVE_ROW
+    lane_send(mut s, .Vein { touch: .Down, x, y })
+    lane_send(mut s, .Vein { touch: .Up, x, y })
+}
+
+fn divide_at(mut s: State, t: f64) needs { std.sys.Fs } {
+    s.head = t
+    s.split()
+}
+
+/// Ten seconds split at 3 and 6, with the microphone at half in the middle.
+fn lowered() -> State needs { Native, std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let s = lane_cast()?
+    divide_at(mut s, 3.0)
+    divide_at(mut s, 6.0)
+    s.begin_history()
+    click_waves(mut s, 1, 4.0)
+    lane_send(mut s, .TrackPieceGain(0.125))
+    lane_send(mut s, .LetGo)
+    s
+}
+
+const HALF: Volume = Volume { start: 3.0, end: 6.0, gain: 0.5 }
+
+fn gain_shown(s: State) -> f64 { if s.piece_volume() is .Some(v) { v.gain } else { -1.0 } }
+
+/// The heights of the microphone's waves well inside the lowered piece.
+fn inside_tall(s: State) -> Vec<f32> { [b.tall for b in s.wave_rows[1].bars if b.t > 3.1 && b.t < 5.9] }
+
+test "a click on the waves selects that piece of that track, and its dial and switch change only that" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lowered()?
+        assert s.track == .Some(.Microphone) && std.f64.abs(s.head - 4.0) < 0.05 && s.piece is .None
+        assert s.track_piece() == .Some(Piece { start: 3.0, end: 6.0 })
+        assert s.project.tracks[1].volumes == [HALF] && s.project.tracks[0].volumes.is_empty() && s.project.tracks[1].gain == 1.0
+        assert Project.load("/lane.cast")?.tracks[1].volumes == [HALF]
+        lane_send(mut s, .TrackPieceOn(false))
+        assert s.project.tracks[1].volumes == [Volume { start: 3.0, end: 6.0, gain: 0.5, sound: false }]
+        lane_send(mut s, .TrackPieceOn(true))
+        lane_send(mut s, .TrackPieceFull)
+        assert s.project.tracks[1].volumes.is_empty()
+    } } }
+}
+
+test "with nothing split there is no piece to set apart from the track" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        click_waves(mut s, 1, 4.0)
+        assert s.track == .Some(.Microphone) && s.track_piece() is .None
+    } } }
+}
+
+test "the waves of a lowered piece are lower, those of a silent one flat, and the rest as they were" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lowered()?
+        hear(mut s, 0.09)
+        let outside = mic_tall(mut s)
+        let low = inside_tall(s)
+        assert low.len() > 0 && low[0] < outside && s.wave_rows[0].bars.len() == s.wave_rows[1].bars.len()
+        assert std.f32.abs(low[0] - outside * std.f64.sqrt(0.5).to_f32()) < 0.01
+        lane_send(mut s, .TrackPieceOn(false))
+        s.turn_wave_cache()
+        assert inside_tall(s).is_empty() && mic_tall(mut s) == outside
+        assert (s.wave_rows[0].bars.find_index { b => b.t > 4.0 }) is .Some(_)
+    } } }
+}
+
+test "a split, a cut, its removal, its return and undo keep the volume of a piece" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lowered()?
+        divide_at(mut s, 4.5)
+        lane_send(mut s, .Nothing)
+        assert s.project.tracks[1].volumes == [HALF]
+        click_waves(mut s, 1, 5.0)
+        assert s.track_piece() == .Some(Piece { start: 4.5, end: 6.0 }) && gain_shown(s) == 0.5
+        s.select_piece(5.0)
+        lane_send(mut s, .Remove)
+        assert s.project.cuts == [Cut { start: 4.5, end: 6.0 }] && s.project.tracks[1].volumes == [HALF]
+        s.restore_cut(0)
+        lane_send(mut s, .Nothing)
+        assert s.project.tracks[1].volumes == [HALF]
+        lane_send(mut s, .Undo)
+        lane_send(mut s, .Undo)
+        lane_send(mut s, .Undo)
+        assert s.project.tracks[1].volumes == [HALF] && s.project.splits == [3.0, 6.0]
+        lane_send(mut s, .Undo)
+        assert s.project.tracks[1].volumes.is_empty() && Project.load("/lane.cast")?.version == 1
+        lane_send(mut s, .Redo)
+        assert s.project.tracks[1].volumes == [HALF]
+    } } }
+}
+
+test "joining two pieces gives the second the volume of the first" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lowered()?
+        s.join_at(6.0)
+        assert s.project.splits == [3.0] && s.project.tracks[1].volumes == [Volume { start: 3.0, end: 10.0, gain: 0.5 }]
+        s.join_at(3.0)
+        assert s.project.splits.is_empty() && s.project.tracks[1].volumes.is_empty()
+    } } }
+}
+
+test "a change of volume with no split divides the timeline, so that every piece sounds one way" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lowered()?
+        s.project.splits = []
+        assert s.splits() == [3.0, 6.0]
+        click_waves(mut s, 1, 4.0)
+        // The dial keeps the piece it started on, through the level at which its edges are gone.
+        lane_send(mut s, .TrackPieceGain(0.25))
+        lane_send(mut s, .TrackPieceGain(0.5))
+        lane_send(mut s, .LetGo)
+        assert s.project.tracks[1].volumes == [Volume { start: 3.0, end: 6.0, gain: 2.0 }]
+    } } }
+}
+
+test "a change of volume next to an end or a cut can still be clicked" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        assert s.project.set_volume_between(1, 0.0, 0.05, 1.0, false)
+        s.project.cuts = [Cut { start: 5.0, end: 6.0 }]
+        assert s.project.set_volume_between(1, 6.0, 6.05, 0.5, true)
+        s.select_track_piece(0.02)
+        s.track = .Some(.Microphone)
+        assert s.track_piece() == .Some(Piece { start: 0.0, end: 0.05 })
+        s.select_track_piece(6.02)
+        assert s.track_piece() == .Some(Piece { start: 6.0, end: 6.05 })
+    } } }
+}
+
+test "after an undo that changes the piece, the panel no longer has it" {
+    provide { std.Unsafe, std.sys.Host } { provide { bloodcast.mac.Services } { provide { std.sys.MemFs } {
+        let s = lane_cast()?
+        divide_at(mut s, 3.0)
+        lane_send(mut s, .Nothing)
+        divide_at(mut s, 6.0)
+        lane_send(mut s, .Nothing)
+        click_waves(mut s, 1, 4.0)
+        assert s.track_piece() == .Some(Piece { start: 3.0, end: 6.0 })
+        lane_send(mut s, .Undo)
+        assert s.project.splits == [3.0] && s.track_piece() is .None
+        lane_send(mut s, .TrackPieceOn(false))
+        assert s.project.tracks[1].volumes.is_empty()
+    } } }
+}

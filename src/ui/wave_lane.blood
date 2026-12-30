@@ -1,4 +1,4 @@
-/// The waveform of each sound track, under the artery, as loud as the track's volume makes it.
+/// The waveform of each sound track, under the artery, as loud as the volumes of the track and of its pieces make it.
 namespace bloodcast
 
 /// The height of a track's row: its name over its waves. A recording with one track has a taller one.
@@ -11,7 +11,7 @@ const WAVE_STEP: f32 = 2.0
 pub const WAVE_CHUNK: u64 = 240
 
 @derive(Copy, Eq, Show)
-pub struct WaveBar { pub x: f32, pub tall: f32, pub kept: bool }
+pub struct WaveBar { pub x: f32, pub tall: f32, pub kept: bool, pub t: f64 }
 
 /// The waveform of one track, in its own band of the lane.
 pub struct WaveRow {
@@ -23,7 +23,7 @@ pub struct WaveRow {
 }
 
 @derive(Copy, Eq, Show)
-pub struct WaveStroke { pub x: f32, pub mid: f32, pub tall: f32, pub kept: bool, pub on: bool, pub kind: TrackKind }
+pub struct WaveStroke { pub x: f32, pub mid: f32, pub tall: f32, pub kept: bool, pub on: bool, pub kind: TrackKind, pub t: f64 }
 
 /// One canvas box's share of the waveform, no more than `WAVE_CHUNK` strokes.
 pub struct WaveLayer { pub strokes: Vec<WaveStroke> = [] }
@@ -53,7 +53,7 @@ pub fn State.track_at(s: State, y: f32) -> Option<TrackKind> {
 }
 
 /// The pointer touched the waveform lane: it moves the playhead like an empty lane, and a press selects the
-/// track whose row it is on.
+/// track whose row it is on, and the piece of it under the pointer.
 fn State.touch_wave_lane(mut s: State, touch: Touch, x: f32, y: f32, t: f64) needs { Native, std.sys.Fs } {
     match touch {
         .Down => {
@@ -66,6 +66,7 @@ fn State.touch_wave_lane(mut s: State, touch: Touch, x: f32, y: f32, t: f64) nee
             s.zoom = .None
             s.let_go_text()
             s.track = s.track_at(y)
+            s.select_track_piece(t)
             s.track_picks += 1
             s.list = .None
             if !s.cropping { s.section = .Audio }
@@ -143,12 +144,12 @@ pub fn State.turn_wave_cache(mut s: State) {
                 let r0 = ruler.recorded(tx0)
                 let r1 = ruler.recorded(tx1)
                 let level = peak_between(peaks, track.offset, std.num.min<f64>(r0, r1), std.num.max<f64>(r0, r1))
+                let tmid = ruler.recorded((tx0 + tx1) / 2.0)
                 // 100% is the recording as it is; past full the limiter holds it, so it is flat at the edge.
-                let amp = std.f32.min(std.f64.sqrt(std.num.max<f64>(level.to_f64() * track.gain, 0.0)).to_f32(), 1.0)
+                let amp = std.f32.min(std.f64.sqrt(std.num.max<f64>(level.to_f64() * track.gain * volume_at(track.volumes, tmid).level(), 0.0)).to_f32(), 1.0)
                 let tall = amp * ((row_h - WAVE_NAME_H) / 2.0 - 1.0)
                 if tall > 0.2 {
-                    let tmid = ruler.recorded((tx0 + tx1) / 2.0)
-                    bars.push(WaveBar { x: (x + x1) / 2.0, tall, kept: tmid >= from && tmid <= to })
+                    bars.push(WaveBar { x: (x + x1) / 2.0, tall, kept: tmid >= from && tmid <= to, t: tmid })
                 }
                 x = x1
             }
@@ -162,7 +163,7 @@ pub fn State.turn_wave_cache(mut s: State) {
             let b = row.bars[bi]
             if layers.is_empty() || layers[layers.len() - 1].strokes.len() >= WAVE_CHUNK { layers.push(WaveLayer {}) }
             let last = layers.len() - 1
-            layers[last].strokes.push(WaveStroke { x: b.x, mid, tall: b.tall, kept: b.kept, on: row.on, kind: row.kind })
+            layers[last].strokes.push(WaveStroke { x: b.x, mid, tall: b.tall, kept: b.kept, on: row.on, kind: row.kind, t: b.t })
         }
     }
     s.wave_rows = rows
@@ -171,11 +172,11 @@ pub fn State.turn_wave_cache(mut s: State) {
 
 fn WaveRow.mid(row: WaveRow) -> f32 { row.top + WAVE_NAME_H + (row.height - WAVE_NAME_H) / 2.0 }
 
-/// Draws a box's strokes of the waveform: the selected track brightest, the one under the pointer between, one
-/// that is off faint. Kept under `ui.canvas.CTX_STROKES`.
-pub fn paint_wave_strokes(mut c: ui.canvas.Ctx, strokes: Vec<WaveStroke>, picked: Option<TrackKind>, over: Option<TrackKind>) {
+/// Draws a box's strokes of the waveform: the selected piece of the selected track brightest, the rest of that
+/// track between, the track under the pointer between, one that is off faint. Kept under `ui.canvas.CTX_STROKES`.
+pub fn paint_wave_strokes(mut c: ui.canvas.Ctx, strokes: Vec<WaveStroke>, picked: Option<TrackKind>, piece: Option<Piece>, over: Option<TrackKind>) {
     for st in strokes {
-        let lit: u64 = if picked == .Some(st.kind) { 2 } else if over == .Some(st.kind) { 1 } else { 0 }
+        let lit: u64 = if picked == .Some(st.kind) { if piece is .Some(p) && (st.t < p.start || st.t >= p.end) { 1 } else { 2 } } else if over == .Some(st.kind) { 1 } else { 0 }
         let ink = if st.on { wave_ink(st.kind, st.kept, lit) } else { FAINT }
         c.line(ui.canvas.Pt.new(st.x, st.mid - st.tall), ui.canvas.Pt.new(st.x, st.mid + st.tall),
             ui.canvas.StrokeStyle { width: 1.4, ink: rgb(ink), caps: ui.CAP_ROUND })
@@ -191,8 +192,34 @@ fn wave_ink(kind: TrackKind, kept: bool, lit: u64) -> u32 {
     inks[lit]
 }
 
+/// Over a silent piece of a track, that it is.
+fn draw_muted_pieces(s: State, mut v: ui.View<Msg>, high: f32) {
+    let n: u64 = 0
+    for row in s.wave_rows {
+        let .Some(i) = s.project.tracks.find_index { t => t.kind == row.kind } else { continue }
+        for silent in s.project.tracks[i].volumes {
+            let start = std.num.max<f64>(silent.start, s.project.from)
+            let end = std.num.min<f64>(silent.end, s.project.to)
+            if silent.sound || end <= start { continue }
+            let a = s.vein_x(start)
+            let b = s.vein_x(end)
+            let word = s.lang.say("muted")
+            let wide = text_w(word, BOLD, 11.0) + 8.0
+            if b - a < wide + 4.0 { continue }
+            v.stack_at("muted", n, ui.Box { w: .Fixed(s.win.w), h: .Fixed(high) }) { v =>
+                put(mut v, "at", (a + b - wide) / 2.0, row.mid() - 7.0, wide, 14.0) { v =>
+                    let plate = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 4.0 })
+                    v.row("plate", ui.Box { w: .Fixed(wide), h: .Fixed(14.0), align: .Center, justify: .Center, style: plate }) { v => say_in(mut v, "t", word, 11.0, DIM) }
+                }
+            }
+            n += 1
+        }
+    }
+}
+
 fn draw_wave(s: State, mut v: ui.View<Msg>, w: f32) {
     let high = s.wave_lane_h()
+    let piece = s.track_piece()
     v.stack("wave-lane", ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
         v.canvas("base", ui.Size { w, h: high }) { mut c, _ =>
             let baseline = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(LINE) }
@@ -201,17 +228,29 @@ fn draw_wave(s: State, mut v: ui.View<Msg>, w: f32) {
                 c.line(ui.canvas.Pt.new(MARGIN, mid), ui.canvas.Pt.new(w - MARGIN, mid), baseline)
             }
         }
-        for g in 0..s.wave_layers.len() {
-            v.stack_at("wave", g, ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
-                v.canvas("c", ui.Size { w, h: high }) { mut c, _ => paint_wave_strokes(mut c, s.wave_layers[g].strokes, s.track, s.track_over) }
+        if piece is .Some(p) {
+            for row in s.wave_rows {
+                if s.track != .Some(row.kind) || s.hidden(p.start, p.end) { continue }
+                let a = s.vein_x(p.start)
+                let b = s.vein_x(p.end)
+                let ground = v.style(ui.Style { bg: .Some(rgb(PLATE)), radius: 4.0, border_w: 1.0, border: .Some(rgb(EDGE)) })
+                put(mut v, "piece", a, row.top + WAVE_NAME_H, b - a, row.height - WAVE_NAME_H) { v =>
+                    v.rect("ground", ui.Box { w: .Fixed(b - a), h: .Fixed(row.height - WAVE_NAME_H), style: ground })
+                }
             }
         }
+        for g in 0..s.wave_layers.len() {
+            v.stack_at("wave", g, ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
+                v.canvas("c", ui.Size { w, h: high }) { mut c, _ => paint_wave_strokes(mut c, s.wave_layers[g].strokes, s.track, piece, s.track_over) }
+            }
+        }
+        draw_muted_pieces(s, mut v, high)
         for i in 0..s.wave_rows.len() {
             let row = s.wave_rows[i]
             let tint = tone(s.track == .Some(row.kind), s.track_over == .Some(row.kind), true, if row.on { SOFT } else { DIM })
             v.stack_at("name", i, ui.Box { w: .Fixed(w), h: .Fixed(high) }) { v =>
                 put(mut v, "at", MARGIN, row.top, w - 2.0 * MARGIN, WAVE_NAME_H) { v =>
-                    v.row("l", ui.Box { h: .Fixed(WAVE_NAME_H), align: .Center }) { v => say_in(mut v, "t", track_name(row.kind), 11.0, tint) }
+                    v.row("l", ui.Box { h: .Fixed(WAVE_NAME_H), align: .Center }) { v => say_in(mut v, "t", track_name(row.kind, s.lang), 11.0, tint) }
                 }
             }
         }

@@ -51,6 +51,7 @@ struct Voice {
     priv reader: Obj
     priv output: Obj
     priv gain: f64
+    priv volumes: Vec<bloodcast.Volume>
     priv shift: i64
     priv slot: bloodcast.SoundSlot
     priv data: u64 = 0
@@ -96,7 +97,7 @@ fn Voice.open(dir: str, track: bloodcast.Track, slot: bloodcast.SoundSlot) -> Op
     Cinema.reader_add(reader, output)
     Cinema.reader_range(reader, CMTimeRange { start: samples(start.to_u64()), duration: samples(length.to_u64()) })
     if !Cinema.reader_start(reader) { fail fault(unreadable, Mac.error(reader)) }
-    .Some(Voice { reader, output, gain: std.num.max<f64>(0.0, track.gain), shift, slot, stretch: move stretch })
+    .Some(Voice { reader, output, gain: std.num.max<f64>(0.0, track.gain), volumes: track.volumes.clone(), shift, slot, stretch: move stretch })
 }
 
 /// Decodes the next buffer, or notes that there is none.
@@ -137,7 +138,7 @@ fn Voice.add(mut v: Voice, out: u64, from: i64, frames: u64) needs { Mac, Cinema
             let into = (lo - from).to_u64() * 2
             let read = (lo - v.at).to_u64() * 2
             for i in 0..(hi - lo).to_u64() {
-                let gain = v.gain * v.slot.gain(lo + i.to_i64())
+                let gain = v.gain * v.slot.gain(lo + i.to_i64(), v.volumes)
                 for c in 0..2u64 {
                     let at = into + i * 2 + c
                     to.write_at(at, to.read_at(at) + (data.read_at(read + i * 2 + c).to_f64() * gain).to_f32())
@@ -163,7 +164,7 @@ fn Voice.add_stretched(mut v: Voice, out: u64, from: i64, frames: u64) needs { M
             for i in 0..v.len { v.stretch[0].hear(v.at + i.to_i64(), data.read_at(i * 2), data.read_at(i * 2 + 1)) }
         }
         let (left, right) = v.stretch[0].frame(at - v.slot.first)
-        let gain = v.gain * v.slot.gain(at)
+        let gain = v.gain * v.slot.gain(at, v.volumes)
         let into = (at - from).to_u64() * 2
         to.write_at(into, to.read_at(into) + (left.to_f64() * gain).to_f32())
         to.write_at(into + 1, to.read_at(into + 1) + (right.to_f64() * gain).to_f32())
@@ -354,25 +355,18 @@ pub fn composed(dir: str, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) ->
     (whole, lanes)
 }
 
-/// Gives each lane of `item` the volume that the track of `files` at its place has in `sounds`, fading out and
-/// in again at every join of `kept`.
+/// Gives each lane of `item` the volume that the track of `files` at its place has in `sounds`, piece by piece,
+/// fading out and in again at every join of `kept`.
 pub fn set_volumes(item: Obj, lanes: Vec<Obj>, files: Vec<str>, sounds: Vec<bloodcast.Track>, kept: bloodcast.Kept) needs { Mac, Mixer } {
     let list = Mac.array_new(Mac.NSMutableArray())
     for i in 0..lanes.len() {
         let params = Mixer.volume_of(Mixer.AVMutableAudioMixInputParameters(), lanes[i])
         for t in sounds {
             if t.file != files[i] { continue }
-            let gain = if t.enabled { t.gain.to_f32() } else { 0.0 }
-            Mixer.set_volume(params, gain, CMTime.ns(0))
-            for k in 1..kept.pieces.len() {
-                let before = kept.pieces[k - 1]
-                let after = kept.pieces[k]
-                // Ramps may not overlap, so a short piece gives each of its joins half of itself at most.
-                let out = std.num.min<f64>(JOIN_SECONDS, before.lasts() / 2.0)
-                let back = std.num.min<f64>(JOIN_SECONDS, after.lasts() / 2.0)
-                Mixer.ramp(params, gain, 0.0, span(after.at - out, after.at))
-                Mixer.ramp(params, 0.0, gain, span(after.at, after.at + back))
-            }
+            let gain = if t.enabled { t.gain } else { 0.0 }
+            let (first, ramps) = bloodcast.volume_ramps(kept, bloodcast.tidy_volumes(t.volumes), JOIN_SECONDS)
+            Mixer.set_volume(params, (gain * first).to_f32(), CMTime.ns(0))
+            for r in ramps { Mixer.ramp(params, (gain * r.from).to_f32(), (gain * r.to).to_f32(), span(r.start, r.end)) }
         }
         Mac.array_add(list, params)
     }

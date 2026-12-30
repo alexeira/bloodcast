@@ -45,24 +45,30 @@ pub fn splits_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>) -> 
     out
 }
 
-/// Where the artery is divided without anything removed: the splits in force and where the pace changes.
-pub fn marks_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace>) -> Vec<f64> {
+/// Where the artery is divided without anything removed: the splits in force and where the pace or a volume changes.
+pub fn marks_in_force(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace>, edges: Vec<f64> = []) -> Vec<f64> {
     let out = splits_in_force(from, to, cuts, splits)
-    if paces.is_empty() { return out }
+    if paces.is_empty() && edges.is_empty() { return out }
     let kept = kept_pieces(from, to, cuts, paces)
     for i in 1..kept.pieces.len() {
         let t = kept.pieces[i].from
         if !kept.joins_before(i) && (out.find_index { other => std.f64.abs(other - t) < ROUNDING }) is .None { out.push(t) }
+    }
+    // Like a change of pace, a change of volume divides however near a cut or a trim it falls.
+    for piece in kept.pieces {
+        for t in edges {
+            if t > piece.from + ROUNDING && t < piece.to - ROUNDING && (out.find_index { other => std.f64.abs(other - t) < ROUNDING }) is .None { out.push(t) }
+        }
     }
     out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     out
 }
 
 /// Where a split asked for at `t` falls, or `.None` when there is no room for one.
-pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64, paces: Vec<Pace> = []) -> Option<f64> {
+pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64, paces: Vec<Pace> = [], edges: Vec<f64> = []) -> Option<f64> {
     let at = on_cut_grid(t)
     if !has_room(at, from, to, cuts) { return .None }
-    for marks in [splits.clone(), marks_in_force(from, to, cuts, [], paces)] {
+    for marks in [splits.clone(), marks_in_force(from, to, cuts, [], paces, edges)] {
         for other in marks {
             if std.f64.abs(at - other) < SPLIT_ROOM - ROUNDING { return .None }
         }
@@ -70,13 +76,15 @@ pub fn split_at(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, t: f64, pa
     .Some(at)
 }
 
-pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace> = []) -> Vec<Piece> {
+pub fn pieces(from: f64, to: f64, cuts: Vec<Cut>, splits: Vec<f64>, paces: Vec<Pace> = [], edges: Vec<f64> = []) -> Vec<Piece> {
     let marks = splits_in_force(from, to, cuts, splits)
+    for t in edges { marks.push(t) }
+    marks.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let out: Vec<Piece> = []
     for kept in kept_pieces(from, to, cuts, paces).pieces {
         let start = kept.from
         for t in marks {
-            if t > start && t < kept.to {
+            if t > start + ROUNDING && t < kept.to - ROUNDING {
                 out.push(Piece { start, end: t })
                 start = t
             }
@@ -99,9 +107,9 @@ pub fn removal(from: f64, to: f64, cuts: Vec<Cut>, piece: Piece, most: u64, pace
     if out.len() > most { .Full } else { .Made(move out) }
 }
 
-/// `paces` with `piece` at `rate`, heard or not. A piece that reaches a trim takes what lies past it, up to the
-/// next cut, so that moving the trim finds more of the same.
-pub fn paced_piece(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, paces: Vec<Pace>, piece: Piece, rate: f64, sound: bool) -> Vec<Pace> {
+/// The stretch of the recording that shaping `piece` covers: one that reaches a trim takes what lies past it, up
+/// to the next cut, so that moving the trim finds more of the same.
+pub fn reaching(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, piece: Piece) -> (f64, f64) {
     let start = piece.start
     let end = piece.end
     if start <= from + ROUNDING {
@@ -117,6 +125,12 @@ pub fn paced_piece(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, paces: Vec
             }
         }
     }
+    (start, end)
+}
+
+/// `paces` with `piece` at `rate`, heard or not.
+pub fn paced_piece(from: f64, to: f64, duration: f64, cuts: Vec<Cut>, paces: Vec<Pace>, piece: Piece, rate: f64, sound: bool) -> Vec<Pace> {
+    let (start, end) = reaching(from, to, duration, cuts, piece)
     set_pace(paces, start, end, rate, sound)
 }
 

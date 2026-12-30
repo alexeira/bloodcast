@@ -36,6 +36,25 @@ fn out_path(dir: str, named: str) -> str needs { std.sys.Fs } fails { Fault, std
     out
 }
 
+/// Renders beside `out` and puts it there once it is whole: what `out` held stays until then. A file that appears
+/// there meanwhile stays, and the second part of the answer says where the video went instead. `tick` is `render`'s.
+pub fn export_to(p: Project, dir: str, out: str, how: Render, tick: f64 -> bool) -> (Rendered, str) needs { Native, std.sys.Fs } fails { Fault } {
+    clear_render_parts(out)
+    let replace = std.sys.Fs.exists(out) ?? false
+    let part = render_part(out)
+    let made = render(p, dir, part, how, tick) catch {
+        Fault { why } => {
+            let _ = try std.sys.Fs.remove(part)
+            fail Fault { why: why.clone() }
+        }
+    }
+    let note = try { keep_render(part, out, replace)?.1 } catch {
+        // The render is whole: it is kept, and said where.
+        std.sys.IoError { .. } => fail Fault { why: not_replaced(out, part) }
+    }
+    (made, note)
+}
+
 /// `transcribe DIR --model FILE [--language CODE]`: the words of a recording, one JSON object a line.
 fn transcribe(args: Vec<str>) needs { std.sys.Host, Native } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let model = ""
@@ -100,7 +119,11 @@ fn agent_command(args: Vec<str>) -> bool needs { std.sys.Host, Native, std.tasks
     match args[0] {
         "guide" => say(agent_guide())
         // For `scripts/news.sh`, from the folder of the project.
-        "news-page" => say(news_page(std.sys.Fs.read_text("CHANGELOG.md")?)?)
+        "news-page" => {
+            let spanish = rest.contains("es")
+            let log = if spanish { "site/src/words/changelog.es.md" } else { "CHANGELOG.md" }
+            say(news_page(std.sys.Fs.read_text(log)?, if spanish { .Es } else { .En })?)
+        }
         "help" | "--help" | "-h" => say(usage())
         "mcp" => {
             let (films, _) = server_options(rest, .None)?
@@ -197,11 +220,11 @@ fn cli(args: Vec<str>) needs { std.sys.Host, Native, ui.WindowHost, std.tasks.Ta
                 fps: if args.contains("120fps") { 120 } else if args.contains("30fps") { 30 } else { 60 }
             }
             let out = out_path(dir, args[2])?
-            let _ = try std.sys.Fs.remove(out)
             let start = now_ns()
-            let made = render(p, dir, out, how) { _ => true }?
+            let (made, note) = export_to(p, dir, out, how) { _ => true }?
             let took = (now_ns() - start).to_f64() / 1_000_000_000.0
             say("${made.frames} frames (${made.written} encoded) in ${took} s: ${made.frames.to_f64() / took} fps, ${p.kept().length() / took}x real time, GPU ${made.gpu} s")
+            if !note.is_empty() { say(note) }
         }
         "stop" => {
             if !(std.os.target() is .Linux) { fail no_command(args[0]) }
